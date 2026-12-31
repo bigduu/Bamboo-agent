@@ -12,15 +12,15 @@
 //! Only registered on the Root surface when a broker is configured
 //! (`subagents.broker` in config).
 
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
 
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use bamboo_domain::{
     ActorDirectoryPort, ActorLogicalState, ActorSession, Session, SessionKind, SessionMessageBody,
     SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
@@ -82,12 +82,11 @@ async fn canonical_steer(
     actor: &ActorSession,
     tool_call_id: &str,
     message: &str,
-) -> Result<serde_json::Value, ToolError> {
-    if message.trim().is_empty() || message.len() > 16 * 1024 {
-        return Err(ToolError::invalid_arguments(
-            "Child steer message must contain 1..=16384 UTF-8 bytes",
-        ));
-    }
+) -> Result<Value, ToolError> {
+    ToolError::invalid_if(
+        message.trim().is_empty() || message.len() > 16 * 1024,
+        "Child steer message must contain 1..=16384 UTF-8 bytes",
+    )?;
     let envelope = SessionMessageEnvelope {
         id: SessionMessageId::stable(
             "legacy-ask-agent-steer-v1",
@@ -112,19 +111,7 @@ async fn canonical_steer(
     };
     let result = messenger.send(envelope).await;
     let (receipt, activation, activation_error) = match result {
-        Ok(receipt) => (
-            receipt.delivery,
-            match receipt.activation {
-                bamboo_domain::SessionActivationDisposition::ActiveNotified => "active_notified",
-                bamboo_domain::SessionActivationDisposition::ActivationReserved => {
-                    "activation_reserved"
-                }
-                bamboo_domain::SessionActivationDisposition::ActivationCoalesced => {
-                    "activation_coalesced"
-                }
-            },
-            None,
-        ),
+        Ok(receipt) => (receipt.delivery, receipt.activation.as_str(), None),
         Err(SessionMessengerError::Activation {
             receipt, source, ..
         }) => {
@@ -226,10 +213,8 @@ async fn canonical_query(
     store: &SessionStoreV2,
     actor: &bamboo_domain::ActorSession,
     question: &str,
-) -> Result<serde_json::Value, ToolError> {
-    if !matches!(question.trim(), "status" | "progress") {
-        return Err(ToolError::invalid_arguments("Host Actor query supports only question=status or question=progress; use SubAgent inspect for canonical details"));
-    }
+) -> Result<Value, ToolError> {
+    ToolError::invalid_if(!matches!(question.trim(), "status" | "progress"), "Host Actor query supports only question=status or question=progress; use SubAgent inspect for canonical details")?;
     let session = store
         .load_session(&actor.actor_id)
         .await
@@ -271,11 +256,8 @@ struct AskArgs {
 
 #[async_trait]
 impl Tool for AskAgentTool {
-    fn name(&self) -> &str {
-        "ask_agent"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "ask_agent",
         "Inspect an existing direct Child Actor through its durable Session, or ask a \
          physical cluster worker through the broker. `target` is a logical Child ActorId, a live \
          deployment alias, or a registered cluster node worker id.\n\
@@ -295,10 +277,11 @@ impl Tool for AskAgentTool {
          asks a physical cluster worker.\n\
          \n\
          Physical worker calls block until that worker answers or `timeout_secs` elapses \
-         (default 60, max 300). Host Child reads use canonical storage."
-    }
+         (default 60, max 300). Host Child reads use canonical storage.",
+        ToolClass::MUTATING_SERIAL.promotable(),
+    );
 
-    fn parameters_schema(&self) -> serde_json::Value {
+    fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -315,18 +298,8 @@ impl Tool for AskAgentTool {
         })
     }
 
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::MUTATING_SERIAL.promotable()
-    }
-
-    async fn invoke(
-        &self,
-        args: serde_json::Value,
-        ctx: ToolCtx,
-    ) -> Result<ToolOutcome, ToolError> {
-        let caller = ctx.session_id().ok_or_else(|| {
-            ToolError::execution("ask_agent requires a session_id in tool context")
-        })?;
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        let caller = ctx.require_session_id("ask_agent")?;
         let parsed: AskArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid ask_agent args: {e}")))?;
 
@@ -339,11 +312,10 @@ impl Tool for AskAgentTool {
                 )))
             }
         };
-        if ctx.plan_read_only && matches!(mode, AskMode::Steer) {
-            return Err(ToolError::execution(
-                "ask_agent steer is unavailable in Plan mode",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.plan_read_only && matches!(mode, AskMode::Steer),
+            "ask_agent steer is unavailable in Plan mode",
+        )?;
         let timeout = Duration::from_secs(
             parsed
                 .timeout_secs
@@ -366,18 +338,16 @@ impl Tool for AskAgentTool {
                     AskMode::Query => {
                         let snapshot = canonical_query(store, &actor, &parsed.question).await?;
                         let current = authorize_direct_child(store, caller, &child).await?;
-                        if current.session_created_at != actor.session_created_at
-                            || current.project_id != actor.project_id
-                        {
-                            return Err(ToolError::execution(
-                                "canonical Child identity changed while ask_agent was in flight",
-                            ));
-                        }
-                        Ok(ToolOutcome::Completed(ToolResult::text(
+                        ToolError::fail_if(
+                            current.session_created_at != actor.session_created_at
+                                || current.project_id != actor.project_id,
+                            "canonical Child identity changed while ask_agent was in flight",
+                        )?;
+                        Ok(ToolOutcome::text(
                             true,
                             json!({"from": actor.actor_id, "mode": "query", "snapshot": snapshot})
                                 .to_string(),
-                        )))
+                        ))
                     }
                     AskMode::Steer => {
                         authorize_direct_child(store, caller, &child).await?;
@@ -393,10 +363,7 @@ impl Tool for AskAgentTool {
                         )
                         .await?;
                         let success = delivered["activation"] != "activation_retry_required";
-                        Ok(ToolOutcome::Completed(ToolResult::text(
-                            success,
-                            delivered.to_string(),
-                        )))
+                        Ok(ToolOutcome::text(success, delivered.to_string()))
                     }
                 };
             }
@@ -411,11 +378,10 @@ impl Tool for AskAgentTool {
         // Production wiring always has a Host store. Never let a missing or
         // stale registry entry turn into a raw broker mailbox address. Direct
         // callers using `new` retain the standalone legacy peer contract.
-        if self.deployments.is_some() && resolved.is_none() {
-            return Err(ToolError::execution(
-                "target is not a live deployment owned by the caller",
-            ));
-        }
+        ToolError::fail_if(
+            self.deployments.is_some() && resolved.is_none(),
+            "target is not a live deployment owned by the caller",
+        )?;
         let target = resolved
             .as_ref()
             .map(|target| target.worker_id.as_str())
@@ -435,11 +401,10 @@ impl Tool for AskAgentTool {
                     .map_err(|_| ToolError::execution("canonical Child is unavailable"))?
                     .ok_or_else(|| ToolError::execution("canonical Child is unavailable"))?;
                 let current = authorize_direct_child(store, caller, &child).await?;
-                if current != *actor {
-                    return Err(ToolError::execution(
-                        "deployment Actor identity changed before steer",
-                    ));
-                }
+                ToolError::fail_if(
+                    current != *actor,
+                    "deployment Actor identity changed before steer",
+                )?;
                 let messenger = self.messenger.as_ref().ok_or_else(|| {
                     ToolError::execution("logical SessionMessenger is unavailable")
                 })?;
@@ -452,10 +417,7 @@ impl Tool for AskAgentTool {
                 )
                 .await?;
                 let success = delivered["activation"] != "activation_retry_required";
-                return Ok(ToolOutcome::Completed(ToolResult::text(
-                    success,
-                    delivered.to_string(),
-                )));
+                return Ok(ToolOutcome::text(success, delivered.to_string()));
             }
         }
         if let (AskMode::Query, Some(bound), Some((registry, store))) =
@@ -465,17 +427,17 @@ impl Tool for AskAgentTool {
                 let snapshot = canonical_query(store, actor, &parsed.question).await?;
                 let current =
                     resolve_ask_target(registry, Some(store), Some(caller), &parsed.target).await?;
-                if current.is_none_or(|current| {
-                    current.worker_id != bound.worker_id || current.activation != bound.activation
-                }) {
-                    return Err(ToolError::execution(
-                        "deployment changed while ask_agent was in flight",
-                    ));
-                }
-                return Ok(ToolOutcome::Completed(ToolResult::text(
+                ToolError::fail_if(
+                    current.is_none_or(|current| {
+                        current.worker_id != bound.worker_id
+                            || current.activation != bound.activation
+                    }),
+                    "deployment changed while ask_agent was in flight",
+                )?;
+                return Ok(ToolOutcome::text(
                     true,
                     json!({"from":public_id,"mode":"query","snapshot":snapshot}).to_string(),
-                )));
+                ));
             }
         }
         let answer = bamboo_broker::BrokerTarget::new(&self.endpoint, self.tls_ca_cert.as_deref())
@@ -506,10 +468,10 @@ impl Tool for AskAgentTool {
         } else {
             "query"
         };
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             json!({ "from": public_id, "mode": mode_str, "answer": answer }).to_string(),
-        )))
+        ))
     }
 }
 

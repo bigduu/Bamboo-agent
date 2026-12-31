@@ -1,4 +1,5 @@
 use crate::providers::common::tool_schema::sanitize_openai_function_parameters_schema;
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     CapabilityLoadingClass, CapabilityLoadingMode, ClassifiedToolSchema, ToolSchema,
 };
@@ -123,7 +124,7 @@ pub fn tools_to_progressive_responses_footprint_json(
 ) -> Vec<Value> {
     tools_to_progressive_responses_json(tools, execution)
         .into_iter()
-        .filter(|tool| tool.get("defer_loading").and_then(Value::as_bool) != Some(true))
+        .filter(|tool| tool.bool_field("defer_loading") != Some(true))
         .collect()
 }
 
@@ -142,7 +143,7 @@ pub fn tools_to_progressive_responses_deferred_descriptors_json(
     tools_to_progressive_responses_json(tools, execution)
         .into_iter()
         .filter_map(|mut tool| {
-            (tool.get("defer_loading").and_then(Value::as_bool) == Some(true)).then(|| {
+            (tool.bool_field("defer_loading") == Some(true)).then(|| {
                 if let Some(object) = tool.as_object_mut() {
                     object.remove("parameters");
                 }
@@ -160,7 +161,7 @@ pub(crate) fn scope_agent_tool_search_history(
     eligible_tools: &[ToolSchema],
     mode: CapabilityLoadingMode,
 ) {
-    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+    let Some(input) = body.array_field_mut("input") else {
         return;
     };
     let allowed = eligible_tools
@@ -173,7 +174,7 @@ pub(crate) fn scope_agent_tool_search_history(
             if mode != CapabilityLoadingMode::Progressive {
                 return false;
             }
-            if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            if let Some(tools) = item.array_field_mut("tools") {
                 tools.retain(|tool| {
                     tool["type"] == "function"
                         && tool["name"]

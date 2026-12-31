@@ -53,16 +53,14 @@ impl Batch<'_> {
         let intent = snapshot
             .intents
             .get(&a.dispatch_key)
-            .ok_or_else(|| Error::invalid("missing intent"))?;
-        if receipt.dispatch_key != a.dispatch_key
-            || receipt.spec_hash != intent.spec_hash
-            || receipt.run_id.is_empty()
-            || receipt.session_id.is_empty()
-        {
-            return Err(Error::invalid(
-                "Runtime receipt does not match immutable dispatch",
-            ));
-        }
+            .or_invalid("missing intent")?;
+        Error::invalid_if(
+            receipt.dispatch_key != a.dispatch_key
+                || receipt.spec_hash != intent.spec_hash
+                || receipt.run_id.is_empty()
+                || receipt.session_id.is_empty(),
+            "Runtime receipt does not match immutable dispatch",
+        )?;
         match (&intent.immutable_spec.managed_root, managed) {
             (None, None) => {}
             (Some(target), Some(admission)) if target.matches_admission(receipt, admission) => {}
@@ -78,11 +76,11 @@ impl Batch<'_> {
             }
             return Ok(());
         }
-        if a.state != AssignmentState::DispatchPending
-            || ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled
-        {
-            return Err(Error::invalid("assignment is not dispatchable"));
-        }
+        Error::invalid_if(
+            a.state != AssignmentState::DispatchPending
+                || ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled,
+            "assignment is not dispatchable",
+        )?;
         for other in snapshot
             .assignments
             .values()
@@ -163,14 +161,12 @@ fn validate_start(
     workspace: Option<&ExecutionWorkspace>,
     work_start_check: Option<&WorkStartCheck>,
 ) -> Result<()> {
-    if work.kind != TicketKind::Work
-        || work.state != WorkState::Ready
-        || work.active_assignment.is_some()
-    {
-        return Err(Error::invalid(
-            "start requires ready Work without an active Assignment",
-        ));
-    }
+    Error::invalid_if(
+        work.kind != TicketKind::Work
+            || work.state != WorkState::Ready
+            || work.active_assignment.is_some(),
+        "start requires ready Work without an active Assignment",
+    )?;
     if !snapshot.objective_open(work) {
         return Err(Error::blocked("Work or its enclosing Goal is inactive"));
     }
@@ -178,40 +174,34 @@ fn validate_start(
         check(snapshot)?;
     }
     validate_contract(&work.contract)?;
-    if work
-        .contract
-        .allowed_tools
-        .iter()
-        .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
-        && workspace.is_none_or(|w| w.write_roots.is_empty())
-    {
-        return Err(Error::invalid(
-            "file tools require nonempty canonical workspace write roots",
-        ));
-    }
+    Error::invalid_if(
+        work.contract
+            .allowed_tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
+            && workspace.is_none_or(|w| w.write_roots.is_empty()),
+        "file tools require nonempty canonical workspace write roots",
+    )?;
     if let Some(workspace) = workspace {
         validate_workspace(workspace)?;
         let canonical = Path::new(&workspace.worktree)
             .canonicalize()?
             .to_string_lossy()
             .into_owned();
-        if !workspace.claims.contains(&format!("worktree:{canonical}")) {
-            return Err(Error::invalid(
-                "code Assignment requires canonical worktree resource claim",
-            ));
-        }
+        Error::invalid_if(
+            !workspace.claims.contains(&format!("worktree:{canonical}")),
+            "code Assignment requires canonical worktree resource claim",
+        )?;
 
-        if snapshot
-            .assignments
-            .values()
-            .filter(|a| holds_resources(a))
-            .filter_map(|a| a.workspace.as_ref())
-            .any(|other| workspace.overlaps(other))
-        {
-            return Err(Error::blocked(
-                "workspace has an unconfirmed or active owner",
-            ));
-        }
+        Error::block_if(
+            snapshot
+                .assignments
+                .values()
+                .filter(|a| holds_resources(a))
+                .filter_map(|a| a.workspace.as_ref())
+                .any(|other| workspace.overlaps(other)),
+            "workspace has an unconfirmed or active owner",
+        )?;
     }
     Ok(())
 }
@@ -256,9 +246,7 @@ fn select_managed_root(
             return Err(Error::IdempotencyConflict);
         }
     }
-    let source = target
-        .supervisor()
-        .ok_or_else(|| Error::invalid("managed Root source"))?;
+    let source = target.supervisor().or_invalid("managed Root source")?;
     let same_supervisor = matches!(
         authority.principal(), Principal::Supervisor { session_id }
             if *session_id == source.session_id
@@ -267,16 +255,14 @@ fn select_managed_root(
     if !same_supervisor || target.session_id().is_err() {
         return Err(Error::denied("managed Root source differs from Work scope"));
     }
-    if snapshot
-        .project
-        .links
-        .get(&spec.work_id)
-        .is_some_and(|project_id| project_id != &target.project_id)
-    {
-        return Err(Error::denied(
-            "managed Root Project differs from the Work Project",
-        ));
-    }
+    Error::deny_if(
+        snapshot
+            .project
+            .links
+            .get(&spec.work_id)
+            .is_some_and(|project_id| project_id != &target.project_id),
+        "managed Root Project differs from the Work Project",
+    )?;
     Ok(target)
 }
 
@@ -343,6 +329,6 @@ fn record_dispatch(snapshot: &mut Snapshot, spec: DispatchSpec) -> Result<()> {
     work.active_assignment = Some(id);
     work.state = WorkState::Active;
     work.current_submission = None;
-    touch(work, seq);
+    work.touch(seq);
     Ok(())
 }

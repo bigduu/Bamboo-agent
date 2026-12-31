@@ -4,6 +4,7 @@ use bamboo_domain::session::provider_transcript::{
     ProviderTranscriptItem, ProviderTranscriptItemKind, ProviderTranscriptOrigin,
     ProviderTranscriptState,
 };
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     ActorActivationFence, ActorDirectoryEntry, ActorDirectoryError, ActorSession, Message,
 };
@@ -109,13 +110,6 @@ pub(super) fn regular_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Marker {
-    schema_version: u32,
-    actor_id: String,
-    session_created_at: DateTime<Utc>,
-}
 pub(super) struct Source {
     pub(super) raw: String,
     pub(super) side_bytes: Vec<u8>,
@@ -191,7 +185,7 @@ impl Source {
             return Err(ActorTranscriptAppendError::InvalidSource);
         }
         let entry: ActorDirectoryEntry = decode(&record_bytes)?;
-        let marker: Marker = decode(&marker_bytes)?;
+        let marker: actor_directory::InitializedMarker = decode(&marker_bytes)?;
         entry.validate()?;
         let presentation_bytes = session_metadata::read_bytes(directory)?;
         if let Some(bytes) = &presentation_bytes {
@@ -204,9 +198,7 @@ impl Source {
         let identity = ActorSession::from_session(&session)?;
         if !entry.actor.matches_session(&main)
             || !entry.actor.matches_session(&side)
-            || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-            || marker.actor_id != id
-            || marker.session_created_at != main.created_at
+            || !marker.matches(id, main.created_at)
             || entry.actor.project_id != identity.project_id
             || identity.observed_metadata_version < entry.actor.observed_metadata_version
             || identity.observed_metadata_version - entry.actor.observed_metadata_version >= 2
@@ -397,11 +389,7 @@ fn validate_suffix(request: &ActorTranscriptAppend, main: &Session) -> Result<Se
                         item.kind(),
                         ProviderTranscriptItemKind::OpenAiToolSearchCall
                             | ProviderTranscriptItemKind::OpenAiToolSearchOutput
-                    ) && item
-                        .payload()
-                        .get("execution")
-                        .and_then(serde_json::Value::as_str)
-                        != Some("server"))
+                    ) && item.payload().str_field("execution") != Some("server"))
             })
         {
             return Err(ActorTranscriptAppendError::UnsupportedPayload);
@@ -705,10 +693,7 @@ impl SessionStoreV2 {
     where
         E: From<io::Error> + From<ActorDirectoryError> + From<ActorTranscriptAppendError>,
     {
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self.acquire_session_maintenance_lock(id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let guards = self.lock_shared_maintenance(id).await?;
         let (rel, _) = self.actor_authority_location(id).await?;
         let directory = self.abs_path_from_rel(&rel);
         let (kind, root) = Self::copy_source_identity_from_rel(id, &rel)?;

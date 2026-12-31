@@ -153,12 +153,11 @@ fn publish(
 
 #[async_trait]
 impl Tool for ManageSkills {
-    fn name(&self) -> &str {
-        "manage_skills"
-    }
-    fn description(&self) -> &str {
-        "Search (list with query), install, update, remove or verify (status) global instruction Skills on this Bamboo Host on explicit user request. Supply reviewed SKILL.md text and optional text resources. Updates replace the entire bundle. For 安装技能, GitHub or local sources see bamboo-manual references/extensions.md."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "manage_skills",
+        "Search (list with query), install, update, remove or verify (status) global instruction Skills on this Bamboo Host on explicit user request. Supply reviewed SKILL.md text and optional text resources. Updates replace the entire bundle. For 安装技能, GitHub or local sources see bamboo-manual references/extensions.md.",
+    );
+
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","status","install","update","remove"]},

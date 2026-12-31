@@ -1,6 +1,7 @@
 //! Development-only endpoints.
 
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 
 use crate::app_state::AppState;
 
@@ -10,9 +11,7 @@ pub async fn reset(state: web::Data<AppState>) -> Result<HttpResponse> {
     tokio::spawn(reset_owned(state))
         .await
         .map_err(|_| crate::error::json_internal_server_error("Reset interrupted"))?
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Reset failed: {error}"))
-        })?;
+        .map_err_context("Reset failed", crate::error::json_internal_server_error)?;
     Ok(HttpResponse::Ok().json(serde_json::json!({"success": true})))
 }
 
@@ -23,7 +22,7 @@ async fn reset_owned(state: web::Data<AppState>) -> std::result::Result<(), Stri
         .browser
         .reset_profiles()
         .await
-        .map_err(|error| format!("Browser cleanup failed: {error}"))?;
+        .error_context("Browser cleanup failed")?;
     let (candidates, storage_failure) = match state.session_store.dev_reset_with_progress().await {
         Ok(result) => (result.deleted_session_ids, None),
         Err(failure) => (

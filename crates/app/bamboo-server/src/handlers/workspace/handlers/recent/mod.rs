@@ -36,9 +36,7 @@ pub async fn validate_workspace(
         return Ok(HttpResponse::Ok().json(build_workspace_info(&path).await));
     }
     let path = payload.path.trim();
-    if path.is_empty() {
-        return Err(AppError::bad_request("Path cannot be empty"));
-    }
+    AppError::bad_request_if(path.is_empty(), "Path cannot be empty")?;
 
     let info = build_workspace_info(path).await;
     Ok(HttpResponse::Ok().json(info))

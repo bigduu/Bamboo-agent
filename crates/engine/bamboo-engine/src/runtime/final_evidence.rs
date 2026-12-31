@@ -252,10 +252,7 @@ fn parse_report(calls: &[ToolCall], packet: &EvidencePacket) -> Result<Report, F
     let mut report: Report = serde_json::from_str(&calls[0].function.arguments)
         .map_err(|_| FinalEvidenceError::InvalidVerdict)?;
     report.reason = report.reason.trim().to_string();
-    report.corrected_answer = report
-        .corrected_answer
-        .map(|answer| answer.trim().to_string())
-        .filter(|answer| !answer.is_empty());
+    report.corrected_answer = bamboo_domain::trim_optional_string(report.corrected_answer);
     if report.reason.is_empty()
         || report.evidence_ids.is_empty()
         || matches!(report.verdict, FinalEvidenceVerdict::Revise)

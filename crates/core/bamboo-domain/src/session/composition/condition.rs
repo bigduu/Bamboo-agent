@@ -56,9 +56,7 @@ fn extract_at_path(json_str: &str, path: &str) -> Option<String> {
 }
 
 fn evaluate_contains(json_str: &str, path: &str, expected: &str) -> bool {
-    extract_at_path(json_str, path)
-        .map(|v| v.contains(expected))
-        .unwrap_or(false)
+    extract_at_path(json_str, path).is_some_and(|v| v.contains(expected))
 }
 
 fn evaluate_matches(json_str: &str, path: &str, pattern: &str) -> bool {

@@ -92,9 +92,7 @@ impl Chat<'_> {
                     .await
                 {
                     Ok(false) => {
-                        session
-                            .metadata
-                            .insert("chat.queued_ingress.v1".into(), receipt.id.to_string());
+                        session.set_raw_metadata("chat.queued_ingress.v1", receipt.id.to_string());
                         crate::handlers::agent::events::mark_pending_turn(session);
                     }
                     Ok(true) => replay = true,
@@ -214,14 +212,7 @@ impl Chat<'_> {
             runtime.stop_hook_forced_continuations = observed.stop_hook_forced_continuations;
         }
         const PRECHECK: &str = "runtime.plugin_prompt_prechecked";
-        match session.metadata.get(PRECHECK) {
-            Some(value) => {
-                candidate.metadata.insert(PRECHECK.into(), value.clone());
-            }
-            None => {
-                candidate.metadata.remove(PRECHECK);
-            }
-        }
+        candidate.copy_raw_metadata_from(session, PRECHECK);
 
         if let Err(error) = crate::skill_runtime::prepare_envelope(
             state.clone(),

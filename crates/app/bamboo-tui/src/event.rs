@@ -19,6 +19,10 @@ use crate::app::{
 /// never blocks the UI thread. `Err` carries a display string.
 pub(crate) type Loaded<T> = Result<T, String>;
 
+pub(crate) fn loaded<T>(reply: Result<T, impl std::fmt::Display>) -> Loaded<T> {
+    reply.map_err(|error| error.to_string())
+}
+
 /// Successful completion of one of the three distinct input protocols. Keeping
 /// this typed prevents display labels such as "Approve" from driving control
 /// flow or selecting an endpoint.
@@ -26,6 +30,12 @@ pub enum AnswerSubmissionOutcome {
     Clarification { auto_resume_status: String },
     Permission(PermissionDecisionResponse),
     ChildApproval,
+}
+
+#[derive(Clone, Copy)]
+pub enum ScheduleTextField {
+    Name,
+    Prompt,
 }
 
 pub enum AppEvent {
@@ -62,7 +72,8 @@ pub enum AppEvent {
         schedule_id: String,
         result: Loaded<Schedule>,
     },
-    ScheduleRenameFinished {
+    ScheduleTextFinished {
+        field: ScheduleTextField,
         generation: u64,
         schedule_id: String,
         result: Loaded<String>,
@@ -71,11 +82,6 @@ pub enum AppEvent {
         generation: u64,
         schedule_id: String,
         result: Loaded<Schedule>,
-    },
-    SchedulePromptFinished {
-        generation: u64,
-        schedule_id: String,
-        result: Loaded<String>,
     },
     ScheduleRunsLoaded {
         request_id: u64,

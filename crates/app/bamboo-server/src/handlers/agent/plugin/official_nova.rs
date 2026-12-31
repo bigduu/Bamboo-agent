@@ -14,7 +14,6 @@ use bamboo_plugin::{
     PluginManifest, PluginSource,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[cfg(test)]
@@ -319,7 +318,7 @@ async fn verified_bytes(
         .map_err(|_| ())?;
     if bytes.len() as u64 != metadata.len()
         || bytes.len() as u64 > max
-        || !hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(expected)
+        || !bamboo_domain::sha256_hex(&bytes).eq_ignore_ascii_case(expected)
     {
         return Err(());
     }

@@ -4,6 +4,7 @@
 //! `Write(/src/**)` or `Read`. It supports case-insensitive tool name matching
 //! and glob pattern matching against tool arguments.
 
+use bamboo_domain::JsonFields;
 use serde_json::Value;
 
 use crate::config::{canonicalize_path_for_matching, canonicalize_path_pattern_for_matching};
@@ -19,76 +20,24 @@ use crate::config::match_glob_pattern;
 /// - `*` - match anything
 /// - Exact string match
 fn match_tool_pattern(pattern: &str, target: &str) -> bool {
-    // Universal wildcard
-    if pattern == "*" {
-        return true;
+    let Some((prefix, tail)) = pattern.split_once('*') else {
+        return pattern == target || match_glob_pattern(pattern, target);
+    };
+    // A single wildcard historically allows the two ends to overlap. With
+    // multiple wildcards, each literal consumes its part of the target.
+    let Some((middle, suffix)) = tail.rsplit_once('*') else {
+        return target.starts_with(prefix) && target.ends_with(tail);
+    };
+    let Some(mut rest) = target.strip_prefix(prefix) else {
+        return false;
+    };
+    for literal in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some((_, after)) = rest.split_once(literal) else {
+            return false;
+        };
+        rest = after;
     }
-
-    // If pattern contains '*', handle prefix/suffix/infix matching
-    if pattern.contains('*') {
-        let parts: Vec<&str> = pattern.split('*').collect();
-
-        if parts.len() == 2 {
-            // Single wildcard: prefix* or *suffix or prefix*suffix
-            let (prefix, suffix) = (parts[0], parts[1]);
-
-            if prefix.is_empty() && suffix.is_empty() {
-                // Pattern is just "*"
-                return true;
-            }
-
-            if prefix.is_empty() {
-                // Pattern is "*suffix" - check if target ends with suffix
-                return target.ends_with(suffix);
-            }
-
-            if suffix.is_empty() {
-                // Pattern is "prefix*" - check if target starts with prefix
-                return target.starts_with(prefix);
-            }
-
-            // Pattern is "prefix*suffix" - check if target starts with prefix and ends with suffix
-            return target.starts_with(prefix) && target.ends_with(suffix);
-        }
-
-        // Multiple wildcards: use a simple approach
-        // Check that all non-wildcard parts appear in order
-        let mut current_pos = 0;
-        for (i, part) in parts.iter().enumerate() {
-            if part.is_empty() {
-                continue; // Skip empty parts (consecutive wildcards)
-            }
-
-            if i == 0 && !pattern.starts_with('*') {
-                // First part and pattern doesn't start with * - must match at beginning
-                if !target.starts_with(part) {
-                    return false;
-                }
-                current_pos = part.len();
-            } else if i == parts.len() - 1 && !pattern.ends_with('*') {
-                // Last part and pattern doesn't end with * - must match at end
-                if !target[current_pos..].ends_with(part) {
-                    return false;
-                }
-            } else {
-                // Middle part - find it after current position
-                if let Some(pos) = target[current_pos..].find(part) {
-                    current_pos += pos + part.len();
-                } else {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    // No wildcards - try exact match first, then fall back to glob matching
-    if pattern == target {
-        return true;
-    }
-
-    // Fall back to the existing glob matcher for path-style patterns
-    match_glob_pattern(pattern, target)
+    rest.ends_with(suffix)
 }
 
 /// A parsed permission rule with optional tool name and resource pattern.
@@ -235,8 +184,7 @@ impl ParsedRule {
                 .any(|name| self.tool_name.eq_ignore_ascii_case(name))
         {
             let Some(action) = args
-                .get("action")
-                .and_then(Value::as_str)
+                .str_field("action")
                 .map(|action| action.trim().to_ascii_lowercase())
                 .and_then(|action| action.strip_prefix("session_").map(str::to_owned))
             else {
@@ -258,12 +206,12 @@ impl ParsedRule {
         // or a kill rule match ordinary stdin bytes. Every continuation also
         // reads output, so output restrictions apply to input and kill calls.
         if tool_name.eq_ignore_ascii_case("write_stdin") {
-            let chars = args.get("chars").and_then(Value::as_str).unwrap_or("");
+            let chars = args.str_field("chars").unwrap_or("");
             let legacy_name = if restrictive && self.tool_name.eq_ignore_ascii_case("BashOutput") {
                 "BashOutput"
             } else if chars == "\u{3}" {
                 "KillShell"
-            } else if !chars.is_empty() || args.get("eof").and_then(Value::as_bool) == Some(true) {
+            } else if !chars.is_empty() || args.bool_field("eof") == Some(true) {
                 "BashInput"
             } else {
                 "BashOutput"
@@ -308,8 +256,7 @@ impl ParsedRule {
         // Normalize tool name for case-insensitive matching
         let tool_name_lower = tool_name.to_ascii_lowercase();
         let normalized_session_action = if restrictive && tool_name_lower == "memory" {
-            args.get("action")
-                .and_then(Value::as_str)
+            args.str_field("action")
                 .map(|action| action.trim().to_ascii_lowercase())
                 .filter(|action| action.starts_with("session_"))
         } else {
@@ -319,18 +266,16 @@ impl ParsedRule {
         // Extract the relevant argument based on tool type
         let target = match tool_name_lower.as_str() {
             "bash" | "exec_command" => crate::tool_permissions::shell_command(tool_name, args),
-            "write" | "edit" | "read" | "apply_patch" => {
-                args.get("file_path").and_then(|v| v.as_str())
-            }
-            "webfetch" => args.get("url").and_then(|v| v.as_str()),
-            "notebookedit" => args.get("notebook_path").and_then(|v| v.as_str()),
-            "websearch" => args.get("query").and_then(|v| v.as_str()),
-            "js_repl" => args.get("code").and_then(|v| v.as_str()),
-            "bashoutput" | "killshell" => args.get("bash_id").and_then(|v| v.as_str()),
-            "write_stdin" => args.get("session_id").and_then(|v| v.as_str()),
+            "write" | "edit" | "read" | "apply_patch" => args.str_field("file_path"),
+            "webfetch" => args.str_field("url"),
+            "notebookedit" => args.str_field("notebook_path"),
+            "websearch" => args.str_field("query"),
+            "js_repl" => args.str_field("code"),
+            "bashoutput" | "killshell" => args.str_field("bash_id"),
+            "write_stdin" => args.str_field("session_id"),
             "session_note" | "memory_note" | "memory" => normalized_session_action
                 .as_deref()
-                .or_else(|| args.get("action").and_then(Value::as_str)),
+                .or_else(|| args.str_field("action")),
             _ => None,
         };
 
@@ -354,9 +299,17 @@ impl ParsedRule {
             }
             Some(target_str) => match_tool_pattern(pattern, target_str),
             None => {
-                // Fallback: match against stringified args
-                let args_str = args.to_string();
-                match_tool_pattern(pattern, &args_str)
+                // An EOF projection can reorder BashInput keys with serde_json's
+                // preserve_order feature. Honor exact deny/ask objects across
+                // key orders without extending grants or dropping extra fields.
+                match_tool_pattern(pattern, &args.to_string())
+                    || (restrictive
+                        && tool_name_lower == "bashinput"
+                        && args.is_object()
+                        && pattern.starts_with('{')
+                        && !pattern.contains('*')
+                        && serde_json::from_str::<Value>(pattern)
+                            .is_ok_and(|expected| expected == *args))
             }
         }
     }
@@ -608,6 +561,24 @@ mod tests {
                     other == legacy_name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reordered_stdin_restrictions_preserve_every_field_and_do_not_add_grants() {
+        let reordered = ParsedRule::parse(
+            r#"BashInput({"input":"","eof":true,"append_newline":false,"bash_id":"exec-owned"})"#,
+        );
+        let eof = json!({"session_id":"exec-owned","eof":true});
+        assert!(reordered.matches_tool_call("write_stdin", &eof));
+        assert!(!reordered.matches_tool_call_for_allow("write_stdin", &eof));
+        for changed in [
+            json!({"session_id":"exec-other","eof":true}),
+            json!({"session_id":"exec-owned","eof":true,"chars":"x"}),
+            json!({"session_id":"exec-owned","eof":true,"extra":1}),
+            json!({"session_id":"exec-owned","eof":false}),
+        ] {
+            assert!(!reordered.matches_tool_call("write_stdin", &changed));
         }
     }
 

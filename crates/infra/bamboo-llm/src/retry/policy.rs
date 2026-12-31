@@ -81,9 +81,10 @@ impl InitialRequestLimits {
 /// Operator settings are read once, like the existing retry count/backoff env.
 /// Invalid or overflowing values retain finite defaults. No live config writes.
 pub fn initial_request_limits() -> InitialRequestLimits {
-    live_policy()
-        .map(|policy| policy.limits)
-        .unwrap_or_else(|| InitialRequestLimits::from_lookup(|key| std::env::var(key).ok()))
+    live_policy().map_or_else(
+        || InitialRequestLimits::from_lookup(|key| std::env::var(key).ok()),
+        |policy| policy.limits,
+    )
 }
 
 /// Both halves of the policy, read under one lock.
@@ -221,9 +222,7 @@ struct LiveRequestPolicy {
 /// configuration may replace it later with [`configure`] so a settings-page
 /// change takes effect without a process restart.
 pub fn global() -> RetryConfig {
-    live_policy()
-        .map(|policy| policy.retry)
-        .unwrap_or_else(RetryConfig::from_env)
+    live_policy().map_or_else(RetryConfig::from_env, |policy| policy.retry)
 }
 
 /// Replace the process-wide initial-request policy from a validated
@@ -248,9 +247,7 @@ pub fn clear_published_policy() {
 
 fn policy_slot() -> std::sync::MutexGuard<'static, Option<LiveRequestPolicy>> {
     static POLICY: Mutex<Option<LiveRequestPolicy>> = Mutex::new(None);
-    POLICY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    bamboo_domain::poison::recover_silently(POLICY.lock())
 }
 
 fn live_policy() -> Option<LiveRequestPolicy> {

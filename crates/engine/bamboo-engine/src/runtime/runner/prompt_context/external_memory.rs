@@ -226,9 +226,7 @@ pub(crate) async fn refresh_external_memory_context(
     if context.is_empty() {
         session.metadata.remove(EXTERNAL_MEMORY_RENDERED_KEY);
     } else {
-        session
-            .metadata
-            .insert(EXTERNAL_MEMORY_RENDERED_KEY.into(), context.to_string());
+        session.set_raw_metadata(EXTERNAL_MEMORY_RENDERED_KEY, context.to_string());
     }
 
     let (project_dream_status, dream) = match (project_dream_store, project_id.as_ref()) {
@@ -329,9 +327,7 @@ pub(crate) async fn refresh_external_memory_context(
         ..Default::default()
     };
     if let Ok(raw) = serde_json::to_string(&observability) {
-        session
-            .metadata
-            .insert(PROMPT_MEMORY_OBSERVABILITY_KEY.into(), raw);
+        session.set_raw_metadata(PROMPT_MEMORY_OBSERVABILITY_KEY, raw);
     }
 
     PromptMemoryExposureProvenance {
@@ -435,9 +431,7 @@ async fn read_project_dream(
 /// Load the agenda from Bamboo's ledger store. Jiandu memory owns a separate
 /// data root and is deliberately not used to locate prospective records.
 fn resolve_ledger_data_dir(explicit: Option<&Path>) -> PathBuf {
-    explicit
-        .map(Path::to_path_buf)
-        .unwrap_or_else(bamboo_config::paths::bamboo_dir)
+    explicit.map_or_else(bamboo_config::paths::bamboo_dir, Path::to_path_buf)
 }
 
 async fn load_ledger_agenda_snippet(

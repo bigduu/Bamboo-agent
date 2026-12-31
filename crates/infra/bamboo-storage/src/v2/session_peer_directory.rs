@@ -1,6 +1,7 @@
 //! Bounded address book for untrusted collaboration messages. The namespace
 //! is the application's own store. No principal or alternate path is an input.
 use super::{supervisor_management::DIRECTORY_CANDIDATE_BATCH, SessionLockWait, SessionStoreV2};
+use bamboo_domain::json_size;
 use bamboo_domain::{
     validate_supervisor_target_id, ActorDirectoryError, SessionCallerReference, SessionPeerEntry,
     SessionPeerPage, MAX_SESSION_PEER_TARGET_RESULT_BYTES,
@@ -79,7 +80,7 @@ impl SessionStoreV2 {
                     targets: vec![exact],
                     next_cursor: None,
                 };
-                if serde_json::to_vec(&page)?.len() > MAX_SESSION_PEER_TARGET_RESULT_BYTES {
+                if json_size::measure(&page)? > MAX_SESSION_PEER_TARGET_RESULT_BYTES {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 return Ok(page);
@@ -117,7 +118,7 @@ impl SessionStoreV2 {
                         .as_ref()
                         .is_some_and(|s| s.to_lowercase().contains(&query))
                 {
-                    bytes += serde_json::to_vec(&entry)?.len() + 1;
+                    bytes += json_size::measure(&entry)? + 1;
                     if page.targets.len() == limit || bytes > MAX_SESSION_PEER_TARGET_RESULT_BYTES {
                         if page.targets.is_empty() {
                             return Err(io::ErrorKind::InvalidData.into());

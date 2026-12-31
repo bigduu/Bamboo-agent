@@ -2,6 +2,7 @@
 //! Manager's checkpoint. The guarded Inbox write is the linearization point.
 use super::*;
 use crate::app_state::supervised_root_create::ProjectManagerRootProof;
+use bamboo_domain::io_error::permission_denied;
 use bamboo_domain::{
     ProjectManagerRootProof as _, ProjectWorkerFollowupProof, SessionActivationPort,
     SessionInboxPort, SessionMessageContent, SessionMessageEnvelope, SessionRuntimeInstruction,
@@ -89,10 +90,7 @@ impl ProjectWorkerFollowupProof for Proof<'_> {
                 .notice(self.caller, self.manager.project_id, worker, self.live)
                 .is_none_or(|(id, _)| &id != self.expected)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Worker observation superseded",
-            ));
+            return Err(permission_denied("Worker observation superseded"));
         }
         Ok(lease)
     }
@@ -223,10 +221,7 @@ Some(json!({"session_id":worker.id,"action":action.as_str(),"input":watch.input}
                     .filter_map(|(id, slot)| slot.due.map(|at| (at, id)))
                     .min()
                     .map(|(at, id)| (at, id.clone()));
-                let deadline = next
-                    .as_ref()
-                    .map(|(at, _)| *at)
-                    .unwrap_or_else(Instant::now);
+                let deadline = next.as_ref().map_or_else(Instant::now, |(at, _)| *at);
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = refresh.tick() => {

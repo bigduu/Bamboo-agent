@@ -1,5 +1,6 @@
 //! Apply an explicitly saved Session profile at a primary request boundary.
 use bamboo_domain::future::boxed_for_debug;
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Session};
@@ -50,10 +51,8 @@ pub(super) async fn refresh(
     let same_route = config.provider_name.as_deref() == Some(requested.provider.as_str())
         && current_model == &requested.model;
     if !same_route {
-        let selected =
-            try_resolve_primary_model(&live, &router.registry, &requested).map_err(|error| {
-                AgentError::LLMNonRetryable(format!("Session model selection: {error}"))
-            })?;
+        let selected = try_resolve_primary_model(&live, &router.registry, &requested)
+            .map_err_context("Session model selection", AgentError::LLMNonRetryable)?;
         let provider = selected.target.provider;
         *current_model = selected.target.model;
         *llm = selected.provider;

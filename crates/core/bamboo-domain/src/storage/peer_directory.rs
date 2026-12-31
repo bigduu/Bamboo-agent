@@ -1,7 +1,6 @@
 //! Observations for contacting a peer. No transcript or physical address.
 use crate::{Session, SessionCallerReference, SessionKind};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::io;
 
 /// A bounded page of logical Session addresses in one local user namespace.
@@ -29,7 +28,7 @@ impl SessionPeerEntry {
     pub fn reference(session: &Session) -> io::Result<String> {
         let identity = SessionCallerReference::from(session);
         let bytes = serde_json::to_vec(&("bamboo.peer.v1", identity, session.project_id_meta()))?;
-        Ok(hex::encode(Sha256::digest(bytes)))
+        Ok(crate::sha256_hex(&bytes))
     }
 
     /// A title is untrusted display text. Only the logical ID and reference

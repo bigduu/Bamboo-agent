@@ -63,42 +63,15 @@ fn legacy_model_inputs<'a>(config: &'a Config, id: &str) -> Option<ModelInputs<'
     if config.is_retired_provider_alias(id) {
         return None;
     }
-    let providers = config.providers();
-    match id {
-        "openai" => providers.openai.as_ref().map(|entry| ModelInputs {
-            enabled: true,
-            model: entry.model.as_deref(),
-            fast_model: entry.fast_model.as_deref(),
-            vision_model: entry.vision_model.as_deref(),
-            reasoning_effort: entry.reasoning_effort,
-            extra: &entry.extra,
-        }),
-        "anthropic" => providers.anthropic.as_ref().map(|entry| ModelInputs {
-            enabled: true,
-            model: entry.model.as_deref(),
-            fast_model: entry.fast_model.as_deref(),
-            vision_model: entry.vision_model.as_deref(),
-            reasoning_effort: entry.reasoning_effort,
-            extra: &entry.extra,
-        }),
-        "gemini" => providers.gemini.as_ref().map(|entry| ModelInputs {
-            enabled: true,
-            model: entry.model.as_deref(),
-            fast_model: entry.fast_model.as_deref(),
-            vision_model: entry.vision_model.as_deref(),
-            reasoning_effort: entry.reasoning_effort,
-            extra: &entry.extra,
-        }),
-        "bodhi" => providers.bodhi.as_ref().map(|entry| ModelInputs {
-            enabled: true,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: entry.reasoning_effort,
-            extra: &entry.extra,
-        }),
-        _ => None,
-    }
+    let provider = config.providers().builtin(id)?;
+    Some(ModelInputs {
+        enabled: true,
+        model: provider.model,
+        fast_model: provider.fast_model,
+        vision_model: provider.vision_model,
+        reasoning_effort: provider.reasoning_effort,
+        extra: provider.extra,
+    })
 }
 
 fn model_inputs_for_provider_key<'a>(
@@ -166,10 +139,7 @@ pub fn has_runtime_model_inputs_for_provider_key(config: &Config, provider: &str
 pub fn has_any_runtime_model_inputs(config: &Config) -> bool {
     let providers = config.providers();
     !config.provider_instances.is_empty()
-        || providers.openai.is_some()
-        || providers.anthropic.is_some()
-        || providers.gemini.is_some()
-        || providers.bodhi.is_some()
+        || providers.builtins().next().is_some()
         || !providers.extra.is_empty()
 }
 
@@ -241,23 +211,10 @@ pub fn configured_provider_routing_key(config: &Config, provider: &str) -> Strin
     {
         return provider.to_string();
     }
-    if let Some(id) = config.default_provider_instance.as_deref() {
-        if config
-            .provider_instances
-            .get(id)
-            .is_some_and(|instance| instance.provider_type == provider)
-        {
-            return id.to_string();
-        }
-    }
     config
-        .provider_instances
-        .iter()
-        .filter(|(_, instance)| instance.enabled && instance.provider_type == provider)
-        .map(|(id, _)| id)
-        .min()
-        .cloned()
-        .unwrap_or_else(|| provider.to_string())
+        .preferred_instance_for_type(provider)
+        .map_or(provider, |(id, _)| id)
+        .to_owned()
 }
 
 fn configured_models(config: &Config, id: &str, instance: &ProviderInstanceConfig) -> Vec<String> {

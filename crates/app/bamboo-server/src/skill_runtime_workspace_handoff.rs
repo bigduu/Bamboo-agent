@@ -3,7 +3,7 @@
 //! The Host setter takes Source W before Session; Native calls retain Source R.
 
 use super::*;
-use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort};
+use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort, RootActorRuntimeWrite};
 use bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY;
 use bamboo_server_tools::project_tools::workspace_diagnostics::{
     annotated_error, fence_fingerprint, record_failure, safe_identifier, scope_fingerprint,
@@ -77,12 +77,12 @@ impl WorkspaceHandoffs {
         }
         previous_native = entry.run.upgrade();
         previous_legacy = entry.legacy_run.upgrade();
-        if previous_native
-            .as_ref()
-            .is_some_and(|old| old.check_live().is_ok())
-        {
-            return Err(denied("Native Source already has an active owner"));
-        }
+        ToolError::fail_if(
+            previous_native
+                .as_ref()
+                .is_some_and(|old| old.check_live().is_ok()),
+            "Native Source already has an active owner",
+        )?;
         if previous_legacy.as_ref().is_some_and(|old| old.is_live()) {
             return Err(denied("Workspace already has an active Legacy owner"));
         }
@@ -123,12 +123,7 @@ impl WorkspaceHandoffs {
             || owner.fence.actor_id != session.id
             || owner.fence.run_id != reservation.run_id()
             || reservation.cancel_token().is_cancelled()
-            || persistence
-                .root_actor_writer()
-                .as_ref()
-                .is_none_or(|actual| {
-                    actual.fence != owner.fence || actual.created_at != owner.created_at
-                })
+            || !matches_activation(&owner, persistence.root_actor_writer())
         {
             return Err(denied(
                 "Legacy Workspace binding has a different Root execution",
@@ -309,7 +304,6 @@ impl WorkspaceHandoffHook for WorkspaceHandoffs {
             run,
             _source_write: source_write,
             candidate: None,
-            before_scope: None,
             next_generation: None,
             next_workspace: None,
             earlier_scopes: Vec::new(),
@@ -345,16 +339,11 @@ impl WorkspaceScope {
         }
     }
 
-    fn matches(&self, session: &Session) -> bool {
-        *self == Self::of(session)
-    }
-
     fn scope_changed(&self, other: &Self) -> bool {
         self.workspace != other.workspace || self.source != other.source
     }
 
-    fn title_successor(&self, session: &Session) -> bool {
-        let next = Self::of(session);
+    fn title_successor(&self, next: &Self) -> bool {
         let metadata_delta = next.metadata_version.checked_sub(self.metadata_version);
         let title_delta = next.title_version.checked_sub(self.title_version);
         self.session_id == next.session_id
@@ -365,8 +354,8 @@ impl WorkspaceScope {
             && metadata_delta.is_some_and(|delta| delta > 0 && Some(delta) == title_delta)
     }
 
-    fn matches_or_title_successor(&self, session: &Session) -> bool {
-        self.matches(session) || self.title_successor(session)
+    fn matches_or_title_successor(&self, next: &Self) -> bool {
+        self == next || self.title_successor(next)
     }
 }
 
@@ -379,6 +368,24 @@ struct CommittedScope {
     // its ordinary bound persistence before that round boundary is reached.
     earlier: Vec<WorkspaceScope>,
     diagnostic_id: Option<String>,
+}
+
+impl CommittedScope {
+    fn into_history(mut self) -> Vec<WorkspaceScope> {
+        for scope in [self.before, self.after] {
+            if !self.earlier.contains(&scope) {
+                self.earlier.push(scope);
+            }
+        }
+        self.earlier
+    }
+
+    fn accepts(&self, live: &WorkspaceScope, adopted: &WorkspaceScope) -> bool {
+        adopted == live
+            || &self.before == live
+            || self.after.matches_or_title_successor(live)
+            || self.earlier.contains(live)
+    }
 }
 
 struct SourceState {
@@ -394,6 +401,18 @@ pub(super) struct NativeSource {
     state: SyncRwLock<SourceState>,
 }
 impl NativeSource {
+    fn read_state(&self) -> Result<std::sync::RwLockReadGuard<'_, SourceState>, ToolError> {
+        self.state
+            .read()
+            .map_err(|_| denied("Native Source is unavailable"))
+    }
+
+    fn write_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, SourceState>, ToolError> {
+        self.state
+            .write()
+            .map_err(|_| denied("Native Source is unavailable"))
+    }
+
     pub(super) fn new(session: &Session) -> Self {
         Self {
             gate: Arc::new(RwLock::new(())),
@@ -412,10 +431,7 @@ impl NativeSource {
     }
 
     pub(super) fn install_initial(&self, binding: Arc<SourceBinding>) -> Result<(), ToolError> {
-        let mut state = self
-            .state
-            .write()
-            .map_err(|_| denied("Native Source is unavailable"))?;
+        let mut state = self.write_state()?;
         if state.binding.is_some() || state.generation != 0 || binding.generation != 0 {
             return Err(denied("Native initial Source changed"));
         }
@@ -424,19 +440,14 @@ impl NativeSource {
     }
 
     pub(super) fn binding(&self) -> Result<Arc<SourceBinding>, ToolError> {
-        self.state
-            .read()
-            .map_err(|_| denied("Native Source is unavailable"))?
+        self.read_state()?
             .binding
             .clone()
             .ok_or_else(|| denied("Native Source is unavailable"))
     }
 
     pub(super) fn check_generation(&self, generation: u64) -> Result<(), ToolError> {
-        let state = self
-            .state
-            .read()
-            .map_err(|_| denied("Native Source is unavailable"))?;
+        let state = self.read_state()?;
         if state.generation != generation || state.binding.is_none() {
             return Err(denied("Native Source generation is no longer active"));
         }
@@ -513,12 +524,6 @@ pub(super) async fn check_session(policy: Arc<Policy>, session: Session) -> Resu
         .map_err(|_| denied("Native canonical Source check is unavailable"))?
 }
 
-fn equal_sessions(a: &Session, b: &Session) -> Result<bool, ToolError> {
-    let a = serde_json::to_value(a).map_err(|error| denied(&error.to_string()))?;
-    let b = serde_json::to_value(b).map_err(|error| denied(&error.to_string()))?;
-    Ok(a == b)
-}
-
 fn observed_error(
     session_id: &str,
     run_id: Option<&str>,
@@ -568,11 +573,10 @@ fn validate_candidate(before: &Session, candidate: &Session) -> Result<bool, Too
             "Workspace transaction changed its Session or Project identity",
         ));
     }
-    if next_scope.source.as_deref() != Some("explicit") {
-        return Err(denied(
-            "Workspace transaction is not an explicit Host setter",
-        ));
-    }
+    ToolError::fail_if(
+        next_scope.source.as_deref() != Some("explicit"),
+        "Workspace transaction is not an explicit Host setter",
+    )?;
     let changed = old_scope.scope_changed(&next_scope);
     let expected_version = if changed {
         before
@@ -582,11 +586,10 @@ fn validate_candidate(before: &Session, candidate: &Session) -> Result<bool, Too
     } else {
         before.metadata_version
     };
-    if candidate.metadata_version != expected_version {
-        return Err(denied(
-            "Workspace transaction has an invalid metadata revision",
-        ));
-    }
+    ToolError::fail_if(
+        candidate.metadata_version != expected_version,
+        "Workspace transaction has an invalid metadata revision",
+    )?;
     let workspace = candidate
         .workspace_path_meta()
         .ok_or_else(|| denied("Workspace transaction has no canonical directory"))?;
@@ -594,9 +597,7 @@ fn validate_candidate(before: &Session, candidate: &Session) -> Result<bool, Too
     expected.set_workspace_path_meta(workspace);
     match candidate.metadata.get(WORKSPACE_SOURCE_METADATA_KEY) {
         Some(source) => {
-            expected
-                .metadata
-                .insert(WORKSPACE_SOURCE_METADATA_KEY.into(), source.clone());
+            expected.set_raw_metadata(WORKSPACE_SOURCE_METADATA_KEY, source.clone());
         }
         None => {
             expected.metadata.remove(WORKSPACE_SOURCE_METADATA_KEY);
@@ -606,12 +607,22 @@ fn validate_candidate(before: &Session, candidate: &Session) -> Result<bool, Too
     if changed {
         expected.updated_at = candidate.updated_at;
     }
-    if !equal_sessions(&expected, candidate)? {
-        return Err(denied(
-            "Workspace transaction changed fields outside its Source scope",
-        ));
-    }
+    require_same_json(
+        &expected,
+        candidate,
+        "Workspace transaction changed fields outside its Source scope",
+    )?;
     Ok(changed)
+}
+
+// Workspace handoffs follow the existing activation and birth. Full runtime
+// write authority also requires the caller's conversation generation.
+fn matches_activation(
+    owner: &RootActorRuntimeWrite,
+    observed: Option<RootActorRuntimeWrite>,
+) -> bool {
+    observed
+        .is_some_and(|actual| owner.fence == actual.fence && owner.created_at == actual.created_at)
 }
 
 async fn observe_owner(
@@ -633,13 +644,10 @@ async fn observe_owner(
         return Err(denied("Native Workspace Root writer identity changed"));
     }
     if let Some(ambient) = bamboo_agent_core::tools::context::root_actor_tool_writer() {
-        if ambient.as_ref().is_none_or(|actual| {
-            actual.fence != owner.fence || actual.created_at != owner.created_at
-        }) {
-            return Err(denied(
-                "Native Workspace dispatch has a different Root writer",
-            ));
-        }
+        ToolError::fail_if(
+            !matches_activation(owner, ambient),
+            "Native Workspace dispatch has a different Root writer",
+        )?;
     }
     observe_exact_root(registry, owner, session, diagnostic_id).await?;
     run.check_owner().await?;
@@ -648,7 +656,7 @@ async fn observe_owner(
 
 async fn observe_exact_root(
     registry: &Registry,
-    owner: &bamboo_domain::RootActorRuntimeWrite,
+    owner: &RootActorRuntimeWrite,
     session: &Session,
     diagnostic_id: Option<&str>,
 ) -> Result<(), ToolError> {
@@ -674,8 +682,8 @@ async fn observe_exact_root(
                 &error,
             )
         })?;
-    let expected = bamboo_domain::ActorSession::from_session(session)
-        .map_err(|error| denied(&error.to_string()))?;
+    let expected =
+        bamboo_domain::ActorSession::from_session(session).map_err(ToolError::execution)?;
     let actor = &entry.actor;
     let now = chrono::Utc::now();
     if actor.actor_id != expected.actor_id
@@ -717,7 +725,7 @@ async fn observe_exact_root(
 /// current runner. This observes an existing owner; it never claims a lease.
 #[derive(Clone)]
 struct LegacyOwner {
-    owner: bamboo_domain::RootActorRuntimeWrite,
+    owner: RootActorRuntimeWrite,
     cancel: CancellationToken,
 }
 impl LegacyOwner {
@@ -725,11 +733,10 @@ impl LegacyOwner {
         let ambient = bamboo_agent_core::tools::context::root_actor_tool_writer()
             .flatten()
             .ok_or_else(|| denied("Legacy Workspace requires its actual Root dispatch"))?;
-        if ambient.fence != self.owner.fence || ambient.created_at != self.owner.created_at {
-            return Err(denied(
-                "Legacy Workspace dispatch changed its original Root writer",
-            ));
-        }
+        ToolError::fail_if(
+            !matches_activation(&self.owner, Some(ambient)),
+            "Legacy Workspace dispatch changed its original Root writer",
+        )?;
         self.check_active_runner(registry, session_id).await
     }
 
@@ -762,11 +769,10 @@ impl LegacyOwner {
         session: &Session,
         diagnostic_id: Option<&str>,
     ) -> Result<(), ToolError> {
-        if !registered_main(session) {
-            return Err(denied(
-                "Legacy Workspace requires the actual ordinary Main Root",
-            ));
-        }
+        ToolError::fail_if(
+            !registered_main(session),
+            "Legacy Workspace requires the actual ordinary Main Root",
+        )?;
         self.check_runner(registry, &session.id).await?;
         observe_exact_root(registry, &self.owner, session, diagnostic_id).await?;
         self.check_runner(registry, &session.id).await
@@ -842,13 +848,7 @@ impl LegacyWorkspaceRun {
             .await?;
         if execution_id.is_empty()
             || !Arc::ptr_eq(persistence, &self.persistence)
-            || persistence
-                .root_actor_writer()
-                .as_ref()
-                .is_none_or(|actual| {
-                    actual.fence != self.owner.owner.fence
-                        || actual.created_at != self.owner.owner.created_at
-                })
+            || !matches_activation(&self.owner.owner, persistence.root_actor_writer())
         {
             return Err(denied(
                 "Legacy Workspace adoption has a different execution persistence",
@@ -859,15 +859,13 @@ impl LegacyWorkspaceRun {
                 .scope
                 .write()
                 .map_err(|_| denied("Legacy Workspace scope is unavailable"))?;
-            if state
-                .execution_id
-                .as_deref()
-                .is_some_and(|id| id != execution_id)
-            {
-                return Err(denied(
-                    "Legacy Workspace adoption has a different execution",
-                ));
-            }
+            ToolError::fail_if(
+                state
+                    .execution_id
+                    .as_deref()
+                    .is_some_and(|id| id != execution_id),
+                "Legacy Workspace adoption has a different execution",
+            )?;
             state.execution_id = Some(execution_id.to_owned());
             (state.receipt.clone(), state.adopted.clone())
         };
@@ -875,50 +873,39 @@ impl LegacyWorkspaceRun {
             // A later canonical path alone is never a Host handoff receipt.
             return Ok(());
         };
-        if !adopted.matches(session)
-            && !receipt.before.matches(session)
-            && !receipt.after.matches_or_title_successor(session)
-            && !receipt.earlier.iter().any(|scope| scope.matches(session))
-        {
-            return Err(denied(
-                "Legacy live scope does not match its committed handoff",
-            ));
-        }
+        let live = WorkspaceScope::of(session);
+        ToolError::fail_if(
+            !receipt.accepts(&live, &adopted),
+            "Legacy live scope does not match its committed handoff",
+        )?;
+        let observe = |session: &Session, phase, error: &(dyn std::error::Error + 'static)| {
+            observed_error(
+                &session.id,
+                Some(&self.owner.owner.fence.run_id),
+                receipt.diagnostic_id.as_deref(),
+                phase,
+                error,
+            )
+        };
         let actual = self
             .registry
             .storage
             .load_session(&session.id)
             .await
-            .map_err(|error| {
-                observed_error(
-                    &session.id,
-                    Some(&self.owner.owner.fence.run_id),
-                    receipt.diagnostic_id.as_deref(),
-                    "load_legacy_committed_scope",
-                    &error,
-                )
-            })?
+            .map_err(|error| observe(session, "load_legacy_committed_scope", &error))?
             .ok_or_else(|| denied("Legacy Workspace Session disappeared"))?;
         self.check_identity(&actual)?;
-        if !receipt.after.matches_or_title_successor(&actual) {
-            return Err(denied(
-                "Legacy canonical scope changed after its Host handoff",
-            ));
-        }
-        if receipt.after.title_successor(&actual) {
+        let target = WorkspaceScope::of(&actual);
+        ToolError::fail_if(
+            !receipt.after.matches_or_title_successor(&target),
+            "Legacy canonical scope changed after its Host handoff",
+        )?;
+        if receipt.after.title_successor(&target) {
             self.registry
                 .storage
                 .validate_title_observations(&actual)
                 .await
-                .map_err(|error| {
-                    observed_error(
-                        &session.id,
-                        Some(&self.owner.owner.fence.run_id),
-                        receipt.diagnostic_id.as_deref(),
-                        "validate_legacy_title_suffix",
-                        &error,
-                    )
-                })?;
+                .map_err(|error| observe(session, "validate_legacy_title_suffix", &error))?;
         }
         observe_exact_root(
             &self.registry,
@@ -927,65 +914,39 @@ impl LegacyWorkspaceRun {
             receipt.diagnostic_id.as_deref(),
         )
         .await?;
-        let target = WorkspaceScope::of(&actual);
-        if session.metadata_version >= target.metadata_version && !target.matches(session) {
-            return Err(denied(
-                "Legacy live scope conflicts with its committed revision",
-            ));
-        }
+        ToolError::fail_if(
+            live.metadata_version >= target.metadata_version && target != live,
+            "Legacy live scope conflicts with its committed revision",
+        )?;
         if session.metadata_version < target.metadata_version {
             // Reuse the original append-safe checkpoint to adopt the complete
             // canonical metadata group. Never stamp N+1 onto a stale path.
             persistence
                 .checkpoint_runtime_session(session)
                 .await
-                .map_err(|error| {
-                    observed_error(
-                        &session.id,
-                        Some(&self.owner.owner.fence.run_id),
-                        receipt.diagnostic_id.as_deref(),
-                        "checkpoint_legacy_committed_scope",
-                        &error,
-                    )
-                })?;
+                .map_err(|error| observe(session, "checkpoint_legacy_committed_scope", &error))?;
         }
-        if !receipt.after.matches_or_title_successor(session) {
-            return Err(denied(
-                "Legacy checkpoint did not adopt its exact Host scope",
-            ));
-        }
+        let checkpoint = WorkspaceScope::of(session);
+        ToolError::fail_if(
+            !receipt.after.matches_or_title_successor(&checkpoint),
+            "Legacy checkpoint did not adopt its exact Host scope",
+        )?;
         let canonical = self
             .registry
             .storage
             .load_session(&session.id)
             .await
-            .map_err(|error| {
-                observed_error(
-                    &session.id,
-                    Some(&self.owner.owner.fence.run_id),
-                    receipt.diagnostic_id.as_deref(),
-                    "reload_legacy_adopted_scope",
-                    &error,
-                )
-            })?
+            .map_err(|error| observe(session, "reload_legacy_adopted_scope", &error))?
             .ok_or_else(|| denied("Legacy adopted Session disappeared"))?;
-        if !WorkspaceScope::of(session).matches(&canonical) {
+        if checkpoint != WorkspaceScope::of(&canonical) {
             return Err(denied("Legacy checkpoint canonical revision changed"));
         }
-        if receipt.after.title_successor(&canonical) {
+        if receipt.after.title_successor(&checkpoint) {
             self.registry
                 .storage
                 .validate_title_observations(&canonical)
                 .await
-                .map_err(|error| {
-                    observed_error(
-                        &session.id,
-                        Some(&self.owner.owner.fence.run_id),
-                        receipt.diagnostic_id.as_deref(),
-                        "validate_legacy_adopted_title",
-                        &error,
-                    )
-                })?;
+                .map_err(|error| observe(session, "validate_legacy_adopted_title", &error))?;
         }
         self.owner
             .check_active_runner(&self.registry, &session.id)
@@ -1001,7 +962,7 @@ impl LegacyWorkspaceRun {
             .scope
             .write()
             .map_err(|_| denied("Legacy Workspace scope is unavailable"))?;
-        state.adopted = WorkspaceScope::of(session);
+        state.adopted = checkpoint;
         state.receipt = None;
         tracing::info!(target: "bamboo.workspace_handoff",
             diagnostic_id = ?receipt.diagnostic_id,
@@ -1063,8 +1024,8 @@ async fn observe_idle_root(
     if active {
         return Err(denied("Idle Workspace acquired a new execution owner"));
     }
-    let expected = bamboo_domain::ActorSession::from_session(session)
-        .map_err(|error| denied(&error.to_string()))?;
+    let expected =
+        bamboo_domain::ActorSession::from_session(session).map_err(ToolError::execution)?;
     let entry = directory
         .inspect_actor(&session.id)
         .await
@@ -1103,8 +1064,7 @@ struct Prepared {
     pending: Pending,
     run: Option<Arc<NativeRun>>,
     _source_write: Option<OwnedRwLockWriteGuard<()>>,
-    candidate: Option<Session>,
-    before_scope: Option<WorkspaceScope>,
+    candidate: Option<(WorkspaceScope, Session)>,
     next_generation: Option<u64>,
     next_workspace: Option<std::path::PathBuf>,
     earlier_scopes: Vec<WorkspaceScope>,
@@ -1171,11 +1131,10 @@ impl PreparedWorkspaceHandoff for Prepared {
         before: &Session,
         candidate: &Session,
     ) -> Result<(), ToolError> {
-        if self.candidate.is_some() || before.id != self.pending.session_id {
-            return Err(denied(
-                "Workspace preparation has a different or repeated transaction",
-            ));
-        }
+        ToolError::fail_if(
+            self.candidate.is_some() || before.id != self.pending.session_id,
+            "Workspace preparation has a different or repeated transaction",
+        )?;
         let changed = validate_candidate(before, candidate)?;
         let registry = &self.pending.registry;
         let actual = registry
@@ -1184,11 +1143,11 @@ impl PreparedWorkspaceHandoff for Prepared {
             .await
             .map_err(|error| self.io_error("load_prepared_scope", &error))?
             .ok_or_else(|| denied("Workspace canonical Session disappeared"))?;
-        if !equal_sessions(&actual, before)? {
-            return Err(denied(
-                "Workspace locked Session changed before its Source transaction",
-            ));
-        }
+        require_same_json(
+            &actual,
+            before,
+            "Workspace locked Session changed before its Source transaction",
+        )?;
         if let Some(run) = &self.run {
             let binding = run.source.binding()?;
             binding.check_session(before.clone()).await?;
@@ -1217,26 +1176,16 @@ impl PreparedWorkspaceHandoff for Prepared {
             // Project and gap>=2 guard remains in force at both observations.
             observe_owner(registry, run, before, self.diagnostic_id.as_deref()).await?;
             if changed {
-                let mut state = run
-                    .source
-                    .state
-                    .write()
-                    .map_err(|_| denied("Native Source is unavailable"))?;
+                let mut state = run.source.write_state()?;
                 let previous_generation = state.generation;
                 let generation = previous_generation
                     .checked_add(1)
                     .ok_or_else(|| denied("Native Source generation cannot advance"))?;
-                if let Some(receipt) = &state.receipt {
-                    self.earlier_scopes = receipt.earlier.clone();
-                    for scope in [&receipt.before, &receipt.after] {
-                        if !self.earlier_scopes.contains(scope) {
-                            self.earlier_scopes.push(scope.clone());
-                        }
-                    }
+                if let Some(receipt) = state.receipt.take() {
+                    self.earlier_scopes = receipt.into_history();
                 }
                 state.generation = generation;
                 state.binding = None;
-                state.receipt = None;
                 state.diagnostic_id = self.diagnostic_id.clone();
                 self.next_generation = Some(generation);
                 tracing::info!(target: "bamboo.workspace_handoff",
@@ -1264,38 +1213,29 @@ impl PreparedWorkspaceHandoff for Prepared {
                 .write()
                 .map_err(|_| denied("Legacy Workspace scope is unavailable"))?;
             if let Some(receipt) = scope.receipt.take() {
-                self.earlier_scopes = receipt.earlier;
-                for previous in [receipt.before, receipt.after] {
-                    if !self.earlier_scopes.contains(&previous) {
-                        self.earlier_scopes.push(previous);
-                    }
-                }
+                self.earlier_scopes = receipt.into_history();
             }
-            // All validation precedes arming. Any cancellation or error from
-            // this point through committed() must stop only this exact run.
             self.cancel_uncertain_legacy = true;
-        } else if before.kind == bamboo_domain::SessionKind::Root
-            && before.authority_identity.is_ordinary()
-            && registry.directory.is_some()
-        {
+        } else if before.has_ordinary_root_authority() && registry.directory.is_some() {
             // This is an observation of the canonical ordinary Root type,
             // never a fabricated Root capability for Child or Supervisor.
             self.idle_activation =
                 Some(observe_idle_root(registry, before, self.diagnostic_id.as_deref()).await?);
         }
-        self.before_scope = Some(WorkspaceScope::of(before));
-        self.candidate = Some(candidate.clone());
+        self.candidate = Some((WorkspaceScope::of(before), candidate.clone()));
         Ok(())
     }
 
     async fn committed(&mut self, session: &Session) -> Result<(), ToolError> {
-        let expected = self
+        let (before, expected) = self
             .candidate
             .as_ref()
             .ok_or_else(|| denied("Workspace commit has no validated preparation"))?;
-        if !equal_sessions(expected, session)? {
-            return Err(denied("Workspace committed a different candidate"));
-        }
+        require_same_json(
+            expected,
+            session,
+            "Workspace committed a different candidate",
+        )?;
         let registry = &self.pending.registry;
         let actual = registry
             .storage
@@ -1303,11 +1243,17 @@ impl PreparedWorkspaceHandoff for Prepared {
             .await
             .map_err(|error| self.io_error("load_committed_candidate", &error))?
             .ok_or_else(|| denied("Workspace committed Session disappeared"))?;
-        if !equal_sessions(expected, &actual)? {
-            return Err(denied(
-                "Workspace canonical commit does not match its exact candidate",
-            ));
-        }
+        require_same_json(
+            expected,
+            &actual,
+            "Workspace canonical commit does not match its exact candidate",
+        )?;
+        let receipt = |earlier| CommittedScope {
+            before: before.clone(),
+            after: WorkspaceScope::of(&actual),
+            earlier,
+            diagnostic_id: self.diagnostic_id.clone(),
+        };
         if let Some(run) = &self.run {
             observe_owner(registry, run, &actual, self.diagnostic_id.as_deref()).await?;
             if let Some(generation) = self.next_generation.take() {
@@ -1316,33 +1262,20 @@ impl PreparedWorkspaceHandoff for Prepared {
                     .await
                     .map_err(|error| self.io_error("probe_committed_scope_task", &error))?
                     .map_err(|error| self.io_error("probe_committed_scope", &error))?;
-                if workspace != self.next_workspace {
-                    return Err(denied(
-                        "Native committed canonical Source changed during the save",
-                    ));
-                }
+                ToolError::fail_if(
+                    workspace != self.next_workspace,
+                    "Native committed canonical Source changed during the save",
+                )?;
                 let mut policy = run.policy.clone();
                 policy.workspace = workspace;
                 // Same Project, permissions and Root tool revision were checked
                 // above. Only this Host's actual commit can replace the scope.
                 let binding = SourceBinding::new(run, policy, generation);
-                let mut state = run
-                    .source
-                    .state
-                    .write()
-                    .map_err(|_| denied("Native Source is unavailable"))?;
+                let mut state = run.source.write_state()?;
                 if state.generation != generation || state.binding.is_some() {
                     return Err(denied("Native Source changed during Workspace publication"));
                 }
-                state.receipt = Some(CommittedScope {
-                    before: self
-                        .before_scope
-                        .clone()
-                        .ok_or_else(|| denied("Native Source preparation disappeared"))?,
-                    after: WorkspaceScope::of(&actual),
-                    earlier: std::mem::take(&mut self.earlier_scopes),
-                    diagnostic_id: self.diagnostic_id.clone(),
-                });
+                state.receipt = Some(receipt(std::mem::take(&mut self.earlier_scopes)));
                 state.binding = Some(binding);
                 state.diagnostic_id = self.diagnostic_id.clone();
                 tracing::info!(target: "bamboo.workspace_handoff",
@@ -1379,15 +1312,7 @@ impl PreparedWorkspaceHandoff for Prepared {
             run.scope
                 .write()
                 .map_err(|_| denied("Legacy Workspace scope is unavailable"))?
-                .receipt = Some(CommittedScope {
-                before: self
-                    .before_scope
-                    .clone()
-                    .ok_or_else(|| denied("Legacy Workspace preparation disappeared"))?,
-                after: WorkspaceScope::of(&actual),
-                earlier: std::mem::take(&mut self.earlier_scopes),
-                diagnostic_id: self.diagnostic_id.clone(),
-            });
+                .receipt = Some(receipt(std::mem::take(&mut self.earlier_scopes)));
             self.cancel_uncertain_legacy = false;
         } else if let Some(expected) = &self.idle_activation {
             if observe_idle_root(registry, &actual, self.diagnostic_id.as_deref())
@@ -1407,11 +1332,10 @@ impl PreparedWorkspaceHandoff for Prepared {
 
 impl NativeRun {
     fn bind_refresh_execution(&self, execution_id: &str) -> Result<(), ToolError> {
-        if execution_id.is_empty() {
-            return Err(denied(
-                "Native Workspace adoption has no execution identity",
-            ));
-        }
+        ToolError::fail_if(
+            execution_id.is_empty(),
+            "Native Workspace adoption has no execution identity",
+        )?;
         let mut current = self
             .current
             .write()
@@ -1522,11 +1446,7 @@ impl NativeRun {
         }
         let binding = self.source.binding()?;
         let (receipt, adopted) = {
-            let state = self
-                .source
-                .state
-                .read()
-                .map_err(|_| denied("Native Source is unavailable"))?;
+            let state = self.source.read_state()?;
             (state.receipt.clone(), state.adopted.clone())
         };
         let Some(receipt) = receipt else {
@@ -1538,15 +1458,11 @@ impl NativeRun {
         // Permission drift is never permission to renew a Reader.
         self.check_skills_active()?;
         self.policy.check_execution_session(session)?;
-        if !adopted.matches(session)
-            && !receipt.before.matches(session)
-            && !receipt.after.matches_or_title_successor(session)
-            && !receipt.earlier.iter().any(|scope| scope.matches(session))
-        {
-            return Err(denied(
-                "Native live Source does not match its committed handoff",
-            ));
-        }
+        let live = WorkspaceScope::of(session);
+        ToolError::fail_if(
+            !receipt.accepts(&live, &adopted),
+            "Native live Source does not match its committed handoff",
+        )?;
         let handoffs = self
             .policy
             .state
@@ -1560,12 +1476,12 @@ impl NativeRun {
             .await
             .map_err(|error| self.adoption_io_error("load_committed_scope", &error))?
             .ok_or_else(|| denied("Native Workspace Session disappeared"))?;
-        if !receipt.after.matches_or_title_successor(&actual) {
-            return Err(denied(
-                "Native canonical Source changed after its committed handoff",
-            ));
-        }
-        if receipt.after.title_successor(&actual) {
+        let target = WorkspaceScope::of(&actual);
+        ToolError::fail_if(
+            !receipt.after.matches_or_title_successor(&target),
+            "Native canonical Source changed after its committed handoff",
+        )?;
+        if receipt.after.title_successor(&target) {
             // Validate the fresh canonical snapshot, not the live transcript.
             // This strict port does not ensure/repair Actor observations. It
             // must run before observe_owner could observe a newer revision.
@@ -1576,12 +1492,10 @@ impl NativeRun {
                 .await
                 .map_err(|error| self.adoption_io_error("validate_title_suffix", &error))?;
         }
-        let target = WorkspaceScope::of(&actual);
-        if session.metadata_version >= target.metadata_version && !target.matches(session) {
-            return Err(denied(
-                "Native live Source conflicts with its committed metadata revision",
-            ));
-        }
+        ToolError::fail_if(
+            live.metadata_version >= target.metadata_version && target != live,
+            "Native live Source conflicts with its committed metadata revision",
+        )?;
         binding.check_session(actual.clone()).await?;
         observe_owner(
             &handoffs.registry,
@@ -1599,17 +1513,10 @@ impl NativeRun {
                 .root_writer
                 .as_ref()
                 .ok_or_else(|| denied("Native Workspace adoption has no original Root writer"))?;
-            if persistence
-                .root_actor_writer()
-                .as_ref()
-                .is_none_or(|actual| {
-                    actual.fence != owner.fence || actual.created_at != owner.created_at
-                })
-            {
-                return Err(denied(
-                    "Native Workspace adoption persistence has a different Root writer",
-                ));
-            }
+            ToolError::fail_if(
+                !matches_activation(owner, persistence.root_actor_writer()),
+                "Native Workspace adoption persistence has a different Root writer",
+            )?;
             // Use the existing atomic canonical-metadata merge and append-safe
             // checkpoint. Stamping N+1 onto only the workspace would let the
             // rest of a stale metadata group masquerade as a current revision.
@@ -1617,7 +1524,8 @@ impl NativeRun {
                 self.source.unavailable();
                 return Err(self.adoption_io_error("checkpoint_committed_scope", &error));
             }
-            if !receipt.after.matches_or_title_successor(session) {
+            let checkpoint = WorkspaceScope::of(session);
+            if !receipt.after.matches_or_title_successor(&checkpoint) {
                 self.source.unavailable();
                 return Err(denied(
                     "Native Workspace checkpoint did not adopt its exact committed scope",
@@ -1630,13 +1538,13 @@ impl NativeRun {
                 .await
                 .map_err(|error| self.adoption_io_error("reload_adopted_scope", &error))?
                 .ok_or_else(|| denied("Native Workspace checkpoint Session disappeared"))?;
-            if !WorkspaceScope::of(session).matches(&canonical) {
+            if checkpoint != WorkspaceScope::of(&canonical) {
                 self.source.unavailable();
                 return Err(denied(
                     "Native Workspace checkpoint canonical revision changed",
                 ));
             }
-            if receipt.after.title_successor(&canonical) {
+            if receipt.after.title_successor(&checkpoint) {
                 handoffs
                     .registry
                     .storage
@@ -1655,11 +1563,7 @@ impl NativeRun {
             )
             .await?;
         }
-        let mut state = self
-            .source
-            .state
-            .write()
-            .map_err(|_| denied("Native Source is unavailable"))?;
+        let mut state = self.source.write_state()?;
         state.adopted = WorkspaceScope::of(session);
         state.receipt = None;
         tracing::info!(target: "bamboo.workspace_handoff",

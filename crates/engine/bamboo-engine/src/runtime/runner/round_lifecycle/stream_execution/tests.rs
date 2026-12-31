@@ -1,3 +1,4 @@
+use super::RequestProjection;
 use crate::runtime::tests::fixed_guidance;
 use crate::runtime::tests::{
     isolate_prompt_safe_env_cache, isolate_prompt_safe_env_cache_blocking,
@@ -2077,26 +2078,15 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
     assert_eq!(effective[0].function.name, "load_skill");
     let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
 
-    let projected_from_full = super::project_request_usage(
-        &session,
-        &prepared_context,
-        &config,
-        &tool_schemas,
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("full projection");
-    let projected_from_live_slice = super::project_request_usage(
-        &session,
-        &prepared_context,
-        &config,
-        &tool_schemas[..1],
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("live-slice projection");
+    let projected_from_full = RequestProjection::new(&config, "test-model", &tool_schemas, &llm)
+        .measure(&session, &prepared_context, None)
+        .await
+        .expect("full projection");
+    let projected_from_live_slice =
+        RequestProjection::new(&config, "test-model", &tool_schemas[..1], &llm)
+            .measure(&session, &prepared_context, None)
+            .await
+            .expect("live-slice projection");
     assert_eq!(
         projected_from_full.input_tokens,
         projected_from_live_slice.input_tokens
@@ -2193,7 +2183,8 @@ async fn headless_state_first_budget_matches_the_selected_request_without_consum
         serde_json::json!(["expected", "alternative"])
     );
     let measure = async |schemas: &[ToolSchema]| {
-        super::project_request_usage(&session, &prepared, &config, schemas, "test-model", &llm)
+        RequestProjection::new(&config, "test-model", schemas, &llm)
+            .measure(&session, &prepared, None)
             .await
             .unwrap()
     };
@@ -2262,16 +2253,10 @@ async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
     );
     let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
 
-    let empty = super::project_request_usage(
-        &session,
-        &prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("empty provider-visible projection");
+    let empty = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&session, &prepared_context, None)
+        .await
+        .expect("empty provider-visible projection");
     assert_eq!(empty.tool_schema_input_tokens, 0);
     assert_eq!(empty.tool_schema_serialized_bytes, 0);
     assert_eq!(empty.tool_schema_serialized_chars, 0);
@@ -2291,26 +2276,14 @@ async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
             }
         }),
     )];
-    let projected = super::project_request_usage(
-        &session,
-        &prepared_context,
-        &config,
-        &tools,
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("schema provider-visible projection");
-    let repeated = super::project_request_usage(
-        &session,
-        &prepared_context,
-        &config,
-        &tools,
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("deterministic provider-visible projection");
+    let projected = RequestProjection::new(&config, "test-model", &tools, &llm)
+        .measure(&session, &prepared_context, None)
+        .await
+        .expect("schema provider-visible projection");
+    let repeated = RequestProjection::new(&config, "test-model", &tools, &llm)
+        .measure(&session, &prepared_context, None)
+        .await
+        .expect("deterministic provider-visible projection");
 
     assert!(projected.tool_schema_input_tokens > 0);
     assert!(projected.tool_schema_serialized_bytes > 0);
@@ -2961,23 +2934,17 @@ async fn archived_constraints_and_task_sources_share_the_live_request_budget() {
     let mut config = test_config("system");
     for strategy in [Summary, MessageSummary, RetrievalWindow] {
         config.context_management.strategy = strategy;
-        let projected =
-            super::project_request_usage(&session, &prepared, &config, &[], "test-model", &llm)
-                .await
-                .unwrap();
+        let projected = RequestProjection::new(&config, "test-model", &[], &llm)
+            .measure(&session, &prepared, None)
+            .await
+            .unwrap();
         let mut without_work = session.clone();
         without_work.task_list = None;
         without_work.model_context_state = None;
-        let smaller = super::project_request_usage(
-            &without_work,
-            &prepared,
-            &config,
-            &[],
-            "test-model",
-            &llm,
-        )
-        .await
-        .unwrap();
+        let smaller = RequestProjection::new(&config, "test-model", &[], &llm)
+            .measure(&without_work, &prepared, None)
+            .await
+            .unwrap();
         assert!(projected.input_tokens > smaller.input_tokens);
         let request = super::build_request_envelope_reconciled(
             &mut session,
@@ -3314,10 +3281,10 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
     .expect("the legacy zero-reservation fit should succeed");
     let llm = mock_llm(vec![LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
-    let naive_projection =
-        super::project_request_usage(&session, &naive, &config, &[], "test-model", &llm_dyn)
-            .await
-            .expect("naive provider-visible projection");
+    let naive_projection = RequestProjection::new(&config, "test-model", &[], &llm_dyn)
+        .measure(&session, &naive, None)
+        .await
+        .expect("naive provider-visible projection");
     assert!(
         naive_projection.input_tokens > budget.max_request_input_tokens(),
         "without projected snapshots the prepared transcript must reproduce the old overflow"
@@ -3337,16 +3304,10 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
     .expect("projected reseed should be absorbed by bounded transcript fitting");
     assert!(prepared.prepared_context.truncation_occurred);
     assert!(prepared.prepared_context.messages.len() < naive_message_count);
-    let projected = super::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm_dyn,
-    )
-    .await
-    .expect("provider-visible projection");
+    let projected = RequestProjection::new(&config, "test-model", &[], &llm_dyn)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .expect("provider-visible projection");
     assert!(projected.input_tokens <= prepared.budget.max_request_input_tokens());
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
@@ -3410,16 +3371,10 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
     )
     .await
     .expect("retry preparation should reuse the durable ledger without duplicate events");
-    let retry_projection = super::project_request_usage(
-        &session,
-        &retry_prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm_dyn,
-    )
-    .await
-    .expect("retry provider-visible projection");
+    let retry_projection = RequestProjection::new(&config, "test-model", &[], &llm_dyn)
+        .measure(&session, &retry_prepared.prepared_context, None)
+        .await
+        .expect("retry provider-visible projection");
     assert!(retry_projection.input_tokens <= retry_prepared.budget.max_request_input_tokens());
 
     execute_llm_stream(
@@ -7471,39 +7426,33 @@ async fn legacy_browser_usage_projection_counts_compact_provider_history() {
     let prepared = browser_history_prepared(&session);
     let provider: Arc<dyn LLMProvider> = mock_llm(vec![LLMChunk::Done]);
     let config = test_config("system");
-    let projected = super::project_request_usage(
-        &session,
-        &prepared,
+    let projected = RequestProjection::new(
         &config,
-        std::slice::from_ref(&browser),
         "test-model",
+        std::slice::from_ref(&browser),
         &provider,
     )
+    .measure(&session, &prepared, None)
     .await
     .unwrap();
     let unprojected =
         bamboo_compression::TiktokenTokenCounter::default().count_messages(&prepared.messages);
     assert!(projected.prepared_message_input_tokens < unprojected);
-    let disabled =
-        super::project_request_usage(&session, &prepared, &config, &[], "test-model", &provider)
-            .await
-            .unwrap();
+    let disabled = RequestProjection::new(&config, "test-model", &[], &provider)
+        .measure(&session, &prepared, None)
+        .await
+        .unwrap();
     assert!(disabled.prepared_message_input_tokens < unprojected);
     let non_browser = provider_visible_schema(
         "ReadArchive",
         "Read archived repository files",
         serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
     );
-    let non_browser_projected = super::project_request_usage(
-        &session,
-        &prepared,
-        &config,
-        &[non_browser],
-        "test-model",
-        &provider,
-    )
-    .await
-    .unwrap();
+    let non_browser_projected =
+        RequestProjection::new(&config, "test-model", &[non_browser], &provider)
+            .measure(&session, &prepared, None)
+            .await
+            .unwrap();
     assert!(non_browser_projected.prepared_message_input_tokens < unprojected);
 }
 
@@ -8363,11 +8312,11 @@ async fn final_guard_counts_native_multipart_input_before_checkpoint_and_dispatc
         let llm = mock_llm(vec![LLMChunk::Token("ok".into()), LLMChunk::Done]);
         let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
         let mut prepared = PreparedContext::unmodified(vec![plain.clone()], usage(0, 24));
-        let baseline =
-            super::project_request_usage(&session, &prepared, &config, &[], model, &llm_dyn)
-                .await
-                .unwrap()
-                .input_tokens;
+        let baseline = RequestProjection::new(&config, model, &[], &llm_dyn)
+            .measure(&session, &prepared, None)
+            .await
+            .unwrap()
+            .input_tokens;
         prepared.messages[0] = message.clone();
         let budget = TokenBudget::with_safety_margin(
             baseline + extra_input_tokens + 200,

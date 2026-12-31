@@ -410,7 +410,7 @@ fn keepalive_sse_data() -> &'static str {
     "data: [KEEPALIVE]\n\n"
 }
 
-fn is_terminal_event(event: &AgentEvent) -> bool {
+pub(crate) fn is_terminal_event(event: &AgentEvent) -> bool {
     matches!(
         event,
         AgentEvent::Complete { .. } | AgentEvent::Cancelled { .. } | AgentEvent::Error { .. }

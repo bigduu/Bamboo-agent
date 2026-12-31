@@ -1,3 +1,5 @@
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{already_exists, invalid_data, invalid_input, not_found};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -52,10 +54,7 @@ impl FileWorkflowRunRepository {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid run id",
-            ));
+            return Err(invalid_input("invalid run id"));
         }
         Ok(())
     }
@@ -92,22 +91,19 @@ impl FileWorkflowRunRepository {
         create: bool,
     ) -> io::Result<()> {
         if snapshot.run_id != event.run_id || snapshot.last_sequence != event.sequence {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "snapshot/event sequence mismatch",
-            ));
+            return Err(invalid_input("snapshot/event sequence mismatch"));
         }
         let dir = self.run_dir(&snapshot.run_id)?;
         if create {
             match tokio::fs::create_dir(&dir).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, "run exists"));
+                    return Err(already_exists("run exists"));
                 }
                 Err(error) => return Err(error),
             }
         } else if !tokio::fs::try_exists(&dir).await? {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "run missing"));
+            return Err(not_found("run missing"));
         }
 
         // Serialize both records before mutating durable state. The staged
@@ -169,23 +165,20 @@ impl FileWorkflowRunRepository {
             return Ok(current);
         }
         if journal_sequence < snapshot_sequence || journal_sequence != snapshot_sequence + 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "workflow journal/snapshot sequence divergence",
             ));
         }
         let temporary = dir.join(format!(".snapshot-{journal_sequence}.tmp"));
         let bytes = tokio::fs::read(&temporary).await.map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("journal is ahead but staged snapshot is missing: {error}"),
-            )
+            invalid_data(format!(
+                "journal is ahead but staged snapshot is missing: {error}"
+            ))
         })?;
         let recovered: WorkflowRunSnapshot =
             serde_json::from_slice(&bytes).map_err(io::Error::other)?;
         if recovered.run_id != run_id || recovered.last_sequence != journal_sequence {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "staged workflow snapshot does not match journal",
             ));
         }
@@ -251,21 +244,15 @@ impl WorkflowRunRepository for FileWorkflowRunRepository {
         let current = self
             .recover_snapshot(&snapshot.run_id)
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run snapshot missing"))?;
+            .ok_or_else(|| not_found("run snapshot missing"))?;
         if current.last_sequence == event.sequence && current == *snapshot {
             return Ok(());
         }
         if current.status.is_terminal() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "terminal workflow run is immutable",
-            ));
+            return Err(invalid_input("terminal workflow run is immutable"));
         }
         if event.sequence != current.last_sequence.saturating_add(1) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "workflow event sequence is not monotonic",
-            ));
+            return Err(invalid_input("workflow event sequence is not monotonic"));
         }
         self.commit_locked(snapshot, event, false).await
     }
@@ -278,10 +265,8 @@ impl WorkflowRunRepository for FileWorkflowRunRepository {
 
     async fn events_since(&self, run_id: &str, sequence: u64) -> io::Result<Vec<WorkflowRunEvent>> {
         let path = self.run_dir(run_id)?.join("journal.jsonl");
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(bytes) = optional_io(tokio::fs::read(path).await)? else {
+            return Ok(Vec::new());
         };
         // A process crash may leave only the final, unterminated JSON fragment.
         // Discard that tail; every newline-terminated record is committed and
@@ -290,15 +275,12 @@ impl WorkflowRunRepository for FileWorkflowRunRepository {
             Some(end) => &bytes[..=end],
             None => &[][..],
         };
-        let text = std::str::from_utf8(committed)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let text = std::str::from_utf8(committed).map_err(invalid_data)?;
         let mut result = Vec::new();
         for (expected, line) in (1_u64..).zip(text.lines().filter(|line| !line.trim().is_empty())) {
-            let event: WorkflowRunEvent = serde_json::from_str(line)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let event: WorkflowRunEvent = serde_json::from_str(line).map_err(invalid_data)?;
             if event.run_id != run_id || event.sequence != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(invalid_data(
                     "workflow journal identity or sequence divergence",
                 ));
             }
@@ -353,11 +335,9 @@ async fn repair_journal_tail(path: &Path) -> io::Result<()> {
     // cancelled recovery cannot leave a background tail scan that truncates
     // the journal after the lock is released.
     let journal_path = path.to_path_buf();
-    let truncate_to = tokio::task::spawn_blocking(move || {
-        let mut reader = match std::fs::File::open(journal_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+    let truncate_to = tokio::task::spawn_blocking(move || -> io::Result<Option<u64>> {
+        let Some(mut reader) = optional_io(std::fs::File::open(journal_path))? else {
+            return Ok(None);
         };
         let len = reader.metadata()?.len();
         let committed_len = last_complete_line_end(&mut reader, len)?;

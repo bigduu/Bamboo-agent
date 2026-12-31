@@ -1,7 +1,9 @@
 use crate::error::AppError;
+use bamboo_domain::JsonFields;
 use bamboo_llm::api::models::{
     ChatMessage, Content, ContentPart, FunctionCall, ImageUrl, Role, ToolCall,
 };
+use serde_json::Value;
 
 pub(super) fn role_str_to_openai_role(role: &str) -> Role {
     match role {
@@ -13,68 +15,36 @@ pub(super) fn role_str_to_openai_role(role: &str) -> Role {
 }
 
 pub(in crate::handlers::openai) fn responses_input_to_chat_messages(
-    input: serde_json::Value,
+    input: Value,
 ) -> Result<Vec<ChatMessage>, AppError> {
-    if input.is_null() {
-        return Ok(vec![]);
-    }
-
-    if let Some(text) = input.as_str() {
-        return Ok(vec![ChatMessage {
-            role: Role::User,
-            content: Content::Text(text.to_string()),
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }]);
-    }
-
-    let Some(items) = input.as_array() else {
-        return Err(AppError::bad_request(
-            "Invalid `input`: expected string or array",
-        ));
-    };
-
-    let mut messages = Vec::new();
-
-    for item in items {
-        if let Some(text) = item.as_str() {
-            messages.push(ChatMessage {
-                role: Role::User,
-                content: Content::Text(text.to_string()),
-                phase: None,
-                tool_calls: None,
-                tool_call_id: None,
-            });
-            continue;
+    let items = match input {
+        Value::Null => return Ok(vec![]),
+        Value::String(text) => return Ok(vec![ChatMessage::new(Role::User, Content::Text(text))]),
+        Value::Array(items) => items,
+        _ => {
+            return Err(AppError::bad_request(
+                "Invalid `input`: expected string or array",
+            ))
         }
-
-        let Some(obj) = item.as_object() else {
-            continue;
+    };
+    let mut messages = Vec::new();
+    for item in items {
+        let obj = match item {
+            Value::String(text) => {
+                messages.push(ChatMessage::new(Role::User, Content::Text(text)));
+                continue;
+            }
+            Value::Object(obj) => obj,
+            _ => continue,
         };
 
         // Check `type` field first for function_call / function_call_output items
-        let item_type = obj
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("message");
+        let item_type = obj.str_field("type").unwrap_or("message");
 
         if item_type == "function_call" {
-            let call_id = obj
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let name = obj
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let arguments = obj
-                .get("arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let call_id = obj.str_field("call_id").unwrap_or("").to_string();
+            let name = obj.str_field("name").unwrap_or("").to_string();
+            let arguments = obj.str_field("arguments").unwrap_or("").to_string();
 
             let call = ToolCall {
                 id: call_id,
@@ -88,54 +58,41 @@ pub(in crate::handlers::openai) fn responses_input_to_chat_messages(
             // message per item breaks parallel tool calls: Chat-Completions
             // upstreams reject an assistant tool_calls message that is not
             // immediately followed by its tool results (#525).
-            if let Some(last) = messages.last_mut() {
-                if matches!(last.role, Role::Assistant) {
-                    match last.tool_calls.as_mut() {
-                        Some(calls) => calls.push(call),
-                        None => last.tool_calls = Some(vec![call]),
-                    }
-                    continue;
-                }
+            if let Some(last) = messages
+                .last_mut()
+                .filter(|m| matches!(m.role, Role::Assistant))
+            {
+                last.tool_calls.get_or_insert_default().push(call);
+            } else {
+                messages.push(ChatMessage {
+                    phase: Some("commentary".to_string()),
+                    tool_calls: Some(vec![call]),
+                    ..ChatMessage::new(Role::Assistant, Content::Text(String::new()))
+                });
             }
-
-            messages.push(ChatMessage {
-                role: Role::Assistant,
-                content: Content::Text(String::new()),
-                phase: Some("commentary".to_string()),
-                tool_calls: Some(vec![call]),
-                tool_call_id: None,
-            });
             continue;
         }
 
         if item_type == "function_call_output" {
-            let call_id = obj
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let call_id = obj.str_field("call_id").unwrap_or("").to_string();
             // `output` is a string OR an array of content parts
             // (`[{type:"output_text", text}]`). Flatten parts to text instead
             // of silently degrading non-string shapes to "" (#525).
             let output = match obj.get("output") {
-                None | Some(serde_json::Value::Null) => String::new(),
-                Some(serde_json::Value::String(text)) => text.clone(),
-                Some(serde_json::Value::Array(parts)) => parts
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Array(parts)) => parts
                     .iter()
                     .filter_map(|part| part.as_object())
-                    .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(""),
+                    .filter_map(|part| part.str_field("text"))
+                    .collect(),
                 // Any other shape: keep the raw JSON rather than dropping it.
                 Some(other) => other.to_string(),
             };
 
             messages.push(ChatMessage {
-                role: Role::Tool,
-                content: Content::Text(output),
-                phase: None,
-                tool_calls: None,
                 tool_call_id: Some(call_id),
+                ..ChatMessage::new(Role::Tool, Content::Text(output))
             });
             continue;
         }
@@ -152,91 +109,54 @@ pub(in crate::handlers::openai) fn responses_input_to_chat_messages(
 
         // Default: treat as message item
         let role = obj
-            .get("role")
-            .and_then(|value| value.as_str())
-            .map(role_str_to_openai_role)
-            .unwrap_or(Role::User);
+            .str_field("role")
+            .map_or(Role::User, role_str_to_openai_role);
         let phase = if matches!(role, Role::Assistant) {
-            obj.get("phase")
-                .and_then(|value| value.as_str())
+            obj.str_field("phase")
                 .and_then(bamboo_domain::trim_nonempty_owned)
         } else {
             None
         };
 
-        let content_value = obj
-            .get("content")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-
-        let content = if let Some(text) = content_value.as_str() {
-            Content::Text(text.to_string())
-        } else if let Some(parts) = content_value.as_array() {
-            let mut content_parts = Vec::new();
-
-            for part in parts {
-                let Some(part_obj) = part.as_object() else {
-                    continue;
-                };
-                let part_type = part_obj
-                    .get("type")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-
-                match part_type {
-                    "input_text" | "output_text" | "text" => {
-                        if let Some(text) = part_obj.get("text").and_then(|value| value.as_str()) {
-                            content_parts.push(ContentPart::Text {
-                                text: text.to_string(),
-                            });
-                        }
-                    }
-                    "refusal" => {
-                        if let Some(text) = part_obj
-                            .get("refusal")
-                            .or_else(|| part_obj.get("text"))
-                            .and_then(|value| value.as_str())
-                        {
-                            content_parts.push(ContentPart::Text {
-                                text: text.to_string(),
-                            });
-                        }
-                    }
-                    "input_image" | "image_url" => {
-                        if let Some(url) = part_obj
-                            .get("image_url")
-                            .and_then(|value| value.get("url").or(Some(value)))
-                            .and_then(|value| value.as_str())
-                        {
-                            content_parts.push(ContentPart::ImageUrl {
-                                image_url: ImageUrl {
-                                    url: url.to_string(),
-                                    detail: None,
-                                },
-                            });
-                        }
-                    }
-                    _ => {}
+        let content = match obj.get("content") {
+            Some(Value::String(text)) => Content::Text(text.clone()),
+            Some(Value::Array(parts)) => {
+                let parts: Vec<_> = parts.iter().filter_map(response_content_part).collect();
+                if parts.is_empty() {
+                    Content::Text(String::new())
+                } else {
+                    Content::Parts(parts)
                 }
             }
-
-            if content_parts.is_empty() {
-                Content::Text(String::new())
-            } else {
-                Content::Parts(content_parts)
-            }
-        } else {
-            Content::Text(String::new())
+            _ => Content::Text(String::new()),
         };
-
         messages.push(ChatMessage {
-            role,
-            content,
             phase,
-            tool_calls: None,
-            tool_call_id: None,
+            ..ChatMessage::new(role, content)
         });
     }
 
     Ok(messages)
+}
+
+fn response_content_part(value: &Value) -> Option<ContentPart> {
+    let part = value.as_object()?;
+    let text = match part.str_field("type")? {
+        "input_text" | "output_text" | "text" => part.str_field("text")?,
+        "refusal" => part.get("refusal").or_else(|| part.get("text"))?.as_str()?,
+        "input_image" | "image_url" => {
+            let image = part.get("image_url")?;
+            let url = image.get("url").unwrap_or(image).as_str()?;
+            return Some(ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: url.to_string(),
+                    detail: None,
+                },
+            });
+        }
+        _ => return None,
+    };
+    Some(ContentPart::Text {
+        text: text.to_string(),
+    })
 }

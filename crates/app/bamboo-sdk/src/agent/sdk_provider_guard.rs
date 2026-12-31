@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use bamboo_domain::{CapabilityLoadingMode, Message, ReasoningEffort, ToolSchema};
+use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
 use bamboo_llm::provider::{queued_identity_for, ProviderModelInfo, QueuedRouteIdentity};
 use bamboo_llm::provider_registry::SdkProviderBinding;
 use bamboo_llm::{
@@ -20,17 +20,6 @@ pub(super) enum SdkBinding {
     Instance,
     Legacy { alias_sensitive: bool },
     Opaque { alias_sensitive: bool },
-}
-
-fn has_legacy(config: &Config, provider: &str) -> bool {
-    let providers = config.providers();
-    match provider {
-        "openai" => providers.openai.is_some(),
-        "anthropic" => providers.anthropic.is_some(),
-        "gemini" => providers.gemini.is_some(),
-        "bodhi" => providers.bodhi.is_some(),
-        _ => false,
-    }
 }
 
 fn has_provider_alias(config: &Config, provider: &str) -> bool {
@@ -51,7 +40,7 @@ pub(super) fn caller_binding(
         bamboo_llm::is_configured_provider_type(provider) && active_scope != Some(provider);
     if config.provider_instances.contains_key(provider) {
         SdkBinding::Instance
-    } else if has_legacy(config, provider) {
+    } else if config.providers().builtin(provider).is_some() {
         SdkBinding::Legacy { alias_sensitive }
     } else {
         SdkBinding::Opaque { alias_sensitive }
@@ -78,12 +67,12 @@ pub(super) fn validate_binding(
             .is_some_and(|instance| instance.enabled),
         SdkBinding::Legacy { alias_sensitive } => {
             !config.provider_instances.contains_key(provider)
-                && has_legacy(config, provider)
+                && config.providers().builtin(provider).is_some()
                 && (!alias_sensitive || !has_provider_alias(config, provider))
         }
         SdkBinding::Opaque { alias_sensitive } => {
             !config.provider_instances.contains_key(provider)
-                && !has_legacy(config, provider)
+                && config.providers().builtin(provider).is_none()
                 && (!alias_sensitive || !has_provider_alias(config, provider))
         }
     };
@@ -138,6 +127,12 @@ impl BoundSdkProvider {
 
 #[async_trait]
 impl LLMProvider for BoundSdkProvider {
+    fn inherited_metadata(&self) -> Option<bamboo_llm::provider::InheritedMetadata<'_>> {
+        Some(bamboo_llm::provider::InheritedMetadata::new(
+            self.delegate.as_ref(),
+        ))
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.delegate.holds_unchecked_media()
     }
@@ -188,40 +183,13 @@ impl LLMProvider for BoundSdkProvider {
     }
 
     fn resource_allocation_identity(&self) -> Option<usize> {
-        Some(
-            self.delegate
-                .resource_allocation_identity()
-                .unwrap_or(Arc::as_ptr(&self.delegate) as *const () as usize),
-        )
+        Some(bamboo_llm::provider::allocation_identity_for(
+            &self.delegate,
+        ))
     }
 
     async fn supports_vision(&self, model: &str) -> bool {
         self.delegate.supports_vision(model).await
-    }
-
-    async fn vision_support_override(&self, model: &str) -> Option<bool> {
-        self.delegate.vision_support_override(model).await
-    }
-
-    async fn uses_client_tool_search(&self) -> bool {
-        self.delegate.uses_client_tool_search().await
-    }
-
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required_tool: Option<&str>,
-    ) -> CapabilityLoadingMode {
-        self.delegate
-            .capability_loading_mode(model, required_tool)
-            .await
-    }
-
-    async fn request_tool_selection(
-        &self,
-        model: &str,
-    ) -> bamboo_llm::provider::Result<bamboo_llm::provider::RequestToolSelection> {
-        self.delegate.request_tool_selection(model).await
     }
 
     async fn provider_visible_tool_footprint(

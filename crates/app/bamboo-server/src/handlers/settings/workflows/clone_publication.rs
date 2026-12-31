@@ -1,7 +1,10 @@
+use bamboo_domain::io_error::invalid_data;
+use bamboo_domain::io_error::optional_io;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use ClonePublicationError::Conflict;
 
 use bamboo_skills::clone_publication::{
     clone_marker_name, clone_marker_record_bytes, parse_clone_marker_journal, CloneMarkerJournal,
@@ -89,19 +92,12 @@ fn injected_failure() -> ClonePublicationError {
     ))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn cap_node_identity(metadata: &cap_std::fs::Metadata) -> CloneNodeIdentity {
-    use cap_std::fs::MetadataExt;
-
-    CloneNodeIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    }
-}
-
-#[cfg(windows)]
-pub(super) fn cap_node_identity(metadata: &cap_std::fs::Metadata) -> CloneNodeIdentity {
+    #[cfg(windows)]
     use cap_fs_ext::MetadataExt;
+    #[cfg(unix)]
+    use cap_std::fs::MetadataExt;
 
     CloneNodeIdentity {
         device: metadata.dev(),
@@ -121,16 +117,12 @@ fn cap_entries_match(left: &cap_std::fs::Metadata, right: &cap_std::fs::Metadata
     cap_node_identity(left) == cap_node_identity(right)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn cap_regular_file_has_single_link(metadata: &cap_std::fs::Metadata) -> bool {
-    use cap_std::fs::MetadataExt;
-
-    metadata.nlink() == 1
-}
-
-#[cfg(windows)]
-pub(super) fn cap_regular_file_has_single_link(metadata: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
     use cap_fs_ext::MetadataExt;
+    #[cfg(unix)]
+    use cap_std::fs::MetadataExt;
 
     metadata.nlink() == 1
 }
@@ -151,9 +143,7 @@ fn open_io_cap_directory(directory: &CapDir) -> Result<CapFile, ClonePublication
     if !opened.is_dir()
         || cap_node_identity(&opened) != cap_node_identity(&directory.dir_metadata()?)
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone directory authority changed",
-        ));
+        return Err(Conflict("Workflow clone directory authority changed"));
     }
     Ok(opened_file)
 }
@@ -180,9 +170,7 @@ fn open_expected_real_child_dir(
     expected: &cap_std::fs::Metadata,
 ) -> Result<CapDir, ClonePublicationError> {
     if expected.file_type().is_symlink() || !expected.is_dir() {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone directory authority is invalid",
-        ));
+        return Err(Conflict("Workflow clone directory authority is invalid"));
     }
     let child = parent.open_dir(name)?;
     let opened = child.dir_metadata()?;
@@ -192,7 +180,7 @@ fn open_expected_real_child_dir(
         || !cap_entries_match(expected, &opened)
         || !cap_entries_match(&after, &opened)
     {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone directory changed during validation",
         ));
     }
@@ -242,7 +230,7 @@ pub(super) fn ensure_open_child_is_still_named(
     let named = parent.symlink_metadata(name)?;
     let opened = child.dir_metadata()?;
     if named.file_type().is_symlink() || !named.is_dir() || !cap_entries_match(&named, &opened) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone directory changed while it was in use",
         ));
     }
@@ -256,9 +244,7 @@ pub(super) fn ensure_cap_file_is_still_named(
 ) -> Result<(), ClonePublicationError> {
     let named = parent.symlink_metadata(name)?;
     if named.file_type().is_symlink() || !named.is_file() || !cap_entries_match(&named, opened) {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone file changed while it was in use",
-        ));
+        return Err(Conflict("Workflow clone file changed while it was in use"));
     }
     Ok(())
 }
@@ -279,8 +265,7 @@ pub(super) fn open_windows_root_no_follow(root: &Path) -> std::io::Result<CapDir
     let file = options.open(root)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(bamboo_domain::io_error::invalid_input(
             "Workflow clone root must be a real directory",
         ));
     }
@@ -292,9 +277,7 @@ pub(super) fn open_publication_root(
 ) -> Result<ClonePublicationRoot, ClonePublicationError> {
     let initial = std::fs::symlink_metadata(root)?;
     if initial.file_type().is_symlink() || !initial.is_dir() {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone root must be a real directory",
-        ));
+        return Err(Conflict("Workflow clone root must be a real directory"));
     }
     #[cfg(windows)]
     let trusted_root = {
@@ -302,9 +285,7 @@ pub(super) fn open_publication_root(
         let expected_identity = cap_node_identity(&trusted_root.dir_metadata()?);
         let named_again = open_windows_root_no_follow(root)?;
         if cap_node_identity(&named_again.dir_metadata()?) != expected_identity {
-            return Err(ClonePublicationError::Conflict(
-                "Workflow clone root changed during validation",
-            ));
+            return Err(Conflict("Workflow clone root changed during validation"));
         }
         trusted_root
     };
@@ -325,9 +306,7 @@ pub(super) fn open_publication_root(
             || after.dev() != expected_identity.device
             || after.ino() != expected_identity.inode
         {
-            return Err(ClonePublicationError::Conflict(
-                "Workflow clone root changed during validation",
-            ));
+            return Err(Conflict("Workflow clone root changed during validation"));
         }
         trusted_root
     };
@@ -357,7 +336,7 @@ pub(super) fn open_transaction_parent(
     if cap_node_identity(&transaction.dir_metadata()?).device
         != cap_node_identity(&root.skills_dir.dir_metadata()?).device
     {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone atomic publication is unavailable across filesystems",
         ));
     }
@@ -387,9 +366,7 @@ pub(super) fn lock_clone_transactions(
     let lock = open_clone_transaction_lock(|options| transaction_parent.open_with(name, options))?;
     let metadata = lock.metadata()?;
     if !metadata.is_file() || !cap_regular_file_has_single_link(&metadata) {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone transaction lock is invalid",
-        ));
+        return Err(Conflict("Workflow clone transaction lock is invalid"));
     }
     let identity = cap_node_identity(&metadata);
     ensure_cap_file_is_still_named(transaction_parent, name, &metadata)?;
@@ -403,7 +380,7 @@ pub(super) fn lock_clone_transactions(
         || !cap_regular_file_has_single_link(&named)
     {
         let _ = FileExt::unlock(&lock);
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone transaction lock changed while acquiring authority",
         ));
     }
@@ -472,9 +449,7 @@ fn fresh_file_parent(
             if let Some(expected) = created_directories.get(&cumulative) {
                 let child = open_real_child_dir(&current, Path::new(component))?;
                 if cap_node_identity(&child.dir_metadata()?) != *expected {
-                    return Err(ClonePublicationError::Conflict(
-                        "Workflow clone staging directory changed",
-                    ));
+                    return Err(Conflict("Workflow clone staging directory changed"));
                 }
                 current = child;
                 continue;
@@ -482,7 +457,7 @@ fn fresh_file_parent(
             match current.create_dir(component) {
                 Ok(()) => sync_cap_directory(&current)?,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(ClonePublicationError::Conflict(
+                    return Err(Conflict(
                         "Workflow clone staging directory was not exclusively created",
                     ));
                 }
@@ -514,7 +489,7 @@ fn populate_stage(
         let mut output = parent.open_with(&file_name, &options)?;
         let initial = output.metadata()?;
         if !initial.is_file() || !cap_regular_file_has_single_link(&initial) {
-            return Err(ClonePublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow clone staging resource is not exclusively owned",
             ));
         }
@@ -532,7 +507,7 @@ fn populate_stage(
         if !cap_entries_match(&initial, &final_metadata)
             || !cap_regular_file_has_single_link(&final_metadata)
         {
-            return Err(ClonePublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow clone staging resource changed during write",
             ));
         }
@@ -551,14 +526,14 @@ fn read_clone_file_bounded(
 ) -> Result<(Vec<u8>, cap_std::fs::Metadata), ClonePublicationError> {
     let before = parent.symlink_metadata(name)?;
     if before.file_type().is_symlink() || !before.is_file() || before.len() > max_len as u64 {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone target resource is not an expected regular file",
         ));
     }
     let mut input = parent.open(name)?;
     let opened = input.metadata()?;
     if !opened.is_file() || !cap_entries_match(&before, &opened) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone target resource changed during validation",
         ));
     }
@@ -573,7 +548,7 @@ fn read_clone_file_bounded(
         || !after.is_file()
         || !cap_entries_match(&after, &opened)
     {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone target resource changed during validation",
         ));
     }
@@ -591,25 +566,23 @@ fn collect_clone_tree(
         let name = entry.file_name();
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
-            return Err(ClonePublicationError::Conflict(
-                "Workflow clone target contains a symbolic link",
-            ));
+            return Err(Conflict("Workflow clone target contains a symbolic link"));
         }
         let relative_path = prefix.join(&name);
         if file_type.is_file() {
             let relative = relative_path
                 .to_str()
-                .ok_or(ClonePublicationError::Conflict(
+                .ok_or(Conflict(
                     "Workflow clone target contains a non-UTF-8 resource",
                 ))?
                 .replace('\\', "/");
-            let expected = files.get(&relative).ok_or(ClonePublicationError::Conflict(
+            let expected = files.get(&relative).ok_or(Conflict(
                 "Workflow clone target contains an unexpected resource",
             ))?;
             let (bytes, metadata) =
                 read_clone_file_bounded(directory, Path::new(&name), expected.bytes.len())?;
             if bytes != expected.bytes || !cap_regular_file_has_single_link(&metadata) {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone target contains divergent resources",
                 ));
             }
@@ -622,7 +595,7 @@ fn collect_clone_tree(
             #[cfg(not(unix))]
             let mode_matches = true;
             if !mode_matches || !actual.insert(relative) {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone target contains divergent resources",
                 ));
             }
@@ -631,14 +604,14 @@ fn collect_clone_tree(
                 .keys()
                 .any(|path| Path::new(path).starts_with(&relative_path))
             {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone target contains an unexpected directory",
                 ));
             }
             let child = open_real_child_dir(directory, Path::new(&name))?;
             collect_clone_tree(&child, &relative_path, files, actual)?;
         } else {
-            return Err(ClonePublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow clone target contains a non-regular resource",
             ));
         }
@@ -653,7 +626,7 @@ fn verify_clone_tree(
     let mut actual = BTreeSet::new();
     collect_clone_tree(target, Path::new(""), files, &mut actual)?;
     if actual.len() != files.len() || files.keys().any(|path| !actual.contains(path)) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone target contains divergent resources",
         ));
     }
@@ -668,15 +641,13 @@ fn sync_clone_tree_directories(root: &CapDir) -> Result<(), ClonePublicationErro
             let name = entry.file_name();
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
-                return Err(ClonePublicationError::Conflict(
-                    "Workflow clone target contains a symbolic link",
-                ));
+                return Err(Conflict("Workflow clone target contains a symbolic link"));
             }
             if file_type.is_dir() {
                 let child = open_real_child_dir(root, Path::new(&name))?;
                 sync_clone_tree_directories(&child)?;
             } else if !file_type.is_file() {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone target contains a non-regular resource",
                 ));
             }
@@ -698,25 +669,20 @@ fn ensure_marker_is_still_named(
         || !metadata.is_file()
         || cap_node_identity(&metadata) != expected
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker changed during publication",
-        ));
+        return Err(Conflict("Workflow clone marker changed during publication"));
     }
     Ok(())
 }
 
 fn read_marker_bytes(marker_file: &mut CapFile) -> Result<Vec<u8>, ClonePublicationError> {
     let metadata = marker_file.metadata()?;
-    let length = usize::try_from(metadata.len()).map_err(|_| {
-        ClonePublicationError::Conflict("Workflow clone marker exceeds its durable limit")
-    })?;
+    let length = usize::try_from(metadata.len())
+        .map_err(|_| Conflict("Workflow clone marker exceeds its durable limit"))?;
     if !metadata.is_file()
         || !cap_regular_file_has_single_link(&metadata)
         || length > MAX_CLONE_MARKER_BYTES
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker exceeds its durable limit",
-        ));
+        return Err(Conflict("Workflow clone marker exceeds its durable limit"));
     }
     marker_file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::with_capacity(length);
@@ -724,36 +690,49 @@ fn read_marker_bytes(marker_file: &mut CapFile) -> Result<Vec<u8>, ClonePublicat
         .take(MAX_CLONE_MARKER_BYTES.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() != length || bytes.len() > MAX_CLONE_MARKER_BYTES {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker changed while it was read",
-        ));
+        return Err(Conflict("Workflow clone marker changed while it was read"));
     }
     Ok(bytes)
 }
 
-fn open_clone_marker(
-    root: &ClonePublicationRoot,
-    marker_name: &Path,
+enum MarkerDirectory<'a> {
+    Skills(&'a ClonePublicationRoot),
+    Rollover(&'a CapDir),
+}
+
+fn open_marker(
+    directory: MarkerDirectory<'_>,
+    name: &Path,
     workflow_id: &str,
 ) -> Result<Option<OpenCloneMarker>, ClonePublicationError> {
-    let before = match root.skills_dir.symlink_metadata(marker_name) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let (parent, invalid, changed, divergent) = match directory {
+        MarkerDirectory::Skills(root) => (
+            &root.skills_dir,
+            "Workflow clone marker is not exclusively owned",
+            "Workflow clone marker changed while it was opened",
+            "Workflow clone marker contains divergent data",
+        ),
+        MarkerDirectory::Rollover(parent) => (
+            parent,
+            "Workflow clone rollover marker is invalid",
+            "Workflow clone rollover marker changed while it was opened",
+            "Workflow clone rollover marker is divergent",
+        ),
+    };
+    let Some(before) = optional_io(parent.symlink_metadata(name))? else {
+        return Ok(None);
     };
     if before.file_type().is_symlink()
         || !before.is_file()
         || !cap_regular_file_has_single_link(&before)
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker is not exclusively owned",
-        ));
+        return Err(Conflict(invalid));
     }
     let mut options = CapOpenOptions::new();
     options.read(true).write(true);
-    let mut file = root.skills_dir.open_with(marker_name, &options)?;
+    let mut file = parent.open_with(name, &options)?;
     let opened = file.metadata()?;
-    let after = root.skills_dir.symlink_metadata(marker_name)?;
+    let after = parent.symlink_metadata(name)?;
     if !opened.is_file()
         || after.file_type().is_symlink()
         || !after.is_file()
@@ -761,16 +740,15 @@ fn open_clone_marker(
         || !cap_entries_match(&after, &opened)
         || !cap_regular_file_has_single_link(&opened)
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker changed while it was opened",
-        ));
+        return Err(Conflict(changed));
     }
     let identity = cap_node_identity(&opened);
     let bytes = read_marker_bytes(&mut file)?;
-    ensure_marker_is_still_named(root, marker_name, identity)?;
-    let journal = parse_clone_marker_journal(&bytes, workflow_id).ok_or(
-        ClonePublicationError::Conflict("Workflow clone marker contains divergent data"),
-    )?;
+    match directory {
+        MarkerDirectory::Skills(root) => ensure_marker_is_still_named(root, name, identity)?,
+        MarkerDirectory::Rollover(_) => ensure_cap_file_is_still_named(parent, name, &opened)?,
+    }
+    let journal = parse_clone_marker_journal(&bytes, workflow_id).ok_or(Conflict(divergent))?;
     Ok(Some(OpenCloneMarker {
         file,
         identity,
@@ -782,16 +760,13 @@ fn open_clone_marker(
 fn create_clone_marker(
     root: &ClonePublicationRoot,
     marker_name: &Path,
-    _workflow_id: &str,
 ) -> Result<OpenCloneMarker, ClonePublicationError> {
     let mut options = CapOpenOptions::new();
     options.read(true).write(true).create_new(true);
     let file = root.skills_dir.open_with(marker_name, &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || !cap_regular_file_has_single_link(&metadata) {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker is not exclusively owned",
-        ));
+        return Err(Conflict("Workflow clone marker is not exclusively owned"));
     }
     let identity = cap_node_identity(&metadata);
     ensure_marker_is_still_named(root, marker_name, identity)?;
@@ -821,7 +796,7 @@ fn append_marker_record(
     ))?;
     let append = if !marker.journal.partial.is_empty() {
         if !record_bytes.starts_with(&marker.journal.partial) {
-            return Err(ClonePublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow clone marker contains divergent partial data",
             ));
         }
@@ -837,29 +812,22 @@ fn append_marker_record(
     let mut projected = marker.bytes.clone();
     projected.extend_from_slice(&append);
     if projected.len() > MAX_CLONE_MARKER_BYTES {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker exceeds its durable limit",
-        ));
+        return Err(Conflict("Workflow clone marker exceeds its durable limit"));
     }
-    let projected_journal = parse_clone_marker_journal(&projected, workflow_id).ok_or(
-        ClonePublicationError::Conflict("Workflow clone marker transition is invalid"),
-    )?;
+    let projected_journal = parse_clone_marker_journal(&projected, workflow_id)
+        .ok_or(Conflict("Workflow clone marker transition is invalid"))?;
     if projected_journal.records.len() > MAX_CLONE_MARKER_RECORDS
         || projected_journal.current() != Some(record)
         || !projected_journal.partial.is_empty()
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker transition is invalid",
-        ));
+        return Err(Conflict("Workflow clone marker transition is invalid"));
     }
     ensure_marker_is_still_named(root, marker_name, marker.identity)?;
     let metadata = marker.file.metadata()?;
     if cap_node_identity(&metadata) != marker.identity
         || !cap_regular_file_has_single_link(&metadata)
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone marker authority changed",
-        ));
+        return Err(Conflict("Workflow clone marker authority changed"));
     }
     marker.file.seek(SeekFrom::End(0))?;
     marker.file.write_all(&append)?;
@@ -888,54 +856,6 @@ fn open_rollover_parent(
     Ok(parent)
 }
 
-fn open_private_marker(
-    parent: &CapDir,
-    name: &Path,
-    workflow_id: &str,
-) -> Result<Option<OpenCloneMarker>, ClonePublicationError> {
-    let before = match parent.symlink_metadata(name) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if before.file_type().is_symlink()
-        || !before.is_file()
-        || !cap_regular_file_has_single_link(&before)
-    {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone rollover marker is invalid",
-        ));
-    }
-    let mut options = CapOpenOptions::new();
-    options.read(true).write(true);
-    let mut file = parent.open_with(name, &options)?;
-    let opened = file.metadata()?;
-    let after = parent.symlink_metadata(name)?;
-    if !opened.is_file()
-        || after.file_type().is_symlink()
-        || !after.is_file()
-        || !cap_entries_match(&before, &opened)
-        || !cap_entries_match(&after, &opened)
-        || !cap_regular_file_has_single_link(&opened)
-    {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone rollover marker changed while it was opened",
-        ));
-    }
-    let identity = cap_node_identity(&opened);
-    let bytes = read_marker_bytes(&mut file)?;
-    ensure_cap_file_is_still_named(parent, name, &opened)?;
-    let journal = parse_clone_marker_journal(&bytes, workflow_id).ok_or(
-        ClonePublicationError::Conflict("Workflow clone rollover marker is divergent"),
-    )?;
-    Ok(Some(OpenCloneMarker {
-        file,
-        identity,
-        journal,
-        bytes,
-    }))
-}
-
 fn create_private_prepared_marker(
     parent: &CapDir,
     name: &Path,
@@ -947,7 +867,7 @@ fn create_private_prepared_marker(
     let mut file = parent.open_with(name, &options)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || !cap_regular_file_has_single_link(&metadata) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone rollover marker is not exclusively owned",
         ));
     }
@@ -985,13 +905,11 @@ fn remove_terminal_rollover_marker(
     name: &Path,
     workflow_id: &str,
 ) -> Result<(), ClonePublicationError> {
-    let Some(marker) = open_private_marker(parent, name, workflow_id)? else {
+    let Some(marker) = open_marker(MarkerDirectory::Rollover(parent), name, workflow_id)? else {
         return Ok(());
     };
     if !marker_is_terminal(&marker) {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone rollover archive is not terminal",
-        ));
+        return Err(Conflict("Workflow clone rollover archive is not terminal"));
     }
     let identity = marker.identity;
     let metadata = marker.file.metadata()?;
@@ -999,7 +917,7 @@ fn remove_terminal_rollover_marker(
     drop(marker);
     let named = parent.symlink_metadata(name)?;
     if cap_node_identity(&named) != identity {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone rollover archive changed before cleanup",
         ));
     }
@@ -1058,9 +976,7 @@ fn finish_rollover_moves(
             .current()
             .is_some_and(|record| record.phase == ClonePublicationPhase::Prepared)
     {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone rollover state is invalid",
-        ));
+        return Err(Conflict("Workflow clone rollover state is invalid"));
     }
     let canonical_identity = canonical.identity;
     let reset_identity = reset.identity;
@@ -1092,9 +1008,9 @@ fn finish_rollover_moves(
     if _fault == PublicationFault::StopAfterRolloverInstall {
         return Err(injected_failure());
     }
-    open_clone_marker(root, marker_name, workflow_id)?.ok_or(ClonePublicationError::Internal(
-        "Workflow clone rollover lost its canonical marker",
-    ))
+    open_marker(MarkerDirectory::Skills(root), marker_name, workflow_id)?.ok_or(
+        ClonePublicationError::Internal("Workflow clone rollover lost its canonical marker"),
+    )
 }
 
 fn recover_interrupted_rollover(
@@ -1107,9 +1023,17 @@ fn recover_interrupted_rollover(
     let Some(rollover) = open_optional_real_child_dir(transaction_parent, &rollover_name)? else {
         return Ok(());
     };
-    let canonical = open_clone_marker(root, marker_name, workflow_id)?;
-    let reset = open_private_marker(&rollover, Path::new(CLONE_ROLLOVER_RESET), workflow_id)?;
-    let retired = open_private_marker(&rollover, Path::new(CLONE_ROLLOVER_RETIRED), workflow_id)?;
+    let canonical = open_marker(MarkerDirectory::Skills(root), marker_name, workflow_id)?;
+    let reset = open_marker(
+        MarkerDirectory::Rollover(&rollover),
+        Path::new(CLONE_ROLLOVER_RESET),
+        workflow_id,
+    )?;
+    let retired = open_marker(
+        MarkerDirectory::Rollover(&rollover),
+        Path::new(CLONE_ROLLOVER_RETIRED),
+        workflow_id,
+    )?;
     match (canonical, reset, retired) {
         (Some(canonical), Some(reset), None) => {
             let target_absent = root
@@ -1117,7 +1041,7 @@ fn recover_interrupted_rollover(
                 .symlink_metadata(Path::new(workflow_id))
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             if !target_absent {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone rollover target is no longer absent",
                 ));
             }
@@ -1133,9 +1057,7 @@ fn recover_interrupted_rollover(
         }
         (None, Some(reset), Some(retired)) => {
             if !marker_is_terminal(&retired) {
-                return Err(ClonePublicationError::Conflict(
-                    "Workflow clone rollover archive is invalid",
-                ));
+                return Err(Conflict("Workflow clone rollover archive is invalid"));
             }
             let reset_identity = reset.identity;
             drop(reset);
@@ -1151,9 +1073,7 @@ fn recover_interrupted_rollover(
         }
         (Some(_), None, Some(_)) | (Some(_), None, None) | (None, None, None) => {}
         _ => {
-            return Err(ClonePublicationError::Conflict(
-                "Workflow clone rollover state is ambiguous",
-            ));
+            return Err(Conflict("Workflow clone rollover state is ambiguous"));
         }
     }
     Ok(())
@@ -1169,25 +1089,25 @@ fn rollover_terminal_marker(
     fault: PublicationFault,
 ) -> Result<OpenCloneMarker, ClonePublicationError> {
     if !marker_is_terminal(&canonical) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone marker is not at a rollover boundary",
         ));
     }
-    match root.skills_dir.symlink_metadata(Path::new(workflow_id)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(ClonePublicationError::Conflict(
-                "Workflow clone target must be absent before rollover",
-            ));
-        }
-        Err(error) => return Err(error.into()),
+    if optional_io(root.skills_dir.symlink_metadata(Path::new(workflow_id)))?.is_some() {
+        return Err(Conflict(
+            "Workflow clone target must be absent before rollover",
+        ));
     }
     let rollover = open_rollover_parent(transaction_parent, workflow_id)?;
     remove_terminal_rollover_marker(&rollover, Path::new(CLONE_ROLLOVER_RETIRED), workflow_id)?;
-    if open_private_marker(&rollover, Path::new(CLONE_ROLLOVER_RESET), workflow_id)?.is_some() {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone rollover reset already exists",
-        ));
+    if open_marker(
+        MarkerDirectory::Rollover(&rollover),
+        Path::new(CLONE_ROLLOVER_RESET),
+        workflow_id,
+    )?
+    .is_some()
+    {
+        return Err(Conflict("Workflow clone rollover reset already exists"));
     }
     let reset = create_private_prepared_marker(
         &rollover,
@@ -1232,8 +1152,7 @@ pub(super) fn rename_entry_noreplace(
         || named.is_file() == expected_directory
         || cap_node_identity(&named) != expected_source
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Workflow clone source identity changed before no-replace rename",
         ));
     }
@@ -1256,82 +1175,35 @@ pub(super) fn rename_entry_noreplace(
     expected_source: CloneNodeIdentity,
     expected_directory: bool,
 ) -> std::io::Result<()> {
+    use bamboo_domain::windows_path::{rename_relative, RelativeOpen, RenameMode};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FileRenameInformationEx, NtCreateFile, NtSetInformationFile, FILE_DIRECTORY_FILE,
-        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-        FILE_SYNCHRONOUS_IO_NONALERT,
-    };
-    use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
-    };
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
     };
-    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-
-    let mut source_name_wide = source_name.as_os_str().encode_wide().collect::<Vec<_>>();
-    if source_name_wide.is_empty()
-        || source_name_wide.iter().any(|character| *character == 0)
-        || source_name_wide.len() > (u16::MAX as usize / std::mem::size_of::<u16>())
-    {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let source = RelativeOpen {
+        access: DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        disposition: FILE_OPEN,
+        sharing: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        object_flags: OBJ_CASE_INSENSITIVE,
+        file_attributes: FILE_ATTRIBUTE_NORMAL,
+        backup_intent: false,
     }
-    let source_len = (source_name_wide.len() * std::mem::size_of::<u16>()) as u16;
-    let source_unicode = UNICODE_STRING {
-        Length: source_len,
-        MaximumLength: source_len,
-        Buffer: source_name_wide.as_mut_ptr(),
-    };
-    let source_attributes = OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: source_parent.as_raw_handle() as HANDLE,
-        ObjectName: &source_unicode,
-        Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: std::ptr::null(),
-        SecurityQualityOfService: std::ptr::null(),
-    };
-    let mut source_handle: HANDLE = std::ptr::null_mut();
-    let mut source_status = IO_STATUS_BLOCK::default();
-    let opened = unsafe {
-        NtCreateFile(
-            &mut source_handle,
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            &source_attributes,
-            &mut source_status,
-            std::ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | if expected_directory {
-                    FILE_DIRECTORY_FILE
-                } else {
-                    FILE_NON_DIRECTORY_FILE
-                },
-            std::ptr::null(),
-            0,
-        )
-    };
-    if opened < 0 {
-        return Err(std::io::Error::from_raw_os_error(unsafe {
-            RtlNtStatusToDosError(opened) as i32
-        }));
-    }
-    let source = unsafe { std::fs::File::from_raw_handle(source_handle) };
+    .open(
+        source_parent,
+        source_name.as_os_str().encode_wide().collect(),
+        expected_directory,
+    )?;
     let metadata = source.metadata()?;
     if metadata.is_dir() != expected_directory
         || metadata.is_file() == expected_directory
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || bamboo_skills::clone_publication::std_file_identity(&source) != Some(expected_source)
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Workflow clone source identity changed before no-replace rename",
         ));
     }
@@ -1340,42 +1212,7 @@ pub(super) fn rename_entry_noreplace(
         .as_os_str()
         .encode_wide()
         .collect::<Vec<_>>();
-    if target.is_empty()
-        || target.iter().any(|character| *character == 0)
-        || target.len() > (u32::MAX as usize / std::mem::size_of::<u16>())
-    {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    let header_len = std::mem::size_of::<FILE_RENAME_INFORMATION>() - std::mem::size_of::<u16>();
-    let target_bytes = target.len() * std::mem::size_of::<u16>();
-    let mut buffer = vec![0_u8; header_len + target_bytes];
-    let rename = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
-    unsafe {
-        (*rename).Anonymous.Flags = 0;
-        (*rename).RootDirectory = destination_parent.as_raw_handle() as HANDLE;
-        (*rename).FileNameLength = target_bytes as u32;
-        std::ptr::copy_nonoverlapping(
-            target.as_ptr(),
-            (*rename).FileName.as_mut_ptr(),
-            target.len(),
-        );
-    }
-    let mut rename_status = IO_STATUS_BLOCK::default();
-    let renamed = unsafe {
-        NtSetInformationFile(
-            source.as_raw_handle() as HANDLE,
-            &mut rename_status,
-            buffer.as_ptr().cast(),
-            buffer.len() as u32,
-            FileRenameInformationEx,
-        )
-    };
-    if renamed < 0 {
-        return Err(std::io::Error::from_raw_os_error(unsafe {
-            RtlNtStatusToDosError(renamed) as i32
-        }));
-    }
-    Ok(())
+    rename_relative(&source, destination_parent, &target, RenameMode::CreateOnly)
 }
 
 #[cfg(not(any(
@@ -1393,27 +1230,9 @@ pub(super) fn rename_entry_noreplace(
     _expected_source: CloneNodeIdentity,
     _expected_directory: bool,
 ) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "atomic no-replace directory publication is unavailable on this platform",
     ))
-}
-
-fn rename_stage_noreplace(
-    source_parent: &CapDir,
-    source_name: &Path,
-    destination_parent: &CapDir,
-    destination_name: &Path,
-    expected_source: CloneNodeIdentity,
-) -> std::io::Result<()> {
-    rename_entry_noreplace(
-        source_parent,
-        source_name,
-        destination_parent,
-        destination_name,
-        expected_source,
-        true,
-    )
 }
 
 fn marker_matches_request(
@@ -1437,12 +1256,10 @@ fn open_exact_stage(
 ) -> Result<CapDir, ClonePublicationError> {
     let expected = marker
         .stage_identity
-        .ok_or(ClonePublicationError::Conflict(
-            "Workflow clone staging identity is missing",
-        ))?;
+        .ok_or(Conflict("Workflow clone staging identity is missing"))?;
     let stage = open_real_child_dir(transaction_parent, Path::new(&marker.staging_name))?;
     if cap_node_identity(&stage.dir_metadata()?) != expected {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "Workflow clone staging identity differs from its durable marker",
         ));
     }
@@ -1490,6 +1307,7 @@ fn publish_builtin_clone_with_fault(
     files: &BTreeMap<String, BuiltinSkillFile>,
     _fault: PublicationFault,
 ) -> Result<ClonePublicationReceipt, ClonePublicationError> {
+    use ClonePublicationPhase::{Aborted, Complete, Prepared, Retired, StageBound, Staged};
     validate_clone_bundle(files)?;
     let root = open_publication_root(trusted_root)?;
     let transaction_parent = open_transaction_parent(&root)?;
@@ -1499,14 +1317,14 @@ fn publish_builtin_clone_with_fault(
     recover_interrupted_rollover(&root, &transaction_parent, workflow_id, &marker_name)?;
     let staging_name = format!("txn-{}", uuid::Uuid::new_v4());
     let bundle_digest = builtin_clone_bundle_digest(files);
-    let requested = ClonePublicationMarker {
+    let mut requested = ClonePublicationMarker {
         schema: CLONE_MARKER_SCHEMA,
         workflow_id: workflow_id.to_string(),
         source_revision,
         source_content_digest: source_content_digest.to_string(),
         bundle_digest,
-        staging_name: staging_name.clone(),
-        phase: ClonePublicationPhase::Prepared,
+        staging_name,
+        phase: Prepared,
         stage_identity: None,
         target_identity: None,
     };
@@ -1515,17 +1333,21 @@ fn publish_builtin_clone_with_fault(
             "Workflow clone marker validation failed",
         ));
     }
-    let (mut marker, marker_created) = match open_clone_marker(&root, &marker_name, workflow_id)? {
-        Some(marker) => (marker, false),
-        None => (create_clone_marker(&root, &marker_name, workflow_id)?, true),
+    let append = |marker: &mut OpenCloneMarker, record: &ClonePublicationMarker| {
+        append_marker_record(&root, &marker_name, workflow_id, marker, record)
     };
+    let (mut marker, marker_created) =
+        match open_marker(MarkerDirectory::Skills(&root), &marker_name, workflow_id)? {
+            Some(marker) => (marker, false),
+            None => (create_clone_marker(&root, &marker_name)?, true),
+        };
     if marker.journal.records.is_empty() {
         if !marker_created {
-            return Err(ClonePublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow clone marker contains unowned partial data",
             ));
         }
-        append_marker_record(&root, &marker_name, workflow_id, &mut marker, &requested)?;
+        append(&mut marker, &requested)?;
         #[cfg(test)]
         if _fault == PublicationFault::StopAfterPrepared {
             return Err(injected_failure());
@@ -1536,21 +1358,14 @@ fn publish_builtin_clone_with_fault(
         .journal
         .current()
         .cloned()
-        .ok_or(ClonePublicationError::Conflict(
-            "Workflow clone marker is incomplete",
-        ))?;
+        .ok_or(Conflict("Workflow clone marker is incomplete"))?;
 
     // Before source-mode embedding, the server marked every scripts/ file
     // executable. Resume only that exact recorded variant, with identical
     // source identity and bytes. Completed/deleted generations still retire
     // through the existing protocol and use the new manifest when recloned.
-    let historical_files = if matches!(
-        current.phase,
-        ClonePublicationPhase::Prepared
-            | ClonePublicationPhase::StageBound
-            | ClonePublicationPhase::Staged
-            | ClonePublicationPhase::Aborted
-    ) && !marker_matches_request(&current, &requested)
+    let historical_files = if matches!(current.phase, Prepared | StageBound | Staged | Aborted)
+        && !marker_matches_request(&current, &requested)
     {
         let mut historical = files.clone();
         for (relative, file) in &mut historical {
@@ -1560,51 +1375,43 @@ fn publish_builtin_clone_with_fault(
             bundle_digest: builtin_clone_bundle_digest(&historical),
             ..requested.clone()
         };
-        marker_matches_request(&current, &historical_request).then_some(historical)
+        marker_matches_request(&current, &historical_request).then(|| {
+            requested = historical_request;
+            historical
+        })
     } else {
         None
     };
     let files = historical_files.as_ref().unwrap_or(files);
-    let requested = ClonePublicationMarker {
-        bundle_digest: builtin_clone_bundle_digest(files),
-        ..requested
-    };
 
-    if current.phase == ClonePublicationPhase::Complete {
+    if current.phase == Complete {
         match root.skills_dir.symlink_metadata(target_name) {
             Ok(metadata) => {
                 let expected = current
                     .target_identity
-                    .ok_or(ClonePublicationError::Conflict(
-                        "Workflow clone completion identity is missing",
-                    ))?;
+                    .ok_or(Conflict("Workflow clone completion identity is missing"))?;
                 if metadata.file_type().is_symlink()
                     || !metadata.is_dir()
                     || cap_node_identity(&metadata) != expected
                 {
-                    return Err(ClonePublicationError::Conflict(
-                        "Workflow clone completed target was replaced",
-                    ));
+                    return Err(Conflict("Workflow clone completed target was replaced"));
                 }
-                return Err(ClonePublicationError::Conflict(
-                    "Workflow already exists in the target layer",
-                ));
+                return Err(Conflict("Workflow already exists in the target layer"));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if current.source_revision != requested.source_revision
                     && current.source_content_digest == requested.source_content_digest
                     && current.bundle_digest == requested.bundle_digest
                 {
-                    return Err(ClonePublicationError::Conflict(
+                    return Err(Conflict(
                         "Workflow clone revision changed without a new embedded identity",
                     ));
                 }
-                let retired = ClonePublicationMarker {
-                    phase: ClonePublicationPhase::Retired,
-                    ..current.clone()
+                current = ClonePublicationMarker {
+                    phase: Retired,
+                    ..current
                 };
-                append_marker_record(&root, &marker_name, workflow_id, &mut marker, &retired)?;
-                current = retired;
+                append(&mut marker, &current)?;
                 #[cfg(test)]
                 if _fault == PublicationFault::StopAfterRetired {
                     return Err(injected_failure());
@@ -1614,59 +1421,43 @@ fn publish_builtin_clone_with_fault(
         }
     }
 
-    if current.phase == ClonePublicationPhase::Aborted {
-        match root.skills_dir.symlink_metadata(target_name) {
-            Ok(_) => {
-                return Err(ClonePublicationError::Conflict(
-                    "Workflow already exists in the target layer",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    let mut rollover = current.phase == Retired;
+    if current.phase == Aborted {
+        if optional_io(root.skills_dir.symlink_metadata(target_name))?.is_some() {
+            return Err(Conflict("Workflow already exists in the target layer"));
         }
         if !marker_matches_request(&current, &requested) {
             if current.stage_identity.is_some() {
-                return Err(ClonePublicationError::Conflict(
+                return Err(Conflict(
                     "Workflow clone has a recoverable staged older revision",
                 ));
             }
-            marker = rollover_terminal_marker(
-                &root,
-                &transaction_parent,
-                workflow_id,
-                &marker_name,
-                marker,
-                &requested,
-                _fault,
-            )?;
-            current = requested.clone();
+            rollover = true;
         } else if let Some(previous) = marker.journal.records.iter().rev().nth(1).cloned() {
             match previous.phase {
-                ClonePublicationPhase::Prepared => {}
-                ClonePublicationPhase::StageBound => {
+                Prepared => {}
+                StageBound => {
                     let stage = open_exact_stage(&transaction_parent, &previous)?;
                     if !stage_is_empty(&stage)? {
-                        return Err(ClonePublicationError::Conflict(
+                        return Err(Conflict(
                             "Workflow clone aborted staging directory is divergent",
                         ));
                     }
                 }
-                ClonePublicationPhase::Staged => {
+                Staged => {
                     let stage = open_exact_stage(&transaction_parent, &previous)?;
                     verify_clone_tree(&stage, files)?;
                 }
                 _ => {
-                    return Err(ClonePublicationError::Conflict(
-                        "Workflow clone abort recovery state is invalid",
-                    ));
+                    return Err(Conflict("Workflow clone abort recovery state is invalid"));
                 }
             }
-            append_marker_record(&root, &marker_name, workflow_id, &mut marker, &previous)?;
+            append(&mut marker, &previous)?;
             current = previous;
         }
     }
 
-    if current.phase == ClonePublicationPhase::Retired {
+    if rollover {
         marker = rollover_terminal_marker(
             &root,
             &transaction_parent,
@@ -1680,25 +1471,21 @@ fn publish_builtin_clone_with_fault(
     }
 
     if !marker_matches_request(&current, &requested) {
-        return Err(ClonePublicationError::Conflict(
+        return Err(Conflict(
             "A different Workflow clone transaction requires recovery",
         ));
     }
 
-    if current.phase == ClonePublicationPhase::Prepared {
-        match root.skills_dir.symlink_metadata(target_name) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                let aborted = ClonePublicationMarker {
-                    phase: ClonePublicationPhase::Aborted,
-                    ..current.clone()
-                };
-                append_marker_record(&root, &marker_name, workflow_id, &mut marker, &aborted)?;
-                return Err(ClonePublicationError::Conflict(
-                    "Workflow appeared in the target layer while cloning",
-                ));
-            }
-            Err(error) => return Err(error.into()),
+    if current.phase == Prepared {
+        if optional_io(root.skills_dir.symlink_metadata(target_name))?.is_some() {
+            let aborted = ClonePublicationMarker {
+                phase: Aborted,
+                ..current
+            };
+            append(&mut marker, &aborted)?;
+            return Err(Conflict(
+                "Workflow appeared in the target layer while cloning",
+            ));
         }
         let stage_name = Path::new(&current.staging_name);
         let stage = match transaction_parent.symlink_metadata(stage_name) {
@@ -1711,7 +1498,7 @@ fn publish_builtin_clone_with_fault(
                 let stage =
                     open_expected_real_child_dir(&transaction_parent, stage_name, &expected)?;
                 if !stage_is_empty(&stage)? {
-                    return Err(ClonePublicationError::Conflict(
+                    return Err(Conflict(
                         "Workflow clone unbound staging directory is not empty",
                     ));
                 }
@@ -1723,20 +1510,19 @@ fn publish_builtin_clone_with_fault(
         if _fault == PublicationFault::StopAfterStageDirectory {
             return Err(injected_failure());
         }
-        let stage_bound = ClonePublicationMarker {
-            phase: ClonePublicationPhase::StageBound,
+        current = ClonePublicationMarker {
+            phase: StageBound,
             stage_identity: Some(cap_node_identity(&stage.dir_metadata()?)),
-            ..current.clone()
+            ..current
         };
-        append_marker_record(&root, &marker_name, workflow_id, &mut marker, &stage_bound)?;
-        current = stage_bound;
+        append(&mut marker, &current)?;
         #[cfg(test)]
         if _fault == PublicationFault::StopAfterStageBound {
             return Err(injected_failure());
         }
     }
 
-    if current.phase == ClonePublicationPhase::StageBound {
+    if current.phase == StageBound {
         let stage = open_exact_stage(&transaction_parent, &current)?;
         if stage_is_empty(&stage)? {
             populate_stage(&stage, files)?;
@@ -1754,28 +1540,23 @@ fn publish_builtin_clone_with_fault(
         if _fault == PublicationFault::StopAfterStagePopulated {
             return Err(injected_failure());
         }
-        let staged = ClonePublicationMarker {
-            phase: ClonePublicationPhase::Staged,
-            ..current.clone()
+        current = ClonePublicationMarker {
+            phase: Staged,
+            ..current
         };
-        append_marker_record(&root, &marker_name, workflow_id, &mut marker, &staged)?;
-        current = staged;
+        append(&mut marker, &current)?;
         #[cfg(test)]
         if _fault == PublicationFault::StopAfterStaged {
             return Err(injected_failure());
         }
     }
 
-    if current.phase != ClonePublicationPhase::Staged {
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone transaction is not publishable",
-        ));
+    if current.phase != Staged {
+        return Err(Conflict("Workflow clone transaction is not publishable"));
     }
     let stage_identity = current
         .stage_identity
-        .ok_or(ClonePublicationError::Conflict(
-            "Workflow clone staging identity is missing",
-        ))?;
+        .ok_or(Conflict("Workflow clone staging identity is missing"))?;
 
     #[cfg(test)]
     if _fault == PublicationFault::TargetDirectoryBeforeRename {
@@ -1789,18 +1570,38 @@ fn publish_builtin_clone_with_fault(
         sync_cap_directory(&competitor)?;
         sync_cap_directory(&root.skills_dir)?;
     }
+    // A competitor may win before or during rename. Only mark the
+    // transaction aborted while the original stage still belongs to it.
+    let mut conflict = |reason| {
+        let owned =
+            open_optional_real_child_dir(&transaction_parent, Path::new(&current.staging_name))?
+                .is_some_and(|stage| {
+                    stage
+                        .dir_metadata()
+                        .is_ok_and(|metadata| cap_node_identity(&metadata) == stage_identity)
+                });
+        if owned {
+            let aborted = ClonePublicationMarker {
+                phase: Aborted,
+                ..current.clone()
+            };
+            append(&mut marker, &aborted)?;
+        }
+        Err(Conflict(reason))
+    };
     let existing_target = root.skills_dir.symlink_metadata(target_name);
     let rename_result = match existing_target {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let stage = open_exact_stage(&transaction_parent, &current)?;
             verify_clone_tree(&stage, files)?;
             drop(stage);
-            rename_stage_noreplace(
+            rename_entry_noreplace(
                 &transaction_parent,
                 Path::new(&current.staging_name),
                 &root.skills_dir,
                 target_name,
                 stage_identity,
+                true,
             )
         }
         Ok(metadata)
@@ -1810,27 +1611,7 @@ fn publish_builtin_clone_with_fault(
         {
             Ok(())
         }
-        Ok(_) => {
-            let stage_matches = open_optional_real_child_dir(
-                &transaction_parent,
-                Path::new(&current.staging_name),
-            )?
-            .is_some_and(|stage| {
-                stage
-                    .dir_metadata()
-                    .is_ok_and(|metadata| cap_node_identity(&metadata) == stage_identity)
-            });
-            if stage_matches {
-                let aborted = ClonePublicationMarker {
-                    phase: ClonePublicationPhase::Aborted,
-                    ..current.clone()
-                };
-                append_marker_record(&root, &marker_name, workflow_id, &mut marker, &aborted)?;
-            }
-            return Err(ClonePublicationError::Conflict(
-                "Workflow appeared in the target layer while cloning",
-            ));
-        }
+        Ok(_) => return conflict("Workflow appeared in the target layer while cloning"),
         Err(error) => return Err(error.into()),
     };
     #[cfg(test)]
@@ -1857,23 +1638,7 @@ fn publish_builtin_clone_with_fault(
     };
     let target_identity = cap_node_identity(&target.dir_metadata()?);
     if target_identity != stage_identity {
-        let stage_matches =
-            open_optional_real_child_dir(&transaction_parent, Path::new(&current.staging_name))?
-                .is_some_and(|stage| {
-                    stage
-                        .dir_metadata()
-                        .is_ok_and(|metadata| cap_node_identity(&metadata) == stage_identity)
-                });
-        if stage_matches {
-            let aborted = ClonePublicationMarker {
-                phase: ClonePublicationPhase::Aborted,
-                ..current.clone()
-            };
-            append_marker_record(&root, &marker_name, workflow_id, &mut marker, &aborted)?;
-        }
-        return Err(ClonePublicationError::Conflict(
-            "Workflow clone publication resolved to a different target",
-        ));
+        return conflict("Workflow clone publication resolved to a different target");
     }
     verify_clone_tree(&target, files)?;
     sync_clone_tree_directories(&target)?;
@@ -1886,11 +1651,11 @@ fn publish_builtin_clone_with_fault(
     }
 
     let complete = ClonePublicationMarker {
-        phase: ClonePublicationPhase::Complete,
+        phase: Complete,
         target_identity: Some(target_identity),
         ..current
     };
-    append_marker_record(&root, &marker_name, workflow_id, &mut marker, &complete)?;
+    append(&mut marker, &complete)?;
     Ok(ClonePublicationReceipt { target_identity })
 }
 

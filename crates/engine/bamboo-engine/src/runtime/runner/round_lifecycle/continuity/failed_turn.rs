@@ -90,7 +90,7 @@ impl FailedTurn {
                 != row.created_at
             || !direct_input(session, row)
             || prior.last().is_some_and(|m| match m.role {
-                Role::Assistant => m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()),
+                Role::Assistant => m.has_tool_calls(),
                 Role::System => false,
                 _ => true,
             })

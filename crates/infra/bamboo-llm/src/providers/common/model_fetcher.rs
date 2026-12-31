@@ -1,5 +1,6 @@
 //! Shared helper for fetching model lists from provider APIs.
 
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -156,9 +157,9 @@ fn parse_models(
     json: &Value,
     format: ModelListFormat,
 ) -> std::result::Result<Vec<ProviderModelInfo>, ModelDiscoveryError> {
-    let (items, models) = if let Some(data) = json.get("data").and_then(Value::as_array) {
+    let (items, models) = if let Some(data) = json.array_field("data") {
         (data, extract_models(data, "id", format))
-    } else if let Some(items) = json.get("models").and_then(Value::as_array) {
+    } else if let Some(items) = json.array_field("models") {
         let named = extract_models(items, "name", format);
         let models = if named.is_empty() {
             extract_models(items, "id", format)

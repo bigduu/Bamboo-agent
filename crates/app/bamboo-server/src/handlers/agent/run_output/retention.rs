@@ -1,5 +1,6 @@
 //! The Host's bounded, private checkpoint of one selected run's visible output.
 
+use bamboo_domain::io_error::optional_io;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,10 +73,8 @@ struct Checkpoint {
 }
 
 fn read_record(path: &Path, include_expired: bool) -> io::Result<Option<Checkpoint>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(file) = optional_io(File::open(path))? else {
+        return Ok(None);
     };
     let modified = file.metadata()?.modified()?;
     if !include_expired && expired(modified, SystemTime::now()) {

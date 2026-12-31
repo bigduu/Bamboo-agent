@@ -1,5 +1,6 @@
 //! Trusted Session identity. Cosmetic metadata never grants this identity.
 
+use crate::io_error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -23,12 +24,12 @@ impl SessionAuthorityConflict {
     /// An incoming write conflicts with durable authority. Preserve the typed
     /// cause so the publisher can recognize it even after I/O wrapping.
     pub fn would_block(reason: impl Into<String>) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::WouldBlock, Self(reason.into()))
+        io_error::would_block(Self(reason.into()))
     }
 
     /// The authority contract cannot be honored by this writer or snapshot.
     pub fn unsupported(reason: impl Into<String>) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::Unsupported, Self(reason.into()))
+        io_error::unsupported(Self(reason.into()))
     }
 }
 
@@ -51,6 +52,12 @@ impl SessionAuthorityIdentity {
 }
 
 impl super::Session {
+    /// Only the stored kind and authority. Reserved IDs, parent links and
+    /// lifetime fences are separate checks at the relevant operation.
+    pub fn has_ordinary_root_authority(&self) -> bool {
+        self.kind == super::SessionKind::Root && self.authority_identity.is_ordinary()
+    }
+
     /// Identity shape observed from an executing snapshot, never a live grant.
     /// Every management operation must still revalidate canonical storage.
     pub fn supervisor_incarnation_id(&self) -> Option<Uuid> {

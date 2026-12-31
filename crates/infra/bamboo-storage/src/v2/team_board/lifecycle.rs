@@ -48,17 +48,17 @@ impl Board {
             || reason.len() > 512
             || seconds.is_some_and(|s| !(1..=60).contains(&s))
         {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Expected a handoff or reason up to 512 bytes and wait of 1 to 60 seconds",
             ));
         }
         if !self.members.contains_key(&a.session_id) && self.members.len() >= 512 {
-            return Err(other_io_error("Team member limit reached"));
+            return Err(Error::other("Team member limit reached"));
         }
         let mut released = 0;
         if seconds.is_none() {
             if a.kind != SessionKind::Child {
-                return Err(other_io_error("Only a Child can retire"));
+                return Err(Error::other("Only a Child can retire"));
             }
             // Return every advisory claim to the team in this same commit.
             // Never release an execution lease or modify a Ticket.
@@ -99,10 +99,10 @@ impl Board {
             .members
             .get_mut(&target)
             .filter(|m| m.revision == revision && m.until.is_some())
-            .ok_or_else(|| other_io_error("No matching voluntary wait"))?;
+            .ok_or_else(|| Error::other("No matching voluntary wait"))?;
         if m.woken_by.as_ref() != Some(&a.session_id) {
             if m.state() != "waiting" || a.session_id == target {
-                return Err(other_io_error("Wait already ended"));
+                return Err(Error::other("Wait already ended"));
             }
             m.woken_by = Some(a.session_id.clone());
         }

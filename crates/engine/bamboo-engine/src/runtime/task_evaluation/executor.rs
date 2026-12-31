@@ -8,7 +8,7 @@ use bamboo_domain::TaskItemStatus;
 use bamboo_llm::{LLMProvider, LLMRequestOptions};
 
 use super::super::task_context::TaskLoopContext;
-use super::message_builder::build_task_evaluation_messages;
+use super::message_builder::evaluation_messages;
 use super::schema::get_task_evaluation_tools;
 use super::TaskEvaluationResult;
 use crate::runtime::token_estimation::estimate_prompt_tokens;
@@ -36,11 +36,11 @@ fn skipped_evaluation(reasoning: &str) -> TaskEvaluationResult {
 /// 执行 TaskList 评估
 pub async fn evaluate_task_progress(
     ctx: &TaskLoopContext,
-    session: &Session,
+    _session: &Session,
     llm: Arc<dyn LLMProvider>,
     frame: &TaskEvaluationFrame<'_>,
 ) -> Result<TaskEvaluationResult, AgentError> {
-    evaluate_task_progress_with_dispatch(ctx, session, llm, frame, std::future::ready(()), || {})
+    evaluate_task_progress_with_dispatch(ctx, llm.as_ref(), frame, std::future::ready(()), || {})
         .await
 }
 
@@ -50,8 +50,7 @@ pub async fn evaluate_task_progress(
 /// future is first polled.
 pub(crate) async fn evaluate_task_progress_with_dispatch<G, Fut, F>(
     ctx: &TaskLoopContext,
-    session: &Session,
-    llm: Arc<dyn LLMProvider>,
+    llm: &dyn LLMProvider,
     frame: &TaskEvaluationFrame<'_>,
     acquire_dispatch_guard: Fut,
     on_dispatch: F,
@@ -96,7 +95,7 @@ where
         })
         .await;
 
-    let messages = build_task_evaluation_messages(ctx, session);
+    let messages = evaluation_messages(ctx);
     let prompt_tokens = estimate_prompt_tokens(&messages);
     let tools = get_task_evaluation_tools();
 

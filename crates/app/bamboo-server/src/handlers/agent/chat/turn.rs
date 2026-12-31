@@ -92,10 +92,7 @@ pub(crate) async fn submit(
             {
                 return json_error(StatusCode::BAD_REQUEST, "A continuation or receipt selects existing work and cannot accompany a new message");
             }
-            let birth = match exact_birth(&http) {
-                Ok(value) => value,
-                Err(error) => return *error,
-            };
+            let birth = crate::error::or_respond!(direct: exact_birth(&http));
             if birth.is_some()
                 && (input.session_id.is_none() || input.message.trim_start().starts_with('/'))
             {

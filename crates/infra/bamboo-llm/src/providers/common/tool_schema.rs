@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
@@ -51,11 +52,7 @@ pub(crate) fn sanitize_anthropic_tool_input_schema(parameters: &Value) -> Value 
 
     // Keep existing required fields in order, then add those implied by composition.
     if !required.is_empty() {
-        let mut fields = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut fields = schema.array_field("required").cloned().unwrap_or_default();
         for name in required {
             let field = Value::String(name);
             if !fields.contains(&field) {
@@ -69,13 +66,11 @@ pub(crate) fn sanitize_anthropic_tool_input_schema(parameters: &Value) -> Value 
 
 fn projected_object_fields(schema: &Value) -> (Map<String, Value>, BTreeSet<String>) {
     let mut properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
+        .object_field("properties")
         .cloned()
         .unwrap_or_default();
     let mut required = schema
-        .get("required")
-        .and_then(Value::as_array)
+        .array_field("required")
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
@@ -127,11 +122,7 @@ fn projected_object_fields(schema: &Value) -> (Map<String, Value>, BTreeSet<Stri
 fn is_always_false_schema(schema: &Value) -> bool {
     schema == false
         || schema.as_object().is_some_and(|object| {
-            object.len() == 1
-                && object
-                    .get("not")
-                    .and_then(Value::as_object)
-                    .is_some_and(Map::is_empty)
+            object.len() == 1 && object.object_field("not").is_some_and(Map::is_empty)
         })
 }
 

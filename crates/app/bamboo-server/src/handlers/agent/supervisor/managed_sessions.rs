@@ -1,13 +1,15 @@
 //! Current-user discovery plus retained legacy link annotations.
 //! A listed selector is an observation, never a retained execution grant.
+use crate::error::or_respond;
+use bamboo_domain::io_error::not_found;
+use bamboo_domain::io_error::optional_io;
 use std::{collections::BTreeMap, io};
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::{
-    validate_supervisor_target_id, ProjectId, ProjectStatus, SessionKind,
-    SupervisorCurrentUserPage, SupervisorCurrentUserTarget, SupervisorManagedLink,
-    SupervisorManagementMutation, SupervisorManagementRequest, SupervisorReference,
-    SupervisorScopeObservation,
+    validate_supervisor_target_id, ProjectId, ProjectStatus, SupervisorCurrentUserPage,
+    SupervisorCurrentUserTarget, SupervisorManagedLink, SupervisorManagementMutation,
+    SupervisorManagementRequest, SupervisorReference, SupervisorScopeObservation,
 };
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
 use bamboo_projects::ProjectStoreError;
@@ -57,12 +59,7 @@ async fn management_snapshot(
         .load_root_authority(&reference.session_id)
         .await
         .map_err(storage_error)?
-        .ok_or_else(|| {
-            storage_error(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Supervisor is unavailable",
-            ))
-        })?;
+        .ok_or_else(|| storage_error(not_found("Supervisor is unavailable")))?;
     if current.supervisor_incarnation_id() != Some(reference.incarnation_id) {
         return Err(changed_scope().into());
     }
@@ -116,15 +113,12 @@ async fn exact_directory_page(
         // The directory contains managed Sessions. The Supervisor is its caller.
         None
     } else {
-        match state
-            .storage
-            .inspect_supervisor_current_user_target(reference, target_id)
-            .await
-        {
-            Ok(target) => Some(target),
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => None,
-            Err(failure) => return Err(failure),
-        }
+        optional_io(
+            state
+                .storage
+                .inspect_supervisor_current_user_target(reference, target_id)
+                .await,
+        )?
     };
     Ok(SupervisorCurrentUserPage {
         scope,
@@ -142,10 +136,7 @@ pub async fn inspect_managed_sessions(
     tickets::user(&state, &request)
         .await
         .map_err(tickets::TicketHttpError::from)?;
-    let reference = match canonical_reference(&state).await {
-        Ok(reference) => reference,
-        Err(response) => return Ok(*response),
-    };
+    let reference = or_respond!(canonical_reference(&state).await);
     let query = match web::Query::<CurrentUserDirectoryQuery>::from_query(request.query_string()) {
         Ok(query) => query.into_inner(),
         Err(failure) => {
@@ -187,10 +178,7 @@ pub async fn inspect_managed_sessions(
         Ok(page) => page,
         Err(failure) => return Ok(storage_error(failure)),
     };
-    let (scope, links) = match management_snapshot(&state, &reference).await {
-        Ok(snapshot) => snapshot,
-        Err(response) => return Ok(*response),
-    };
+    let (scope, links) = or_respond!(management_snapshot(&state, &reference).await);
     if scope.state_revision != page.scope.legacy_state_revision {
         return Ok(changed_scope());
     }
@@ -275,10 +263,7 @@ pub async fn inspect_managed_history(
             "Clear readback requires the full history",
         ));
     }
-    let reference = match canonical_reference(&state).await {
-        Ok(reference) => reference,
-        Err(response) => return Ok(*response),
-    };
+    let reference = or_respond!(canonical_reference(&state).await);
     if reference != body.supervisor {
         return Ok(history_error(
             StatusCode::CONFLICT,
@@ -456,7 +441,7 @@ async fn validate_attach_target(
                 "The intended independent Root is unavailable",
             )
         })?;
-    if target.kind != SessionKind::Root || !target.authority_identity.is_ordinary() {
+    if !target.has_ordinary_root_authority() {
         return Err(error(
             StatusCode::FORBIDDEN,
             "target_not_ordinary_root",
@@ -519,10 +504,7 @@ pub async fn configure_managed_session(
     if let Err(failure) = bamboo_domain::validate_supervisor_target_id(&target_id) {
         return Ok(error(StatusCode::BAD_REQUEST, "target_invalid", failure));
     }
-    let reference = match canonical_reference(&state).await {
-        Ok(reference) => reference,
-        Err(response) => return Ok(*response),
-    };
+    let reference = or_respond!(canonical_reference(&state).await);
     let body = body.into_inner();
     if body.incarnation_id != reference.incarnation_id {
         return Ok(error(
@@ -572,9 +554,7 @@ pub async fn configure_managed_session(
         return Ok(changed_scope());
     }
     if body.enabled {
-        if let Err(response) = validate_attach_target(&state, &target_id, &scope).await {
-            return Ok(*response);
-        }
+        or_respond!(validate_attach_target(&state, &target_id, &scope).await);
     }
     // The storage CAS retains its canonical locks through publication and
     // captures the exact current target birth/Project/metadata for Attach.

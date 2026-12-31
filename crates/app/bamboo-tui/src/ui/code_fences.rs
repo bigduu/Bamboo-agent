@@ -1,3 +1,4 @@
+use super::layout::centered_area;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -148,15 +149,6 @@ fn render_source_preview(
         None => " Code source ".into(),
     };
     render_dialog(frame, area, &title, lines);
-}
-
-fn centered_area(screen: Rect, width: u16, height: u16) -> Rect {
-    Rect::new(
-        screen.x + (screen.width - width) / 2,
-        screen.y + (screen.height - height) / 2,
-        width,
-        height,
-    )
 }
 
 fn render_dialog(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'_>>) {

@@ -1,6 +1,6 @@
 //! Read the captured output for one committed command handoff.
 use crate::error::no_store_error;
-use actix_web::{http::header, http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
     is_matching_session_message, BackgroundExecOutputPreview, BackgroundExecStopReceipt, Session,
     SessionMessageBody, SessionMessageEnvelope, BACKGROUND_EXEC_STOP_RECEIPT_PREFIX,
@@ -256,16 +256,14 @@ pub(crate) async fn handler(
             observation.finished_at = Some(output.confirmed_at);
         }
     }
-    HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(serde_json::json!({
-            "schema_version": 1,
-            "session_id": id,
-            "session_created_at": birth,
-            "run_id": run_id,
-            "command_id": command_id,
-            "observed_at": Utc::now(),
-            "invocation": invocation,
-            "observation": observation
-        }))
+    crate::handlers::no_store_json(serde_json::json!({
+        "schema_version": 1,
+        "session_id": id,
+        "session_created_at": birth,
+        "run_id": run_id,
+        "command_id": command_id,
+        "observed_at": Utc::now(),
+        "invocation": invocation,
+        "observation": observation
+    }))
 }

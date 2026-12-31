@@ -1,5 +1,6 @@
 use crate::provider::Result;
 use crate::retry::{send_provider_request_with_remaining_attempt, RetryConfig};
+use bamboo_domain::JsonFields;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
 pub(crate) enum ChatCompletionsResponse {
@@ -85,8 +86,8 @@ fn correct_rejected_compression_limit(body: &mut Value, rejection: &str) -> bool
         return false;
     };
     let error = rejection.get("error").unwrap_or(&rejection);
-    let param = error.get("param").and_then(Value::as_str);
-    let code = error.get("code").and_then(Value::as_str);
+    let param = error.str_field("param");
+    let code = error.str_field("code");
     if !matches!(
         (param, code),
         (
@@ -131,9 +132,7 @@ fn correct_rejected_chat_disable(body: &mut Value, rejection: &str) -> bool {
     let Some(body) = body.as_object_mut() else {
         return false;
     };
-    if body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
-        || body.contains_key("enable_thinking")
-    {
+    if body.str_field("reasoning_effort") != Some("none") || body.contains_key("enable_thinking") {
         return false;
     }
 
@@ -142,12 +141,7 @@ fn correct_rejected_chat_disable(body: &mut Value, rejection: &str) -> bool {
         .as_ref()
         .map(|root| root.get("error").unwrap_or(root));
     let message = error
-        .and_then(|error| {
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| error.as_str())
-        })
+        .and_then(|error| error.str_field("message").or_else(|| error.as_str()))
         .or_else(|| parsed.is_none().then_some(rejection))
         .unwrap_or_default()
         .to_ascii_lowercase();

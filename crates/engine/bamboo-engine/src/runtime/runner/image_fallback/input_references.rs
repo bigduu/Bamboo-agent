@@ -1,5 +1,6 @@
 //! Transient conversation image references derived from original Session parts.
 
+use bamboo_domain::JsonFields;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,13 +30,10 @@ pub(crate) fn round_needs_image_references(
         }
         let (arguments, _) =
             bamboo_agent_core::tools::parse_tool_args_best_effort(&call.function.arguments);
-        arguments
-            .get("path")
-            .and_then(|path| path.as_str())
-            .is_some_and(|path| {
-                let path = path.trim();
-                path.starts_with("bamboo-attachment://") || path.starts_with("bamboo-image://")
-            })
+        arguments.str_field("path").is_some_and(|path| {
+            let path = path.trim();
+            path.starts_with("bamboo-attachment://") || path.starts_with("bamboo-image://")
+        })
     })
 }
 
@@ -190,32 +188,27 @@ pub(crate) fn image_reference_reader(
             if let Some((owner, attachment_id)) =
                 super::attachment_urls::parse_bamboo_attachment_url(&source)
             {
-                if owner != session_id
+                ToolError::invalid_if(owner != session_id
                     || attachment_id.is_empty()
                     || !attachment_id
                         .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-                {
-                    return Err(ToolError::invalid_arguments("Image reference is invalid or belongs to another Session; no attachment was read."));
-                }
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'), "Image reference is invalid or belongs to another Session; no attachment was read.")?;
                 let reader = reader.ok_or_else(|| ToolError::execution("The retained image attachment reader is unavailable. Use an authorized local image file or ask the host to restore attachment access."))?;
                 let (bytes, _) = reader.read_attachment(owner, attachment_id).await
                     .map_err(|_| ToolError::execution("The retained image could not be read. Reattach the original image or use an authorized local image file."))?
                     .ok_or_else(|| ToolError::execution("The retained image attachment was not found. Reattach the original image or use an authorized local image file."))?;
-                if bytes.len() > MAX_VIEW_IMAGE_BYTES {
-                    return Err(ToolError::execution(
-                        "Retained image exceeds the ViewImage size limit.",
-                    ));
-                }
+                ToolError::fail_if(
+                    bytes.len() > MAX_VIEW_IMAGE_BYTES,
+                    "Retained image exceeds the ViewImage size limit.",
+                )?;
                 return Ok(bytes);
             }
             if let Some((header, data)) = source.trim().split_once(',') {
                 if header.starts_with("data:image/") && header.ends_with(";base64") {
-                    if data.len() > MAX_VIEW_IMAGE_BYTES.div_ceil(3) * 4 {
-                        return Err(ToolError::execution(
-                            "Retained image exceeds the ViewImage size limit.",
-                        ));
-                    }
+                    ToolError::fail_if(
+                        data.len() > MAX_VIEW_IMAGE_BYTES.div_ceil(3) * 4,
+                        "Retained image exceeds the ViewImage size limit.",
+                    )?;
                     return base64::engine::general_purpose::STANDARD.decode(data)
                         .map_err(|_| ToolError::execution("Retained inline image data is invalid. Reattach the original image or use an authorized local image file."));
                 }

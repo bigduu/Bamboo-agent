@@ -15,11 +15,11 @@ use crate::session_app::types::{RespondInput, ResumeOutcome};
 mod decision;
 mod evaluation;
 mod prompt;
-mod resume;
 
 #[cfg(test)]
 mod tests;
 
+use crate::session_app::resolution::resolve_resume_config_snapshot_for_execution;
 use decision::{
     canonicalize_pending_answer, session_is_awaiting_clarification, should_attempt_gold_auto_answer,
 };
@@ -29,8 +29,7 @@ pub(crate) use evaluation::{
     evaluate_gold_auto_answer_question_with_target, evaluate_gold_state_with_target,
     GoldAuxiliaryTarget,
 };
-pub(crate) use prompt::format_recent_messages;
-use resume::{build_resume_config_snapshot, plan_mode_transition_event};
+pub(crate) use prompt::{format_recent_messages, gold_instructions, gold_task_summary};
 
 const GOLD_AUTO_ANSWER_TOOL_NAME: &str = "report_gold_auto_answer";
 
@@ -69,10 +68,7 @@ where
     let Some(gold_config) = gold_config_override.or_else(|| {
         resolve_gold_config(
             &config_snapshot,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
+            session.raw_metadata(GOLD_CONFIG_METADATA_KEY),
         )
     }) else {
         return GoldAutoAnswerOutcome::Skipped {
@@ -302,16 +298,16 @@ where
             }
         };
 
-    let plan_mode_event = plan_mode_transition_event(session_id, plan_mode_transition.as_ref());
+    let plan_mode_event = plan_mode_transition.map(|transition| transition.into_event(session_id));
     let root_response = handoff.root_actor_writer().is_some();
     if root_response {
         if let Some(event) = plan_mode_event.clone() {
             handoff.publish_event(event);
         }
     }
-    let resume_config = build_resume_config_snapshot(
-        state,
+    let resume_config = resolve_resume_config_snapshot_for_execution(
         &config_snapshot,
+        state.provider_registry(),
         &updated_session,
         Some(gold_config.clone()),
     );

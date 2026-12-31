@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use base64::Engine;
 
 use bamboo_agent_core::storage::AttachmentReader;
@@ -10,7 +11,7 @@ pub(super) async fn ocr_image_url_to_lines(
     let (mime, bytes) = if let Some((mime, data)) = parse_data_url_base64(url) {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data.as_bytes())
-            .map_err(|e| format!("invalid base64 data: {e}"))?;
+            .error_context("invalid base64 data")?;
         (mime, bytes)
     } else if let Some((session_id, attachment_id)) =
         super::super::attachment_urls::parse_bamboo_attachment_url(url)
@@ -23,7 +24,7 @@ pub(super) async fn ocr_image_url_to_lines(
         match reader
             .read_attachment(session_id, attachment_id)
             .await
-            .map_err(|e| format!("failed reading attachment: {e}"))?
+            .error_context("failed reading attachment")?
         {
             Some((bytes, mime)) => (mime, bytes),
             None => return Err("attachment not found".to_string()),
@@ -52,17 +53,17 @@ pub(super) async fn ocr_image_url_to_lines(
             .prefix("bamboo_ocr_")
             .suffix(".png")
             .tempfile()
-            .map_err(|e| format!("failed writing tmp png: {e}"))?;
+            .error_context("failed writing tmp png")?;
         file.write_all(&bytes)
-            .map_err(|e| format!("failed writing tmp png: {e}"))?;
+            .error_context("failed writing tmp png")?;
         let path = file.into_temp_path();
         // `rust_ocr` returns `Box<dyn Error>` which is not `Send`, so we must not
         // return it across the thread boundary. Convert to `String` inside the
         // blocking closure.
-        rust_ocr::ocr_with_bounds(path.to_path_buf(), None).map_err(|e| format!("ocr failed: {e}"))
+        rust_ocr::ocr_with_bounds(path.to_path_buf(), None).error_context("ocr failed")
     })
     .await
-    .map_err(|e| format!("ocr task join failed: {e}"))??;
+    .error_context("ocr task join failed")??;
 
     Ok(super::line_extraction::extract_line_candidates(coords))
 }

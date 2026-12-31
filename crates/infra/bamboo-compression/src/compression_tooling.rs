@@ -3,6 +3,7 @@ use crate::limits::{create_budget_for_model, ModelLimitsRegistry};
 use crate::segmenter::split_system_messages;
 use crate::skill_history::is_skill_tool_name;
 use crate::{BudgetStrategy, TokenBudget};
+use bamboo_domain::JsonFields;
 use bamboo_domain::MessagePhase;
 use bamboo_domain::{
     is_post_compaction_recovery, message_summary_archive_message_ids,
@@ -25,13 +26,13 @@ fn is_skill_tool_chain_message(message: &Message) -> bool {
 /// The `tool_call_id`s a message participates in: the ids of the tool calls an
 /// assistant message initiates, plus the id of the call a `tool` result answers.
 /// Two messages belong to the same tool chain iff these overlap.
-fn tool_chain_call_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
+fn tool_chain_call_ids(message: &Message) -> impl Iterator<Item = &str> {
     message
         .tool_calls
         .iter()
         .flatten()
-        .map(|call| call.id.clone())
-        .chain(message.tool_call_id.clone())
+        .map(|call| call.id.as_str())
+        .chain(message.tool_call_id.as_deref())
 }
 
 /// Close the compressed (`messages_to_summarize`) set over tool chains: repeatedly
@@ -46,23 +47,22 @@ fn tool_chain_call_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
 fn close_compressed_set_over_tool_chains(
     messages_to_keep: &mut Vec<Message>,
     messages_to_summarize: &mut Vec<Message>,
-    protected_user_ids: &HashSet<String>,
-    never_compress_ids: &[String],
+    protected_ids: &HashSet<&str>,
 ) {
-    loop {
-        let compressed_call_ids: HashSet<String> = messages_to_summarize
-            .iter()
-            .flat_map(tool_chain_call_ids)
-            .collect();
-        let split_index = messages_to_keep.iter().position(|message| {
-            !protected_user_ids.contains(message.id.as_str())
-                && !never_compress_ids.contains(&message.id)
-                && tool_chain_call_ids(message).any(|id| compressed_call_ids.contains(&id))
-        });
-        match split_index {
-            Some(index) => messages_to_summarize.push(messages_to_keep.remove(index)),
-            None => break,
-        }
+    let mut calls: HashSet<String> = messages_to_summarize
+        .iter()
+        .flat_map(tool_chain_call_ids)
+        .map(str::to_owned)
+        .collect();
+    // Keep the original first-match order. A moved message may connect an
+    // earlier retained result to the newly extended chain.
+    while let Some(index) = messages_to_keep.iter().position(|message| {
+        !protected_ids.contains(message.id.as_str())
+            && tool_chain_call_ids(message).any(|id| calls.contains(id))
+    }) {
+        let moved = messages_to_keep.remove(index);
+        calls.extend(tool_chain_call_ids(&moved).map(str::to_owned));
+        messages_to_summarize.push(moved);
     }
 }
 use chrono::Utc;
@@ -383,46 +383,31 @@ fn recent_user_turns(messages: &[Message]) -> impl Iterator<Item = (usize, &Mess
         .take(3)
 }
 
-fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
-    let mut protected = recent_user_turns(non_system)
-        .map(|(_, message)| message.id.clone())
-        .collect::<HashSet<_>>();
-
-    let skill_call_ids = non_system
+// Keep direct pins first, then results of every call in a Skill batch.
+// The legacy planner reattaches these to the retained history in this order.
+fn pinned_history_ids(messages: &[Message]) -> impl Iterator<Item = &str> {
+    let calls = messages
         .iter()
-        .filter(|message| is_skill_tool_chain_message(message))
-        .flat_map(|message| {
-            message
-                .tool_calls
-                .iter()
-                .flatten()
-                .map(|call| call.id.clone())
-        })
+        .filter(|m| is_skill_tool_chain_message(m))
+        .flat_map(|m| m.tool_calls.iter().flatten().map(|c| c.id.as_str()))
         .collect::<HashSet<_>>();
-
-    for message in non_system {
-        if message.never_compress
-            || is_skill_tool_chain_message(message)
-            || message
-                .tool_call_id
-                .as_ref()
-                .is_some_and(|id| skill_call_ids.contains(id))
-        {
-            protected.insert(message.id.clone());
-        }
-    }
-    protected
+    let pinned = messages
+        .iter()
+        .filter(|m| m.never_compress || is_skill_tool_chain_message(m));
+    let results = messages.iter().filter(move |m| {
+        m.tool_call_id
+            .as_deref()
+            .is_some_and(|id| calls.contains(id))
+    });
+    pinned.chain(results).map(|m| m.id.as_str())
 }
 
-fn post_compaction_recovery_tokens(
-    compressed_messages: &[Message],
-    session: &Session,
-    counter: &impl TokenCounter,
-) -> u32 {
-    build_post_compaction_recovery_message(compressed_messages, session)
-        .as_ref()
-        .map(|message| counter.count_message(message))
-        .unwrap_or(0)
+fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
+    recent_user_turns(non_system)
+        .map(|(_, m)| m.id.as_str())
+        .chain(pinned_history_ids(non_system))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Select the exact archive candidates before invoking the summarization model.
@@ -535,8 +520,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     let mut previous_represented_source_tokens = session
         .conversation_summary
         .as_ref()
-        .map(|summary| summary.represented_source_tokens)
-        .unwrap_or(0);
+        .map_or(0, |summary| summary.represented_source_tokens);
 
     for segment in segments {
         if segment
@@ -890,9 +874,7 @@ fn finalize_candidate(
         }
     }
     let active_ids = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
+        .uncompressed_messages()
         .map(|message| message.id.as_str())
         .collect::<HashSet<_>>();
     if candidate
@@ -921,7 +903,9 @@ fn finalize_candidate(
     let recovery_tokens = if candidate.kind == CompressionEventKind::MessageSummary {
         0
     } else {
-        post_compaction_recovery_tokens(&candidate.messages_to_summarize, session, &counter)
+        build_post_compaction_recovery_message(&candidate.messages_to_summarize, session)
+            .as_ref()
+            .map_or(0, |message| counter.count_message(message))
     };
     let remaining_messages = active_messages_for_budget(session)
         .into_iter()
@@ -1072,10 +1056,9 @@ fn compression_input(
     let counter = TiktokenTokenCounter::default();
     let active_messages = active_messages_for_budget(session);
     let active_message_tokens = counter.count_messages(&active_messages);
-    let summary_tokens = session
-        .summary_for_prompt()
-        .map(|summary| counter.count_messages(&[compression_summary_message(&summary.content)]))
-        .unwrap_or(0);
+    let summary_tokens = session.summary_for_prompt().map_or(0, |summary| {
+        counter.count_messages(&[compression_summary_message(&summary.content)])
+    });
     let active_tokens = active_message_tokens
         .saturating_add(summary_tokens)
         .saturating_add(additional_fixed_tokens);
@@ -1217,11 +1200,6 @@ fn build_compression_plan_with_summary_internal(
     let anchor_index = recent_users
         .last()
         .map_or(non_system.len() - 1, |(index, _)| *index);
-    let protected_user_ids = recent_users
-        .into_iter()
-        .map(|(_, message)| message.id.clone())
-        .collect::<HashSet<_>>();
-
     tracing::debug!(
         "compression plan: context_window={}, target_limit={}, system_tokens={}, summary_tokens={}, window_limit={}, non_system_messages={}, keep_user_count={}, keep_from_index={}",
         context_window, target_limit, system_tokens, summary_tokens, window_limit, non_system.len(), keep_user_count, anchor_index
@@ -1231,78 +1209,36 @@ fn build_compression_plan_with_summary_internal(
     // turns) as active context and summarize older history before that
     // boundary. If budget is still too high, continue moving the oldest
     // non-protected messages into the summarize set.
-    let mut messages_to_summarize = non_system[..anchor_index].to_vec();
-
-    // Protected messages must never be summarized — move them to the keep set.
-    let mut never_compress_ids: Vec<String> = messages_to_summarize
-        .iter()
-        .filter(|m| m.never_compress || is_skill_tool_chain_message(m))
-        .map(|m| m.id.clone())
-        .collect();
-
-    // Also protect tool result messages that correspond to skill tool calls.
-    let skill_call_ids: Vec<String> = messages_to_summarize
-        .iter()
-        .filter(|m| is_skill_tool_chain_message(m))
-        .flat_map(|m| m.tool_calls.iter().flatten().map(|c| c.id.clone()))
-        .collect();
-    if !skill_call_ids.is_empty() {
-        for m in &*messages_to_summarize {
-            if let Some(ref call_id) = m.tool_call_id {
-                if skill_call_ids.contains(call_id) && !never_compress_ids.contains(&m.id) {
-                    never_compress_ids.push(m.id.clone());
-                }
-            }
-        }
-    }
-
-    if !never_compress_ids.is_empty() {
-        messages_to_summarize.retain(|m| !never_compress_ids.contains(&m.id));
-    }
-
     let non_system_count = non_system.len();
-    let mut messages_to_keep = non_system[anchor_index..].to_vec();
-    // Add never_compress / skill messages to the keep set.
-    for id in &never_compress_ids {
-        if let Some(msg) = non_system.iter().find(|m| &m.id == id) {
-            if !messages_to_keep.iter().any(|m| m.id == *id) {
-                messages_to_keep.push(msg.clone());
+    let (prefix, keep) = non_system.split_at(anchor_index);
+    let mut messages_to_keep = keep.to_vec();
+    let mut protected_ids = HashSet::new();
+    for id in pinned_history_ids(prefix) {
+        if protected_ids.insert(id) && !keep.iter().any(|m| m.id == id) {
+            if let Some(message) = prefix.iter().find(|m| m.id == id) {
+                messages_to_keep.push(message.clone());
             }
         }
     }
-
-    while !messages_to_keep.is_empty() {
-        let keep_tokens = counter.count_messages(&messages_to_keep);
-        if keep_tokens <= window_limit {
-            break;
-        }
-
-        let Some(remove_index) = messages_to_keep.iter().position(|message| {
-            !protected_user_ids.contains(message.id.as_str())
-                && !never_compress_ids.contains(&message.id)
-        }) else {
-            // Remaining messages are all protected; stop shrinking.
+    let mut messages_to_summarize: Vec<_> = prefix
+        .iter()
+        .filter(|m| !protected_ids.contains(m.id.as_str()))
+        .cloned()
+        .collect();
+    protected_ids.extend(recent_users.into_iter().map(|(_, m)| m.id.as_str()));
+    while !messages_to_keep.is_empty() && counter.count_messages(&messages_to_keep) > window_limit {
+        let Some(index) = messages_to_keep
+            .iter()
+            .position(|m| !protected_ids.contains(m.id.as_str()))
+        else {
             break;
         };
-        let moved = messages_to_keep.remove(remove_index);
-        messages_to_summarize.push(moved);
+        messages_to_summarize.push(messages_to_keep.remove(index));
     }
-
-    // Tool-chain atomicity. The one-at-a-time eviction above can split a generic
-    // (non-skill) tool chain — compressing an assistant `tool_calls` message
-    // while keeping its `tool` result active, or vice versa. That leaves an
-    // orphan `tool_result` (or a `tool_use` with no result) in the active set,
-    // which providers reject with a 400 that then poisons EVERY subsequent
-    // request in the session. Close the compressed set over tool chains: keep
-    // moving any kept message that shares a `tool_call_id` with an
-    // already-compressed message into the summarize set until none remain.
-    // (Skill chains are fully protected above, so are never partially
-    // compressed; protected user messages carry no `tool_call_id`.)
     close_compressed_set_over_tool_chains(
         &mut messages_to_keep,
         &mut messages_to_summarize,
-        &protected_user_ids,
-        &never_compress_ids,
+        &protected_ids,
     );
 
     if messages_to_summarize.is_empty() {
@@ -1321,15 +1257,7 @@ fn build_compression_plan_with_summary_internal(
         .collect::<Vec<_>>();
 
     let keep_tokens = counter.count_messages(&messages_to_keep);
-    let active_before = exposure.active_usage_percent;
-    // Use context_window as denominator, consistent with
-    // estimate_context_compression_exposure().
-    let active_after = if context_window == 0 {
-        0.0
-    } else {
-        let after_total = reserved_non_window_tokens.saturating_add(keep_tokens);
-        (after_total as f64 / context_window as f64) * 100.0
-    };
+    let planned_input_tokens = reserved_non_window_tokens.saturating_add(keep_tokens);
 
     // Count actual segments being compressed using the same segmenter that
     // prepare_hybrid_context uses, so the segment count is accurate.
@@ -1340,8 +1268,7 @@ fn build_compression_plan_with_summary_internal(
     let previous_represented_source_tokens = session
         .conversation_summary
         .as_ref()
-        .map(|summary| summary.represented_source_tokens)
-        .unwrap_or(0);
+        .map_or(0, |summary| summary.represented_source_tokens);
 
     Ok(CompressionPlan {
         projection: None,
@@ -1350,14 +1277,17 @@ fn build_compression_plan_with_summary_internal(
         logical_pass_id: None,
         message_summary_prefix_len: None,
         fixed_prompt_tokens: 0,
-        planned_input_tokens: reserved_non_window_tokens.saturating_add(keep_tokens),
+        planned_input_tokens,
         planned_retained_tokens: system_tokens.saturating_add(keep_tokens),
         compressed_message_ids,
         messages_to_summarize,
         summary_tokens,
         summary_content,
-        active_usage_before_percent: active_before,
-        active_usage_after_percent: active_after,
+        active_usage_before_percent: exposure.active_usage_percent,
+        active_usage_after_percent: context_window_usage_percent(
+            planned_input_tokens,
+            context_window,
+        ),
         context_pressure_after: None,
         trigger_percent: effective_trigger_percent(budget),
         target_percent: budget.compression_thresholds().target_usage_percent,
@@ -1407,9 +1337,9 @@ fn append_recently_modified_files(files: &mut Vec<(String, String)>, messages: &
         let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
             continue;
         };
-        if let Some(path) = parsed.get("file_path").and_then(|value| value.as_str()) {
+        if let Some(path) = parsed.str_field("file_path") {
             files.push((path.to_owned(), tool_name.to_owned()));
-        } else if let Some(command) = parsed.get("command").and_then(|value| value.as_str()) {
+        } else if let Some(command) = parsed.str_field("command") {
             let remaining = RECOVERY_FILE_LIMIT - files.len();
             files.extend(
                 command
@@ -1972,14 +1902,10 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
             }
         })
         .unwrap_or(0);
-    let max_context_tokens = previous_usage
-        .as_ref()
-        .map(|u| u.max_context_tokens)
-        .unwrap_or(0);
+    let max_context_tokens = previous_usage.as_ref().map_or(0, |u| u.max_context_tokens);
     let previous_cache_read_input_tokens = previous_usage
         .as_ref()
-        .map(|u| u.cache_read_input_tokens)
-        .unwrap_or(0);
+        .map_or(0, |u| u.cache_read_input_tokens);
     let previous_provider_prompt_usage = previous_usage
         .as_ref()
         .and_then(|u| u.provider_prompt_usage)
@@ -2018,12 +1944,7 @@ pub fn compression_summary_message(summary_content: &str) -> Message {
 }
 
 pub fn active_messages_for_budget(session: &Session) -> Vec<Message> {
-    let mut messages: Vec<_> = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
-        .cloned()
-        .collect();
+    let mut messages: Vec<_> = session.uncompressed_messages().cloned().collect();
     crate::project_file_change_results(&mut messages);
     if let Some(state) = &session.model_context_state {
         for message in &mut messages {
@@ -2039,9 +1960,7 @@ pub fn active_messages_for_budget(session: &Session) -> Vec<Message> {
 
 pub fn summary_source_messages(session: &Session) -> Vec<Message> {
     session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
+        .uncompressed_messages()
         .filter(|message| !matches!(message.role, bamboo_domain::Role::System))
         .cloned()
         .collect()
@@ -2775,7 +2694,6 @@ mod tests {
             &mut messages_to_keep,
             &mut messages_to_summarize,
             &HashSet::new(),
-            &[],
         );
 
         // The orphan tool_result must be pulled into the compressed set.
@@ -2800,13 +2718,11 @@ mod tests {
 
         let mut messages_to_keep = vec![result];
         let mut messages_to_summarize = vec![assistant];
-        let never_compress_ids = vec![result_id.clone()];
 
         close_compressed_set_over_tool_chains(
             &mut messages_to_keep,
             &mut messages_to_summarize,
-            &HashSet::new(),
-            &never_compress_ids,
+            &HashSet::from([result_id.as_str()]),
         );
 
         assert_eq!(

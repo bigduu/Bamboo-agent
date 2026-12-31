@@ -1,6 +1,6 @@
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::{AgentError, AgentEvent};
-use bamboo_domain::{ActorActivationFinish, SessionKind};
+use bamboo_domain::ActorActivationFinish;
 use bamboo_engine::events::RootActorEventPublication;
 use bamboo_engine::execution::{
     reserve_session_preparation, AgentStatus, SessionPreparationReservation,
@@ -71,15 +71,13 @@ pub async fn get_session_compaction(
             "compressed_less": event.compressed_less,
         })
     });
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({
-            "session_id": id,
-            "configured_strategy": configured_strategy,
-            "last_attempt": state.agent.last_compaction_outcome(&session),
-            "active": active.filter(|attempt| attempt.is_active_for(&session)),
-            "applied": applied,
-        })))
+    Ok(crate::handlers::no_store_json(json!({
+        "session_id": id,
+        "configured_strategy": configured_strategy,
+        "last_attempt": state.agent.last_compaction_outcome(&session),
+        "active": active.filter(|attempt| attempt.is_active_for(&session)),
+        "applied": applied,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -203,7 +201,7 @@ async fn compact_owned_session(
     if let Some(response) = super::super::types::SessionSummary::execution_conflict(&observed) {
         return Ok(response);
     }
-    if observed.kind != SessionKind::Root || !observed.authority_identity.is_ordinary() {
+    if !observed.has_ordinary_root_authority() {
         return Ok(conflict(
             "Direct compression requires an ordinary chat Session",
         ));
@@ -295,9 +293,9 @@ async fn compact_owned_session(
                     if let Some(runner) = state.agent_runners.write().await.get_mut(id) {
                         runner.last_budget_event = None;
                     }
-                    Ok(HttpResponse::Ok()
-                        .insert_header(("Cache-Control", "no-store"))
-                        .json(json!({"session_id":id,"status":"updated"})))
+                    Ok(crate::handlers::no_store_json(
+                        json!({"session_id":id,"status":"updated"}),
+                    ))
                 }
                 Ok(None) => Ok(not_found()),
                 Err(RespondError::InvalidResponse(reason)) => Ok(conflict(reason)),

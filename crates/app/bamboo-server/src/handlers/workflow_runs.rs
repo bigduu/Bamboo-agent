@@ -31,12 +31,22 @@ pub struct WorkflowEventsQuery {
     pub since: u64,
 }
 
+fn snapshot_response(
+    snapshot: Result<bamboo_domain::WorkflowRunSnapshot, WorkflowRunError>,
+    status: StatusCode,
+) -> HttpResponse {
+    match snapshot {
+        Ok(value) => HttpResponse::build(status).json(public_workflow_snapshot(value)),
+        Err(error) => workflow_error(error),
+    }
+}
+
 pub async fn start(
     state: web::Data<AppState>,
     session_id: web::Path<String>,
     body: web::Json<StartWorkflowRunRequest>,
 ) -> HttpResponse {
-    match state
+    let snapshot = state
         .workflow_runs
         .start(
             &session_id,
@@ -45,11 +55,8 @@ pub async fn start(
             body.args.clone(),
             body.budget.clone(),
         )
-        .await
-    {
-        Ok(snapshot) => HttpResponse::Accepted().json(public_workflow_snapshot(snapshot)),
-        Err(error) => workflow_error(error),
-    }
+        .await;
+    snapshot_response(snapshot, StatusCode::ACCEPTED)
 }
 
 pub async fn list(state: web::Data<AppState>, session_id: web::Path<String>) -> HttpResponse {
@@ -66,14 +73,12 @@ pub async fn list(state: web::Data<AppState>, session_id: web::Path<String>) -> 
 
 pub async fn get(state: web::Data<AppState>, path: web::Path<(String, String)>) -> HttpResponse {
     let (session_id, run_id) = path.into_inner();
-    match state
+    let snapshot = state
         .workflow_runs
         .progress_for_session(&session_id, &run_id, u64::MAX)
         .await
-    {
-        Ok(progress) => HttpResponse::Ok().json(public_workflow_snapshot(progress.snapshot)),
-        Err(error) => workflow_error(error),
-    }
+        .map(|progress| progress.snapshot);
+    snapshot_response(snapshot, StatusCode::OK)
 }
 
 pub async fn events(
@@ -100,14 +105,11 @@ pub async fn events(
 
 pub async fn cancel(state: web::Data<AppState>, path: web::Path<(String, String)>) -> HttpResponse {
     let (session_id, run_id) = path.into_inner();
-    match state
+    let snapshot = state
         .workflow_runs
         .cancel_for_session(&session_id, &run_id)
-        .await
-    {
-        Ok(snapshot) => HttpResponse::Ok().json(public_workflow_snapshot(snapshot)),
-        Err(error) => workflow_error(error),
-    }
+        .await;
+    snapshot_response(snapshot, StatusCode::OK)
 }
 
 pub async fn restart(
@@ -115,14 +117,11 @@ pub async fn restart(
     path: web::Path<(String, String)>,
 ) -> HttpResponse {
     let (session_id, run_id) = path.into_inner();
-    match state
+    let snapshot = state
         .workflow_runs
         .restart_for_session(&session_id, &run_id)
-        .await
-    {
-        Ok(snapshot) => HttpResponse::Accepted().json(public_workflow_snapshot(snapshot)),
-        Err(error) => workflow_error(error),
-    }
+        .await;
+    snapshot_response(snapshot, StatusCode::ACCEPTED)
 }
 
 pub async fn continue_completed_prefix(
@@ -130,14 +129,11 @@ pub async fn continue_completed_prefix(
     path: web::Path<(String, String)>,
 ) -> HttpResponse {
     let (session_id, run_id) = path.into_inner();
-    match state
+    let snapshot = state
         .workflow_runs
         .continue_completed_prefix_for_session(&session_id, &run_id)
-        .await
-    {
-        Ok(snapshot) => HttpResponse::Accepted().json(public_workflow_snapshot(snapshot)),
-        Err(error) => workflow_error(error),
-    }
+        .await;
+    snapshot_response(snapshot, StatusCode::ACCEPTED)
 }
 
 pub(crate) fn workflow_error(error: WorkflowRunError) -> HttpResponse {

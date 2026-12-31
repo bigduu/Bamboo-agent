@@ -1,7 +1,7 @@
 use std::sync::Weak;
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome};
 use bamboo_domain::{RootActorRuntimeWrite, PACED_LOOP_WAKEUP_TOOL_NAME};
 use bamboo_engine::runtime::paced_loop_wakeup::{
     take_paced_loop_wakeup_writer, PACED_LOOP_WAKEUP_EXECUTION_CONTRACT,
@@ -71,16 +71,13 @@ impl ScheduleLoopWakeupTool {
 
 #[async_trait]
 impl Tool for ScheduleLoopWakeupTool {
-    fn name(&self) -> &str {
-        PACED_LOOP_WAKEUP_TOOL_NAME
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        PACED_LOOP_WAKEUP_TOOL_NAME,
+        "Recommend when the next occurrence of this adaptive session loop should start. Call once at the end of the occurrence, based on what you observed, and then finish the turn. The delay runs from successful completion of this turn. Bamboo keeps a fallback wakeup if the turn fails or no valid suggestion is received. This tool applies only to the current adaptive occurrence.",
+    );
 
     fn execution_contract(&self) -> Option<&'static str> {
         Some(PACED_LOOP_WAKEUP_EXECUTION_CONTRACT)
-    }
-
-    fn description(&self) -> &str {
-        "Recommend when the next occurrence of this adaptive session loop should start. Call once at the end of the occurrence, based on what you observed, and then finish the turn. The delay runs from successful completion of this turn. Bamboo keeps a fallback wakeup if the turn fails or no valid suggestion is received. This tool applies only to the current adaptive occurrence."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -99,11 +96,10 @@ impl Tool for ScheduleLoopWakeupTool {
         let mut advice: WakeupAdvice = serde_json::from_value(args)
             .map_err(|_| ToolError::invalid_arguments("Supply delay_seconds and a short reason"))?;
         advice.reason = advice.reason.trim().to_owned();
-        if !advice.is_valid() {
-            return Err(ToolError::invalid_arguments(
-                "Delay must be 60–3600 seconds with a brief single-line reason",
-            ));
-        }
+        ToolError::invalid_if(
+            !advice.is_valid(),
+            "Delay must be 60–3600 seconds with a brief single-line reason",
+        )?;
         let unavailable = || {
             ToolError::execution(
                 "A wakeup suggestion requires this chat's live adaptive occurrence",
@@ -119,10 +115,10 @@ impl Tool for ScheduleLoopWakeupTool {
             .propose_wakeup(&owner, &advice)
             .await
             .map_err(ToolError::execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             json!({"delay_seconds": advice.delay_seconds, "reason": advice.reason, "applies_on": "successful_completion"}).to_string(),
-        )))
+        ))
     }
 }
 

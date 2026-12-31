@@ -202,8 +202,7 @@ fn jitter_ms(ms: u64) -> u64 {
     // Cheap, dependency-free jitter source derived from the wall clock.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.subsec_nanos() as u64);
     let half = ms / 2;
     let span = ms - half; // = ceil(ms/2)
     half + (nanos % (span + 1))

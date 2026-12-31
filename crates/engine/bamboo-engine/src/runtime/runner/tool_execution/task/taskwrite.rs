@@ -178,11 +178,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     if let Some(persistence) = &config.persistence {
         if let Err(error) = persistence.save_task_plan(session).await {
             tracing::warn!(%session_id, %error, "failed to save Task control plane");
-            crate::session_repository::replace_task_control_plane(
-                session,
-                previous_plan,
-                previous_version,
-            );
+            session.replace_task_control_plane(previous_plan, previous_version);
             session.updated_at = previous_updated_at;
             return Some(ToolResult::text(
                 false,

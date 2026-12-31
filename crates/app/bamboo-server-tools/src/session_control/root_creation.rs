@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolError, ToolResult};
 use bamboo_domain::{
-    ProjectId, RootThinkingMode, SessionCallerReference, Storage, SupervisorReference,
+    ProjectId, ResultContext, RootThinkingMode, SessionCallerReference, Storage,
+    SupervisorReference,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,10 +98,9 @@ impl SupervisedRootCreateRequest {
                 .validate()
                 .map_err(|error| ToolError::InvalidArguments(error.into()))?;
         }
-        if self.project_id.is_some() != self.workspace_path.is_some() {
-            return Err(ToolError::invalid_arguments("provide both project_id and workspace_path for Project work, or omit both for a standalone Session"));
-        }
-        if self.operation_id.is_nil()
+        ToolError::invalid_if(self.project_id.is_some() != self.workspace_path.is_some(), "provide both project_id and workspace_path for Project work, or omit both for a standalone Session")?;
+        ToolError::invalid_if(
+            self.operation_id.is_nil()
             || self
                 .workspace_path
                 .as_ref()
@@ -109,10 +109,9 @@ impl SupervisedRootCreateRequest {
             || self.message.len() > bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES
             || self.title.as_ref().is_some_and(|title| {
                 title.trim().is_empty() || title.chars().count() > 256 || title.len() > 1024
-            })
-        {
-            return Err(ToolError::invalid_arguments("create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)"));
-        }
+            }),
+            "create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)",
+        )?;
         Ok(())
     }
 }
@@ -190,18 +189,15 @@ impl SupervisorRootCreateAdapter {
             .storage
             .load_execution_admission_snapshot(&caller.session_id)
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("Session Root authority read failed: {error}"))
-            })?
+            .map_err_context("Session Root authority read failed", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("Session Root caller is unavailable"))?;
         canonical
             .check_execution_compatibility()
             .map_err(ToolError::execution)?;
-        if !caller.matches_session(&canonical) {
-            return Err(ToolError::execution(
-                "Session Root caller lifetime or authority changed",
-            ));
-        }
+        ToolError::fail_if(
+            !caller.matches_session(&canonical),
+            "Session Root caller lifetime or authority changed",
+        )?;
         let incarnation_id = canonical.supervisor_incarnation_id().ok_or_else(|| {
             ToolError::execution("session_root_scope_unavailable: this Host has no Root creation grant adapter for the caller")
         })?;

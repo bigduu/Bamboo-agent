@@ -490,16 +490,13 @@ fn independent_numeric_bounds_before_decode_render_and_encode() {
         cache_scope_sha256: Some("c".repeat(64)),
         ..Default::default()
     };
-    let mut writer = BoundedBytes {
-        bytes: Vec::new(),
-        limit: LEAF_LIMIT,
-        used: 0,
-    };
-    writer.write_all(&vec![b'x'; LEAF_LIMIT]).unwrap();
-    assert!(writer.write_all(b"x").is_err());
-    assert_eq!(writer.bytes.len(), LEAF_LIMIT);
-    writer.used = usize::MAX;
-    assert!(writer.write_all(b"x").is_err());
+    // Exercise the shared writer at the actual model-context cap before
+    // accounting for the escaped event content below.
+    let mut raw = "x".repeat(LEAF_LIMIT - 2);
+    let encoded = bamboo_domain::json_size::encode(&raw, LEAF_LIMIT).unwrap();
+    assert_eq!(encoded.len(), LEAF_LIMIT);
+    raw.push('x');
+    assert!(bamboo_domain::json_size::encode(&raw, LEAF_LIMIT).is_err());
     let mut exact_json = state.clone();
     snapshot(&mut exact_json, &block("small"));
     exact_json.events[0].rendered_text.clear();

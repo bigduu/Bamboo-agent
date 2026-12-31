@@ -80,30 +80,24 @@ impl ReadyWorkHost for TicketApplication {
     }
 
     async fn check_budget(&self, max_rounds: u32) -> Result<()> {
-        if self
-            .adapter
-            .get()
-            .is_some_and(|adapter| !adapter.supports_native_ticket_budget())
-        {
-            return Err(Error::denied(
-                "Ready Work requires the assembled native Tokio backend",
-            ));
-        }
+        Error::deny_if(
+            self.adapter
+                .get()
+                .is_some_and(|adapter| !adapter.supports_native_ticket_budget()),
+            "Ready Work requires the assembled native Tokio backend",
+        )?;
         let config = self.config.read().await;
-        if !config.features.ticket_mutation || !config.features.ticket_dispatch {
-            return Err(Error::unavailable(
-                "Ticket scheduling features are disabled",
-            ));
-        }
-        if !config
-            .run_budget
-            .max_rounds
-            .is_some_and(|n| n > 0 && n <= max_rounds)
-        {
-            return Err(Error::blocked(
-                "a finite configured run round ceiling is required",
-            ));
-        }
+        Error::unavailable_if(
+            !config.features.ticket_mutation || !config.features.ticket_dispatch,
+            "Ticket scheduling features are disabled",
+        )?;
+        Error::block_if(
+            !config
+                .run_budget
+                .max_rounds
+                .is_some_and(|n| n > 0 && n <= max_rounds),
+            "a finite configured run round ceiling is required",
+        )?;
         Ok(())
     }
 

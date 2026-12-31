@@ -1,5 +1,6 @@
 //! Indexed message matches for Host Session navigation.
 
+use bamboo_domain::io_error::invalid_input;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
@@ -7,9 +8,7 @@ use std::path::Path;
 use bamboo_domain::{session::history::is_hidden_from_ui, Message, Role};
 use rusqlite::{functions::FunctionFlags, params};
 
-use super::{
-    literal_excerpt, message_search_plan, open_db, session_message_content_matches, to_io_error,
-};
+use super::{literal_excerpt, message_search_plan, open_db, session_message_content_matches};
 
 const MAX_MATCHES: usize = 200;
 const MAX_LITERAL_ROWS: i64 = 2048;
@@ -76,10 +75,7 @@ pub(super) fn search(
 ) -> io::Result<Vec<VisibleMessageSearchCandidate>> {
     let query = query.trim();
     if query.chars().take(257).count() > 256 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Session search query is too long",
-        ));
+        return Err(invalid_input("Session search query is too long"));
     }
     let limit = limit.min(MAX_MATCHES);
     if allowed_sessions.is_empty() || limit == 0 || query.is_empty() {
@@ -116,15 +112,16 @@ pub(super) fn search(
         matches.push(VisibleMessageSearchCandidate {
             session_id: row.get(0).map_err(index_error)?,
             message_id: row.get(1).map_err(index_error)?,
-            message_index: usize::try_from(message_index)
-                .map_err(|_| to_io_error("invalid message index in Session search"))?,
+            message_index: usize::try_from(message_index).map_err(|_| {
+                io::Error::other("invalid message index in Session search".to_owned())
+            })?,
         });
     }
     Ok(matches)
 }
 
 fn index_error(error: rusqlite::Error) -> io::Error {
-    to_io_error(format!("visible message search failed: {error}"))
+    io::Error::other(format!("visible message search failed: {error}"))
 }
 
 #[cfg(test)]

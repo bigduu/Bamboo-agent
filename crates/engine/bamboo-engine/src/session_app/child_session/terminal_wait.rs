@@ -6,10 +6,8 @@ use super::{result_projection, ChildSessionPort};
 use crate::runtime::execution::ChildCompletionSource;
 use bamboo_domain::{
     Message, Role, Session, SessionCallerReference, SessionMessageBody, SessionMessageEnvelope,
-    SessionMessageSource,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const MAX_TARGETS: usize = 4;
 const HISTORY: usize = 64;
@@ -64,11 +62,13 @@ pub(super) fn assignment(
     {
         return admitted_assignment(parent, child, messages, id, before_answer);
     }
-    if child.messages.iter().rev().take(HISTORY).any(|m| {
-        m.metadata
-            .as_ref()
-            .is_some_and(|meta| meta.get("session_message").is_some())
-    }) {
+    if child
+        .messages
+        .iter()
+        .rev()
+        .take(HISTORY)
+        .any(|m| m.metadata_value("session_message").is_some())
+    {
         return None;
     }
     let mut matches = (0..messages.len())
@@ -194,7 +194,7 @@ fn match_admitted(
     let peer: SessionMessageEnvelope =
         serde_json::from_value(input.metadata.as_ref()?["session_message"].clone()).ok()?;
     if peer.kind != bamboo_domain::SessionMessageKind::PeerMessage
-        || !matches!(&peer.source, SessionMessageSource::Session { session_id } if session_id == &parent.id)
+        || !peer.source.is_session(&parent.id)
         || peer.target_session_id != child.id
         || peer.thread_id.is_some()
         || subsequent.iter().any(|m| m.created_at < peer.created_at)
@@ -597,9 +597,9 @@ fn delivered(parent: &Session, source: &ChildCompletionSource, text: &str) -> bo
         // instead of duplicating the raw Child result in the Inbox body.
         let typed = source.assignment_sha256.is_some() && meta["child_typed_result_included"] == true
             && serde_json::to_vec(source).is_ok_and(|bytes|
-                meta["child_completion_source_sha256"] == hex::encode(Sha256::digest(bytes)));
+                meta["child_completion_source_sha256"] == bamboo_domain::sha256_hex(&bytes));
         event.target_session_id == parent.id
-            && matches!(&event.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
+            && event.source.is_runtime("child_completion_coordinator")
             && matches!(&event.body, SessionMessageBody::ChildOutcome(outcome)
                 if outcome.child_session_id == source.child_session_id && outcome.status == "completed"
                     && (typed || (meta["child_completion_source"] == json!(source) && outcome.result.as_deref() == Some(text))))

@@ -156,8 +156,7 @@ impl AttemptObservation {
         let d = &self.diagnostic;
         let status = d
             .status
-            .map(|s| format!("HTTP {s}"))
-            .unwrap_or_else(|| "no HTTP response".into());
+            .map_or_else(|| "no HTTP response".into(), |s| format!("HTTP {s}"));
         let stop = d
             .stop_reason
             .expect("terminal diagnostic has a stop reason");

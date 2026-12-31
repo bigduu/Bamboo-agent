@@ -129,22 +129,47 @@ pub struct SessionSummary {
     pub plan_mode: Option<PlanModeState>,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionPermissionMode {
-    #[default]
-    Default,
-    Bypass,
-    Auto,
+impl SessionSummary {
+    pub(crate) fn effective_permission_mode(&self) -> SessionPermissionMode {
+        if self.permission_mode == SessionPermissionMode::Default && self.bypass_permissions {
+            SessionPermissionMode::Bypass
+        } else {
+            self.permission_mode
+        }
+    }
 }
 
-impl SessionPermissionMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Bypass => "bypass",
-            Self::Auto => "auto",
+// Labels are UI text. Serde casing stays explicit on each API type.
+macro_rules! permission_enum {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$meta:meta])* $variant:ident => $label:literal,)+
         }
+    ) => {
+        #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$meta])* $variant,)+
+        }
+        impl $name {
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
+
+permission_enum! {
+    #[derive(Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SessionPermissionMode {
+        #[default]
+        Default => "default",
+        Bypass => "bypass",
+        Auto => "auto",
     }
 }
 
@@ -305,31 +330,21 @@ pub struct HistoryToolCall {
 /// breaking deserialization. Metadata is retained leniently because some
 /// servers persist structured child-session summaries there.
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct HistoryMessage {
-    #[serde(default)]
     pub phase: Option<String>,
-    #[serde(default)]
     pub id: String,
     /// "system" | "user" | "assistant" | "tool", lowercase.
-    #[serde(default)]
     pub role: String,
-    #[serde(default)]
     pub content: String,
-    #[serde(default)]
     pub content_parts: Option<serde_json::Value>,
-    #[serde(default)]
     pub reasoning: Option<String>,
-    #[serde(default)]
     pub tool_calls: Option<Vec<HistoryToolCall>>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
-    #[serde(default)]
     pub tool_success: Option<bool>,
-    #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
     /// Leniently retained so structured UI rows (notably persisted child
     /// lifecycle summaries) can be reconstructed when a server includes them.
-    #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }
 
@@ -337,18 +352,14 @@ pub struct HistoryMessage {
 /// registration in `routes/agent.rs` — the doc comment on the handler itself
 /// names a different, stale path).
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct HistoryResponse {
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub messages: Vec<HistoryMessage>,
-    #[serde(default)]
     pub is_delta: bool,
     /// Whether the server dropped older messages to stay under its cold-fetch
     /// cap — surfaced to the operator as "showing last N of M messages".
-    #[serde(default)]
     pub truncated: bool,
-    #[serde(default)]
     pub total_message_count: usize,
 }
 
@@ -405,29 +416,19 @@ pub enum PendingInteractionKind {
 
 // ── Typed permissions ──
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionDecisionKind {
-    AllowOnce,
-    AllowSession,
-    AllowWorkspace,
-    AllowGlobal,
-    DenyOnce,
-    DenySession,
+permission_enum! {
+    #[serde(rename_all = "snake_case")]
+    pub enum PermissionDecisionKind {
+        AllowOnce => "Allow once",
+        AllowSession => "Allow for session",
+        AllowWorkspace => "Allow for workspace",
+        AllowGlobal => "Allow globally",
+        DenyOnce => "Deny once",
+        DenySession => "Deny for session",
+    }
 }
 
 impl PermissionDecisionKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AllowOnce => "Allow once",
-            Self::AllowSession => "Allow for session",
-            Self::AllowWorkspace => "Allow for workspace",
-            Self::AllowGlobal => "Allow globally",
-            Self::DenyOnce => "Deny once",
-            Self::DenySession => "Deny for session",
-        }
-    }
-
     pub fn remembers(self) -> bool {
         matches!(
             self,
@@ -436,118 +437,62 @@ impl PermissionDecisionKind {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionType {
-    WriteFile,
-    ExecuteCommand,
-    GitWrite,
-    HttpRequest,
-    DeleteOperation,
-    TerminalSession,
-    BrowserInteraction,
-}
-
-impl PermissionType {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WriteFile => "write_file",
-            Self::ExecuteCommand => "execute_command",
-            Self::GitWrite => "git_write",
-            Self::HttpRequest => "http_request",
-            Self::DeleteOperation => "delete_operation",
-            Self::TerminalSession => "terminal_session",
-            Self::BrowserInteraction => "browser_interaction",
-        }
+permission_enum! {
+    #[serde(rename_all = "snake_case")]
+    pub enum PermissionType {
+        WriteFile => "write_file",
+        ExecuteCommand => "execute_command",
+        GitWrite => "git_write",
+        HttpRequest => "http_request",
+        DeleteOperation => "delete_operation",
+        TerminalSession => "terminal_session",
+        BrowserInteraction => "browser_interaction",
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-}
-
-impl RiskLevel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
+permission_enum! {
+    #[serde(rename_all = "snake_case")]
+    pub enum RiskLevel {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionReasonCode {
-    PlatformHardDeny,
-    HardDangerous,
-    ConfiguredAlwaysAsk,
-    ExplicitDeny,
-    ModeDenied,
-    RiskThreshold,
-}
-
-impl PermissionReasonCode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PlatformHardDeny => "platform hard deny",
-            Self::HardDangerous => "hard-dangerous operation",
-            Self::ConfiguredAlwaysAsk => "configured always-ask rule",
-            Self::ExplicitDeny => "explicit deny rule",
-            Self::ModeDenied => "permission mode restriction",
-            Self::RiskThreshold => "risk threshold",
-        }
+permission_enum! {
+    #[serde(rename_all = "snake_case")]
+    pub enum PermissionReasonCode {
+        PlatformHardDeny => "platform hard deny",
+        HardDangerous => "hard-dangerous operation",
+        ConfiguredAlwaysAsk => "configured always-ask rule",
+        ExplicitDeny => "explicit deny rule",
+        ModeDenied => "permission mode restriction",
+        RiskThreshold => "risk threshold",
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum EffectivePermissionMode {
-    #[default]
-    Default,
-    Plan,
-    AcceptEdits,
-    DontAsk,
-    BypassPermissions,
-    Auto,
-}
-
-impl EffectivePermissionMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Plan => "plan",
-            Self::AcceptEdits => "accept_edits",
-            Self::DontAsk => "dont_ask",
-            Self::BypassPermissions => "bypass",
-            Self::Auto => "auto",
-        }
+permission_enum! {
+    #[derive(Default)]
+    #[serde(rename_all = "camelCase")]
+    pub enum EffectivePermissionMode {
+        #[default]
+        Default => "default",
+        Plan => "plan",
+        AcceptEdits => "accept_edits",
+        DontAsk => "dont_ask",
+        BypassPermissions => "bypass",
+        Auto => "auto",
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionMatcherKind {
-    ExactResource,
-    PathSubtree,
-    CommandPrefix,
-    HttpOrigin,
-    ToolAction,
-}
-
-impl PermissionMatcherKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ExactResource => "exact resource",
-            Self::PathSubtree => "path subtree",
-            Self::CommandPrefix => "command prefix",
-            Self::HttpOrigin => "HTTP origin",
-            Self::ToolAction => "tool action",
-        }
+permission_enum! {
+    #[serde(rename_all = "snake_case")]
+    pub enum PermissionMatcherKind {
+        ExactResource => "exact resource",
+        PathSubtree => "path subtree",
+        CommandPrefix => "command prefix",
+        HttpOrigin => "HTTP origin",
+        ToolAction => "tool action",
     }
 }
 
@@ -1385,16 +1330,12 @@ impl CatalogModelSource {
 /// lenient projection of the server's `ProviderModelDescriptor`
 /// (`bamboo-domain::provider_catalog`).
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct CatalogModel {
-    #[serde(default)]
     pub reference: CatalogModelRef,
-    #[serde(default)]
     pub display_name: String,
-    #[serde(default)]
     pub provider_display_name: String,
-    #[serde(default)]
     pub capabilities: CatalogModelCapabilities,
-    #[serde(default)]
     pub source: Option<CatalogModelSource>,
 }
 

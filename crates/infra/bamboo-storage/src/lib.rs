@@ -18,11 +18,7 @@ pub mod session_merge;
 pub mod v2;
 pub mod v3;
 
-/// Stored bytes failed validation. Keep the original error available for
-/// downcasts and distinguish corrupt data from I/O and authority failures.
-fn invalid_data(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, cause)
-}
+use bamboo_domain::io_error::invalid_data;
 
 pub use jsonl::JsonlStorage;
 pub use search_index::{SessionSearchIndex, SessionSearchMatch};
@@ -40,3 +36,19 @@ pub use v2::{
     SessionCopyProjectionGuard, SessionDeletionResult, SessionForkError, SessionIndexEntry,
     SessionPersistenceMetricsSnapshot, SessionPlacement, SessionStoreV2, SessionsIndex,
 };
+
+// Preserve the distinction between malformed stored data and bad caller input.
+fn invalid_data_if(invalid: bool, reason: &'static str) -> std::io::Result<()> {
+    if invalid {
+        Err(invalid_data(reason))
+    } else {
+        Ok(())
+    }
+}
+fn invalid_input_if(invalid: bool, reason: &'static str) -> std::io::Result<()> {
+    if invalid {
+        Err(bamboo_domain::io_error::invalid_input(reason))
+    } else {
+        Ok(())
+    }
+}

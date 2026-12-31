@@ -3,6 +3,7 @@
 //! are checked in the original order so the first failure remains actionable.
 use super::*;
 use crate::config_store::invalid_config;
+use bamboo_domain::JsonFields;
 
 const OPTIONAL_LEGACY: &[&str] = &[PROVIDERS_FILE, MCP_FILE, BROKER_FILE];
 
@@ -119,10 +120,10 @@ pub(super) fn ensure_connect_ref_exclusive(
         &[CONFIG_FILE, CONNECT_FILE],
         |_, mut value| {
             visit_objects(&mut value, &|object| {
-                if let Some(platforms) = object.get_mut("platforms").and_then(Value::as_array_mut) {
+                if let Some(platforms) = object.array_field_mut("platforms") {
                     for platform in platforms.iter_mut().filter_map(Value::as_object_mut) {
-                        if platform.get("id").and_then(Value::as_str) == Some(platform_id)
-                            && platform.get(&key).and_then(Value::as_str) == Some(reference)
+                        if platform.str_field("id") == Some(platform_id)
+                            && platform.str_field(&key) == Some(reference)
                         {
                             platform.remove(&key);
                         }
@@ -147,16 +148,13 @@ pub(super) fn ensure_access_ref_exclusive(
         visit_objects(&mut value, &|object| {
             if owner.is_none()
                 && object.contains_key("password_enabled")
-                && object
-                    .get("password_credential_ref")
-                    .and_then(Value::as_str)
-                    == Some(reference)
+                && object.str_field("password_credential_ref") == Some(reference)
             {
                 object.remove("password_credential_ref");
             }
             if owner.is_some()
-                && object.get("device_id").and_then(Value::as_str) == owner
-                && object.get("token_credential_ref").and_then(Value::as_str) == Some(reference)
+                && object.str_field("device_id") == owner
+                && object.str_field("token_credential_ref") == Some(reference)
             {
                 object.remove("token_credential_ref");
             }
@@ -195,10 +193,7 @@ fn visit_objects(value: &mut Value, visit: &impl Fn(&mut Map<String, Value>)) {
 }
 
 fn strip_cluster_credential_metadata(value: &mut Value) {
-    if let Some(cluster) = value
-        .get_mut("cluster_fabric")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(cluster) = value.object_field_mut("cluster_fabric") {
         cluster.remove("credential_refs");
     }
 }
@@ -306,7 +301,7 @@ pub(super) fn notification_document_has_other_consumer(
             .and_then(|notifications| notifications.get_mut(channel))
             .and_then(Value::as_object_mut)
         {
-            if config.get("credential_ref").and_then(Value::as_str) == Some(reference) {
+            if config.str_field("credential_ref") == Some(reference) {
                 config.remove("credential_ref");
             }
         }

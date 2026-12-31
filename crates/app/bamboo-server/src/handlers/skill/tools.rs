@@ -1,5 +1,6 @@
 use actix_web::{web, HttpResponse};
 use bamboo_agent_core::tools::ToolSchema;
+use bamboo_domain::ResultContext;
 use bamboo_skills::runtime_metadata::validate_pinned_activation_metadata;
 use bamboo_tools::BuiltinToolExecutor;
 use tracing::{debug, info};
@@ -55,9 +56,7 @@ pub async fn get_filtered_tools(
                 .as_ref()
                 .store_for_workspace(workspace.as_deref())
                 .await
-                .map_err(|error| {
-                    AppError::BadRequest(format!("Invalid session workspace: {error}"))
-                })?;
+                .map_err_context("Invalid session workspace", AppError::BadRequest)?;
             let pinned = store
                 .pinned_allowed_tools_with_descriptor(activation_id, &disabled_skill_ids)
                 .await;
@@ -68,11 +67,10 @@ pub async fn get_filtered_tools(
             )
             .map_err(AppError::BadRequest)?;
             let tools = pinned.map(|(tools, _)| tools);
-            if runner_owned_activation && tools.is_none() {
-                return Err(AppError::bad_request(
-                    "Pinned workflow activation is unavailable; retry as a new activation",
-                ));
-            }
+            AppError::bad_request_if(
+                runner_owned_activation && tools.is_none(),
+                "Pinned workflow activation is unavailable; retry as a new activation",
+            )?;
             tools
         }
         _ => None,
@@ -94,7 +92,7 @@ pub async fn get_filtered_tools(
                 selected_skill_mode.as_deref(),
             )
             .await
-            .map_err(|error| AppError::BadRequest(format!("Invalid session workspace: {error}")))?
+            .map_err_context("Invalid session workspace", AppError::BadRequest)?
     } else {
         state
             .skill_manager

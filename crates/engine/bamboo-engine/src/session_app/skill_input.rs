@@ -3,14 +3,13 @@
 //! correlated borrowed data. Nothing here loads, pins, persists or invokes it.
 
 use bamboo_agent_core::{Message, Role};
+use bamboo_domain::JsonFields;
 use bamboo_domain::MessagePart;
 use bamboo_skills::progressive::{
     truncate_skill_utf8_bytes, CurrentSkillInput, EXPLICIT_SKILL_PROMPT_BYTES,
 };
 use bamboo_skills::{SkillActivationSnapshot, WorkflowKind, WorkflowSelection, WorkflowStatus};
-use serde_json::Value;
 use std::collections::BTreeSet;
-use std::io::Write;
 
 pub const MAX_EXPLICIT_SKILL_ARGUMENT_BYTES: usize = 8_192;
 pub const MAX_EXPLICIT_SKILLS: usize = 32;
@@ -41,20 +40,6 @@ pub struct SkillInputIntent<'a> {
 pub struct PreparedSkillInput {
     pub message: Message,
     pub warnings: Vec<String>,
-}
-
-struct BoundedJson(Vec<u8>);
-impl Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) > MAX_EXPLICIT_SKILL_ARGUMENT_BYTES {
-            return Err(std::io::Error::other("Skill arguments exceed byte limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Prepare ordinary content without modifying the input or any Session.
@@ -141,18 +126,21 @@ pub fn prepare_current_skill_input(
             || catalog.kind != WorkflowKind::Instruction
             || catalog.status != WorkflowStatus::Valid
             || !catalog.winner
-            || catalog
-                .invocation_policy
-                .get("explicit")
-                .and_then(Value::as_bool)
-                != Some(true)
+            || catalog.invocation_policy.bool_field("explicit") != Some(true)
         {
             return Err("chosen Skill identity, mode or explicit restrictions do not match".into());
         }
-        let mut args = BoundedJson(Vec::with_capacity(MAX_EXPLICIT_SKILL_ARGUMENT_BYTES));
-        serde_json::to_writer(&mut args, &selection.args).map_err(|error| error.to_string())?;
+        let args =
+            bamboo_domain::json_size::encode(&selection.args, MAX_EXPLICIT_SKILL_ARGUMENT_BYTES)
+                .map_err(|e| {
+                    if e.is_io() {
+                        "Skill arguments exceed byte limit".to_owned()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
         bamboo_domain::validate_schema(&catalog.argument_schema, &selection.args)?;
-        let args = String::from_utf8(args.0).map_err(|error| error.to_string())?;
+        let args = String::from_utf8(args).map_err(|error| error.to_string())?;
         let (name, name_cut) = truncate_skill_utf8_bytes(&chosen.definition.name, 256);
         let (path, path_cut) = truncate_skill_utf8_bytes(chosen.main_resource, 1_024);
         let (body, body_cut) =

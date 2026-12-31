@@ -13,10 +13,7 @@ pub const EXPLICIT_SKILL_PROMPT_BYTES: usize = 8_000;
 /// Adapted from pinned Codex `truncate_utf8_to_bytes` and its character-boundary
 /// utility. This only truncates the supplied string; it establishes no access.
 pub fn truncate_skill_utf8_bytes(contents: &str, max_bytes: usize) -> (&str, bool) {
-    let mut end = contents.len().min(max_bytes);
-    while !contents.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = contents.floor_char_boundary(max_bytes);
     (&contents[..end], end < contents.len())
 }
 
@@ -91,7 +88,7 @@ pub struct SkillCatalogRender {
     pub truncated_description_chars: usize,
 }
 
-pub(crate) fn truncate_catalog_skill_description(description: &str) -> Cow<'_, str> {
+pub fn truncate_catalog_skill_description(description: &str) -> Cow<'_, str> {
     if description.char_indices().nth(1_024).is_none() {
         return Cow::Borrowed(description);
     }

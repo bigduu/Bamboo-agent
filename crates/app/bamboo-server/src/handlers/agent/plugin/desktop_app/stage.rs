@@ -1,6 +1,5 @@
 //! Inspect and stage the two reviewed macOS layouts without running their code.
 use super::{read_bounded, AppArtifact, Product, MAX_ARCHIVE};
-use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Cursor, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -271,7 +270,7 @@ pub(in super::super) async fn prepare(
             .read_to_end(&mut bytes)
             .map_err(|_| INVALID)?;
         if bytes.len() as u64 != meta.len()
-            || !hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(&expected)
+            || !bamboo_domain::sha256_hex(&bytes).eq_ignore_ascii_case(&expected)
         {
             return Err("archive_checksum_mismatch");
         }

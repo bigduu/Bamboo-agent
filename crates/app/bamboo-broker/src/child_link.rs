@@ -8,12 +8,15 @@
 //! direct WS connection — one path for local and remote (P1.3 of the actor+
 //! mailbox unification).
 
+use bamboo_domain::{json_size, JsonFields, ResultContext};
 use bamboo_subagent::executor::SubAgentReplyBudget;
+use bamboo_subagent::proto::InitialInputControl;
 use bamboo_subagent::{
     AgentRef, ChildFrame, ChildLink, ChildOutcome, DurableChildDeliveryReceipt, InboxKind,
     InboxMessage, MsgId, ParentFrame, TerminalStatus, TransportError, TransportResult,
 };
 use chrono::Utc;
+use serde_json::Value;
 use std::collections::VecDeque;
 
 use crate::client::{BrokerClient, BrokerStreamEvent};
@@ -24,7 +27,8 @@ use crate::proto::{FencedRunEnvelope, WorkerHostObservation};
 pub struct BrokerChildLink {
     client: BrokerClient,
     /// The child's mailbox id (where `Run`/`Cancel` are delivered).
-    child: String,
+    /// Recovery links have no target. They only ACK Host-proven receipts.
+    child: Option<String>,
     /// This parent's ref (the `from` on outbound messages; replies route here).
     me: AgentRef,
     broker_identity: String,
@@ -37,11 +41,9 @@ pub struct BrokerChildLink {
     /// True once a terminal frame has been surfaced for the current run.
     done: bool,
     selected_worker: Option<AgentRef>,
+    /// Only a link with a verified observation must send fenced Runs.
     selected_host_observation: Option<WorkerHostObservation>,
     expected_run: Option<bamboo_subagent::RunSpec>,
-    require_environment_lease: bool,
-    /// Recovery-only links may ACK Host-proven receipts but never dispatch Run.
-    recovery_only: bool,
     /// Exact durable mailbox receipts accepted for this Run. The Host alone
     /// decides when its logical Session checkpoint permits their ACK.
     pending_durable: VecDeque<MsgId>,
@@ -51,6 +53,26 @@ pub struct BrokerChildLink {
 }
 
 const MAX_PENDING_DURABLE_FRAMES: usize = 4096;
+
+fn valid_wire_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+}
+
+/// Host callbacks accept exactly their own fields and a bounded correlation
+/// id. Approval and legacy frames have separate compatibility rules.
+fn host_request_id(body: &Value, fields: &[&str]) -> Option<String> {
+    let request = body.as_object()?;
+    if request
+        .keys()
+        .any(|key| key != "id" && !fields.contains(&key.as_str()))
+    {
+        return None;
+    }
+    request
+        .str_field("id")
+        .filter(|id| valid_wire_id(id))
+        .map(str::to_owned)
+}
 
 impl BrokerChildLink {
     /// Connect to the broker as `parent` and subscribe, ready to drive `child`.
@@ -76,33 +98,14 @@ impl BrokerChildLink {
         token: &str,
         child: impl Into<String>,
     ) -> BrokerResult<Self> {
-        let mut client = BrokerClient::connect_actor_with_tls(
+        let client = BrokerClient::connect_actor_with_tls(
             broker.endpoint,
             parent.clone(),
             token,
             broker.tls_config().await?,
         )
         .await?;
-        client.subscribe().await?;
-        let broker_identity = client.durable_broker_identity().await?;
-        Ok(Self {
-            client,
-            child: child.into(),
-            me: parent,
-            broker_identity,
-            run_id: None,
-            done: false,
-            selected_worker: None,
-            selected_host_observation: None,
-            expected_run: None,
-            require_environment_lease: false,
-            recovery_only: false,
-            subagent_reply: None,
-            pending_durable: VecDeque::new(),
-            pending_terminal: None,
-            observed_terminal_status: None,
-            accepted_terminal_status: None,
-        })
+        Self::attach(client, parent, Some(child)).await
     }
 
     /// Subscribe to the Host mailbox solely to replay-ACK its checkpointed
@@ -116,7 +119,7 @@ impl BrokerChildLink {
         // The legacy broker accepts an authenticated ACK without a subscription.
         // Avoid replacing an active parent subscription during periodic repair.
         let client = BrokerClient::connect_actor(endpoint, parent.clone(), token).await?;
-        Self::receipt_recovery(client, parent).await
+        Self::attach(client, parent, None::<String>).await
     }
 
     /// Scoped TLS counterpart of [`Self::connect_receipt_recovery`]. The
@@ -130,14 +133,21 @@ impl BrokerChildLink {
         let client =
             BrokerClient::connect_actor_with_tls(endpoint, parent.clone(), token, Some(tls))
                 .await?;
-        Self::receipt_recovery(client, parent).await
+        Self::attach(client, parent, None::<String>).await
     }
 
-    async fn receipt_recovery(mut client: BrokerClient, parent: AgentRef) -> BrokerResult<Self> {
+    async fn attach(
+        mut client: BrokerClient,
+        parent: AgentRef,
+        child: Option<impl Into<String>>,
+    ) -> BrokerResult<Self> {
+        if child.is_some() {
+            client.subscribe().await?;
+        }
         let broker_identity = client.durable_broker_identity().await?;
         Ok(Self {
             client,
-            child: String::new(),
+            child: child.map(Into::into),
             me: parent,
             broker_identity,
             run_id: None,
@@ -145,8 +155,6 @@ impl BrokerChildLink {
             selected_worker: None,
             selected_host_observation: None,
             expected_run: None,
-            require_environment_lease: false,
-            recovery_only: true,
             subagent_reply: None,
             pending_durable: VecDeque::new(),
             pending_terminal: None,
@@ -167,39 +175,21 @@ impl BrokerChildLink {
         worker: AgentRef,
         tls: rustls::ClientConfig,
     ) -> BrokerResult<Self> {
-        let mut client =
+        let client =
             BrokerClient::connect_actor_with_tls(endpoint, parent.clone(), token, Some(tls))
                 .await?;
-        client.subscribe().await?;
-        let broker_identity = client.durable_broker_identity().await?;
-        // This connection's ordered control reply confirms subscription admission
-        // and the selected role's current connection presence, not Host ownership.
+        let mut link = Self::attach(client, parent, Some(worker.session_id.as_str())).await?;
         let role = worker.role.as_deref().ok_or_else(strict_link_error)?;
-        if !client
+        if !link
+            .client
             .list_connected(role)
             .await?
             .contains(&worker.session_id)
         {
             return Err(strict_link_error());
         }
-        Ok(Self {
-            client,
-            child: worker.session_id.clone(),
-            me: parent,
-            broker_identity,
-            run_id: None,
-            done: false,
-            selected_worker: Some(worker),
-            selected_host_observation: None,
-            expected_run: None,
-            require_environment_lease: false,
-            recovery_only: false,
-            subagent_reply: None,
-            pending_durable: VecDeque::new(),
-            pending_terminal: None,
-            observed_terminal_status: None,
-            accepted_terminal_status: None,
-        })
+        link.selected_worker = Some(worker);
+        Ok(link)
     }
 
     /// Fixed Remote only: require an authenticated, current Worker claim before
@@ -212,8 +202,11 @@ impl BrokerChildLink {
         worker: AgentRef,
         tls: rustls::ClientConfig,
     ) -> BrokerResult<Self> {
-        let mut link =
-            Self::connect_strict_with_tls(endpoint, parent, token, worker.clone(), tls).await?;
+        let mut link = Self::connect_strict_with_tls(endpoint, parent, token, worker, tls).await?;
+        let worker = link
+            .selected_worker
+            .as_ref()
+            .ok_or_else(strict_link_error)?;
         let role = worker.role.as_deref().ok_or_else(strict_link_error)?;
         let observation = link.client.observe_host(&worker.session_id, role).await?;
         let Some(observation) = observation.filter(|current| {
@@ -226,7 +219,6 @@ impl BrokerChildLink {
             ));
         };
         link.selected_host_observation = Some(observation);
-        link.require_environment_lease = true;
         Ok(link)
     }
 
@@ -300,14 +292,14 @@ impl BrokerChildLink {
 
     /// Send a parent→child frame, mirroring `ChildClient::send`.
     pub async fn send(&mut self, frame: ParentFrame) -> BrokerResult<()> {
-        if self.recovery_only {
+        let Some(child) = self.child.as_deref() else {
             return Err(BrokerError::Protocol(
                 "broker receipt recovery link cannot dispatch work".into(),
             ));
-        }
-        match frame {
+        };
+        let (kind, body) = match frame {
             ParentFrame::Run(spec) => {
-                if self.require_environment_lease
+                if self.selected_host_observation.is_some()
                     && !spec.permission_policy.as_ref().is_some_and(|policy| {
                         policy.workspace_path.is_none()
                             && policy.environment_lease.as_ref().is_some_and(|lease| {
@@ -315,8 +307,7 @@ impl BrokerChildLink {
                                     == spec
                                         .logical_session
                                         .as_ref()
-                                        .map(|id| id.session_id.as_str())
-                                        .unwrap_or("")
+                                        .map_or("", |id| id.session_id.as_str())
                                     && lease.activation_run_id
                                         == spec.activation_run_id.as_deref().unwrap_or("")
                                     && lease.execution_epoch == spec.execution_epoch
@@ -339,128 +330,87 @@ impl BrokerChildLink {
                         return Err(strict_link_error());
                     }
                     self.expected_run = Some(bamboo_subagent::RunSpec {
-                        assignment: String::new(),
                         logical_session: spec.logical_session.clone(),
                         project_id: spec.project_id.clone(),
-                        reasoning_effort: None,
-                        permission_policy: None,
-                        messages: Vec::new(),
                         activation_run_id: spec.activation_run_id.clone(),
                         execution_epoch: spec.execution_epoch,
-                        forwarded_idle_drafts: false,
-                        forwarded_parent_work: false,
-                        session_peer_discovery: false,
-                        session_peer_send: false,
-                        initial_session_messages: Vec::new(),
-                        secrets: Default::default(),
+                        ..bamboo_subagent::RunSpec::new(String::new())
                     });
                 }
-                let body = if self.require_environment_lease {
-                    let observed = self
-                        .selected_host_observation
-                        .as_ref()
-                        .ok_or_else(strict_link_error)?;
+                let (kind, body) = if let Some(observed) = &self.selected_host_observation {
                     let envelope = FencedRunEnvelope::for_observation(spec, observed)
                         .ok_or_else(strict_link_error)?;
-                    serde_json::to_value(envelope)
+                    (InboxKind::FencedRun, serde_json::to_value(envelope))
                 } else {
-                    serde_json::to_value(spec)
-                }
-                .map_err(|e| BrokerError::Transport(format!("encode RunSpec: {e}")))?;
-                let kind = if self.require_environment_lease {
-                    InboxKind::FencedRun
-                } else {
-                    InboxKind::Run
+                    (InboxKind::Run, serde_json::to_value(spec))
                 };
+                let body = body.map_err_context("encode RunSpec", BrokerError::Transport)?;
                 let m = self.msg(kind, body, None);
                 self.subagent_reply = None;
                 self.run_id = Some(m.id.clone());
                 self.done = false;
                 self.observed_terminal_status = None;
                 self.accepted_terminal_status = None;
-                self.client.deliver(&self.child, m).await?;
+                return self.client.deliver(child, m).await.map(drop);
             }
             ParentFrame::Cancel => {
                 if let Some(rid) = self.run_id.clone() {
-                    self.client.cancel(&self.child, &rid).await?;
+                    self.client.cancel(child, &rid).await?;
                 }
+                return Ok(());
             }
             // In-band steering: deliver to the child's mailbox correlated to the
             // run, so the worker routes it to that run's steer inbox.
             ParentFrame::Message { text } => {
-                let m = self.msg(
-                    InboxKind::Steer,
-                    serde_json::json!({ "text": text }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
+                (InboxKind::Steer, serde_json::json!({ "text": text }))
             }
             ParentFrame::InitialInputRelease { release } => {
-                let body =
-                    serde_json::to_value(bamboo_subagent::proto::InitialInputControl::Release {
-                        release,
-                    })
-                    .map_err(|e| BrokerError::Transport(format!("encode initial release: {e}")))?;
-                let m = self.msg(InboxKind::Steer, body, self.run_id.clone());
-                self.client.deliver(&self.child, m).await?;
+                let body = serde_json::to_value(InitialInputControl::Release { release })
+                    .map_err_context("encode initial release", BrokerError::Transport)?;
+                (InboxKind::Steer, body)
             }
             ParentFrame::SessionMessage { delivery } => {
-                let body = serde_json::to_value(delivery).map_err(|e| {
-                    BrokerError::Transport(format!("encode SessionMessageDelivery: {e}"))
-                })?;
-                let m = self.msg(InboxKind::Steer, body, self.run_id.clone());
-                self.client.deliver(&self.child, m).await?;
+                let body = serde_json::to_value(delivery)
+                    .map_err_context("encode SessionMessageDelivery", BrokerError::Transport)?;
+                (InboxKind::Steer, body)
             }
             // Approval decision: the worker routes it to the waiting tool call by
             // the approval-request `id` carried in the body.
-            ParentFrame::ApprovalReply { id, approved } => {
-                let m = self.msg(
-                    InboxKind::ApprovalReply,
-                    serde_json::json!({ "id": id, "approved": approved }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
-            }
+            ParentFrame::ApprovalReply { id, approved } => (
+                InboxKind::ApprovalReply,
+                serde_json::json!({ "id": id, "approved": approved }),
+            ),
             ParentFrame::OwnedTreeReply { id, page } => {
-                if id.is_empty()
-                    || id.len() > 128
-                    || serde_json::to_vec(&page).map_or(true, |bytes| bytes.len() > 8192)
-                {
+                if !valid_wire_id(&id) || !json_size::fits(&page, 8192) {
                     return Err(BrokerError::Protocol("invalid owned tree reply".into()));
                 }
-                let m = self.msg(
+                (
                     InboxKind::OwnedTreeReply,
                     serde_json::json!({ "id": id, "page": page }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
+                )
             }
             ParentFrame::PeerTargetsReply { id, listing } => {
-                if id.is_empty()
-                    || id.len() > 128
-                    || serde_json::to_vec(&listing).map_or(true, |bytes| {
-                        bytes.len() > bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES
-                    })
+                if !valid_wire_id(&id)
+                    || !json_size::fits(
+                        &listing,
+                        bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES,
+                    )
                 {
                     return Err(BrokerError::Protocol("invalid peer listing reply".into()));
                 }
-                let m = self.msg(
+                (
                     InboxKind::PeerTargetsReply,
                     serde_json::json!({ "id": id, "listing": listing }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
+                )
             }
             ParentFrame::PeerMessageReply { id, receipt } => {
-                if id.is_empty() || id.len() > 128 {
+                if !valid_wire_id(&id) {
                     return Err(BrokerError::Protocol("invalid peer send reply id".into()));
                 }
-                let m = self.msg(
+                (
                     InboxKind::PeerMessageReply,
                     serde_json::json!({ "id": id, "receipt": receipt }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
+                )
             }
             ParentFrame::SubAgentReply { id, result } => {
                 let budget = self
@@ -469,20 +419,19 @@ impl BrokerChildLink {
                     .filter(|(request, _)| request == &id)
                     .map(|(_, budget)| budget)
                     .unwrap_or_default();
-                if id.is_empty() || id.len() > 128 || !budget.allows_reply(&result) {
+                if !valid_wire_id(&id) || !budget.allows_reply(&result) {
                     return Err(BrokerError::Protocol(
                         "invalid canonical SubAgent reply".into(),
                     ));
                 }
-                let m = self.msg(
+                (
                     InboxKind::SubAgentReply,
                     serde_json::json!({ "id": id, "result": result }),
-                    self.run_id.clone(),
-                );
-                self.client.deliver(&self.child, m).await?;
+                )
             }
-        }
-        Ok(())
+        };
+        let message = self.msg(kind, body, self.run_id.clone());
+        self.client.deliver(child, message).await.map(drop)
     }
 
     /// Receive the next child→parent frame for the current run, mirroring
@@ -499,9 +448,10 @@ impl BrokerChildLink {
                         continue;
                     }
                     self.validate_selected_batch(&delivery.batch)?;
-                    delivery.batch.validate().map_err(|error| {
-                        BrokerError::Transport(format!("invalid actor event batch: {error}"))
-                    })?;
+                    delivery
+                        .batch
+                        .validate()
+                        .map_err_context("invalid actor event batch", BrokerError::Transport)?;
                     return Ok(Some(ChildFrame::EventBatch {
                         batch: delivery.batch,
                     }));
@@ -539,21 +489,16 @@ impl BrokerChildLink {
                 InboxKind::SessionMessageAdmitted
                     if msg.body.get("initial_input_control").is_some() =>
                 {
-                    match bamboo_subagent::proto::InitialInputControl::decode(msg.body).map_err(
-                        |e| BrokerError::Transport(format!("decode initial control: {e}")),
-                    )? {
-                        bamboo_subagent::proto::InitialInputControl::Request { request } => {
-                            Some(ChildFrame::Event {
-                                event: serde_json::to_value(
-                                    bamboo_subagent::proto::InitialInputControl::Request {
-                                        request,
-                                    },
-                                )
-                                .map_err(|e| {
-                                    BrokerError::Transport(format!("encode initial control: {e}"))
-                                })?,
-                            })
-                        }
+                    match InitialInputControl::decode(msg.body)
+                        .map_err_context("decode initial control", BrokerError::Transport)?
+                    {
+                        InitialInputControl::Request { request } => Some(ChildFrame::Event {
+                            event: serde_json::to_value(InitialInputControl::Request { request })
+                                .map_err_context(
+                                "encode initial control",
+                                BrokerError::Transport,
+                            )?,
+                        }),
                         _ => {
                             return Err(BrokerError::Transport(
                                 "unexpected initial release direction".into(),
@@ -562,22 +507,16 @@ impl BrokerChildLink {
                     }
                 }
                 InboxKind::SessionMessageAdmitted => {
-                    let confirmation = serde_json::from_value(msg.body).map_err(|e| {
-                        BrokerError::Transport(format!(
-                            "decode SessionMessageAdmissionConfirmation: {e}"
-                        ))
-                    })?;
+                    let confirmation = serde_json::from_value(msg.body).map_err_context(
+                        "decode SessionMessageAdmissionConfirmation",
+                        BrokerError::Transport,
+                    )?;
                     Some(ChildFrame::SessionMessageAdmitted { confirmation })
                 }
                 InboxKind::ApprovalRequest => {
                     // body = {"id": "...", "request": {...}}: the worker proxied a
                     // gated-tool approval up. Surface it for the host to decide.
-                    let id = msg
-                        .body
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
+                    let id = msg.body.str_field("id").unwrap_or_default().to_string();
                     let body = msg
                         .body
                         .get("request")
@@ -586,103 +525,55 @@ impl BrokerChildLink {
                     Some(ChildFrame::ApprovalRequest { id, body })
                 }
                 InboxKind::OwnedTreeRequest => {
-                    let object = msg.body.as_object().ok_or_else(|| {
-                        BrokerError::Protocol("invalid owned tree request".into())
-                    })?;
-                    if object.keys().any(|key| key != "id" && key != "cursor") {
-                        return Err(BrokerError::Protocol("invalid owned tree request".into()));
-                    }
-                    let id = object
-                        .get("id")
-                        .and_then(|value| value.as_str())
-                        .filter(|id| !id.is_empty() && id.len() <= 128)
-                        .ok_or_else(|| BrokerError::Protocol("invalid owned tree request".into()))?
-                        .to_owned();
-                    let cursor = match object.get("cursor") {
-                        None | Some(serde_json::Value::Null) => None,
-                        Some(serde_json::Value::String(value))
-                            if !value.is_empty() && value.len() <= 128 =>
-                        {
-                            Some(value.clone())
-                        }
-                        _ => {
-                            return Err(BrokerError::Protocol("invalid owned tree request".into()))
-                        }
+                    let invalid = || BrokerError::Protocol("invalid owned tree request".into());
+                    let id = host_request_id(&msg.body, &["cursor"]).ok_or_else(invalid)?;
+                    let cursor = match &msg.body["cursor"] {
+                        Value::Null => None,
+                        Value::String(value) if valid_wire_id(value) => Some(value.clone()),
+                        _ => return Err(invalid()),
                     };
                     Some(ChildFrame::OwnedTreeRequest { id, cursor })
                 }
                 InboxKind::PeerTargetsRequest => {
-                    let id = msg
-                        .body
-                        .as_object()
-                        .filter(|object| object.len() == 1)
-                        .and_then(|object| object.get("id"))
-                        .and_then(|id| id.as_str())
-                        .filter(|id| !id.is_empty() && id.len() <= 128)
-                        .ok_or_else(|| {
-                            BrokerError::Protocol("invalid peer listing request".into())
-                        })?;
-                    Some(ChildFrame::PeerTargetsRequest { id: id.to_owned() })
+                    let id = host_request_id(&msg.body, &[]).ok_or_else(|| {
+                        BrokerError::Protocol("invalid peer listing request".into())
+                    })?;
+                    Some(ChildFrame::PeerTargetsRequest { id })
                 }
                 InboxKind::PeerMessageRequest => {
                     let invalid =
                         || BrokerError::Protocol("invalid remote peer send request".into());
-                    let object = msg
-                        .body
-                        .as_object()
-                        .filter(|object| object.len() == 2)
-                        .ok_or_else(invalid)?;
-                    let id = object
-                        .get("id")
-                        .and_then(|id| id.as_str())
-                        .filter(|id| !id.is_empty() && id.len() <= 128)
-                        .ok_or_else(invalid)?;
+                    let id = host_request_id(&msg.body, &["request"]).ok_or_else(invalid)?;
                     let request: bamboo_subagent::proto::RemotePeerSendRequest =
-                        serde_json::from_value(object.get("request").ok_or_else(invalid)?.clone())
-                            .map_err(|_| invalid())?;
+                        serde_json::from_value(
+                            msg.body.get("request").ok_or_else(invalid)?.clone(),
+                        )
+                        .map_err(|_| invalid())?;
                     request.validate().map_err(|_| invalid())?;
-                    Some(ChildFrame::PeerMessageRequest {
-                        id: id.to_owned(),
-                        request,
-                    })
+                    Some(ChildFrame::PeerMessageRequest { id, request })
                 }
                 InboxKind::SubAgentRequest => {
-                    let object = msg.body.as_object().ok_or_else(|| {
-                        BrokerError::Protocol("invalid canonical SubAgent request".into())
-                    })?;
-                    if object.keys().any(|key| {
-                        key != "id"
-                            && key != "tool_call_id"
-                            && key != "args"
-                            && key != "assistant_message_id"
-                    }) {
-                        return Err(BrokerError::Protocol(
-                            "invalid canonical SubAgent request".into(),
-                        ));
-                    }
-                    let text = |key: &str| {
-                        object
-                            .get(key)
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|value| !value.is_empty() && value.len() <= 128)
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                BrokerError::Protocol("invalid canonical SubAgent request".into())
-                            })
-                    };
-                    let id = text("id")?;
-                    let tool_call_id = text("tool_call_id")?;
-                    let args = object
+                    let invalid =
+                        || BrokerError::Protocol("invalid canonical SubAgent request".into());
+                    let id = host_request_id(
+                        &msg.body,
+                        &["tool_call_id", "args", "assistant_message_id"],
+                    )
+                    .ok_or_else(invalid)?;
+                    let tool_call_id = msg
+                        .body
+                        .str_field("tool_call_id")
+                        .filter(|value| valid_wire_id(value))
+                        .ok_or_else(invalid)?
+                        .to_owned();
+                    let args = msg
+                        .body
                         .get("args")
-                        .filter(|value| value.is_object())
-                        .filter(|value| {
-                            serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
-                        })
-                        .cloned()
-                        .ok_or_else(|| {
-                            BrokerError::Protocol("invalid canonical SubAgent request".into())
-                        })?;
-                    let assistant_message_id = object
+                        .filter(|value| value.is_object() && json_size::fits(value, 64 * 1024))
+                        .ok_or_else(invalid)?
+                        .clone();
+                    let assistant_message_id = msg
+                        .body
                         .get("assistant_message_id")
                         .cloned()
                         .map(serde_json::from_value)
@@ -701,7 +592,7 @@ impl BrokerChildLink {
                 }
                 InboxKind::Outcome => {
                     let oc: ChildOutcome = serde_json::from_value(msg.body)
-                        .map_err(|e| BrokerError::Transport(format!("decode ChildOutcome: {e}")))?;
+                        .map_err_context("decode ChildOutcome", BrokerError::Transport)?;
                     self.done = true;
                     self.observed_terminal_status = Some(oc.status);
                     Some(ChildFrame::Terminal {
@@ -737,12 +628,12 @@ impl ChildLink for BrokerChildLink {
     async fn send(&mut self, frame: ParentFrame) -> TransportResult<()> {
         BrokerChildLink::send(self, frame)
             .await
-            .map_err(|e| TransportError::Protocol(format!("broker link send: {e}")))
+            .map_err_context("broker link send", TransportError::Protocol)
     }
     async fn next_frame(&mut self) -> TransportResult<Option<ChildFrame>> {
         BrokerChildLink::next_frame(self)
             .await
-            .map_err(|e| TransportError::Protocol(format!("broker link recv: {e}")))
+            .map_err_context("broker link recv", TransportError::Protocol)
     }
 
     fn accept_durable_terminal(&mut self, status: TerminalStatus) {
@@ -778,7 +669,7 @@ impl ChildLink for BrokerChildLink {
     async fn acknowledge_durable_frames(&mut self) -> TransportResult<()> {
         BrokerChildLink::acknowledge_durable_frames(self)
             .await
-            .map_err(|e| TransportError::Protocol(format!("broker link ack: {e}")))
+            .map_err_context("broker link ack", TransportError::Protocol)
     }
 
     async fn acknowledge_recovered_durable_frames(
@@ -797,7 +688,7 @@ impl ChildLink for BrokerChildLink {
             ));
         }
         for id in message_ids {
-            if id.is_empty() || id.len() > 128 {
+            if !valid_wire_id(id) {
                 return Err(TransportError::Protocol(
                     "invalid recovered durable ACK id".into(),
                 ));
@@ -805,9 +696,7 @@ impl ChildLink for BrokerChildLink {
             self.client
                 .ack_confirmed(MsgId(id.clone()))
                 .await
-                .map_err(|error| {
-                    TransportError::Protocol(format!("broker recovered ack: {error}"))
-                })?;
+                .map_err_context("broker recovered ack", TransportError::Protocol)?;
         }
         Ok(())
     }

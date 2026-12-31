@@ -89,10 +89,7 @@ impl ServerPluginInstaller {
                     servers.insert(index.min(servers.len()), old.clone());
                     Ok(())
                 },
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::None,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
-                },
+                ConfigUpdateEffects::TRY_MCP,
             )
             .await;
         if let Err(error) = result {

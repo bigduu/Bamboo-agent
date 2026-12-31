@@ -72,11 +72,7 @@ pub(super) fn validate_target(
 ) -> Result<ProviderInstanceConfig, AgentError> {
     // Use the exact configured instance identity. A provider-type alias must not
     // silently select the first account of that type when multiple exist.
-    if target.provider.trim().is_empty()
-        || target.model.trim().is_empty()
-        || target.provider.trim() != target.provider
-        || target.model.trim() != target.model
-    {
+    if !target.has_canonical_names() {
         return Err(rejected_target("Configured Vision reference is invalid."));
     }
     let instance = configured_instance(config, &target.provider)

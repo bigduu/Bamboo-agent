@@ -5,7 +5,7 @@
 
 use super::supervisor_management::SupervisorManagementGuards;
 use super::*;
-use bamboo_domain::{SessionAuthorityConflict, SupervisorManagementState};
+use bamboo_domain::{ResultContext, SessionAuthorityConflict, SupervisorManagementState};
 
 pub(super) const SUPERVISOR_PROOF_FILE: &str = "supervisor-authority.json";
 pub(super) const SUPERVISOR_PROOF_MIGRATION_MARKER: &str = ".supervisor_authority_proof_v1";
@@ -84,7 +84,7 @@ impl SessionStoreV2 {
                 .expect("Supervisor proof fault lock");
             if pending.as_ref() == Some(&fault) {
                 *pending = None;
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "injected Supervisor proof fault: {fault:?}"
                 )));
             }
@@ -101,15 +101,14 @@ impl SessionStoreV2 {
             .join(SUPERVISOR_PROOF_FILE);
         let metadata = fs::symlink_metadata(&path)
             .await
-            .map_err(|error| conflict(format!("canonical proof: {error}")))?;
+            .map_err_context("canonical proof", conflict)?;
         if !metadata.file_type().is_file() || metadata.len() > SUPERVISOR_PROOF_MAX_BYTES {
             return Err(conflict("canonical proof is not a bounded regular file"));
         }
         let bytes = fs::read(&path)
             .await
-            .map_err(|error| conflict(format!("canonical proof: {error}")))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| conflict(format!("invalid canonical proof: {error}")))
+            .map_err_context("canonical proof", conflict)?;
+        serde_json::from_slice(&bytes).map_err_context("invalid canonical proof", conflict)
     }
 
     pub(super) async fn validate_supervisor_proof(&self, side: &Session) -> io::Result<()> {
@@ -119,7 +118,7 @@ impl SessionStoreV2 {
         ) {
             return Ok(());
         }
-        supervisor::validate_identity(side).map_err(|error| conflict(error.to_string()))?;
+        supervisor::validate_identity(side).map_err_text(conflict)?;
         let proof = self.read_supervisor_proof().await?;
         Self::validate_supervisor_proof_value(side, proof)
     }
@@ -150,7 +149,7 @@ impl SessionStoreV2 {
         state: ProofState,
     ) -> io::Result<()> {
         let bytes = serde_json::to_vec(&SupervisorAuthorityProof::from_session(session, state))
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         if bytes.len() as u64 > SUPERVISOR_PROOF_MAX_BYTES {
             return Err(conflict("Supervisor proof exceeds bounded capacity"));
         }
@@ -178,7 +177,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
         let bytes = serde_json::to_vec(&SupervisorAuthorityProof::from_session(session, state))
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         if bytes.len() as u64 > SUPERVISOR_PROOF_MAX_BYTES {
             return Err(conflict("Supervisor proof exceeds bounded capacity"));
         }
@@ -246,7 +245,7 @@ impl SessionStoreV2 {
         guards: &Arc<SupervisorManagementGuards>,
     ) -> io::Result<()> {
         let bytes = serde_json::to_vec(&SupervisorAuthorityProof::from_session(updated, state))
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         if bytes.len() as u64 > SUPERVISOR_PROOF_MAX_BYTES {
             return Err(conflict("Supervisor proof exceeds bounded capacity"));
         }

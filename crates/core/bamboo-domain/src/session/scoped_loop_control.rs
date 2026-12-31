@@ -6,15 +6,14 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{LoopControlRequest, Session};
 use crate::{
-    canonical_json_bytes, ProjectId, RootActorRuntimePublisher, RootActorRuntimeWrite,
-    SessionActivationPort, SessionInboxClaim, SessionInboxOwnedClaim, SessionInboxPort,
-    SessionMessageBody, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SessionRuntimeInstruction, SupervisorReference,
+    canonical_json_bytes, ProjectId, ResultContext, RootActorRuntimePublisher,
+    RootActorRuntimeWrite, SessionActivationPort, SessionInboxClaim, SessionInboxOwnedClaim,
+    SessionInboxPort, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
+    SessionMessageKind, SessionRuntimeInstruction, SupervisorReference,
     DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
@@ -184,7 +183,7 @@ impl ScopedLoopControlInput {
             SessionRuntimeInstruction {
                 instruction: SCOPED_LOOP_INSTRUCTION.into(),
                 content: None,
-                data: Some(serde_json::to_value(self).map_err(|e| e.to_string())?),
+                data: Some(serde_json::to_value(self).stringify_err()?),
                 provider_message: None,
             },
             Utc::now(),
@@ -208,10 +207,7 @@ pub fn scoped_loop_control_input(
         unreachable!()
     };
     if envelope.kind != SessionMessageKind::RuntimeInstruction
-        || envelope.source
-            != (SessionMessageSource::Runtime {
-                subsystem: SCOPED_LOOP_SUBSYSTEM.into(),
-            })
+        || !envelope.source.is_runtime(SCOPED_LOOP_SUBSYSTEM)
         || instruction.content.is_some()
         || instruction.provider_message.is_some()
         || envelope.thread_id.is_some()
@@ -225,7 +221,7 @@ pub fn scoped_loop_control_input(
             .clone()
             .ok_or("Supervisor Loop input is absent")?,
     )
-    .map_err(|e| e.to_string())?;
+    .stringify_err()?;
     input.validate()?;
     if input.binding.target_session_id != envelope.target_session_id
         || envelope.correlation_id.as_deref() != Some(input.operation_id())
@@ -240,9 +236,9 @@ pub fn scoped_loop_operation_fingerprint(
     binding: &ScopedLoopControlBinding,
     command: &LoopControlRequest,
 ) -> String {
-    hex::encode(Sha256::digest(canonical_json_bytes(
+    crate::sha256_hex(&canonical_json_bytes(
         &serde_json::json!({"origin":binding,"command":command}),
-    )))
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,8 +264,7 @@ pub fn scoped_loop_consumptions(
     if bytes.len() > 64 * 1024 {
         return Err("Supervisor Loop consumption checkpoint is too large".into());
     }
-    let records: Vec<ScopedLoopControlConsumption> =
-        serde_json::from_str(bytes).map_err(|e| e.to_string())?;
+    let records: Vec<ScopedLoopControlConsumption> = serde_json::from_str(bytes).stringify_err()?;
     if records.len() > MAX_SCOPED_LOOP_CONSUMPTIONS {
         return Err("Supervisor Loop consumption limit exceeded".into());
     }
@@ -280,9 +275,7 @@ pub fn has_scoped_loop_consumption(session: &Session, envelope: &SessionMessageE
     let Ok(Some(input)) = scoped_loop_control_input(envelope) else {
         return false;
     };
-    let digest = hex::encode(Sha256::digest(canonical_json_bytes(
-        &envelope.idempotency_semantics(),
-    )));
+    let digest = crate::sha256_hex(&canonical_json_bytes(&envelope.idempotency_semantics()));
     scoped_loop_consumptions(session).is_ok_and(|records| {
         records.iter().any(|record| {
             record.input_id == envelope.id
@@ -303,7 +296,7 @@ pub fn scoped_loop_objective_origins(
     let Some(bytes) = session.metadata.get("runtime.counted_loop") else {
         return Ok(Vec::new());
     };
-    let state: serde_json::Value = serde_json::from_str(bytes).map_err(|e| e.to_string())?;
+    let state: serde_json::Value = serde_json::from_str(bytes).stringify_err()?;
     let Some(control) = state.get("control") else {
         return Ok(Vec::new());
     };
@@ -321,7 +314,7 @@ pub fn scoped_loop_objective_origins(
             continue;
         }
         let binding: ScopedLoopControlBinding =
-            serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            serde_json::from_value(value.clone()).stringify_err()?;
         binding.validate()?;
         if !origins.contains(&binding) {
             origins.push(binding);

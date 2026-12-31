@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer as _};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
-use super::recent_history::{file_version, opened_file_version, BoundedBytes, FileVersion};
+use super::recent_history::{file_version, opened_file_version, FileVersion};
 use super::{
     cold_main, compact_main, control_main::LogWatch, history_log, validate_session_id,
     SessionStoreV2,
@@ -208,10 +208,9 @@ impl HistoryIndex {
             return Ok(None);
         }
         main.provider_transcript = Default::default();
-        let mut serialized = BoundedBytes::new(MAX_INDEX_BYTES);
-        if serde_json::to_writer(&mut serialized, &main).is_err() {
+        let Ok(serialized) = bamboo_domain::json_size::encode(&main, MAX_INDEX_BYTES) else {
             return Ok(None);
-        }
+        };
         let control = serialized.into_boxed_slice();
         // The logical '[' precedes the first physical row. Subsequent
         // delimiters are one byte in both layouts. Quoted legacy fragments
@@ -374,7 +373,7 @@ impl SessionStoreV2 {
         validate_session_id(id)?;
         // Windows uses the canonical loader without opening/pinning an extra Main.
         let path = if cfg!(unix) {
-            self.session_json_path(id).await?
+            self.session_json_path(id).await
         } else {
             None
         };
@@ -384,7 +383,7 @@ impl SessionStoreV2 {
         };
         let _gate = self.lock_runtime_task_sidecar_shared().await?;
         if let Some((path, version, page)) = staged {
-            if self.session_json_path(id).await?.as_ref() == Some(&path) {
+            if self.session_json_path(id).await.as_ref() == Some(&path) {
                 let current = self.finish_session_read(id, page.control).await;
                 if page.index.is_current(file_version(&path).await, version) {
                     return current.map(|session| {

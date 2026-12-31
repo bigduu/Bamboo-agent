@@ -144,7 +144,7 @@ impl WorkReviewEvidence {
             .map_err(unavailable)?
             .as_deref()
             != Some(assignment_id)
-            || service.published()?.0 != commit
+            || service.published_commit()? != commit
         {
             return Err(Error::RevisionConflict);
         }
@@ -333,7 +333,7 @@ impl PreparedWorkReview {
         .map_err(|_| Error::RevisionConflict)?;
         if &current != scope
             || !matches!(authority.principal(), bamboo_tickets::Principal::Runtime)
-            || service.published()?.0 != commit
+            || service.published_commit()? != commit
         {
             return Err(Error::RevisionConflict);
         }
@@ -448,14 +448,12 @@ pub struct WorkReviewAdmission {
 impl WorkReviewAdmission {
     pub fn while_open<T>(&self, effect: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = self.gate.lock().map_err(|_| Error::RevisionConflict)?;
-        if self.shutdown.is_cancelled() {
-            return Err(Error::unavailable("Work Review admission closed"));
-        }
+        Error::unavailable_if(self.shutdown.is_cancelled(), "Work Review admission closed")?;
         effect()
     }
 
     fn stop(&self) {
-        let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = bamboo_domain::poison::recover_silently(self.gate.lock());
         self.shutdown.cancel();
     }
 }
@@ -635,11 +633,11 @@ pub fn settle_review(
     text: Option<&str>,
 ) -> Result<(WorkTokenReservation, Option<AdvisoryWorkReview>)> {
     let request = &reservation.request;
-    if request.purpose != ExecutionBudgetPurpose::SupervisorDecision
-        || !request.operation_id.starts_with("work-review/")
-    {
-        return Err(Error::denied("exact Work Review receipt required"));
-    }
+    Error::deny_if(
+        request.purpose != ExecutionBudgetPurpose::SupervisorDecision
+            || !request.operation_id.starts_with("work-review/"),
+        "exact Work Review receipt required",
+    )?;
     let usage = match usage {
         WorkReviewUsage::Observed(usage)
             if usage.prompt_tokens != 0

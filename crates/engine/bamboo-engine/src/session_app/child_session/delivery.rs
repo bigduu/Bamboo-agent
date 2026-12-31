@@ -220,10 +220,7 @@ where
     if initial.role != Role::User
         || prefix.iter().any(|m| m.role != Role::System)
         || child.child_launch_generation() != 1
-        || child
-            .metadata
-            .get("spawned_by")
-            .is_none_or(|s| s != "SubAgent")
+        || child.raw_metadata("spawned_by") != Some("SubAgent")
         || child
             .session_inbox_admission()
             .and_then(|s| s.latest_admitted_id())
@@ -251,8 +248,7 @@ where
         let Some(i) = team_review::intent::request(&saved) else {
             return false;
         };
-        if saved.id != parent.id
-            || saved.created_at != parent.created_at
+        if !saved.same_birth(parent)
             || saved.messages[i] != *request
             || !local_member(&saved, child)
         {
@@ -644,7 +640,7 @@ impl Report {
 
     pub(crate) fn validate(&self, raw: &str, retried: bool) -> Option<(String, Value)> {
         let canonical = self.canonical(raw)?;
-        let mut proof = json!({"raw_sha256":hex::encode(Sha256::digest(raw.as_bytes())),
+        let mut proof = json!({"raw_sha256":bamboo_domain::sha256_hex(raw.as_bytes()),
             "normalized": canonical!=raw.trim(),"retried":retried});
         if let Some(check) = &self.check {
             proof[check.marker()] = json!(true);
@@ -839,7 +835,7 @@ pub(crate) fn bind_followup(
         source.assignment_sha256,
         source.input_sha256
     ]);
-    meta["child_followup_sha256"] = json!(hex::encode(Sha256::digest(key.to_string().as_bytes())));
+    meta["child_followup_sha256"] = json!(bamboo_domain::sha256_hex(key.to_string().as_bytes()));
     if failure {
         meta["child_failed_source_sha256"] = json!(team_review::source_digest(source));
     }

@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,7 @@ const EMPTY_REPLY: &str = "auto-dream returned empty content";
 const EXTRACTION_STALLED: &str = "AutoDream extraction declared remaining candidates but its continuation page made no safe, deduplicated progress";
 
 pub const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
+pub(crate) const GARDENER_RUNTIME_SESSION_ID: &str = "__gardener__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
 const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
 const NOTEBOOK_SYSTEM_PROMPT: &str = "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences.";
@@ -80,24 +82,6 @@ fn provider_session_alias(index: usize) -> String {
     format!("source-session-{:04}", index + 1)
 }
 
-fn provider_project_alias(index: usize) -> String {
-    format!("source-project-{:04}", index + 1)
-}
-
-fn restore_provider_session_alias(
-    session_id: &mut Option<String>,
-    provider_aliases: &HashMap<String, String>,
-) -> bool {
-    let Some(alias) = session_id.as_deref().and_then(bamboo_domain::trim_nonempty) else {
-        return true;
-    };
-    let Some(authoritative) = provider_aliases.get(alias) else {
-        return false;
-    };
-    *session_id = Some(authoritative.clone());
-    true
-}
-
 fn sanitize_title_and_optional_source(
     title: &str,
     source: Option<&str>,
@@ -119,33 +103,23 @@ fn to_consolidation_sessions(
         .enumerate()
         .map(|(index, (entry, summary))| {
             let mut sources = vec![entry.title.as_str()];
-            if let Some(last_run_status) = entry.last_run_status.as_deref() {
-                sources.push(last_run_status);
-            }
-            if let Some(summary) = summary.as_deref() {
-                sources.push(summary);
-            }
-            if !extraction_sources_are_secret_safe(&sources) {
-                return ConsolidationSessionInfo {
-                    id: provider_session_alias(index),
-                    title: REDACTED_EXTRACTION_SOURCE.to_string(),
-                    kind: format!("{:?}", entry.kind),
-                    updated_at: entry.updated_at.to_rfc3339(),
-                    message_count: entry.message_count,
-                    last_run_status: None,
-                    summary: None,
-                };
-            }
-
-            let (title, summary) =
-                sanitize_title_and_optional_source(&entry.title, summary.as_deref());
+            sources.extend(entry.last_run_status.as_deref());
+            sources.extend(summary.as_deref());
+            let (title, summary, last_run_status) = if extraction_sources_are_secret_safe(&sources)
+            {
+                let (title, summary) =
+                    sanitize_title_and_optional_source(&entry.title, summary.as_deref());
+                (title, summary, entry.last_run_status.clone())
+            } else {
+                (REDACTED_EXTRACTION_SOURCE.to_owned(), None, None)
+            };
             ConsolidationSessionInfo {
                 id: provider_session_alias(index),
                 title,
                 kind: format!("{:?}", entry.kind),
                 updated_at: entry.updated_at.to_rfc3339(),
                 message_count: entry.message_count,
-                last_run_status: entry.last_run_status.clone(),
+                last_run_status,
                 summary,
             }
         })
@@ -162,7 +136,26 @@ pub struct AutoDreamContext {
     pub provider_registry: Arc<ProviderRegistry>,
 }
 
-pub(crate) fn resolve_background_target(
+impl AutoDreamContext {
+    pub(crate) async fn memory_config(&self) -> bamboo_config::MemoryConfig {
+        self.config
+            .read()
+            .await
+            .memory()
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Resolve against live configuration only after a pass has found work.
+    pub(crate) async fn background_target(
+        &self,
+    ) -> Result<Option<(Arc<dyn LLMProvider>, String)>, String> {
+        let current = self.config.read().await;
+        resolve_background_target(self, &current)
+    }
+}
+
+fn resolve_background_target(
     ctx: &AutoDreamContext,
     snapshot: &Config,
 ) -> Result<Option<(Arc<dyn LLMProvider>, String)>, String> {
@@ -176,18 +169,14 @@ pub(crate) fn resolve_background_target(
         let injected = ctx
             .provider
             .legacy_injected_provider_snapshot()
-            .map_err(|error| {
-                format!("Configured background model route is unavailable: {error}")
-            })?;
+            .error_context("Configured background model route is unavailable")?;
         let direct = injected.as_ref().unwrap_or(&ctx.provider);
         let target =
             bamboo_domain::ProviderModelRef::new(snapshot.effective_default_provider(), &model);
         let admitted = ctx
             .provider_registry
             .validate_legacy_direct_provider(snapshot, &target, direct, injected.is_some())
-            .map_err(|error| {
-                format!("Configured background model route is unavailable: {error}")
-            })?;
+            .error_context("Configured background model route is unavailable")?;
         if admitted {
             return Ok(Some((direct.clone(), model)));
         }
@@ -198,7 +187,7 @@ pub(crate) fn resolve_background_target(
         &ctx.provider_registry,
     )
     .map(|target| target.map(|target| (target.provider, target.model_name)))
-    .map_err(|error| format!("Configured background model route is unavailable: {error}"))
+    .error_context("Configured background model route is unavailable")
 }
 
 fn memory_store_for_context(ctx: &AutoDreamContext) -> MemoryStore {
@@ -340,31 +329,23 @@ fn sanitized_extraction_candidate_info(
 ) -> DreamCandidateInfo {
     let updated_at = session.entry.updated_at.to_rfc3339();
     let mut sources = vec![session.entry.title.as_str()];
-    if let Some(summary) = session.summary.as_deref() {
-        sources.push(summary);
-    }
+    sources.extend(session.summary.as_deref());
     for (topic, content) in &session.topics {
         sources.push(topic);
         sources.push(content);
     }
-    if !extraction_sources_are_secret_safe(&sources) {
-        return DreamCandidateInfo {
-            session_id: provider_session_id,
-            title: REDACTED_EXTRACTION_SOURCE.to_string(),
-            project_key: provider_project_key.clone(),
-            updated_at,
-            summary: None,
-            topics: Vec::new(),
-        };
-    }
-
-    let (title, summary) =
-        sanitize_title_and_optional_source(&session.entry.title, session.summary.as_deref());
-    let topics = session
-        .topics
-        .iter()
-        .map(|(topic, content)| sanitize_extraction_source_pair(topic, content))
-        .collect();
+    let (title, summary, topics) = if extraction_sources_are_secret_safe(&sources) {
+        let (title, summary) =
+            sanitize_title_and_optional_source(&session.entry.title, session.summary.as_deref());
+        let topics = session
+            .topics
+            .iter()
+            .map(|(topic, content)| sanitize_extraction_source_pair(topic, content))
+            .collect();
+        (title, summary, topics)
+    } else {
+        (REDACTED_EXTRACTION_SOURCE.to_owned(), None, Vec::new())
+    };
 
     DreamCandidateInfo {
         session_id: provider_session_id,
@@ -480,9 +461,7 @@ fn render_retrieval_extraction_item(item: &RetrievalExtractionSourceItem) -> Str
         item.source_item_ordinal,
         item.session_message_ordinal,
         item.role,
-        item.retrieval_event_ordinal
-            .map(|ordinal| ordinal.to_string())
-            .unwrap_or_else(|| "(none)".to_string()),
+        item.retrieval_event_ordinal.map_or_else(|| "(none)".to_string(), |ordinal| ordinal.to_string()),
         item.content_segment_ordinal,
         item.content_segment_count,
         content,
@@ -827,9 +806,7 @@ fn build_retrieval_window_extraction_batches_with_ranges(
             let mut rendered = String::from("# Retrieval-window extraction delta v1\n\n");
             rendered.push_str(&format!(
                 "- extraction_watermark: {}\n- batch: {}/{}\n- eligible_retrieval_events: {}\n- eligible_messages: {}\n- source_items_in_batch: {}\n- distinct_messages_in_batch: {}\n- continuation_overlap_items_in_batch: {}\n- max_source_items_per_batch: {}\n- max_characters_per_batch: {}\n- truncated: false\n- continuation: {}\n",
-                extraction_watermark
-                    .map(|watermark| watermark.to_rfc3339())
-                    .unwrap_or_else(|| "(none)".to_string()),
+                extraction_watermark.map_or_else(|| "(none)".to_string(), |watermark| watermark.to_rfc3339()),
                 batch_index + 1,
                 batch_count,
                 eligible_event_ids.len(),
@@ -1183,15 +1160,6 @@ struct RetrievalSourceState {
 }
 
 #[derive(Debug)]
-struct PreparedExtractionBatch {
-    context_index: usize,
-    checkpoint_id: String,
-    source_message_ids: Vec<String>,
-    source_message_fingerprints: BTreeMap<String, String>,
-    extracted: ExtractedCandidateBatch,
-}
-
-#[derive(Debug)]
 struct PendingExtractionBatch {
     context_index: usize,
     source_message_ids: Vec<String>,
@@ -1216,11 +1184,6 @@ struct StoredExtractionTransaction {
 struct ReplayedExtractionSource {
     watermark: DateTime<Utc>,
     topics_fingerprint: Option<String>,
-}
-
-#[derive(Debug)]
-struct RebuiltRetrievalContexts {
-    contexts: Vec<CandidateSessionContext>,
 }
 
 fn extraction_topics_fingerprint(topics: &[(String, String)]) -> String {
@@ -1253,35 +1216,23 @@ fn extraction_topics_fingerprints_by_session(
         .collect()
 }
 
-fn source_message_ids_for_prompt(session: &CandidateSessionContext) -> Vec<String> {
+fn extraction_prompt_and_sources(session: &CandidateSessionContext) -> (String, Vec<String>) {
     let sanitized = sanitized_extraction_candidate_info(
         session,
         provider_session_alias(0),
         session
             .project_key
             .as_ref()
-            .map(|_| provider_project_alias(0)),
+            .map(|_| "source-project-0001".to_owned()),
     );
     // Sanitization can omit the entire summary (for example, an unsafe title).
     // Do not claim coverage for input that was redacted or withheld.
-    if sanitized.summary.is_some() && sanitized.summary == session.summary {
+    let source_ids = if sanitized.summary.is_some() && sanitized.summary == session.summary {
         session.source_message_ids.clone()
     } else {
         Vec::new()
-    }
-}
-
-fn extraction_prompt(session: &CandidateSessionContext) -> String {
-    let provider_session_id = provider_session_alias(0);
-    let provider_project_key = session
-        .project_key
-        .as_ref()
-        .map(|_| provider_project_alias(0));
-    build_extraction_prompt(&[sanitized_extraction_candidate_info(
-        session,
-        provider_session_id,
-        provider_project_key,
-    )])
+    };
+    (build_extraction_prompt(&[sanitized]), source_ids)
 }
 
 fn extraction_checkpoint_session_key(session_id: &str) -> String {
@@ -1353,8 +1304,7 @@ fn build_pending_extraction_batches(
         .iter()
         .enumerate()
         .map(|(context_index, session)| {
-            let prompt = extraction_prompt(session);
-            let source_message_ids = source_message_ids_for_prompt(session);
+            let (prompt, source_message_ids) = extraction_prompt_and_sources(session);
             // Bind retry identity to the host coverage without exposing IDs in
             // the provider prompt. Replaced messages with identical prose must
             // not reuse a checkpoint's provenance.
@@ -1489,9 +1439,9 @@ async fn retrieval_source_is_acknowledged(
         }
     };
     let state = serde_json::from_slice::<RetrievalSourceState>(&raw)
-        .map_err(|error| format!("failed to parse AutoDream retrieval source state: {error}"))?;
+        .error_context("failed to parse AutoDream retrieval source state")?;
     let source_updated_at = DateTime::parse_from_rfc3339(&state.source_updated_at)
-        .map_err(|error| format!("invalid AutoDream retrieval source timestamp: {error}"))?
+        .error_context("invalid AutoDream retrieval source timestamp")?
         .with_timezone(&Utc);
     if state.version != RETRIEVAL_SOURCE_STATE_VERSION
         || state.session_key != extraction_checkpoint_session_key(&session.id)
@@ -1501,6 +1451,32 @@ async fn retrieval_source_is_acknowledged(
         return Err("AutoDream retrieval source state identity mismatch".to_string());
     }
     Ok(extraction_watermark.is_some_and(|watermark| watermark >= source_updated_at))
+}
+
+// Only the first writer wins. The caller decides whether a collision
+// requires validating the published state or just skipping a checkpoint.
+async fn publish_dream_file(
+    parent: &Path,
+    path: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let temporary_path = parent.join(format!(".{prefix}.{}.tmp", uuid::Uuid::new_v4()));
+    let write_result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary_path)
+            .await?;
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::hard_link(&temporary_path, path).await
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&temporary_path).await;
+    write_result
 }
 
 async fn write_retrieval_source_state(
@@ -1516,41 +1492,24 @@ async fn write_retrieval_source_state(
         source_updated_at: source_updated_at.to_string(),
     };
     DateTime::parse_from_rfc3339(source_updated_at)
-        .map_err(|error| format!("invalid retrieval source watermark: {error}"))?;
+        .error_context("invalid retrieval source watermark")?;
     let bytes = serde_json::to_vec_pretty(&state)
-        .map_err(|error| format!("failed to serialize retrieval source state: {error}"))?;
+        .error_context("failed to serialize retrieval source state")?;
     let path = retrieval_source_state_path(ctx, session_id, first_retrieval_event_key);
     let parent = path
         .parent()
         .ok_or_else(|| "AutoDream retrieval source state has no parent directory".to_string())?;
     tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|error| format!("failed to create retrieval source state directory: {error}"))?;
-    let temporary_path = parent.join(format!(".retrieval-source.{}.tmp", uuid::Uuid::new_v4()));
-    let write_result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::hard_link(&temporary_path, &path).await
-    }
-    .await;
-    let _ = tokio::fs::remove_file(&temporary_path).await;
-    match write_result {
+        .error_context("failed to create retrieval source state directory")?;
+    match publish_dream_file(parent, &path, "retrieval-source", &bytes).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing = tokio::fs::read(&path)
                 .await
-                .map_err(|error| format!("failed to reread retrieval source state: {error}"))?;
-            let existing =
-                serde_json::from_slice::<RetrievalSourceState>(&existing).map_err(|error| {
-                    format!("failed to parse existing retrieval source state: {error}")
-                })?;
+                .error_context("failed to reread retrieval source state")?;
+            let existing = serde_json::from_slice::<RetrievalSourceState>(&existing)
+                .error_context("failed to parse existing retrieval source state")?;
             if existing.version != state.version
                 || existing.session_key != state.session_key
                 || existing.first_retrieval_event_key != state.first_retrieval_event_key
@@ -1611,7 +1570,7 @@ async fn read_extraction_checkpoint(
         }
     };
     let mut checkpoint: ExtractionCheckpoint = serde_json::from_slice(&raw)
-        .map_err(|error| format!("failed to parse AutoDream extraction checkpoint: {error}"))?;
+        .error_context("failed to parse AutoDream extraction checkpoint")?;
     if !(3..=EXTRACTION_CHECKPOINT_VERSION).contains(&checkpoint.version)
         || checkpoint.batch_id != checkpoint_id
         || checkpoint.session_key.len() != 64
@@ -1662,33 +1621,14 @@ async fn write_extraction_checkpoint(
 ) -> Result<bool, String> {
     validate_extracted_candidate_batch(&checkpoint.extracted)?;
     let bytes = serde_json::to_vec_pretty(checkpoint)
-        .map_err(|error| format!("failed to serialize AutoDream extraction checkpoint: {error}"))?;
+        .error_context("failed to serialize AutoDream extraction checkpoint")?;
     let parent = path
         .parent()
         .ok_or_else(|| "AutoDream extraction checkpoint has no parent directory".to_string())?;
     tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|error| format!("failed to create AutoDream checkpoint directory: {error}"))?;
-    let temporary_path = parent.join(format!(
-        ".{}.{}.tmp",
-        checkpoint.batch_id,
-        uuid::Uuid::new_v4()
-    ));
-    let write_result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::hard_link(&temporary_path, path).await
-    }
-    .await;
-    let _ = tokio::fs::remove_file(&temporary_path).await;
-    match write_result {
+        .error_context("failed to create AutoDream checkpoint directory")?;
+    match publish_dream_file(parent, path, &checkpoint.batch_id, &bytes).await {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(format!(
@@ -1715,39 +1655,43 @@ async fn remove_extraction_checkpoint(
     }
 }
 
+async fn extraction_checkpoint_entries(
+    ctx: &AutoDreamContext,
+    session_id: &str,
+) -> Result<Option<tokio::fs::ReadDir>, String> {
+    let directory = extraction_checkpoint_session_dir(ctx, session_id);
+    match tokio::fs::read_dir(directory).await {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "failed to inspect AutoDream extraction checkpoints: {error}"
+        )),
+    }
+}
+
+fn checkpoint_file_id(path: &Path) -> Option<&str> {
+    let id = path.file_name()?.to_str()?.strip_suffix(".json")?;
+    (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
 async fn load_extraction_checkpoint_transactions(
     ctx: &AutoDreamContext,
     session_id: &str,
 ) -> Result<Vec<StoredExtractionTransaction>, String> {
-    let directory = extraction_checkpoint_session_dir(ctx, session_id);
-    let mut entries = match tokio::fs::read_dir(&directory).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect AutoDream extraction checkpoints: {error}"
-            ));
-        }
+    let Some(mut entries) = extraction_checkpoint_entries(ctx, session_id).await? else {
+        return Ok(Vec::new());
     };
     let expected_session_key = extraction_checkpoint_session_key(session_id);
     let mut grouped: HashMap<String, Vec<ExtractionCheckpoint>> = HashMap::new();
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|error| format!("failed to enumerate AutoDream extraction checkpoints: {error}"))?
+        .error_context("failed to enumerate AutoDream extraction checkpoints")?
     {
         let path = entry.path();
-        let Some(checkpoint_id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-        else {
+        let Some(checkpoint_id) = checkpoint_file_id(&path) else {
             continue;
         };
-        if checkpoint_id.len() != 64 || !checkpoint_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            continue;
-        }
         let checkpoint = read_extraction_checkpoint(&path, checkpoint_id)
             .await?
             .ok_or_else(|| {
@@ -1813,33 +1757,19 @@ async fn remove_superseded_extraction_checkpoints(
     session_id: &str,
     retained_checkpoint_ids: &HashSet<String>,
 ) -> Result<(), String> {
-    let directory = extraction_checkpoint_session_dir(ctx, session_id);
-    let mut entries = match tokio::fs::read_dir(&directory).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect AutoDream extraction checkpoints: {error}"
-            ));
-        }
+    let Some(mut entries) = extraction_checkpoint_entries(ctx, session_id).await? else {
+        return Ok(());
     };
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|error| format!("failed to enumerate AutoDream extraction checkpoints: {error}"))?
+        .error_context("failed to enumerate AutoDream extraction checkpoints")?
     {
         let path = entry.path();
-        let Some(checkpoint_id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-        else {
+        let Some(checkpoint_id) = checkpoint_file_id(&path) else {
             continue;
         };
-        if checkpoint_id.len() != 64
-            || !checkpoint_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || retained_checkpoint_ids.contains(checkpoint_id)
-        {
+        if retained_checkpoint_ids.contains(checkpoint_id) {
             continue;
         }
         match tokio::fs::remove_file(&path).await {
@@ -1860,7 +1790,7 @@ async fn rebuild_retrieval_contexts_after_checkpoint_replay(
     template: &CandidateSessionContext,
     acknowledged_watermark: DateTime<Utc>,
     acknowledged_topics_fingerprint: Option<&str>,
-) -> Result<RebuiltRetrievalContexts, String> {
+) -> Result<Vec<CandidateSessionContext>, String> {
     let session = ctx
         .storage
         .load_session(&template.session_id)
@@ -1947,7 +1877,7 @@ async fn rebuild_retrieval_contexts_after_checkpoint_replay(
             retrieval_event_key: Some(retrieval_event_key),
         });
     }
-    Ok(RebuiltRetrievalContexts { contexts })
+    Ok(contexts)
 }
 
 #[cfg(test)]
@@ -1984,15 +1914,6 @@ async fn extract_and_persist_durable_candidates_with_project_resolver(
     let mut pending_batches = build_pending_extraction_batches(model, &extraction_sessions);
     let mut pending_indexes_by_session =
         assign_pending_extraction_transactions(&extraction_sessions, &mut pending_batches);
-    let mut source_updated_at_by_session = extraction_sessions
-        .iter()
-        .map(|session| {
-            (
-                session.session_id.clone(),
-                session.entry.updated_at.to_rfc3339(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
     let mut total_writes = ExtractionWrites::default();
     let mut completed_transactions = HashSet::new();
     let mut replayed_watermarks = HashMap::new();
@@ -2192,20 +2113,11 @@ async fn extract_and_persist_durable_candidates_with_project_resolver(
                 replayed.topics_fingerprint.as_deref(),
             )
             .await?;
-            extraction_sessions.extend(rebuilt.contexts);
+            extraction_sessions.extend(rebuilt);
         }
         pending_batches = build_pending_extraction_batches(model, &extraction_sessions);
         pending_indexes_by_session =
             assign_pending_extraction_transactions(&extraction_sessions, &mut pending_batches);
-        source_updated_at_by_session = extraction_sessions
-            .iter()
-            .map(|session| {
-                (
-                    session.session_id.clone(),
-                    session.entry.updated_at.to_rfc3339(),
-                )
-            })
-            .collect();
         for (session_id, pending_indexes) in &pending_indexes_by_session {
             let retained = pending_indexes
                 .iter()
@@ -2227,119 +2139,103 @@ async fn extract_and_persist_durable_candidates_with_project_resolver(
         return Ok(total_writes);
     }
 
+    let source_updated_at_by_session = extraction_sessions
+        .iter()
+        .map(|session| {
+            (
+                session.session_id.clone(),
+                session.entry.updated_at.to_rfc3339(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
     let mut prepared_batches = Vec::with_capacity(pending_batches.len());
     let mut checkpoint_ids_by_session: HashMap<String, Vec<String>> = HashMap::new();
-    for pending in &pending_batches {
-        checkpoint_ids_by_session
-            .entry(
-                extraction_sessions[pending.context_index]
-                    .session_id
-                    .clone(),
-            )
-            .or_default()
-            .push(pending.checkpoint_id.clone());
-    }
-
     // Complete and durably checkpoint every provider batch before either sink
     // starts. A later provider failure therefore produces zero sink writes.
-    for pending in pending_batches {
-        let session = &extraction_sessions[pending.context_index];
+    for mut pending in pending_batches {
+        let session = &mut extraction_sessions[pending.context_index];
+        checkpoint_ids_by_session
+            .entry(session.session_id.clone())
+            .or_default()
+            .push(pending.checkpoint_id.clone());
         let source_updated_at = source_updated_at_by_session
             .get(&session.session_id)
             .expect("every pending Session has a source watermark");
         let checkpoint_path =
             extraction_checkpoint_path(ctx, &session.session_id, &pending.checkpoint_id);
-        let (extracted, source_message_ids, source_message_fingerprints) =
-            match read_extraction_checkpoint(&checkpoint_path, &pending.checkpoint_id).await? {
-                Some(checkpoint) => {
-                    if !checkpoint_matches_pending_batch(
-                        &checkpoint,
-                        &session.session_id,
-                        source_updated_at,
-                        &pending,
-                    ) {
-                        return Err("AutoDream pending checkpoint metadata mismatch".to_string());
-                    }
-                    (
-                        checkpoint.extracted,
-                        checkpoint.source_message_ids,
-                        checkpoint.source_message_fingerprints,
-                    )
+        let prompt = std::mem::take(&mut pending.prompt);
+        let validate = |checkpoint: ExtractionCheckpoint, mismatch: &str| {
+            if checkpoint_matches_pending_batch(
+                &checkpoint,
+                &session.session_id,
+                source_updated_at,
+                &pending,
+            ) {
+                Ok(checkpoint)
+            } else {
+                Err(mismatch.to_owned())
+            }
+        };
+        let checkpoint = match read_extraction_checkpoint(&checkpoint_path, &pending.checkpoint_id)
+            .await?
+        {
+            Some(checkpoint) => {
+                validate(checkpoint, "AutoDream pending checkpoint metadata mismatch")?
+            }
+            None => {
+                let extracted =
+                    extract_durable_candidate_batch(provider, model, prompt, &session.session_id)
+                        .await?;
+                let checkpoint = ExtractionCheckpoint {
+                    version: EXTRACTION_CHECKPOINT_VERSION,
+                    batch_id: pending.checkpoint_id.clone(),
+                    session_key: extraction_checkpoint_session_key(&session.session_id),
+                    source_scope_fingerprint: Some(pending.source_scope_fingerprint.clone()),
+                    source_updated_at: source_updated_at.clone(),
+                    transaction_id: pending.transaction_id.clone(),
+                    batch_index: pending.batch_index,
+                    batch_count: pending.batch_count,
+                    topics_fingerprint: Some(pending.topics_fingerprint.clone()),
+                    source_message_ids: pending.source_message_ids.clone(),
+                    source_message_fingerprints: pending.source_message_fingerprints.clone(),
+                    extracted,
+                };
+                if write_extraction_checkpoint(&checkpoint_path, &checkpoint).await? {
+                    checkpoint
+                } else {
+                    let published =
+                        read_extraction_checkpoint(&checkpoint_path, &pending.checkpoint_id)
+                            .await?
+                            .ok_or_else(|| {
+                                "concurrent AutoDream checkpoint disappeared before reuse"
+                                    .to_string()
+                            })?;
+                    validate(
+                        published,
+                        "concurrent AutoDream checkpoint metadata mismatch",
+                    )?
                 }
-                None => {
-                    let extracted = extract_durable_candidate_batch(
-                        provider,
-                        model,
-                        pending.prompt.clone(),
-                        &session.session_id,
-                    )
-                    .await?;
-                    let checkpoint = ExtractionCheckpoint {
-                        version: EXTRACTION_CHECKPOINT_VERSION,
-                        batch_id: pending.checkpoint_id.clone(),
-                        session_key: extraction_checkpoint_session_key(&session.session_id),
-                        source_scope_fingerprint: Some(pending.source_scope_fingerprint.clone()),
-                        source_updated_at: source_updated_at.clone(),
-                        transaction_id: pending.transaction_id.clone(),
-                        batch_index: pending.batch_index,
-                        batch_count: pending.batch_count,
-                        topics_fingerprint: Some(pending.topics_fingerprint.clone()),
-                        source_message_ids: pending.source_message_ids.clone(),
-                        source_message_fingerprints: pending.source_message_fingerprints.clone(),
-                        extracted: extracted.clone(),
-                    };
-                    if write_extraction_checkpoint(&checkpoint_path, &checkpoint).await? {
-                        (
-                            extracted,
-                            pending.source_message_ids.clone(),
-                            pending.source_message_fingerprints.clone(),
-                        )
-                    } else {
-                        let checkpoint =
-                            read_extraction_checkpoint(&checkpoint_path, &pending.checkpoint_id)
-                                .await?
-                                .ok_or_else(|| {
-                                    "concurrent AutoDream checkpoint disappeared before reuse"
-                                        .to_string()
-                                })?;
-                        if !checkpoint_matches_pending_batch(
-                            &checkpoint,
-                            &session.session_id,
-                            source_updated_at,
-                            &pending,
-                        ) {
-                            return Err(
-                                "concurrent AutoDream checkpoint metadata mismatch".to_string()
-                            );
-                        }
-                        (
-                            checkpoint.extracted,
-                            checkpoint.source_message_ids,
-                            checkpoint.source_message_fingerprints,
-                        )
-                    }
-                }
-            };
-        prepared_batches.push(PreparedExtractionBatch {
-            context_index: pending.context_index,
-            checkpoint_id: pending.checkpoint_id,
-            source_message_ids,
-            source_message_fingerprints,
-            extracted,
-        });
+            }
+        };
+        // One pending batch per source context. Reuse this owned context, including
+        // the winner's coverage if another writer published the checkpoint first.
+        session.source_message_ids = checkpoint.source_message_ids;
+        session.source_message_fingerprints = checkpoint.source_message_fingerprints;
+        prepared_batches.push((
+            pending.context_index,
+            pending.checkpoint_id,
+            checkpoint.extracted,
+        ));
     }
 
-    for batch in prepared_batches {
-        let mut source_context = extraction_sessions[batch.context_index].clone();
-        source_context.source_message_ids = batch.source_message_ids;
-        source_context.source_message_fingerprints = batch.source_message_fingerprints;
+    for (context_index, checkpoint_id, extracted) in prepared_batches {
         let writes = persist_durable_candidate_batch_with_project_resolver(
             ctx,
             memory,
             ledger,
-            std::slice::from_ref(&source_context),
-            batch.extracted,
-            &batch.checkpoint_id,
+            std::slice::from_ref(&extraction_sessions[context_index]),
+            extracted,
+            &checkpoint_id,
             project_resolver,
             current_store_is_project_scoped,
         )
@@ -2385,18 +2281,26 @@ async fn extract_durable_candidate_batch(
     let mut ledger = Vec::new();
     let mut memory_fingerprints = HashSet::new();
     let mut ledger_fingerprints = HashSet::new();
-    let provider_aliases = HashMap::from([(provider_session_alias(0), session_id.to_string())]);
+    // Each extraction request covers exactly one source, including continuation pages.
+    let expected = provider_session_alias(0);
+    let restore_source = |source: &mut Option<String>| {
+        if let Some(alias) = source.as_deref().and_then(bamboo_domain::trim_nonempty) {
+            if alias != expected {
+                return false;
+            }
+            *source = Some(session_id.to_owned());
+        }
+        true
+    };
 
     let mut retry_available = true;
     for page_index in 0..EXTRACTION_MAX_PAGES_PER_SOURCE_BATCH {
         let (mut page, source_exhausted) =
             collect_extraction_page(provider, model, request_prompt, &mut retry_available).await?;
-        page.memory.retain_mut(|candidate| {
-            restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
-        });
-        page.ledger.retain_mut(|candidate| {
-            restore_provider_session_alias(&mut candidate.session_id, &provider_aliases)
-        });
+        page.memory
+            .retain_mut(|candidate| restore_source(&mut candidate.session_id));
+        page.ledger
+            .retain_mut(|candidate| restore_source(&mut candidate.session_id));
         let memory_count_before = memory.len();
         let ledger_count_before = ledger.len();
 
@@ -2406,7 +2310,7 @@ async fn extract_durable_candidate_batch(
             .filter(durable_candidate_is_secret_safe)
         {
             let fingerprint = serde_json::to_string(&candidate)
-                .map_err(|error| format!("failed to fingerprint memory candidate: {error}"))?;
+                .error_context("failed to fingerprint memory candidate")?;
             if memory_fingerprints.insert(fingerprint) {
                 memory.push(candidate);
             }
@@ -2417,7 +2321,7 @@ async fn extract_durable_candidate_batch(
             .filter(ledger_candidate_is_secret_safe)
         {
             let fingerprint = serde_json::to_string(&candidate)
-                .map_err(|error| format!("failed to fingerprint Ledger candidate: {error}"))?;
+                .error_context("failed to fingerprint Ledger candidate")?;
             if ledger_fingerprints.insert(fingerprint) {
                 ledger.push(candidate);
             }
@@ -2447,13 +2351,9 @@ async fn collect_extraction_page(
 ) -> Result<(ExtractedCandidateBatch, bool), String> {
     let mut page_limit = EXTRACTION_MAX_CANDIDATES;
     loop {
-        let raw = collect_complete_stream_text(
-            provider.clone(),
-            model,
-            EXTRACTION_SYSTEM_PROMPT,
-            &prompt,
-        )
-        .await?;
+        let raw = MemoryTask::Dream
+            .collect(provider.as_ref(), model, EXTRACTION_SYSTEM_PROMPT, &prompt)
+            .await?;
         let error = if raw.chars().nth(EXTRACTION_MAX_RESPONSE_CHARS).is_some() {
             format!("AutoDream extraction page exceeded {EXTRACTION_MAX_RESPONSE_CHARS} characters")
         } else {
@@ -2497,7 +2397,7 @@ fn parse_extraction_page(
             );
         }
         Vec::<LedgerExtractionCandidate>::deserialize(&value["ledger_candidates"])
-            .map_err(|error| format!("invalid Ledger candidates on extraction retry: {error}"))?
+            .error_context("invalid Ledger candidates on extraction retry")?
     } else {
         parse_ledger_candidates(raw)
     };
@@ -2552,7 +2452,7 @@ fn extraction_continuation_prompt(
         "candidates": memory,
         "ledger_candidates": ledger,
     }))
-    .map_err(|error| format!("failed to serialize extraction continuation state: {error}"))?;
+    .error_context("failed to serialize extraction continuation state")?;
     Ok(format!(
         "{base_prompt}\n\n## Exhaustive continuation page {page_number}\n\
 The preceding response declared source_exhausted=false. Re-examine the same source, skip every candidate in already_returned, and return the next page only. Do not acknowledge exhaustion until every remaining durable-memory candidate has been emitted.\n\
@@ -2641,7 +2541,7 @@ async fn validate_captured_source(
         .storage
         .load_session(session_id)
         .await
-        .map_err(|error| format!("failed to verify extraction content: {error}"))?
+        .error_context("failed to verify extraction content")?
         .ok_or_else(|| "extraction source session no longer exists".to_string())?;
     if !captured_source_is_current(&source, ids, fingerprints) {
         return Err("extraction source content changed or has incomplete proof".to_string());
@@ -2661,7 +2561,7 @@ async fn validate_source_message_ids(
         .storage
         .load_session(session_id)
         .await
-        .map_err(|error| format!("failed to verify extraction source: {error}"))?
+        .error_context("failed to verify extraction source")?
         .ok_or_else(|| "extraction source session no longer exists".to_string())?;
     let mut seen = HashSet::new();
     if ids.iter().any(|id| {
@@ -2850,9 +2750,7 @@ async fn persist_durable_candidate_batch_with_project_resolver(
             let existing = write_memory
                 .list_memory_documents(scope, write_project_key.as_deref())
                 .await
-                .map_err(|error| {
-                    format!("failed to inspect durable extraction retry state: {error}")
-                })?;
+                .error_context("failed to inspect durable extraction retry state")?;
             let fingerprints = existing
                 .into_iter()
                 .filter(|document| document.frontmatter.status == DurableMemoryStatus::Active)
@@ -2978,7 +2876,7 @@ async fn verify_ledger_source_scopes(
             .storage
             .load_session(id)
             .await
-            .map_err(|error| format!("failed to verify Ledger candidate source: {error}"))?
+            .error_context("failed to verify Ledger candidate source")?
         else {
             continue;
         };
@@ -3063,7 +2961,7 @@ async fn persist_ledger_candidates(
             project_key.as_deref(),
             LedgerSuggestionIdentity::from(&record),
         ))
-        .map_err(|error| format!("failed to identify Ledger suggestion: {error}"))?;
+        .error_context("failed to identify Ledger suggestion")?;
         let mut digest = Sha256::new();
         digest.update(b"bamboo-auto-dream-ledger-suggestion-v1\0");
         digest.update(provenance);
@@ -3093,51 +2991,57 @@ async fn persist_ledger_candidates(
     Ok(writes)
 }
 
-async fn collect_complete_stream_text(
-    provider: Arc<dyn LLMProvider>,
-    model: &str,
-    system_prompt: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    let messages = vec![Message::system(system_prompt), Message::user(prompt)];
-    let options = LLMRequestOptions {
-        session_id: Some(DREAM_RUNTIME_SESSION_ID.to_string()),
-        reasoning_effort: Some(ReasoningEffort::High),
-        request_purpose: Some("auto_dream".to_string()),
-        ..Default::default()
-    };
+pub(crate) enum MemoryTask {
+    Dream,
+    Gardener,
+}
 
-    let mut stream = provider
-        .chat_stream_with_options(&messages, &[], Some(8192), model, Some(&options))
-        .await
-        .map_err(|error| format!("auto-dream provider call failed: {error}"))?;
-
-    let mut content = String::new();
-    let mut completed = false;
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(LLMChunk::Token(text)) => content.push_str(&text),
-            Ok(LLMChunk::Done) => {
-                completed = true;
-                break;
+impl MemoryTask {
+    pub(crate) async fn collect(
+        self,
+        provider: &dyn LLMProvider,
+        model: &str,
+        instruction: &str,
+        prompt: impl Into<String>,
+    ) -> Result<String, String> {
+        let (session, purpose, label) = match self {
+            Self::Dream => (DREAM_RUNTIME_SESSION_ID, "auto_dream", "auto-dream"),
+            Self::Gardener => (GARDENER_RUNTIME_SESSION_ID, "memory_gardener", "gardener"),
+        };
+        let messages = [Message::system(instruction), Message::user(prompt)];
+        let options = LLMRequestOptions {
+            session_id: Some(session.into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            request_purpose: Some(purpose.into()),
+            ..Default::default()
+        };
+        let mut stream = provider
+            .chat_stream_with_options(&messages, &[], Some(8192), model, Some(&options))
+            .await
+            .map_err(|error| format!("{label} provider call failed: {error}"))?;
+        let mut content = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(LLMChunk::Token(text)) => content.push_str(&text),
+                Ok(LLMChunk::Done) => {
+                    return match self {
+                        Self::Gardener => Ok(content),
+                        Self::Dream if content.trim().is_empty() => Err(EMPTY_REPLY.to_string()),
+                        Self::Dream => Ok(content.trim().to_string()),
+                    }
+                }
+                Ok(_) => {}
+                // Gardeners can parse partial JSON. A Dream must be complete
+                // before the caller may advance the extraction checkpoint.
+                Err(_) if matches!(self, Self::Gardener) && !content.is_empty() => break,
+                Err(error) => return Err(format!("{label} stream failed: {error}")),
             }
-            Ok(_) => {}
-            // A partial stream is not a complete response and must never be
-            // treated as one: truncation at an error boundary could hide the
-            // remainder of a credential from the privacy check below.
-            Err(error) => return Err(format!("auto-dream stream failed: {error}")),
+        }
+        match self {
+            Self::Gardener => Ok(content),
+            Self::Dream => Err("auto-dream stream ended before completion".to_string()),
         }
     }
-
-    if !completed {
-        return Err("auto-dream stream ended before completion".to_string());
-    }
-
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err(EMPTY_REPLY.to_string());
-    }
-    Ok(trimmed.to_string())
 }
 
 async fn read_existing_dream_for_scope(
@@ -3149,7 +3053,7 @@ async fn read_existing_dream_for_scope(
         .read_dream_snapshot(scope, project_key)
         .await
         .map(|result| result.snapshot.map(|snapshot| snapshot.content))
-        .map_err(|error| format!("failed to read Dream snapshot: {error}"))
+        .error_context("failed to read Dream snapshot")
 }
 
 async fn read_durable_memory_index_for_scope(
@@ -3160,7 +3064,7 @@ async fn read_durable_memory_index_for_scope(
     memory
         .read_memory_view(scope, project_key)
         .await
-        .map_err(|error| format!("failed to read durable memory index view: {error}"))
+        .error_context("failed to read durable memory index view")
 }
 
 async fn build_dream_notebook_body(
@@ -3192,9 +3096,9 @@ async fn build_dream_notebook_body(
             build_consolidation_prompt(&to_consolidation_sessions(&source_window.sessions))
         }
     };
-    let raw_body =
-        collect_complete_stream_text(provider.clone(), model, NOTEBOOK_SYSTEM_PROMPT, &prompt)
-            .await?;
+    let raw_body = MemoryTask::Dream
+        .collect(provider.as_ref(), model, NOTEBOOK_SYSTEM_PROMPT, &prompt)
+        .await?;
     if !extraction_sources_are_secret_safe(&[raw_body.as_str()]) {
         return Err("auto-dream rejected secret-like notebook output".to_string());
     }
@@ -3257,8 +3161,7 @@ async fn run_auto_dream_once_for_scope(
 ) -> Result<Option<AutoDreamRunResult>, String> {
     let scope_label = scope.as_str();
 
-    let config_snapshot = ctx.config.read().await.clone();
-    let memory_cfg = config_snapshot.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.memory_config().await;
     let require_auto_dream_enabled = !matches!(trigger, DreamTrigger::Manual);
     if require_auto_dream_enabled && !memory_cfg.auto_dream_enabled {
         tracing::info!(
@@ -3335,11 +3238,7 @@ async fn run_auto_dream_once_for_scope(
     // ProviderModelRef). Doing this after the session check keeps an idle default-on
     // instance without a model quiet; a "no model" warn here means real work exists
     // that we can't do.
-    let resolved_background = {
-        let current_config = ctx.config.read().await;
-        resolve_background_target(ctx, &current_config)?
-    };
-    let Some((bg_provider, model)) = resolved_background else {
+    let Some((bg_provider, model)) = ctx.background_target().await? else {
         tracing::warn!(
             target: DREAM_TRACING_TARGET,
             event = "run_skip",
@@ -3395,7 +3294,7 @@ async fn run_auto_dream_once_for_scope(
     let source_generation = memory
         .current_scope_generation(scope, project_key)
         .await
-        .map_err(|error| format!("failed to capture Dream source generation: {error}"))?;
+        .error_context("failed to capture Dream source generation")?;
     let durable_memory_index =
         read_durable_memory_index_for_scope(memory, scope, project_key).await?;
     // Extraction can route candidates from a Project into their own scope.
@@ -3457,7 +3356,7 @@ async fn run_auto_dream_once_for_scope(
     let snapshot = memory
         .publish_dream_snapshot(scope, project_key, &source_generation, &final_note)
         .await
-        .map_err(|error| format!("failed to publish Dream snapshot: {error}"))?;
+        .error_context("failed to publish Dream snapshot")?;
     let notebook_chars = final_note.chars().count();
 
     tracing::info!(
@@ -4780,10 +4679,15 @@ mod tests {
     #[tokio::test]
     async fn complete_stream_text_rejects_clean_eof_without_done() {
         let provider: Arc<dyn LLMProvider> = Arc::new(IncompleteProvider);
-        let error =
-            collect_complete_stream_text(provider, "test-model", NOTEBOOK_SYSTEM_PROMPT, "prompt")
-                .await
-                .expect_err("clean EOF without Done must remain retryable");
+        let error = MemoryTask::Dream
+            .collect(
+                provider.as_ref(),
+                "test-model",
+                NOTEBOOK_SYSTEM_PROMPT,
+                "prompt",
+            )
+            .await
+            .expect_err("clean EOF without Done must remain retryable");
         assert_eq!(error, "auto-dream stream ended before completion");
     }
 
@@ -5489,9 +5393,15 @@ mod tests {
                 )
             ]
         );
-        assert!(!extraction_prompt(&contexts[0]).contains("SESSION_TOPIC_REMAINS_SEPARATE"));
-        assert!(extraction_prompt(&contexts[1]).contains("SESSION_TOPIC_REMAINS_SEPARATE"));
-        assert!(!extraction_prompt(&contexts[1]).contains("sk-proj-topicsecretabcdefghijkl"));
+        assert!(!extraction_prompt_and_sources(&contexts[0])
+            .0
+            .contains("SESSION_TOPIC_REMAINS_SEPARATE"));
+        assert!(extraction_prompt_and_sources(&contexts[1])
+            .0
+            .contains("SESSION_TOPIC_REMAINS_SEPARATE"));
+        assert!(!extraction_prompt_and_sources(&contexts[1])
+            .0
+            .contains("sk-proj-topicsecretabcdefghijkl"));
     }
 
     #[tokio::test]
@@ -7144,7 +7054,7 @@ mod tests {
         assert_eq!(contexts.len(), 1);
         let mut withheld = contexts[0].clone();
         withheld.entry.title = "password: synthetic-only-fixture".to_string();
-        assert!(source_message_ids_for_prompt(&withheld).is_empty());
+        assert!(extraction_prompt_and_sources(&withheld).1.is_empty());
         let extracted_source_updated_at = contexts[0].entry.updated_at;
         let captured_ids = contexts[0].source_message_ids.clone();
         assert_eq!(captured_ids, vec![session.messages[0].id.clone()]);

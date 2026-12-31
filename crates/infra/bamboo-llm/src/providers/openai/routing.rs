@@ -2,6 +2,7 @@ use super::{OpenAIProvider, GPT_6_3_ASTRA};
 use crate::provider::LLMError;
 use crate::providers::common::{match_model_pattern, request_overrides};
 use bamboo_config::OpenAiWireProtocol;
+use bamboo_domain::JsonFields;
 use reqwest::Client;
 use serde_json::Value;
 
@@ -102,8 +103,7 @@ fn requests_chat_completions(body: &str) -> bool {
         Some(value) => {
             let error = value.get("error").unwrap_or(value);
             if error
-                .get("param")
-                .and_then(Value::as_str)
+                .str_field("param")
                 .is_some_and(|param| !param.is_empty() && param != "model")
             {
                 return false;

@@ -203,12 +203,12 @@ impl WorkReviewIo for ReviewHost {
 }
 
 fn verify_supervisor(service: &TicketService, supervisor: &SupervisorReference) -> Result<()> {
-    let binding = service.published()?.1.binding;
-    if binding.supervisor_session_id != supervisor.session_id
-        || binding.scope_id != format!("supervisor/{}", supervisor.incarnation_id)
-    {
-        return Err(Error::denied("Work Review Supervisor lifetime changed"));
-    }
+    let binding = service.published_binding()?;
+    Error::deny_if(
+        binding.supervisor_session_id != supervisor.session_id
+            || binding.scope_id != format!("supervisor/{}", supervisor.incarnation_id),
+        "Work Review Supervisor lifetime changed",
+    )?;
     Ok(())
 }
 
@@ -325,12 +325,12 @@ impl TicketApplication {
             .storage
             .load_root_authority(&original.session_id)
             .await?;
-        if !current
-            .as_ref()
-            .is_some_and(|session| original.matches_session(session))
-        {
-            return Err(Error::denied("Work Review caller changed"));
-        }
+        Error::deny_if(
+            !current
+                .as_ref()
+                .is_some_and(|session| original.matches_session(session)),
+            "Work Review caller changed",
+        )?;
         Ok(())
     }
 

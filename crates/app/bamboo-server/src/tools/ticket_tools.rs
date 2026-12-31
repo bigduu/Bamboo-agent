@@ -5,9 +5,7 @@ use crate::{
     handlers::agent::tickets::{ChangesRequest, InspectRequest, SearchRequest},
 };
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    Tool, ToolClass, ToolCtx, ToolError, ToolExecutor, ToolOutcome, ToolResult,
-};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolExecutor, ToolOutcome};
 use bamboo_tickets::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -120,11 +118,11 @@ impl TicketTool {
             .ok_or_else(|| Error::unavailable("Ticket application is no longer available"))?;
         let (service, authority) = app.authority(principal.clone()).await?;
         let binding = service.published_binding()?;
-        if binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
-            || binding.supervisor_session_id != reference.session_id
-        {
-            return Err(Error::denied("executing Supervisor lifetime changed"));
-        }
+        Error::deny_if(
+            binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
+                || binding.supervisor_session_id != reference.session_id,
+            "executing Supervisor lifetime changed",
+        )?;
         match self.name {
             "work_overview" => {
                 let request: OverviewRequest = decode(args)?;
@@ -190,9 +188,7 @@ impl TicketTool {
                     .as_object_mut()
                     .and_then(|args| args.remove("follow_progress"))
                 {
-                    if !value.is_boolean() {
-                        return Err(Error::invalid("follow_progress must be boolean"));
-                    }
+                    Error::invalid_if(!value.is_boolean(), "follow_progress must be boolean")?;
                 }
                 if self.name == "work_update" && args.get("message_id").is_some() {
                     let request: SemanticMutation = decode(args)?;
@@ -210,15 +206,14 @@ impl TicketTool {
                     None
                 };
                 let request: Mutation = decode(args)?;
-                if request.operations.iter().any(|op| {
-                    matches!(op, Operation::Create { contract, .. }
+                Error::deny_if(
+                    request.operations.iter().any(|op| {
+                        matches!(op, Operation::Create { contract, .. }
                         | Operation::UpdateContract { contract, .. }
                         if !contract.user_acceptance_required)
-                }) {
-                    return Err(Error::denied(
-                        "model contracts must require explicit User acceptance",
-                    ));
-                }
+                    }),
+                    "model contracts must require explicit User acceptance",
+                )?;
                 if self.name == "work_update"
                     && request.operations.iter().any(|op| {
                         !matches!(
@@ -323,9 +318,6 @@ impl Tool for TicketTool {
                 (false, response)
             }
         };
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            success,
-            value.to_string(),
-        )))
+        Ok(ToolOutcome::text(success, value.to_string()))
     }
 }

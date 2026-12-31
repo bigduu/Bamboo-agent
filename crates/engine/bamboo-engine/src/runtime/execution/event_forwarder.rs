@@ -4,6 +4,7 @@
 //! that relays events to the session's broadcast sender while tracking runner
 //! diagnostic state (budget events, tool execution, round progress).
 
+use bamboo_domain::poison::recover_silently;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,8 @@ use crate::events::{AccountEventSink, PreparedRootActorEvent, RootActorEventPubl
 
 use super::runner_state::AgentRunner;
 
-fn visible_terminal_reason(event: &AgentEvent) -> Option<&'static str> {
+/// The reason recorded in a visible message snapshot after its terminal frame.
+pub fn visible_terminal_reason(event: &AgentEvent) -> Option<&'static str> {
     match event {
         AgentEvent::Complete { .. } => Some("complete"),
         AgentEvent::Cancelled { .. } => Some("cancelled"),
@@ -168,10 +170,7 @@ pub fn history_commit_barrier() -> (HistoryCommitAcknowledger, HistoryCommitBarr
 
 impl HistoryCommitAcknowledger {
     fn take_child_source(&self, session_id: &str) -> Option<String> {
-        let mut source = self
-            .child_source
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut source = recover_silently(self.child_source.lock());
         if source
             .as_ref()
             .is_some_and(|(child, _)| child == session_id)
@@ -222,10 +221,7 @@ impl HistoryCommitBarrier {
         if let Some(id) = source_id {
             // Only the final SDK coordinator stages a committed Child source.
             // The public marker stays unchanged on its dedicated run stream.
-            *self
-                .child_source
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((session_id.clone(), id));
+            *recover_silently(self.child_source.lock()) = Some((session_id.clone(), id));
         }
         permit.send(AgentEvent::SessionHistoryCommitted { session_id });
 
@@ -741,6 +737,65 @@ pub fn create_event_forwarder_with_history_commit_barrier(
     )
 }
 
+/// Only an exhausted input channel permits normal post-stop handling. A retired
+/// publication must leave the forwarder immediately, even with frames queued.
+pub enum EventDisposition {
+    Forward,
+    Consumed,
+    Retired,
+}
+
+/// Handle the local controls before projecting tools or reserving feed capacity.
+pub fn handle_session_control(
+    event: &AgentEvent,
+    publication: &super::event_publication::EventPublication,
+    visible: &super::visible_messages::VisibleMessageStream,
+    publish_budget: impl FnOnce(bamboo_agent_core::agent::events::TokenBudgetUsage) -> bool,
+) -> EventDisposition {
+    let published = match event {
+        AgentEvent::TokenBudgetUpdated { usage } => publish_budget(usage.clone()),
+        AgentEvent::VisibleMessageStart {
+            message_id,
+            created_at,
+        } => publication.publish(|| visible.start(message_id.clone(), *created_at)),
+        AgentEvent::VisibleMessageDiscard { message_id } => {
+            publication.publish(|| visible.discard(message_id))
+        }
+        _ => return EventDisposition::Forward,
+    };
+    if published {
+        EventDisposition::Consumed
+    } else {
+        EventDisposition::Retired
+    }
+}
+
+/// Publish non-runner frames under the same fence as their visible state.
+/// Subscribers see new content before delivery and terminal state afterwards.
+pub fn publish_visible_event(
+    publication: &super::event_publication::EventPublication,
+    visible: &super::visible_messages::VisibleMessageStream,
+    event: AgentEvent,
+    forward: impl FnOnce(AgentEvent),
+) -> bool {
+    let terminal = visible_terminal_reason(&event);
+    let committed = matches!(event, AgentEvent::SessionHistoryCommitted { .. });
+    publication.publish(|| {
+        match &event {
+            AgentEvent::RunnerProgress { round_count, .. } => visible.begin_round(*round_count),
+            AgentEvent::Token { content } => visible.append(content.clone()),
+            _ => {}
+        }
+        forward(event);
+        if let Some(reason) = terminal {
+            visible.mark_terminal(reason);
+        }
+        if committed {
+            visible.history_committed();
+        }
+    })
+}
+
 /// Local display state shares the subscriber snapshot boundary, without
 /// taking the physical Session writer. A busy registry can skip a sample.
 /// The publication fence and run identity still exclude delayed producers.
@@ -767,9 +822,15 @@ pub fn publish_budget_gauge(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Server,
+    Engine,
+}
+
 enum PreparedForwardedEvent {
     Root(PreparedRootActorEvent),
-    Session(Option<ReservedSessionAccountEvent>),
+    Session(Option<ReservedSessionAccountEvent>, &'static str),
 }
 
 impl PreparedForwardedEvent {
@@ -779,9 +840,9 @@ impl PreparedForwardedEvent {
     ) -> std::io::Result<()> {
         match self {
             Self::Root(root) => root.publish(Box::new(move || publish(None))).await,
-            Self::Session(account) => publish(account)
+            Self::Session(account, retired) => publish(account)
                 .then_some(())
-                .ok_or_else(|| std::io::Error::other("event publication was retired")),
+                .ok_or_else(|| std::io::Error::other(retired)),
         }
     }
 
@@ -801,21 +862,22 @@ impl PreparedForwardedEvent {
                 })
                 .await
             }
-            Self::Session(account) => {
+            Self::Session(account, retired) => {
                 let mut runners = runners.write().await;
                 let runner = runners
                     .get_mut(session_id)
                     .filter(|runner| runner.run_id == run_id)
-                    .ok_or_else(|| std::io::Error::other("event publication was retired"))?;
+                    .ok_or_else(|| std::io::Error::other(retired))?;
                 publish(runner, account)
                     .then_some(())
-                    .ok_or_else(|| std::io::Error::other("event publication was retired"))
+                    .ok_or_else(|| std::io::Error::other(retired))
             }
         }
     }
 }
 
 async fn prepare_forwarded_event(
+    origin: Origin,
     root_actor: Option<&RootActorEventPublication>,
     account_feed: &SessionAccountFeed,
     session_id: &str,
@@ -828,15 +890,19 @@ async fn prepare_forwarded_event(
             .await
             .map(PreparedForwardedEvent::Root)
     } else {
+        let retired = match origin {
+            Origin::Server => "per-session event publication was retired",
+            Origin::Engine => "event publication was retired",
+        };
         match account_feed
             .reserve(session_id, event, child_source_id)
             .await
         {
-            Ok(account) => Ok(PreparedForwardedEvent::Session(account)),
+            Ok(account) => Ok(PreparedForwardedEvent::Session(account, retired)),
             Err(error) if matches!(event, AgentEvent::SessionHistoryCommitted { .. }) => Err(error),
             Err(error) => {
                 tracing::warn!(%error, "session event could not enter the account change feed");
-                Ok(PreparedForwardedEvent::Session(None))
+                Ok(PreparedForwardedEvent::Session(None, retired))
             }
         }
     }
@@ -849,19 +915,12 @@ fn record_publication_rejection(
     error: &std::io::Error,
     session_id: &str,
     run_id: &str,
-    event: Option<&AgentEvent>,
+    request_id: Option<&str>,
     root_actor: Option<&crate::events::RootActorEventPublication>,
     phase: &'static str,
 ) -> String {
     use super::workspace_diagnostics::{record_failure, WorkspaceLogContext};
     let diagnostic_id = format!("RPA-{}", uuid::Uuid::new_v4().simple());
-    let request_id = event.and_then(|event| match event {
-        AgentEvent::ToolStart { tool_call_id, .. }
-        | AgentEvent::ToolComplete { tool_call_id, .. }
-        | AgentEvent::ToolError { tool_call_id, .. }
-        | AgentEvent::ToolLifecycle { tool_call_id, .. } => Some(tool_call_id.as_str()),
-        _ => None,
-    });
     if let Some(owner) = root_actor {
         let (lease_epoch, attempt, fence_id) = owner.diagnostic_identity();
         tracing::warn!(target: "bamboo.execution_publication", %diagnostic_id,
@@ -880,6 +939,12 @@ fn record_publication_rejection(
     )
 }
 
+enum PublishFailure<'a> {
+    ReserveStart,
+    PublishStart,
+    Runtime(Option<&'a str>),
+}
+
 struct RootInterruption<'a> {
     session_id: &'a str,
     run_id: &'a str,
@@ -890,6 +955,46 @@ struct RootInterruption<'a> {
 }
 
 impl RootInterruption<'_> {
+    async fn reject(
+        self,
+        error: &std::io::Error,
+        origin: Origin,
+        owner: Option<&RootActorEventPublication>,
+        failure: PublishFailure<'_>,
+    ) {
+        if origin == Origin::Server {
+            interrupt_root_on_authority_loss(
+                error,
+                self.session_id,
+                self.run_id,
+                self.runners,
+                self.publication,
+                self.visible,
+                self.cancel_token,
+            )
+            .await;
+            return;
+        }
+        let (phase, request_id, interrupt) = match failure {
+            PublishFailure::ReserveStart => {
+                ("root_started_feed_reservation", None, owner.is_some())
+            }
+            PublishFailure::PublishStart => ("root_started_publication", None, true),
+            PublishFailure::Runtime(id) => ("root_runtime_publication", id, true),
+        };
+        let diagnostic_id = record_publication_rejection(
+            error,
+            self.session_id,
+            self.run_id,
+            request_id,
+            owner,
+            phase,
+        );
+        if interrupt && bamboo_domain::SessionAuthorityConflict::is_cause_of(error) {
+            self.close(&diagnostic_id).await;
+        }
+    }
+
     async fn close(self, diagnostic_id: &str) {
         // Retain the original exact-owner cancellation/publication behavior.
         // A diagnostic number never permits mutation or retries a tool.
@@ -1022,218 +1127,246 @@ pub(crate) fn create_event_forwarder_for_account(
         } else {
             account_feed
         };
-        let started_event = AgentEvent::ExecutionStarted {
-            run_id: run_id.clone(),
-            session_id: session_id.clone(),
+        SessionEventForwarder {
+            session_id: &session_id,
+            run_id: &run_id,
+            runners: &runners,
+            tx: &broadcast_tx,
+            root_actor: root_actor.as_ref(),
+            history: &history_commit_acknowledger,
+        }
+        .drain(&mut mpsc_rx, account_feed, Origin::Engine)
+        .await;
+    };
+    (mpsc_tx, tokio::spawn(forward), history_commit_barrier)
+}
+
+/// The immutable route captured for one runner generation. Token delivery never
+/// takes the registry lock. Durable capacity is reserved before publication.
+pub struct SessionEventForwarder<'a> {
+    pub session_id: &'a str,
+    pub run_id: &'a str,
+    pub runners: &'a Arc<RwLock<HashMap<String, AgentRunner>>>,
+    pub tx: &'a broadcast::Sender<AgentEvent>,
+    pub root_actor: Option<&'a RootActorEventPublication>,
+    pub history: &'a HistoryCommitAcknowledger,
+}
+
+fn broadcast_event(
+    tx: &broadcast::Sender<AgentEvent>,
+    event: AgentEvent,
+    account: Option<ReservedSessionAccountEvent>,
+) {
+    if let Some(account) = account {
+        account.enqueue(&event);
+    }
+    let _ = tx.send(event);
+}
+
+impl SessionEventForwarder<'_> {
+    /// The server runs post-stop auto-answer only after the input stream ended
+    /// normally. A superseded or rejected publication must stop that path.
+    pub async fn forward_server(
+        self,
+        rx: &mut mpsc::Receiver<AgentEvent>,
+        sink: Arc<AccountEventSink>,
+    ) -> bool {
+        self.drain(rx, SessionAccountFeed::Host(sink), Origin::Server)
+            .await
+    }
+
+    async fn drain(
+        self,
+        rx: &mut mpsc::Receiver<AgentEvent>,
+        feed: SessionAccountFeed,
+        origin: Origin,
+    ) -> bool {
+        let Self {
+            session_id,
+            run_id,
+            runners,
+            tx,
+            root_actor,
+            history,
+        } = self;
+        let started = AgentEvent::ExecutionStarted {
+            run_id: run_id.to_owned(),
+            session_id: session_id.to_owned(),
             started_at: Utc::now().to_rfc3339(),
         };
-        let Some((publication, visible_messages, cancel_token)) =
-            capture_root_startup_transport(&runners, &session_id, &run_id).await
+        let Some((publication, visible, cancel_token)) =
+            capture_root_startup_transport(runners, session_id, run_id).await
         else {
-            return;
+            return false;
         };
-        let started_reservation = match prepare_forwarded_event(
-            root_actor.as_ref(),
-            &account_feed,
-            &session_id,
-            &started_event,
-            None,
+        let interruption = RootInterruption {
+            session_id,
+            run_id,
+            runners,
+            publication: &publication,
+            visible: &visible,
+            cancel_token: &cancel_token,
+        };
+        let reservation = match prepare_forwarded_event(
+            origin, root_actor, &feed, session_id, &started, None,
         )
         .await
         {
-            Ok(reservation) => reservation,
+            Ok(value) => value,
             Err(error) => {
-                let diagnostic_id = record_publication_rejection(
-                    &error,
-                    &session_id,
-                    &run_id,
-                    Some(&started_event),
-                    root_actor.as_ref(),
-                    "root_started_feed_reservation",
-                );
-                if root_actor.is_some()
-                    && bamboo_domain::SessionAuthorityConflict::is_cause_of(&error)
-                {
-                    RootInterruption {
-                        session_id: &session_id,
-                        run_id: &run_id,
-                        runners: &runners,
-                        publication: &publication,
-                        visible: &visible_messages,
-                        cancel_token: &cancel_token,
-                    }
-                    .close(&diagnostic_id)
-                    .await;
+                if origin == Origin::Server {
+                    tracing::warn!(%session_id, %run_id, %error, "Root start account reservation failed");
                 }
-                return;
+                interruption
+                    .reject(&error, origin, root_actor, PublishFailure::ReserveStart)
+                    .await;
+                return false;
             }
         };
-        let tx = broadcast_tx.clone();
-        let frame = started_event.clone();
-        if let Err(error) = started_reservation
+        let start_tx = tx.clone();
+        if let Err(error) = reservation
             .publish_to_runner(
                 runners.clone(),
-                &session_id,
-                &run_id,
+                session_id,
+                run_id,
                 move |runner, account| {
-                    runner.published_execution_started = Some(started_event.clone());
-                    if let Some(account) = account {
-                        account.enqueue(&started_event);
-                    }
-                    let _ = tx.send(started_event);
+                    runner.published_execution_started = Some(started.clone());
+                    broadcast_event(&start_tx, started, account);
                     true
                 },
             )
             .await
         {
-            let diagnostic_id = record_publication_rejection(
-                &error,
-                &session_id,
-                &run_id,
-                Some(&frame),
-                root_actor.as_ref(),
-                "root_started_publication",
-            );
-            if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
-                RootInterruption {
-                    session_id: &session_id,
-                    run_id: &run_id,
-                    runners: &runners,
-                    publication: &publication,
-                    visible: &visible_messages,
-                    cancel_token: &cancel_token,
-                }
-                .close(&diagnostic_id)
+            interruption
+                .reject(&error, origin, root_actor, PublishFailure::PublishStart)
                 .await;
-            }
-            return;
+            return false;
         }
         let mut tool_event_display = bamboo_agent_core::NativeToolEventDisplay::default();
-        while let Some(event) = mpsc_rx.recv().await {
-            match &event {
-                AgentEvent::TokenBudgetUpdated { usage } => {
-                    if !publish_budget_gauge(
-                        &runners,
-                        &session_id,
-                        &run_id,
-                        &publication,
-                        &broadcast_tx,
-                        usage.clone(),
-                    ) {
-                        return;
-                    }
-                    continue;
-                }
-                AgentEvent::VisibleMessageStart {
-                    message_id,
-                    created_at,
-                } => {
-                    if !publication.publish(|| {
-                        visible_messages.start(message_id.clone(), created_at.to_owned())
-                    }) {
-                        return;
-                    }
-                    continue;
-                }
-                AgentEvent::VisibleMessageDiscard { message_id } => {
-                    if !publication.publish(|| visible_messages.discard(message_id)) {
-                        return;
-                    }
-                    continue;
-                }
-                _ => {}
+        let mut lifecycle_ids = std::collections::HashSet::new();
+        while let Some(event) = rx.recv().await {
+            match handle_session_control(&event, &publication, &visible, |usage| {
+                publish_budget_gauge(runners, session_id, run_id, &publication, tx, usage)
+            }) {
+                EventDisposition::Forward => {}
+                EventDisposition::Consumed => continue,
+                EventDisposition::Retired => return false,
             }
             let event = tool_event_display.project(event);
             let event = crate::external_agents::live::approval_event_for_display(event)
-                .bind_connection_retry_run(&run_id);
-            let needs_runner_update = event.is_replayable_session_state()
-                || matches!(
-                    &event,
-                    AgentEvent::ToolStart { .. }
-                        | AgentEvent::ToolLifecycle { .. }
-                        | AgentEvent::RunnerProgress { .. }
-                );
-            let is_history_commit = matches!(&event, AgentEvent::SessionHistoryCommitted { .. });
+                .bind_connection_retry_run(run_id);
+
+            if origin == Origin::Server {
+                if let AgentEvent::WorkflowActivated { event_id, .. }
+                | AgentEvent::WorkflowDeactivated { event_id, .. } = &event
+                {
+                    if !lifecycle_ids.insert(event_id.clone()) {
+                        tracing::debug!(%session_id, "duplicate workflow lifecycle event suppressed before forwarding");
+                        continue;
+                    }
+                }
+            }
+            let replayable = event.is_replayable_session_state();
+            let tool = matches!(
+                &event,
+                AgentEvent::ToolStart { .. } | AgentEvent::ToolLifecycle { .. }
+            );
+            let history_commit = matches!(&event, AgentEvent::SessionHistoryCommitted { .. });
+            let engine = origin == Origin::Engine;
+            let update_runner = replayable
+                || tool
+                || (engine && matches!(&event, AgentEvent::RunnerProgress { .. }));
             let child_source_id = match &event {
                 AgentEvent::SessionHistoryCommitted { session_id: child }
-                    if child == &session_id =>
+                    if engine && child == session_id =>
                 {
-                    history_commit_acknowledger.take_child_source(child)
+                    history.take_child_source(child)
                 }
                 _ => None,
             };
-            let terminal_reason = visible_terminal_reason(&event);
-            let owner = root_actor.as_ref().filter(|_| {
-                needs_runner_update || event.is_durable_change() || terminal_reason.is_some()
+            // The server fences history commits explicitly. The engine also
+            // fences all progress written through the runner registry.
+            let owner = root_actor.filter(|_| {
+                (if engine {
+                    update_runner
+                } else {
+                    replayable || history_commit
+                }) || event.is_durable_change()
+                    || visible_terminal_reason(&event).is_some()
             });
             let reservation =
-                prepare_forwarded_event(owner, &account_feed, &session_id, &event, child_source_id)
+                prepare_forwarded_event(origin, owner, &feed, session_id, &event, child_source_id)
                     .await;
-            let frame = event.clone();
-            let tx = broadcast_tx.clone();
+            // Rejections only record a tool id. Do not copy every token or result.
+            let request_id = match &event {
+                AgentEvent::ToolStart { tool_call_id, .. }
+                | AgentEvent::ToolComplete { tool_call_id, .. }
+                | AgentEvent::ToolError { tool_call_id, .. }
+                | AgentEvent::ToolLifecycle { tool_call_id, .. }
+                    if engine =>
+                {
+                    Some(tool_call_id.clone())
+                }
+                _ => None,
+            };
+            let tx = tx.clone();
             let result = match reservation {
                 Err(error) => Err(error),
-                Ok(reservation) if !needs_runner_update => {
-                    let visible_token = match &event {
-                        AgentEvent::Token { content } => Some(content.clone()),
-                        _ => None,
-                    };
+                Ok(prepared) if !update_runner => {
                     let publication = publication.clone();
-                    let visible = visible_messages.clone();
-                    reservation
+                    let visible = visible.clone();
+                    prepared
                         .publish(move |account| {
-                            publication.publish(|| {
-                                if let Some(content) = visible_token {
-                                    visible.append(content);
-                                }
-                                if let Some(account) = account {
-                                    account.enqueue(&event);
-                                }
-                                let _ = tx.send(event);
-                                if let Some(reason) = terminal_reason {
-                                    visible.mark_terminal(reason);
-                                }
-                                if is_history_commit {
-                                    visible.history_committed();
-                                }
+                            publish_visible_event(&publication, &visible, event, |event| {
+                                broadcast_event(&tx, event, account)
                             })
                         })
                         .await
                 }
-                Ok(reservation) => {
+                Ok(prepared) => {
                     let publication = publication.clone();
-                    reservation
+                    prepared
                         .publish_to_runner(
                             runners.clone(),
-                            &session_id,
-                            &run_id,
+                            session_id,
+                            run_id,
                             move |runner, account| {
-                                runner.last_event_at = Some(Utc::now());
-                                publication.touch();
-                                if event.is_replayable_session_state() {
+                                if engine {
+                                    runner.last_event_at = Some(Utc::now());
+                                    publication.touch();
+                                }
+                                if replayable {
                                     runner.push_critical_event(event.clone());
                                 }
-                                match &event {
-                                    AgentEvent::ToolStart { tool_name, .. } => {
-                                        runner.last_tool_name = Some(tool_name.clone());
-                                        runner.last_tool_phase = Some("begin".into());
+                                let deliver = |runner: &mut AgentRunner| {
+                                    match &event {
+                                        AgentEvent::ToolStart { tool_name, .. } => {
+                                            runner.last_tool_name = Some(tool_name.clone());
+                                            runner.last_tool_phase = Some("begin".into());
+                                        }
+                                        AgentEvent::ToolLifecycle {
+                                            tool_name, phase, ..
+                                        } => {
+                                            runner.last_tool_name = Some(tool_name.clone());
+                                            runner.last_tool_phase = Some(phase.clone());
+                                        }
+                                        AgentEvent::RunnerProgress { round_count, .. }
+                                            if engine =>
+                                        {
+                                            runner.round_count = *round_count;
+                                            runner.visible_messages.begin_round(*round_count);
+                                        }
+                                        _ => {}
                                     }
-                                    AgentEvent::ToolLifecycle {
-                                        tool_name, phase, ..
-                                    } => {
-                                        runner.last_tool_name = Some(tool_name.clone());
-                                        runner.last_tool_phase = Some(phase.clone());
-                                    }
-                                    AgentEvent::RunnerProgress { round_count, .. } => {
-                                        runner.round_count = *round_count;
-                                        runner.visible_messages.begin_round(*round_count);
-                                    }
-                                    _ => {}
+                                    broadcast_event(&tx, event, account);
+                                };
+                                if !engine && tool {
+                                    return runner
+                                        .event_publication
+                                        .clone()
+                                        .publish(|| deliver(runner));
                                 }
-                                if let Some(account) = account {
-                                    account.enqueue(&event);
-                                }
-                                let _ = tx.send(event);
+                                deliver(runner);
                                 true
                             },
                         )
@@ -1241,32 +1374,23 @@ pub(crate) fn create_event_forwarder_for_account(
                 }
             };
             if let Err(error) = result {
-                let diagnostic_id = record_publication_rejection(
-                    &error,
-                    &session_id,
-                    &run_id,
-                    Some(&frame),
-                    root_actor.as_ref(),
-                    "root_runtime_publication",
-                );
-                if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
-                    RootInterruption {
-                        session_id: &session_id,
-                        run_id: &run_id,
-                        runners: &runners,
-                        publication: &publication,
-                        visible: &visible_messages,
-                        cancel_token: &cancel_token,
-                    }
-                    .close(&diagnostic_id)
-                    .await;
+                if origin == Origin::Server {
+                    tracing::warn!(%session_id,%run_id,%error,"runtime session event publication rejected");
                 }
-                return;
+                interruption
+                    .reject(
+                        &error,
+                        origin,
+                        root_actor,
+                        PublishFailure::Runtime(request_id.as_deref()),
+                    )
+                    .await;
+                return false;
             }
-            if is_history_commit {
-                history_commit_acknowledger.acknowledge();
+            if history_commit {
+                history.acknowledge();
             }
         }
-    };
-    (mpsc_tx, tokio::spawn(forward), history_commit_barrier)
+        true
+    }
 }

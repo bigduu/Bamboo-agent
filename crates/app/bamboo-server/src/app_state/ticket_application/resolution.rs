@@ -199,7 +199,7 @@ impl TicketApplication {
     ) -> Result<()> {
         self.require_ticket_mutation().await?;
         let (service, authority) = self.authority(principal).await?;
-        if &service.published()?.1.binding != binding {
+        if &service.published_binding()? != binding {
             return Err(Error::denied("Supervisor scope binding changed"));
         }
         // The store checks the owner and the immutable proposal under its

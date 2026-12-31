@@ -2,6 +2,7 @@
 //! A warm store is evidence about identity and receipts. The host still
 //! supplies the authoritative conversation for each activation.
 use super::*;
+use bamboo_domain::ResultContext;
 
 impl BambooRuntimeExecutor {
     async fn logical_session_id(&self, run: &RunSpec) -> Result<String, String> {
@@ -136,20 +137,20 @@ impl BambooRuntimeExecutor {
         {
             let (requested, effective) = context
                 .resolved_modes()
-                .map_err(|error| format!("invalid activation permission posture: {error}"))?;
+                .error_context("invalid activation permission posture")?;
             let config = config.ok_or(
                 "activation carries a permission policy but worker enforcement is disabled",
             )?;
             let policy = serde_json::from_value::<
                 bamboo_tools::permission::SerializablePermissionConfig,
             >(context.policy.clone())
-            .map_err(|error| format!("invalid activation permission policy: {error}"))?;
+            .error_context("invalid activation permission policy")?;
             config.publish_persistent_policy(context.revision, &policy);
             if remote_workspace.is_none() {
                 effective_workspace = context.workspace_path.as_deref().or(effective_workspace);
             }
-            session.metadata.insert(
-                "permission.session_grants_inherited".into(),
+            session.set_raw_metadata(
+                "permission.session_grants_inherited",
                 context.inherit_session_grants.to_string(),
             );
             (
@@ -182,7 +183,7 @@ impl BambooRuntimeExecutor {
             ),
             Some(&chrono::Utc::now().to_rfc3339()),
         )
-        .map_err(|error| format!("worker permission audit allocation failed closed: {error}"))?;
+        .error_context("worker permission audit allocation failed closed")?;
         if let Some(workspace) = effective_workspace {
             // The prompt reads metadata, pathless file tools read the process-local
             // registry, and permission checks need the same published workspace.
@@ -237,14 +238,12 @@ fn restore_context(session: &mut Session, run: &RunSpec, required: bool) -> Resu
             &run.assignment,
             &messages,
         )
-        .map_err(|error| error.to_string())?;
+        .stringify_err()?;
         if session.parent_session_id.as_deref() != Some(binding.payload.parent_session_id.as_str())
         {
             return Err(invalid());
         }
-        binding
-            .install(session)
-            .map_err(|error| error.to_string())?;
+        binding.install(session).stringify_err()?;
         messages
     } else {
         messages.filter_map(Result::ok).collect()

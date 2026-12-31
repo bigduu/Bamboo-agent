@@ -1,15 +1,15 @@
+use bamboo_domain::JsonFields;
 use bamboo_llm::Config;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 mod mcp;
-mod provider;
 
 #[cfg(test)]
 mod tests;
 
 // Public settings contain presence only. In particular, never generate a
 // credential (or encrypt one) just to render the settings screen.
-fn credential_status(obj: &mut serde_json::Map<String, Value>, field: &str, configured: bool) {
+fn credential_status(obj: &mut Map<String, Value>, field: &str, configured: bool) {
     obj.remove(field);
     obj.remove(&format!("{field}_encrypted"));
     obj.remove(&format!("{field}_credential_ref"));
@@ -29,17 +29,11 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
     root.remove("http_proxy_auth_encrypted");
     root.remove("https_proxy_auth_encrypted");
 
-    if let Some(providers) = root.get_mut("providers").and_then(|v| v.as_object_mut()) {
-        providers.remove("instance_create_receipts");
-        for (name, provider_cfg) in providers.iter_mut() {
-            provider::redact_provider_entry(name, provider_cfg, config);
-        }
+    if let Some(providers) = root.get_mut("providers") {
+        redact_providers(providers, config);
     }
 
-    if let Some(provider_instances) = root
-        .get_mut("provider_instances")
-        .and_then(|v| v.as_object_mut())
-    {
+    if let Some(provider_instances) = root.object_field_mut("provider_instances") {
         for (instance_id, instance_cfg) in provider_instances.iter_mut() {
             let Some(instance_obj) = instance_cfg.as_object_mut() else {
                 continue;
@@ -59,16 +53,10 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
 
     mcp::redact_mcp_for_api(root, config);
 
-    if let Some(access_control) = root
-        .get_mut("access_control")
-        .and_then(|v| v.as_object_mut())
-    {
+    if let Some(access_control) = root.object_field_mut("access_control") {
         access_control.remove("password_hash");
         access_control.remove("password_salt");
-        if let Some(devices) = access_control
-            .get_mut("devices")
-            .and_then(|v| v.as_array_mut())
-        {
+        if let Some(devices) = access_control.array_field_mut("devices") {
             for device in devices {
                 let Some(device) = device.as_object_mut() else {
                     continue;
@@ -80,10 +68,10 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
     }
 
     // Redact secret env var values.
-    if let Some(env_vars) = root.get_mut("env_vars").and_then(|v| v.as_array_mut()) {
+    if let Some(env_vars) = root.array_field_mut("env_vars") {
         for entry in env_vars.iter_mut() {
             if let Some(obj) = entry.as_object_mut() {
-                let is_secret = obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_secret = obj.bool_field("secret").unwrap_or(false);
                 if is_secret {
                     obj.remove("value");
                     obj.insert("has_value".into(), Value::Bool(true));
@@ -101,10 +89,7 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
         .and_then(|s| s.get_mut("broker"))
         .and_then(|b| b.as_object_mut())
     {
-        let configured = broker
-            .get("token")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+        let configured = broker.str_field("token").is_some_and(|s| !s.is_empty())
             || broker.contains_key("token_encrypted")
             || broker.contains_key("credential_ref")
             || broker.get("token_configured") == Some(&Value::Bool(true));
@@ -127,101 +112,56 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
         }
     }
 
-    if let Some(notifications) = root
-        .get_mut("notifications")
-        .and_then(|v| v.as_object_mut())
-    {
-        if let Some(ntfy) = notifications
-            .get_mut("ntfy")
-            .and_then(|v| v.as_object_mut())
+    if let Some(notifications) = root.object_field_mut("notifications") {
+        let ntfy = &config.notifications.ntfy;
+        let bark = &config.notifications.bark;
+        let token = secret_present(&ntfy.token, &ntfy.token_encrypted, ntfy.configured);
+        let device = secret_present(
+            &bark.device_key,
+            &bark.device_key_encrypted,
+            bark.configured,
+        );
+        for (service, field, configured) in
+            [("ntfy", "token", token), ("bark", "device_key", device)]
         {
-            let configured = config
-                .notifications
-                .ntfy
-                .token
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-                || config.notifications.ntfy.token_encrypted.is_some()
-                || config.notifications.ntfy.configured;
-            ntfy.remove("credential_ref");
-            credential_status(ntfy, "token", configured);
-        }
-
-        if let Some(bark) = notifications
-            .get_mut("bark")
-            .and_then(|v| v.as_object_mut())
-        {
-            let configured = config
-                .notifications
-                .bark
-                .device_key
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-                || config.notifications.bark.device_key_encrypted.is_some()
-                || config.notifications.bark.configured;
-            bark.remove("credential_ref");
-            credential_status(bark, "device_key", configured);
+            if let Some(channel) = notifications.object_field_mut(service) {
+                channel.remove("credential_ref");
+                credential_status(channel, field, configured);
+            }
         }
     }
 
     if let Some(platforms) = root
         .get_mut("connect")
-        .and_then(|c| c.get_mut("platforms"))
-        .and_then(|v| v.as_array_mut())
+        .and_then(|c| c.array_field_mut("platforms"))
     {
         for (index, platform) in platforms.iter_mut().enumerate() {
             let Some(obj) = platform.as_object_mut() else {
                 continue;
             };
-            let configured = config
-                .connect
-                .platforms
-                .get(index)
-                .map(|p| {
-                    p.token
-                        .as_deref()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
-                        || p.token_encrypted.is_some()
-                        || p.token_configured
-                        || p.token_credential_ref.is_some()
-                })
-                .unwrap_or(false);
-            credential_status(obj, "token", configured);
-
-            // Feishu `app_secret` — same presence check; `app_id`/`domain`
-            // are not secrets and are left visible untouched.
-            let app_secret_configured = config
-                .connect
-                .platforms
-                .get(index)
-                .map(|p| {
-                    p.app_secret
-                        .as_deref()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
-                        || p.app_secret_encrypted.is_some()
-                        || p.app_secret_configured
-                        || p.app_secret_credential_ref.is_some()
-                })
-                .unwrap_or(false);
-            credential_status(obj, "app_secret", app_secret_configured);
+            let current = config.connect.platforms.get(index);
+            let token = current.is_some_and(|p| {
+                let configured = p.token_configured || p.token_credential_ref.is_some();
+                secret_present(&p.token, &p.token_encrypted, configured)
+            });
+            let secret = current.is_some_and(|p| {
+                let configured = p.app_secret_configured || p.app_secret_credential_ref.is_some();
+                secret_present(&p.app_secret, &p.app_secret_encrypted, configured)
+            });
+            // Feishu app_id and domain remain visible.
+            credential_status(obj, "token", token);
+            credential_status(obj, "app_secret", secret);
         }
     }
 
     // Cluster-fabric credentials are represented by status metadata on the
     // section endpoint. Never expose plaintext, ciphertext, or mask markers
     // through the legacy root configuration response.
-    if let Some(fabric) = root
-        .get_mut("cluster_fabric")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(fabric) = root.object_field_mut("cluster_fabric") {
         // Stable references reveal the existence and storage layout of
         // credentials. The dedicated cluster section exposes only status.
         fabric.remove("credential_refs");
-        if let Some(nodes) = fabric.get_mut("nodes").and_then(Value::as_array_mut) {
+        if let Some(nodes) = fabric.array_field_mut("nodes") {
             for node in nodes.iter_mut() {
                 if let Some(auth) = node
                     .get_mut("placement")
@@ -247,23 +187,38 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
 }
 
 pub fn redact_providers_for_api(mut value: Value, config: &Config) -> Value {
-    let Some(obj) = value.as_object_mut() else {
-        return value;
-    };
-
-    obj.remove("instance_create_receipts");
-    for (name, provider_cfg) in obj.iter_mut() {
-        provider::redact_provider_entry(name, provider_cfg, config);
-    }
-
+    redact_providers(&mut value, config);
     value
+}
+
+fn redact_providers(value: &mut Value, config: &Config) {
+    let Some(providers) = value.as_object_mut() else {
+        return;
+    };
+    providers.remove("instance_create_receipts");
+    for (name, entry) in providers {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let configured = config
+            .providers()
+            .builtin(name)
+            .is_some_and(|p| !p.api_key.trim().is_empty());
+        obj.remove("credential_ref");
+        credential_status(obj, "api_key", configured);
+    }
+}
+
+/// A saved credential may have no plaintext in the public projection.
+fn secret_present(plain: &Option<String>, encrypted: &Option<String>, configured: bool) -> bool {
+    plain.as_deref().is_some_and(|s| !s.trim().is_empty()) || encrypted.is_some() || configured
 }
 
 /// Restore only an exact lock-time public echo. Strict routes are operator-only;
 /// a masked entry never supplies transport identity or credential authority.
 pub(crate) fn preserve_remote_broker_echo(
     current: &Config,
-    patch: &mut serde_json::Map<String, Value>,
+    patch: &mut Map<String, Value>,
 ) -> Result<(), &'static str> {
     let denied = "remote broker routes must be configured by the operator";
     let has_strict = current

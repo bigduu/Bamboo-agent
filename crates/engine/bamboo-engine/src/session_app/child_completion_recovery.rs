@@ -160,8 +160,7 @@ impl ChildCompletionCoordinator {
 fn followup_wait(parent: &Session, now: DateTime<Utc>) -> Option<&WaitingForChildrenState> {
     let runtime = parent.agent_runtime_state.as_ref()?;
     let wait = runtime.waiting_for_children.as_ref()?;
-    (parent.kind == SessionKind::Root
-        && parent.authority_identity.is_ordinary()
+    (parent.has_ordinary_root_authority()
         && !parent.has_pending_question()
         && !runtime.has_background_wait()
         && runtime.status == bamboo_domain::AgentStatusState::Suspended
@@ -274,8 +273,7 @@ fn has_new_child_input_after(
         envelope.target_session_id == child.id
             && (envelope.source == SessionMessageSource::User
                 || (envelope.kind == SessionMessageKind::PeerMessage
-                    && matches!(&envelope.source, SessionMessageSource::Session { session_id }
-                        if session_id == &parent.id)))
+                    && envelope.source.is_session(&parent.id)))
             && bamboo_domain::is_matching_session_message(message, &envelope)
     })
 }
@@ -552,8 +550,7 @@ impl ChildCompletionCoordinator {
             envelope.target_session_id == parent.id
                 && envelope.created_at >= called_at
                 && envelope.created_at <= late.completed_at
-                && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem }
-                    if subsystem == "child_completion_coordinator")
+                && envelope.source.is_runtime("child_completion_coordinator")
         };
         let predecessor = |envelope: &SessionMessageEnvelope| {
             from_wait_interval(envelope)

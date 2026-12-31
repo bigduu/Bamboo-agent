@@ -11,6 +11,8 @@
 //! account-journal file claim, so rolling Bamboo processes cannot allocate the
 //! same sequence or duplicate a confirmed transition.
 
+use bamboo_domain::io_error::{invalid_input, timed_out};
+use bamboo_domain::poison::recover_silently;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,10 +107,7 @@ pub(crate) async fn reserve_account_slot<T>(
             std::io::ErrorKind::BrokenPipe,
             "account change-feed queue closed",
         )),
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "account change-feed queue capacity timed out",
-        )),
+        Err(_) => Err(timed_out("account change-feed queue capacity timed out")),
     }
 }
 
@@ -251,12 +250,7 @@ impl AccountEventSink {
             async move {
                 let permit = tokio::time::timeout(CONFIRMATION_TIMEOUT, sender.reserve_owned())
                     .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "Ledger change feed is busy",
-                        )
-                    })?
+                    .map_err(|_| timed_out("Ledger change feed is busy"))?
                     .map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
@@ -314,8 +308,7 @@ impl AccountEventSink {
             _ => "",
         };
         if routed_session.is_empty() || routed_session != session_id {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "source-backed terminal event must route to its session",
             ));
         }
@@ -412,9 +405,7 @@ impl AccountEventSink {
             .or_else(|| event.session_id().map(str::to_string));
         let (receipt, confirmation) = oneshot::channel();
         let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
-        self.confirmation_waiters
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        recover_silently(self.confirmation_waiters.lock())
             .entry(confirmation_id.clone())
             .or_default()
             .push((waiter_id, receipt));
@@ -474,10 +465,7 @@ impl AccountEventSink {
     /// generation is Invalid. This state is rebuilt before the writer starts
     /// and updated immediately after every successful append.
     pub fn latest_config_transition_is_invalid(&self, section: &str, revision: u64) -> bool {
-        self.latest_config_states
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&format!("{section}:{revision}"))
+        recover_silently(self.latest_config_states.lock()).get(&format!("{section}:{revision}"))
             == Some(&ConfigEventKind::Invalid)
     }
 }
@@ -547,9 +535,7 @@ fn event_confirmation_id(event: &AgentEvent) -> Option<String> {
 }
 
 fn complete_confirmation_waiters(waiters: &ConfirmationWaiters, config_id: &str, durable: bool) {
-    let pending = waiters
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let pending = recover_silently(waiters.lock())
         .remove(config_id)
         .unwrap_or_default();
     for (_, waiter) in pending {
@@ -558,9 +544,7 @@ fn complete_confirmation_waiters(waiters: &ConfirmationWaiters, config_id: &str,
 }
 
 fn remove_confirmation_waiter(waiters: &ConfirmationWaiters, config_id: &str, waiter_id: u64) {
-    let mut waiters = waiters
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut waiters = recover_silently(waiters.lock());
     let mut remove_entry = false;
     if let Some(pending) = waiters.get_mut(config_id) {
         pending.retain(|(id, _)| *id != waiter_id);
@@ -619,9 +603,7 @@ fn publish_observed_events(
     latest_config_states: &LatestConfigStates,
     delivered_changed_ids: &mut HashSet<String>,
 ) {
-    let mut config_states = latest_config_states
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut config_states = recover_silently(latest_config_states.lock());
     for AccountJournalEntry {
         change,
         child_completion_id,
@@ -823,11 +805,7 @@ fn publish_global_append(
             state.delivered_lifecycle_ids.insert(id);
         }
         if let Some((key, kind)) = config_event_state(&change.event) {
-            state
-                .latest_config_states
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key, kind);
+            recover_silently(state.latest_config_states.lock()).insert(key, kind);
         }
         if let Some(id) = config_event_id(&change.event) {
             state.delivered_changed_ids.insert(id);
@@ -877,16 +855,13 @@ async fn writer_loop(
         let (session_id, event) = pending;
         let confirmation_id = event_confirmation_id(&event);
         let (known_config_state, known_child_history, already_delivered, waiters) = {
-            let state = state.lock().unwrap_or_else(|p| p.into_inner());
+            let state = recover_silently(state.lock());
             let duplicate = lifecycle_event_id(&event, child_completion_id.as_deref())
                 .is_some_and(|id| state.delivered_lifecycle_ids.contains(&id))
                 || config_event_id(&event)
                     .is_some_and(|id| state.delivered_changed_ids.contains(&id));
             let known_config = config_event_state(&event).and_then(|(key, _)| {
-                state
-                    .latest_config_states
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                recover_silently(state.latest_config_states.lock())
                     .get(&key)
                     .copied()
             });
@@ -942,13 +917,8 @@ async fn writer_loop(
                             )?
                         };
                         check_current()?;
-                        publish_global_append(
-                            append,
-                            &seq,
-                            &broadcast,
-                            &mut state.lock().unwrap_or_else(|p| p.into_inner()),
-                            check_current,
-                        )
+                        let mut state = recover_silently(state.lock());
+                        publish_global_append(append, &seq, &broadcast, &mut state, check_current)
                     });
                 if let Some((storage, owner, _)) = root.as_ref() {
                     storage

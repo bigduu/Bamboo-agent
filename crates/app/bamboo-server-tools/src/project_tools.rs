@@ -4,12 +4,13 @@
 //! enrich every response with stable Project identity and enforce the global
 //! workspace binding invariant after confinement has resolved the final path.
 
+use bamboo_domain::JsonFields;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bamboo_agent_core::{Session, Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
-use bamboo_domain::{ProjectId, ProjectManifest, ProjectStatus, WorkspaceBinding};
+use bamboo_agent_core::{Session, Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::{ProjectId, ProjectManifest, ProjectStatus, ResultContext, WorkspaceBinding};
 use bamboo_engine::project_context::{
     ProjectContextResolver, SessionProjectIdentity, WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY,
 };
@@ -68,10 +69,7 @@ fn effective_project_workspace(
     project: &ProjectManifest,
     workspace_resolver: &bamboo_agent_core::workspace_state::WorkspaceResolver,
 ) -> Result<(std::path::PathBuf, WorkspaceSource), EffectiveProjectWorkspaceError> {
-    let persisted_source = session
-        .metadata
-        .get(WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str);
+    let persisted_source = session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY);
     if persisted_source == Some(WorkspaceSource::ProjectDefault.as_str()) {
         return canonical_project_path(project, workspace_resolver)
             .map(|workspace| (workspace, WorkspaceSource::ProjectDefault));
@@ -228,14 +226,10 @@ impl ProjectWorkspaceTool {
         let Some(raw_project_id) = session.project_id_meta() else {
             return Ok((Some(session), None));
         };
-        let project_id = raw_project_id
-            .trim()
-            .parse::<ProjectId>()
-            .map_err(|error| {
-                ToolError::Execution(format!(
-                    "session carries an invalid assigned Project identity: {error}"
-                ))
-            })?;
+        let project_id = raw_project_id.trim().parse::<ProjectId>().map_err_context(
+            "session carries an invalid assigned Project identity",
+            ToolError::Execution,
+        )?;
         let projects = self.projects.clone();
         match workspace_io::run(move || projects.get(&project_id)).await? {
             Ok(project) => Ok((Some(session), Some(project))),
@@ -302,18 +296,14 @@ impl ProjectWorkspaceTool {
 
 #[async_trait]
 impl Tool for ProjectWorkspaceTool {
-    fn name(&self) -> &str {
-        "Workspace"
-    }
-
-    fn description(&self) -> &str {
-        "Get or set the mutable session workspace while preserving Project identity. Returns structured Project/binding diagnostics."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Workspace",
+        "Get or set the mutable session workspace while preserving Project identity. Returns structured Project/binding diagnostics.",
+    );
 
     fn classify(&self, args: &Value) -> ToolClass {
         if args
-            .get("path")
-            .and_then(Value::as_str)
+            .str_field("path")
             .is_some_and(|path| !path.trim().is_empty())
         {
             ToolClass::MUTATING_SERIAL
@@ -337,8 +327,7 @@ impl Tool for ProjectWorkspaceTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         let mutating = args
-            .get("path")
-            .and_then(Value::as_str)
+            .str_field("path")
             .is_some_and(|path| !path.trim().is_empty());
         if !mutating {
             return self.invoke_inner(args, ctx, None).await;
@@ -367,16 +356,13 @@ impl ProjectWorkspaceTool {
             None => (None, None),
         };
         let requested = args
-            .get("path")
-            .and_then(Value::as_str)
+            .str_field("path")
             .and_then(bamboo_domain::trim_nonempty);
 
         let (workspace, relocated_from, binding_status, workspace_source) = if let Some(requested) =
             requested
         {
-            let session_id = session_id.ok_or_else(|| {
-                ToolError::execution("Workspace(set) requires a session_id in tool context")
-            })?;
+            let session_id = ctx.require_session_id("Workspace(set)")?;
             if let Some(log) = diagnostic {
                 log.stage("probe_destination");
             }
@@ -460,27 +446,12 @@ impl ProjectWorkspaceTool {
             let owner = self
                 .workspace_owner(&final_display, project.as_ref(), diagnostic)
                 .await?;
-            let _binding_status = match owner {
-                Some(owner) if project.as_ref().map(|value| &value.id) == Some(&owner.id) => {
-                    "registered"
-                }
-                Some(owner) => {
-                    return Ok(completed(
-                        false,
-                        json!({
-                            "code": "project_workspace_conflict",
-                            "message": "The confinement-resolved workspace is registered to another Project",
-                            "workspace": final_display,
-                            "owner_project_id": owner.id,
-                            "session_project_id": project.as_ref().map(|value| value.id.to_string()),
-                            "relocated_from": (final_path != canonical).then(|| {
-                                bamboo_config::paths::path_to_display_string(&canonical)
-                            }),
-                        }),
-                    ));
-                }
-                None => "unregistered",
-            };
+            let destination = Some((canonical.as_path(), final_path.as_path()));
+            if let Err(conflict) =
+                workspace_binding_status(owner, project.as_ref(), &final_display, destination)
+            {
+                return Ok(completed(false, conflict));
+            }
             // Re-load and validate the durable authority while holding the same
             // per-session lock used by chat and Project reassignment. A cached
             // snapshot must never overwrite a concurrent message append or
@@ -551,38 +522,19 @@ impl ProjectWorkspaceTool {
             let authoritative_owner = self
                 .workspace_owner(&final_display, authoritative_project.as_ref(), diagnostic)
                 .await?;
-            let authoritative_binding_status = match authoritative_owner {
-                Some(owner)
-                    if authoritative_project.as_ref().map(|value| &value.id) == Some(&owner.id) =>
-                {
-                    "registered"
-                }
-                Some(owner) => {
-                    return Ok(completed(
-                        false,
-                        json!({
-                            "code": "project_workspace_conflict",
-                            "message": "The confinement-resolved workspace is registered to another Project",
-                            "workspace": final_display,
-                            "owner_project_id": owner.id,
-                            "session_project_id": authoritative_project
-                                .as_ref()
-                                .map(|value| value.id.to_string()),
-                            "relocated_from": (final_path != canonical).then(|| {
-                                bamboo_config::paths::path_to_display_string(&canonical)
-                            }),
-                        }),
-                    ));
-                }
-                None => "unregistered",
+            let authoritative_binding_status = match workspace_binding_status(
+                authoritative_owner,
+                authoritative_project.as_ref(),
+                &final_display,
+                destination,
+            ) {
+                Ok(status) => status,
+                Err(conflict) => return Ok(completed(false, conflict)),
             };
             let before = authoritative.clone();
             let scope_changed = authoritative.workspace_path_meta().as_deref()
                 != Some(final_display.as_str())
-                || authoritative
-                    .metadata
-                    .get(WORKSPACE_SOURCE_METADATA_KEY)
-                    .map(String::as_str)
+                || authoritative.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY)
                     != Some(WorkspaceSource::Explicit.as_str());
             if scope_changed {
                 authoritative.metadata_version = authoritative
@@ -594,8 +546,8 @@ impl ProjectWorkspaceTool {
                 authoritative.updated_at = chrono::Utc::now();
             }
             authoritative.set_workspace_path_meta(final_display);
-            authoritative.metadata.insert(
-                bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+            authoritative.set_raw_metadata(
+                bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY,
                 bamboo_engine::project_context::WorkspaceSource::Explicit
                     .as_str()
                     .to_string(),
@@ -693,24 +645,11 @@ impl ProjectWorkspaceTool {
                 .projects
                 .workspace_owner_for_project(&workspace_display, project.as_ref().map(|p| &p.id))
                 .map_err(project_tool_error)?;
-            let binding_status = match owner {
-                Some(owner) if project.as_ref().map(|project| &project.id) == Some(&owner.id) => {
-                    "registered"
-                }
-                Some(owner) => {
-                    return Ok(completed(
-                        false,
-                        json!({
-                            "code": "project_workspace_conflict",
-                            "message": "The current workspace is registered to another Project",
-                            "workspace": workspace_display,
-                            "owner_project_id": owner.id,
-                            "session_project_id": project.as_ref().map(|value| value.id.to_string()),
-                        }),
-                    ));
-                }
-                None => "unregistered",
-            };
+            let binding_status =
+                match workspace_binding_status(owner, project.as_ref(), &workspace_display, None) {
+                    Ok(status) => status,
+                    Err(conflict) => return Ok(completed(false, conflict)),
+                };
             (workspace, None, binding_status, workspace_source)
         };
         Ok(completed(
@@ -768,26 +707,19 @@ impl ProjectTool {
         &self,
         ctx: &ToolCtx,
     ) -> Result<(String, Session, ProjectManifest), ToolError> {
-        let session_id = ctx
-            .session_id()
-            .ok_or_else(|| ToolError::execution("Project requires a session_id in tool context"))?;
+        let session_id = ctx.require_session_id("Project")?;
         let session = self
             .sessions
             .try_load(session_id)
             .await
-            .map_err(|error| ToolError::Execution(format!("failed to load session: {error}")))?
+            .map_err_context("failed to load session", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("session was not found"))?;
-        let project_id = match ProjectContextResolver::session_project_identity(&session) {
-            SessionProjectIdentity::Assigned(project_id) => project_id,
-            SessionProjectIdentity::Unassigned => {
-                return Err(ToolError::execution("session is not assigned to a Project"));
-            }
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ToolError::Execution(format!(
-                    "session carries an invalid assigned Project identity '{raw}': {message}"
-                )));
-            }
-        };
+        let project_id = ProjectContextResolver::checked_project_id(&session, |raw, message| {
+            ToolError::Execution(format!(
+                "session carries an invalid assigned Project identity '{raw}': {message}"
+            ))
+        })?
+        .ok_or_else(|| ToolError::execution("session is not assigned to a Project"))?;
         let project = self.projects.get(&project_id).map_err(project_tool_error)?;
         Ok((session_id.to_string(), session, project))
     }
@@ -795,16 +727,13 @@ impl ProjectTool {
 
 #[async_trait]
 impl Tool for ProjectTool {
-    fn name(&self) -> &str {
-        "Project"
-    }
-
-    fn description(&self) -> &str {
-        "Inspect the current Project and shared resources, or explicitly bind/unbind workspaces using Project revision CAS."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Project",
+        "Inspect the current Project and shared resources, or explicitly bind/unbind workspaces using Project revision CAS.",
+    );
 
     fn classify(&self, args: &Value) -> ToolClass {
-        match args.get("action").and_then(Value::as_str) {
+        match args.str_field("action") {
             Some("inspect" | "list_resources") => ToolClass::READONLY_PARALLEL,
             _ => ToolClass::MUTATING_SERIAL,
         }
@@ -831,8 +760,7 @@ impl Tool for ProjectTool {
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         let (session_id, session, project) = self.current_project(&ctx).await?;
         let action = args
-            .get("action")
-            .and_then(Value::as_str)
+            .str_field("action")
             .ok_or_else(|| ToolError::invalid_arguments("action is required"))?;
         match action {
             "inspect" => {
@@ -910,31 +838,23 @@ impl Tool for ProjectTool {
                     ));
                 }
                 let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
+                    .str_field("path")
                     .and_then(bamboo_domain::trim_nonempty)
                     .ok_or_else(|| ToolError::invalid_arguments("path is required"))?;
-                let expected = args
-                    .get("expected_revision")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
-                        ToolError::invalid_arguments(
-                            "expected_revision is required for binding mutations",
-                        )
-                    })?;
+                let expected = args.u64_field("expected_revision").ok_or_else(|| {
+                    ToolError::invalid_arguments(
+                        "expected_revision is required for binding mutations",
+                    )
+                })?;
                 let updated = if action == "bind_workspace" {
                     self.projects.bind_workspace(
                         &project.id,
                         expected,
                         WorkspaceBinding {
                             path: path.to_string(),
-                            label: args
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string),
+                            label: args.str_field("label").map(ToString::to_string),
                             git_common_dir: args
-                                .get("git_common_dir")
-                                .and_then(Value::as_str)
+                                .str_field("git_common_dir")
                                 .map(ToString::to_string),
                         },
                     )
@@ -999,19 +919,52 @@ impl Tool for ProjectTool {
     }
 }
 
+/// Read and set have different conflict messages. Only set reports relocation,
+/// including an explicit null when confinement kept the requested destination.
+fn workspace_binding_status(
+    owner: Option<ProjectManifest>,
+    project: Option<&ProjectManifest>,
+    workspace: &str,
+    destination: Option<(&Path, &Path)>,
+) -> Result<&'static str, Value> {
+    let Some(owner) = owner else {
+        return Ok("unregistered");
+    };
+    let project_id = project.map(|project| &project.id);
+    if project_id == Some(&owner.id) {
+        return Ok("registered");
+    }
+    let message = if destination.is_some() {
+        "The confinement-resolved workspace is registered to another Project"
+    } else {
+        "The current workspace is registered to another Project"
+    };
+    let mut conflict = json!({
+        "code": "project_workspace_conflict",
+        "message": message,
+        "workspace": workspace,
+        "owner_project_id": owner.id,
+        "session_project_id": project_id.map(ToString::to_string),
+    });
+    if let Some((canonical, final_path)) = destination {
+        conflict["relocated_from"] = json!((canonical != final_path)
+            .then(|| bamboo_config::paths::path_to_display_string(canonical)));
+    }
+    Err(conflict)
+}
+
 fn project_tool_error(error: ProjectStoreError) -> ToolError {
     ToolError::Execution(format!("Project registry operation failed: {error}"))
 }
 
 fn completed(success: bool, value: Value) -> ToolOutcome {
-    ToolOutcome::Completed(
-        ToolResult::text(success, value.to_string()).with_display_preference("Default"),
-    )
+    ToolOutcome::text_with_display(success, value.to_string(), "Default")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_agent_core::ToolResult;
     use std::collections::HashMap;
     use std::time::Duration;
 

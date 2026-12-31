@@ -9,6 +9,7 @@
 //! ([`run_with_reconnect`]) is thin glue over them, per the task brief's
 //! "prefer unit-testing frame handling functions directly" guidance.
 
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,8 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::super::super::platform::{PlatformError, PlatformResult};
-use super::api::{http_client, sanitize_reqwest_error};
+use super::super::sanitize_reqwest_error;
+use super::api::http_client;
 use super::pbbp2::{Frame, Header};
 
 /// Hard deadline (server-imposed) to ack a data frame — after this the
@@ -123,9 +125,8 @@ struct RawClientConfig {
 /// contract: `code == 0` is success; `1` and `1000040343` are transient
 /// (retry); anything else is fatal (stop reconnecting entirely).
 pub(super) fn parse_bootstrap_response(body: &str) -> PlatformResult<BootstrapOutcome> {
-    let parsed: RawBootstrapResponse = serde_json::from_str(body).map_err(|error| {
-        PlatformError::other(format!("bootstrap response parse failed: {error}"))
-    })?;
+    let parsed: RawBootstrapResponse = serde_json::from_str(body)
+        .map_err_context("bootstrap response parse failed", PlatformError::other)?;
 
     match parsed.code {
         0 => {

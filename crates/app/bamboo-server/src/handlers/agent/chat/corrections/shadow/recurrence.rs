@@ -1,10 +1,9 @@
 //! Compare a chosen correction with independent attempts in saved conversations.
 //! No provider calls, lesson writes or background discovery.
 use super::{
-    candidate, owner_authorized, replay, resolve, saved_preview, AppState, CorrectionError,
-    Resolved,
+    candidate, owner_denial, replay, resolve, saved_preview, AppState, CorrectionError, Resolved,
 };
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{FinalReplyTurnStats, Message};
 use bamboo_memory::memory_store::shadow::{exchanges, Turn};
 use chrono::{DateTime, Utc};
@@ -308,11 +307,8 @@ pub(crate) async fn compare(
     id: web::Path<String>,
     selection: web::Json<Selection>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &request).await {
-        return crate::error::json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &request).await {
+        return response;
     }
     match selection.metric {
         Metric::JsonFence => respond(measure::<JsonFence>(&state, &id, &selection).await),
@@ -324,9 +320,7 @@ pub(crate) async fn compare(
 
 fn respond(result: Result<impl Serialize, CorrectionError>) -> HttpResponse {
     match result {
-        Ok(report) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(report),
+        Ok(report) => crate::handlers::no_store_json(report),
         Err(error) => error.response(),
     }
 }

@@ -5,9 +5,7 @@ use bamboo_engine::session_app::types::ChatTurnInput;
 use uuid::Uuid;
 
 pub(super) fn resolve_session_id(session_id: Option<&str>) -> String {
-    session_id
-        .map(ToString::to_string)
-        .unwrap_or_else(|| Uuid::new_v4().to_string())
+    session_id.map_or_else(|| Uuid::new_v4().to_string(), ToString::to_string)
 }
 
 /// An omitted target continues an existing account and model together. A new

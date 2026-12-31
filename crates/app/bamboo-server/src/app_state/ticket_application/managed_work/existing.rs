@@ -78,16 +78,14 @@ impl TicketApplication {
         if ticket.record_revision != request.expected_record_revision {
             return Err(Error::RevisionConflict);
         }
-        if ticket.kind != TicketKind::Work
-            || ticket.archived
-            || ticket.paused
-            || ticket.active_assignment.is_some()
-            || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
-        {
-            return Err(Error::invalid(
-                "Work must be an unpaused Draft or Ready card",
-            ));
-        }
+        Error::invalid_if(
+            ticket.kind != TicketKind::Work
+                || ticket.archived
+                || ticket.paused
+                || ticket.active_assignment.is_some()
+                || !matches!(ticket.state, WorkState::Draft | WorkState::Ready),
+            "Work must be an unpaused Draft or Ready card",
+        )?;
         let root = self
             .storage
             .load_execution_admission_snapshot(&request.session_id)
@@ -97,17 +95,16 @@ impl TicketApplication {
         let path = root
             .workspace_path_meta()
             .ok_or_else(|| Error::blocked("Session has no explicit worktree"))?;
-        if !SessionCallerReference::from(&root).is_ordinary_root()
-            || root.project_id_meta().as_deref() != Some(project.id.as_str())
-            || project_manager::manager_matches(&project, &root)
-        {
-            return Err(Error::denied("Select an ordinary Session in this Project"));
-        }
-        if ticket_runtime::read_dispatch(&root)?.is_some() {
-            return Err(Error::blocked(
-                "This Session is already a Work execution Session",
-            ));
-        }
+        Error::deny_if(
+            !SessionCallerReference::from(&root).is_ordinary_root()
+                || root.project_id_meta().as_deref() != Some(project.id.as_str())
+                || project_manager::manager_matches(&project, &root),
+            "Select an ordinary Session in this Project",
+        )?;
+        Error::block_if(
+            ticket_runtime::read_dispatch(&root)?.is_some(),
+            "This Session is already a Work execution Session",
+        )?;
         require_existing_context_idle(&root)?;
         let runs = host.runs.get().ok_or_else(host_unavailable)?;
         if runs
@@ -166,11 +163,11 @@ impl TicketApplication {
             .work_contexts
             .get(&ticket.id)
             .and_then(|hash| snapshot.project.contexts.get(hash));
-        if latest_context
-            .is_some_and(|context| context.workspace_binding.path != workspace.worktree)
-        {
-            return Err(Error::blocked("Work is prepared for another worktree"));
-        }
+        Error::block_if(
+            latest_context
+                .is_some_and(|context| context.workspace_binding.path != workspace.worktree),
+            "Work is prepared for another worktree",
+        )?;
         let context = ProjectContextSnapshot {
             project_id: project.id.clone(),
             project_revision: project.revision,
@@ -290,12 +287,12 @@ impl TicketApplication {
                 host.creator
                     .store
                     .bind_idle_work_root(&host.inbox, id, |current, activation| {
-                        if !existing.matches_checkpoint(current)
-                            || existing.prior_activation_id != activation
-                            || !managed_work::matches_root(target, spec, current)
-                        {
-                            return Err(Error::blocked("The Session changed before binding"));
-                        }
+                        Error::block_if(
+                            !existing.matches_checkpoint(current)
+                                || existing.prior_activation_id != activation
+                                || !managed_work::matches_root(target, spec, current),
+                            "The Session changed before binding",
+                        )?;
                         require_existing_context_idle(current)?;
                         ticket_runtime::require_dispatch_permission(service, dispatch)?;
                         Ok((serde_json::to_string(dispatch)?, ()))
@@ -400,11 +397,10 @@ fn require_existing_context_idle(root: &Session) -> Result<()> {
                 counted_loop::LoopStatus::Running | counted_loop::LoopStatus::Finalizing
             )
         });
-    if goal_running || loop_pending || root.is_parked_for_planned_update() {
-        return Err(Error::blocked(
-            "Finish or stop the Session's active Goal or Loop first",
-        ));
-    }
+    Error::block_if(
+        goal_running || loop_pending || root.is_parked_for_planned_update(),
+        "Finish or stop the Session's active Goal or Loop first",
+    )?;
     Ok(())
 }
 

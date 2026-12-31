@@ -231,11 +231,7 @@ fn clear_stopped_wait(
 ) {
     runtime.waiting_for_bash = None;
     latest.metadata.remove("runtime.background_exec_id");
-    if latest
-        .metadata
-        .get("runtime.suspend_reason")
-        .is_some_and(|reason| reason == "waiting_for_bash")
-    {
+    if latest.raw_metadata("runtime.suspend_reason") == Some("waiting_for_bash") {
         latest.metadata.remove("runtime.suspend_reason");
     }
     if runtime

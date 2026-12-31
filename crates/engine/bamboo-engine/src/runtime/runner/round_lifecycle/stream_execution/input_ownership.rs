@@ -95,10 +95,7 @@ pub(super) fn advisory(
             || crate::session_app::execute::is_hidden_from_ui(reply)
             || is_interrupted_assistant_output(reply)
             || reply.content.trim().is_empty()
-            || reply
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
+            || reply.has_tool_calls()
         {
             return None;
         }

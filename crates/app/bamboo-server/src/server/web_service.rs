@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::path::PathBuf;
 
 use actix_web::{web, App};
@@ -121,7 +122,7 @@ impl WebService {
 
         let app_state = AppState::new(self.bamboo_home_dir.clone())
             .await
-            .map_err(|e| format!("Failed to initialize app state: {e}"))?
+            .error_context("Failed to initialize app state")?
             .into_http_data();
         let state = self.app_state.insert(app_state.clone());
         let frontend = static_dir.map(|dir| (dir, build_rate_limiter()));
@@ -157,7 +158,7 @@ impl WebService {
                 Some(state.proactive_shutdown.clone()),
             )
         }
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+        .error_context("Failed to build HTTP/1.1 server")?;
 
         crate::handlers::agent::plugin::start_official_plugins(state).await;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();

@@ -302,11 +302,7 @@ impl SupervisedRootRunController {
         let Ok(Some(root)) = self.store.load_session(&target.session_id).await else {
             return false;
         };
-        let Some(outcomes) = root
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        else {
+        let Some(outcomes) = root.supervised_root_outcomes() else {
             return false;
         };
         let Some(fact) = outcomes.facts.last().filter(|fact| fact.run_id == run_id) else {

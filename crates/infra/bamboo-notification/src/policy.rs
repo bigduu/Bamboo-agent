@@ -119,13 +119,11 @@ fn is_permission_prompt(question: &str) -> bool {
 ///
 /// Operates on Unicode scalar values (chars), not bytes, so it never splits a
 /// multi-byte character.
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// Classifies an agent event into an optional notification candidate.
@@ -167,7 +165,7 @@ pub fn classify(
                 category,
                 priority: NotificationPriority::High,
                 title: title.to_string(),
-                body: truncate(question, CLARIFICATION_BODY_MAX),
+                body: truncate_chars(question, CLARIFICATION_BODY_MAX),
                 dedup_key: format!(
                     "clarification:{session_id}:{}",
                     tool_call_id.as_deref().unwrap_or("")
@@ -237,7 +235,7 @@ pub fn classify(
                 title: "Background command finished".to_string(),
                 // Dedup by the shell id: the live `BashCompleted` fires once, but
                 // key on `bash_id` (not session) so distinct shells each notify.
-                body: truncate(
+                body: truncate_chars(
                     &format!("{command} — {status}, {exit}"),
                     BACKGROUND_TASK_BODY_MAX,
                 ),
@@ -270,7 +268,7 @@ pub fn classify(
                 category: NotificationCategory::RunFailed,
                 priority: NotificationPriority::High,
                 title: "Run failed".to_string(),
-                body: truncate(message, RUN_FAILED_BODY_MAX),
+                body: truncate_chars(message, RUN_FAILED_BODY_MAX),
                 dedup_key: format!("run:{session_id}:failed"),
             })
         }
@@ -292,7 +290,7 @@ pub fn classify(
                 category: NotificationCategory::BudgetExceeded,
                 priority: NotificationPriority::High,
                 title: "Run stopped: budget exceeded".to_string(),
-                body: truncate(
+                body: truncate_chars(
                     &format!("{kind} reached {actual}/{limit}; the run was stopped."),
                     RUN_FAILED_BODY_MAX,
                 ),

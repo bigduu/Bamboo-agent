@@ -18,7 +18,7 @@ pub mod versioned {
         ToolCall, ToolClass, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome,
         ToolResult, ToolSchema, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
     };
-    use bamboo_domain::{Session, SessionCallerReference, Storage};
+    use bamboo_domain::{ResultContext, Session, SessionCallerReference, Storage};
     use serde_json::Value;
     use tokio::sync::RwLock;
 
@@ -70,11 +70,10 @@ pub mod versioned {
             &self,
             ctx: &ToolCtx,
         ) -> Result<SessionCallerReference, ToolError> {
-            if ctx.plan_read_only {
-                return Err(ToolError::execution(
-                    "spawn_session is unavailable in Plan mode",
-                ));
-            }
+            ToolError::fail_if(
+                ctx.plan_read_only,
+                "spawn_session is unavailable in Plan mode",
+            )?;
             let caller = ctx.session_id().ok_or_else(|| {
                 ToolError::execution("spawn_session requires the original executing Session")
             })?;
@@ -84,11 +83,10 @@ pub mod versioned {
                 )
             })?;
             let canonical = load_canonical(self.storage.as_ref(), caller).await?;
-            if !observation.matches_session(&canonical) {
-                return Err(ToolError::execution(
-                    "spawn_session requires the same live caller lifetime and authority snapshot",
-                ));
-            }
+            ToolError::fail_if(
+                !observation.matches_session(&canonical),
+                "spawn_session requires the same live caller lifetime and authority snapshot",
+            )?;
             self.check_disabled(&canonical).await?;
             // Scope comes only from the installed Host port. An ordinary caller
             // has no implicit grant from its Project or management links.
@@ -105,11 +103,10 @@ pub mod versioned {
             // The scope read may await another Host boundary. Retain the
             // original observation; never refresh it from the later snapshot.
             let final_canonical = load_canonical(self.storage.as_ref(), caller).await?;
-            if !observation.matches_session(&final_canonical) {
-                return Err(ToolError::execution(
-                    "spawn_session caller changed during Host scope admission",
-                ));
-            }
+            ToolError::fail_if(
+                !observation.matches_session(&final_canonical),
+                "spawn_session caller changed during Host scope admission",
+            )?;
             self.check_disabled(&final_canonical).await?;
             Ok(observation.clone())
         }
@@ -118,19 +115,18 @@ pub mod versioned {
             // Repeat after the awaited scope read and on approval replay. A
             // disabled Root operation never becomes a Child operation.
             let config = self.config.read().await;
-            if config.disabled_tool_references().iter().any(|reference| {
-                bamboo_domain::resolve_session_tool_reference(
-                    canonical.session_version,
-                    reference,
-                    |name| name == "spawn_session" || self.installed.owns_exact_tool(name),
-                )
-                .as_deref()
-                    == Some("spawn_session")
-            }) {
-                return Err(ToolError::execution(
-                    "spawn_session is disabled by this Host",
-                ));
-            }
+            ToolError::fail_if(
+                config.disabled_tool_references().iter().any(|reference| {
+                    bamboo_domain::resolve_session_tool_reference(
+                        canonical.session_version,
+                        reference,
+                        |name| name == "spawn_session" || self.installed.owns_exact_tool(name),
+                    )
+                    .as_deref()
+                        == Some("spawn_session")
+                }),
+                "spawn_session is disabled by this Host",
+            )?;
             Ok(())
         }
     }
@@ -139,9 +135,7 @@ pub mod versioned {
         let session = storage
             .load_execution_admission_snapshot(id)
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("spawn contract admission failed: {error}"))
-            })?
+            .map_err_context("spawn contract admission failed", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("spawn contract Session is unavailable"))?;
         session
             .check_execution_compatibility()
@@ -151,27 +145,23 @@ pub mod versioned {
 
     #[async_trait]
     impl Tool for SpawnSessionTool {
-        fn name(&self) -> &str {
-            "spawn_session"
-        }
+        bamboo_agent_core::static_tool_metadata!(
+        "spawn_session",
+        "Create an independent Ordinary Root. For a standalone Supervisor assignment omit both Project and workspace to use the new Session's own workspace. For Project work supply the explicit existing Project and its Host-bound workspace. This fresh call has the same Root meaning in every supported Session version. Supervisors can read session_control(action=scope) when available. Other callers need an exact Project/workspace permit in their installed finite Host creation scope. Use the observed scope revision, stable operation UUID and one first instruction. Missing or stale authority is a blocker, never a reason to guess a grant. For filesystem isolation, use a different existing Host-bound checkout; this tool does not create or bind worktrees. Explicit SubAgent creates a bounded Child sharing its parent's workspace. Exact retries preserve every field and recover the same Root/Inbox admission/activation; receipts do not mean task completion. No history, model or work permissions are inherited, and default Supervisor access creates no Project ACL. A missing, disabled, stale or denied Root entry never falls back to Child spawning.",
+        ToolClass::MUTATING_SERIAL,
+    );
         fn execution_contract(&self) -> Option<&'static str> {
             Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
         }
-        fn description(&self) -> &str {
-            "Create an independent Ordinary Root. For a standalone Supervisor assignment omit both Project and workspace to use the new Session's own workspace. For Project work supply the explicit existing Project and its Host-bound workspace. This fresh call has the same Root meaning in every supported Session version. Supervisors can read session_control(action=scope) when available. Other callers need an exact Project/workspace permit in their installed finite Host creation scope. Use the observed scope revision, stable operation UUID and one first instruction. Missing or stale authority is a blocker, never a reason to guess a grant. For filesystem isolation, use a different existing Host-bound checkout; this tool does not create or bind worktrees. Explicit SubAgent creates a bounded Child sharing its parent's workspace. Exact retries preserve every field and recover the same Root/Inbox admission/activation; receipts do not mean task completion. No history, model or work permissions are inherited, and default Supervisor access creates no Project ACL. A missing, disabled, stale or denied Root entry never falls back to Child spawning."
-        }
+
         fn parameters_schema(&self) -> Value {
             super::root_creation::request_schema()
         }
-        fn classify(&self, _args: &Value) -> ToolClass {
-            ToolClass::MUTATING_SERIAL
-        }
+
         async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
             let caller = self.validate_context(&ctx).await?;
-            let request: SupervisedRootCreateRequest =
-                serde_json::from_value(args).map_err(|error| {
-                    ToolError::InvalidArguments(format!("invalid spawn_session request: {error}"))
-                })?;
+            let request: SupervisedRootCreateRequest = serde_json::from_value(args)
+                .map_err_context("invalid spawn_session request", ToolError::InvalidArguments)?;
             request.validate()?;
             self.creator
                 .create(&caller, request)
@@ -194,11 +184,10 @@ pub mod versioned {
             args: &Value,
             ctx: &ToolExecutionContext<'_>,
         ) -> Result<Option<ToolOutcome>, ToolError> {
-            if execution_name != "spawn_session" {
-                return Err(ToolError::execution(
-                    "Root operation permission owner differs",
-                ));
-            }
+            ToolError::fail_if(
+                execution_name != "spawn_session",
+                "Root operation permission owner differs",
+            )?;
             self.0
                 .check_framework_root_spawn_permissions(call, args, ctx)
                 .await
@@ -284,14 +273,11 @@ pub mod versioned {
                     ToolError::execution("spawn_session requires a canonical Session context")
                 })?;
                 let session = load_canonical(self.storage.as_ref(), id).await?;
-                if self
-                    .contract
-                    .is_some_and(|v2| v2 != session.independent_root_spawn_contract())
-                {
-                    return Err(ToolError::execution(
-                        "spawn contract changed; reload the original Session",
-                    ));
-                }
+                ToolError::fail_if(
+                    self.contract
+                        .is_some_and(|v2| v2 != session.independent_root_spawn_contract()),
+                    "spawn contract changed; reload the original Session",
+                )?;
                 session.session_version
             } else if self.contract == Some(true) {
                 Some(2)
@@ -327,23 +313,20 @@ pub mod versioned {
                         ToolError::execution("retained spawn requires its canonical Session")
                     })?;
                     let session = load_canonical(self.storage.as_ref(), id).await?;
-                    if self.contract.is_some_and(|contract| {
-                        contract != session.independent_root_spawn_contract()
-                    }) {
-                        return Err(ToolError::execution(
-                            "spawn contract changed; reload the original Session",
-                        ));
-                    }
+                    ToolError::fail_if(
+                        self.contract.is_some_and(|contract| {
+                            contract != session.independent_root_spawn_contract()
+                        }),
+                        "spawn contract changed; reload the original Session",
+                    )?;
                 }
-                if !tools.owns_exact_tool(execution_name)
-                    || (retained.contract_known()
-                        && tools.execution_contract_for_exact(execution_name)
-                            != retained.execution_contract())
-                {
-                    return Err(ToolError::execution(
-                        "retained exact owner or execution contract is unavailable",
-                    ));
-                }
+                ToolError::fail_if(
+                    !tools.owns_exact_tool(execution_name)
+                        || (retained.contract_known()
+                            && tools.execution_contract_for_exact(execution_name)
+                                != retained.execution_contract()),
+                    "retained exact owner or execution contract is unavailable",
+                )?;
                 if retained.execution_contract() == Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1) {
                     self.spawn.validate_context(&ctx.to_tool_ctx()).await?;
                 }
@@ -356,14 +339,11 @@ pub mod versioned {
                     ToolError::execution("retained spawn operation requires its canonical Session")
                 })?;
                 let session = load_canonical(self.storage.as_ref(), id).await?;
-                if self
-                    .contract
-                    .is_some_and(|v2| v2 != session.independent_root_spawn_contract())
-                {
-                    return Err(ToolError::execution(
-                        "spawn contract changed; reload the original Session",
-                    ));
-                }
+                ToolError::fail_if(
+                    self.contract
+                        .is_some_and(|v2| v2 != session.independent_root_spawn_contract()),
+                    "spawn contract changed; reload the original Session",
+                )?;
                 self.selected()
             } else {
                 self.selected()
@@ -511,8 +491,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use bamboo_domain::{
-    LoopControlRequest, SessionActivationDisposition, SessionInboxReceipt, SessionMessageId,
-    SupervisorReference,
+    LoopControlRequest, ResultContext, SessionInboxReceipt, SessionMessageId, SupervisorReference,
 };
 use bamboo_engine::{SessionMessenger, SessionMessengerError};
 use serde::Deserialize;
@@ -671,10 +650,26 @@ impl Tool for SessionControlTool {
         // Some providers require property subschemas to be objects. This rejects
         // every value for an action-specific field, just like a false schema.
         let forbidden_property = json!({"not": {}});
+        let forbid = |variant: &mut Value, fields: &[&str]| {
+            for &field in fields {
+                variant["properties"][field] = forbidden_property.clone();
+            }
+        };
+        const FILTERS: &[&str] = &["query", "limit", "cursor"];
+        const COMMAND: &[&str] = &[
+            "operation_id",
+            "message",
+            "expected_link_revision",
+            "command",
+            "receipt_operation_id",
+        ];
+        let create = self.root_creator.is_some();
+        let directory = self.directory.is_some();
+        let mut actions = vec!["followup", "loop"];
         let mut schema = json!({
             "type": "object", "additionalProperties": false,
             "properties": {
-                "action": {"type": "string", "enum": ["followup", "loop"],
+                "action": {"type": "string", "enum": [],
                     "description": "followup requires target_session_id, operation_id and message. loop requires target_session_id and command; mutations also require expected_link_revision. Only loop status may query receipt_operation_id or omit the link revision."},
                 "target_session_id": {"type": "string", "minLength": 1, "maxLength": 256},
                 "target_ref": {"type":"object", "description":"followup only: copy the unchanged current_user_target returned by session_history list/inspect. This selects the exact birth/generation, never grants access. Refresh on a stale-target error; an uncertain delivery retains every original argument."},
@@ -688,46 +683,49 @@ impl Tool for SessionControlTool {
                 "receipt_operation_id": {"type": ["string", "null"], "format": "uuid",
                     "description": "loop status only: exact operation UUID for bounded target-owner receipt lookup; never a grant or a new command."}
             },
-            "required": ["action", "target_session_id"],
-            "oneOf": [
-                {
-                    "properties": {
-                        "action": {"const": "followup"},
-                        "command": forbidden_property,
-                        "expected_link_revision": forbidden_property,
-                        "receipt_operation_id": forbidden_property
-                    },
-                    "required": ["target_session_id", "operation_id", "message", "target_ref"]
-                },
-                {
-                    "properties": {
-                        "action": {"const": "loop"},
-                        "operation_id": forbidden_property,
-                        "target_ref": forbidden_property,
-                        "message": forbidden_property
-                    },
-                    "required": ["target_session_id", "command"],
-                    "oneOf": [
-                        {
-                            "properties": {
-                                "command": {"properties": {"action": {"const": "status"}}}
-                            }
-                        },
-                        {
-                            "properties": {
-                                "command": {"properties": {"action": {"enum": ["start", "update", "stop"]}}},
-                                "expected_link_revision": {"type": "integer"},
-                                "receipt_operation_id": {"type": "null"}
-                            },
-                            "required": ["expected_link_revision"]
-                        }
-                    ]
-                }
-            ]
+            "required": ["action"]
         });
-        if self.root_creator.is_some() {
-            schema["properties"]["action"]["enum"] =
-                json!(["followup", "loop", "scope", "directory", "create"]);
+        if !create && !directory && self.root_run.is_none() {
+            schema["required"] = json!(["action", "target_session_id"]);
+        }
+        let mut variants = vec![
+            json!({
+                "properties": {
+                    "action": {"const": "followup"},
+                    "command": forbidden_property,
+                    "expected_link_revision": forbidden_property,
+                    "receipt_operation_id": forbidden_property
+                },
+                "required": ["target_session_id", "operation_id", "message", "target_ref"]
+            }),
+            json!({
+                "properties": {
+                    "action": {"const": "loop"},
+                    "operation_id": forbidden_property,
+                    "target_ref": forbidden_property,
+                    "message": forbidden_property
+                },
+                "required": ["target_session_id", "command"],
+                "oneOf": [
+                    {
+                        "properties": {
+                            "command": {"properties": {"action": {"const": "status"}}}
+                        }
+                    },
+                    {
+                        "properties": {
+                            "command": {"properties": {"action": {"enum": ["start", "update", "stop"]}}},
+                            "expected_link_revision": {"type": "integer"},
+                            "receipt_operation_id": {"type": "null"}
+                        },
+                        "required": ["expected_link_revision"]
+                    }
+                ]
+            }),
+        ];
+
+        if create {
+            actions.extend(["scope", "directory", "create"]);
             schema["properties"]["action"]["description"] = json!("scope needs only action; directory needs only optional query/limit/cursor; create needs request; followup/loop need the existing target_session_id and action-specific fields.");
             schema["properties"]["request"] = root_creation::request_schema();
             schema["properties"]["goal"] = json!({
@@ -741,107 +739,56 @@ impl Tool for SessionControlTool {
                     "verify_results":{"type":"boolean","description":"Optional. Only when saved criteria are the entire review, with no judgment or approval. Give every selected Task one completionCriteria entry: exact=<literal> for exact text or sum_i64 for the checked sum of direct integer inputs. Host reports only after all checks pass. Otherwise the Manager reviews."},
                     "targets":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}}}}
             });
+            for variant in &mut variants {
+                forbid(variant, &["request"]);
+            }
+        } else if directory {
+            actions.push("directory");
+        }
+        if create || directory {
             schema["properties"]["query"] = json!({"type": ["string", "null"], "maxLength": 128,
                 "description": "directory only: optional lexical filter over session_id/project_id/title."});
             schema["properties"]["limit"] = json!({"type": ["integer", "null"], "minimum": 1, "maximum": 20,
                 "description": "directory only: page size, default 20."});
             schema["properties"]["cursor"] = json!({"type": ["string", "null"], "maxLength": 4096,
                 "description": "directory only: opaque continuation cursor from the previous page."});
-            schema["required"] = json!(["action"]);
-            let variants = schema["oneOf"].as_array_mut().unwrap();
-            for variant in variants.iter_mut() {
-                variant["properties"]["request"] = forbidden_property.clone();
-                variant["properties"]["query"] = forbidden_property.clone();
-                variant["properties"]["limit"] = forbidden_property.clone();
-                variant["properties"]["cursor"] = forbidden_property.clone();
+            for variant in &mut variants {
+                forbid(variant, FILTERS);
             }
-            let forbidden = [
-                "target_session_id",
-                "target_ref",
-                "operation_id",
-                "message",
-                "expected_link_revision",
-                "command",
-                "receipt_operation_id",
-                "query",
-                "limit",
-                "cursor",
-            ];
+        }
+        if create {
             let mut scope =
                 json!({"properties":{"action":{"const":"scope"},"request": forbidden_property}});
-            let mut create =
+            let mut creation =
                 json!({"properties":{"action":{"const":"create"}},"required":["request"]});
-            for field in forbidden {
-                scope["properties"][field] = forbidden_property.clone();
-                create["properties"][field] = forbidden_property.clone();
+            for variant in [&mut scope, &mut creation] {
+                forbid(variant, &["target_session_id", "target_ref"]);
+                forbid(variant, COMMAND);
+                forbid(variant, FILTERS);
             }
-            variants.push(scope);
-            variants.push(create);
+            variants.extend([scope, creation]);
         }
-        if self.directory.is_some() {
-            let action = &mut schema["properties"]["action"];
-            let mut actions = action["enum"].as_array().cloned().unwrap_or_default();
-            if !actions.iter().any(|value| value == "directory") {
-                actions.push(json!("directory"));
+        if directory {
+            let mut listing = json!({"properties":{"action":{"const":"directory"}}});
+            forbid(&mut listing, &["target_session_id"]);
+            forbid(&mut listing, COMMAND);
+            forbid(&mut listing, &["request", "expected_run_id"]);
+            for &field in FILTERS {
+                listing["properties"][field] = schema["properties"][field].clone();
             }
-            action["enum"] = Value::Array(actions);
-            // Installing directory alone must stay independently usable: the
-            // top-level requirement narrows to `action` (the followup/loop
-            // variants keep their own target requirements). Without this, the
-            // directory variant excludes target_session_id, making every
-            // directory request invalid against the advertised schema.
-            let required = schema["required"].as_array_mut().unwrap();
-            required.retain(|field| field == "action");
-            schema["properties"]["query"] = json!({"type": ["string", "null"], "maxLength": 128,
-                "description": "directory only: optional lexical filter over session_id/project_id/title."});
-            schema["properties"]["limit"] = json!({"type": ["integer", "null"], "minimum": 1, "maximum": 20,
-                "description": "directory only: page size, default 20."});
-            schema["properties"]["cursor"] = json!({"type": ["string", "null"], "maxLength": 4096,
-                "description": "directory only: opaque continuation cursor from the previous page."});
-            let variants = schema["oneOf"].as_array_mut().unwrap();
-            for variant in variants.iter_mut() {
-                if variant["properties"].get("query").is_none() {
-                    variant["properties"]["query"] = forbidden_property.clone();
-                }
-                if variant["properties"].get("limit").is_none() {
-                    variant["properties"]["limit"] = forbidden_property.clone();
-                }
-                if variant["properties"].get("cursor").is_none() {
-                    variant["properties"]["cursor"] = forbidden_property.clone();
-                }
-            }
-            variants.push(json!({
-                "properties": {
-                    "action": {"const": "directory"},
-                    "target_session_id": forbidden_property, "operation_id": forbidden_property, "message": forbidden_property,
-                    "expected_link_revision": forbidden_property, "command": forbidden_property,
-                    "receipt_operation_id": forbidden_property, "request": forbidden_property,
-                    "expected_run_id": forbidden_property,
-                    // Declare ownership explicitly (same shape as the
-                    // top-level definitions) so later install-time loops that
-                    // forbid these keys elsewhere never strip them here.
-                    "query": {"type": ["string", "null"], "maxLength": 128,
-                        "description": "directory only: optional lexical filter over session_id/project_id/title."},
-                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 20,
-                        "description": "directory only: page size, default 20."},
-                    "cursor": {"type": ["string", "null"], "maxLength": 4096,
-                        "description": "directory only: opaque continuation cursor from the previous page."}
-                }
-            }));
+            variants.push(listing);
         }
-        if self.root_run.is_some() {
-            schema["required"] = json!(["action"]);
+        if let Some(port) = &self.root_run {
             schema["properties"]["target_session_id"]["description"] = json!(
                 "Omit this field for observe_run and copy the exact target_ref. If supplied for observe_run, it must match target_ref.session_id."
             );
-            let actions = schema["properties"]["action"]["enum"]
-                .as_array_mut()
-                .expect("action enumeration");
-            actions.push(json!("observe_run"));
-            actions.push(json!("wait_run"));
-            actions.push(json!("wait_outcomes"));
-            actions.push(json!("cancel"));
-            actions.push(json!("decide_approval"));
+            actions.extend([
+                "observe_run",
+                "wait_run",
+                "wait_outcomes",
+                "cancel",
+                "decide_approval",
+            ]);
             schema["properties"]["approval_reference"] = json!({
                 "type":"string", "minLength":1, "maxLength":300,
                 "description":"decide_approval only: the exact reference from an expired approval handoff."
@@ -881,160 +828,114 @@ impl Tool for SessionControlTool {
                     }
                 }
             });
-            let variants = schema["oneOf"].as_array_mut().expect("action variants");
-            for variant in variants.iter_mut() {
-                variant["properties"]["expected_run_id"] = forbidden_property.clone();
-                // The directory variant OWNS query/limit/cursor (declared when
-                // its port was installed); only forbid them where they were
-                // not already declared. Forbidding them here would break
-                // filtered/continued directory requests for schema-following
-                // clients.
-                if variant["properties"].get("query").is_none() {
-                    variant["properties"]["query"] = forbidden_property.clone();
-                }
-                if variant["properties"].get("limit").is_none() {
-                    variant["properties"]["limit"] = forbidden_property.clone();
-                }
-                if variant["properties"].get("cursor").is_none() {
-                    variant["properties"]["cursor"] = forbidden_property.clone();
+            for variant in &mut variants {
+                forbid(variant, &["expected_run_id"]);
+                // Directory owns its filters. Earlier variants already declare
+                // them whenever the creation or directory port is installed.
+                if !create && !directory {
+                    forbid(variant, FILTERS);
                 }
             }
-            let forbidden = [
-                "operation_id",
-                "message",
-                "expected_link_revision",
-                "command",
-                "receipt_operation_id",
-                "request",
-            ];
-            let mut observe = json!({
-                "properties":{"action":{"const":"observe_run"}, "expected_run_id": forbidden_property},
-                "required":["target_ref"]
-            });
-            let mut wait = json!({
-                "properties":{"action":{"const":"wait_run"}},
-                "required":["target_session_id", "target_ref", "expected_run_id"]
-            });
-            let mut cancel = json!({
-                "properties":{"action":{"const":"cancel"}},
-                "required":["target_session_id", "target_ref", "expected_run_id"]
-            });
-            for field in forbidden {
-                observe["properties"][field] = forbidden_property.clone();
-                wait["properties"][field] = forbidden_property.clone();
-                cancel["properties"][field] = forbidden_property.clone();
+
+            let run_action = |action: &str, required: &[&str], excluded: &[&str]| {
+                let mut variant =
+                    json!({"properties":{"action":{"const":action}}, "required":required});
+                forbid(&mut variant, excluded);
+                forbid(&mut variant, COMMAND);
+                forbid(&mut variant, &["request"]);
+                variant
+            };
+            variants.push(run_action(
+                "observe_run",
+                &["target_ref"],
+                &["expected_run_id"],
+            ));
+            for action in ["wait_run", "cancel"] {
+                variants.push(run_action(
+                    action,
+                    &["target_session_id", "target_ref", "expected_run_id"],
+                    &[],
+                ));
             }
-            variants.push(observe);
-            variants.push(wait);
-            variants.push(cancel);
-            for variant in variants.iter_mut() {
-                variant["properties"]["outcome_targets"] = forbidden_property.clone();
+            for variant in &mut variants {
+                forbid(variant, &["outcome_targets"]);
             }
-            let mut wait_outcomes = json!({
-                "properties":{"action":{"const":"wait_outcomes"}},
-                "required":["outcome_targets"]
-            });
-            for field in [
-                "target_session_id",
-                "target_ref",
-                "expected_run_id",
-                "operation_id",
-                "message",
-                "expected_link_revision",
-                "command",
-                "receipt_operation_id",
-                "request",
-                "query",
-                "limit",
-                "cursor",
-            ] {
-                wait_outcomes["properties"][field] = forbidden_property.clone();
-            }
-            variants.push(wait_outcomes);
-            let mut decide_approval = json!({
-                "properties":{"action":{"const":"decide_approval"}},
-                "required":["target_session_id", "approval_reference", "decision"]
-            });
-            for field in [
-                "target_ref",
-                "expected_run_id",
-                "operation_id",
-                "message",
-                "expected_link_revision",
-                "command",
-                "receipt_operation_id",
-                "request",
-                "query",
-                "limit",
-                "cursor",
-                "outcome_targets",
-            ] {
-                decide_approval["properties"][field] = forbidden_property.clone();
-            }
-            variants.push(decide_approval);
-            for variant in variants {
-                if variant["properties"]["action"]["const"] != "decide_approval" {
-                    variant["properties"]["approval_reference"] = forbidden_property.clone();
-                    variant["properties"]["decision"] = forbidden_property.clone();
+            let mut outcomes = run_action(
+                "wait_outcomes",
+                &["outcome_targets"],
+                &["target_session_id", "target_ref", "expected_run_id"],
+            );
+            let mut approval = run_action(
+                "decide_approval",
+                &["target_session_id", "approval_reference", "decision"],
+                &["target_ref", "expected_run_id"],
+            );
+            forbid(&mut outcomes, FILTERS);
+            forbid(&mut approval, FILTERS);
+            forbid(&mut approval, &["outcome_targets"]);
+            variants.extend([outcomes, approval]);
+            for variant in &mut variants {
+                let action = &variant["properties"]["action"]["const"];
+                let observe = action == "observe_run";
+                if action != "decide_approval" {
+                    forbid(variant, &["approval_reference", "decision"]);
                 }
-                if variant["properties"]["action"]["const"] != "observe_run" {
-                    variant["properties"]["input_receipt"] = forbidden_property.clone();
+                if !observe {
+                    forbid(variant, &["input_receipt"]);
                 }
             }
-        }
-        if self
-            .root_run
-            .as_ref()
-            .is_some_and(|port| port.supports_delivery_verification())
-        {
-            schema["properties"]["action"]["enum"]
-                .as_array_mut()
-                .expect("action enumeration")
-                .push(json!("verify_delivery"));
-            schema["properties"]["expected_run_id"]["description"] =
-                json!("For wait_run, cancel or verify_delivery. Use the exact observed run ID.");
-            let required = ["target_ref", "expected_run_id"];
-            let mut verify = json!({
-                "properties":{"action":{"const":"verify_delivery", "description":"Check the retained Git claim for this exact completed managed Run."}},
-                "required":required
-            });
-            for field in schema["properties"]
-                .as_object()
-                .expect("action properties")
-                .keys()
-            {
-                if field != "action" && !required.contains(&field.as_str()) {
-                    verify["properties"][field] = forbidden_property.clone();
+
+            if port.supports_delivery_verification() {
+                actions.push("verify_delivery");
+                schema["properties"]["expected_run_id"]["description"] = json!(
+                    "For wait_run, cancel or verify_delivery. Use the exact observed run ID."
+                );
+                let required = ["target_ref", "expected_run_id"];
+                let mut verify = json!({
+                    "properties":{"action":{"const":"verify_delivery", "description":"Check the retained Git claim for this exact completed managed Run."}},
+                    "required":required
+                });
+                for field in schema["properties"]
+                    .as_object()
+                    .expect("action properties")
+                    .keys()
+                {
+                    if field != "action" && !required.contains(&field.as_str()) {
+                        verify["properties"][field] = forbidden_property.clone();
+                    }
                 }
+                variants.push(verify);
             }
-            schema["oneOf"]
-                .as_array_mut()
-                .expect("action variants")
-                .push(verify);
         }
         schema["properties"]["notify_on_material_event"] = json!({
             "type":"boolean",
             "description":"followup only, for an independent Root. Request durable notices for a recorded blocker or handoff from the admitted input's exact run. After dispatch, finish the short coordinating response while task Sessions continue. A notice returns through this Supervisor's Inbox when evidence changes. Preserve this flag with every retry."
         });
-        for variant in schema["oneOf"].as_array_mut().expect("action variants") {
-            if self.root_creator.is_some() && variant["properties"]["action"]["const"] != "create" {
-                variant["properties"]["goal"] = forbidden_property.clone();
+        for variant in &mut variants {
+            if create && variant["properties"]["action"]["const"] != "create" {
+                forbid(variant, &["goal"]);
             }
             if variant["properties"]["action"]["const"] != "followup" {
-                variant["properties"]["notify_on_material_event"] = forbidden_property.clone();
+                forbid(variant, &["notify_on_material_event"]);
             }
         }
+        schema["properties"]["action"]["enum"] = json!(actions);
+        schema["oneOf"] = Value::Array(variants);
         schema
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        if args["action"] == "scope"
-            || args["action"] == "directory"
-            || args["action"] == "observe_run"
-            || args["action"] == "wait_run"
-            || args["action"] == "wait_outcomes"
-            || args["action"] == "verify_delivery"
-        {
+        if matches!(
+            args["action"].as_str(),
+            Some(
+                "scope"
+                    | "directory"
+                    | "observe_run"
+                    | "wait_run"
+                    | "wait_outcomes"
+                    | "verify_delivery"
+            )
+        ) {
             ToolClass::READONLY_PARALLEL
         } else {
             ToolClass::MUTATING_SERIAL
@@ -1042,18 +943,15 @@ impl Tool for SessionControlTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        if ctx.plan_read_only
-            && args["action"] != "scope"
-            && args["action"] != "directory"
-            && args["action"] != "observe_run"
-        {
-            return Err(ToolError::execution(
-                "session_control is unavailable in Plan mode",
-            ));
-        }
-        let caller = ctx.session_id().ok_or_else(|| {
-            ToolError::execution("session_control requires a session_id in tool context")
-        })?;
+        ToolError::fail_if(
+            ctx.plan_read_only
+                && !matches!(
+                    args["action"].as_str(),
+                    Some("scope" | "directory" | "observe_run")
+                ),
+            "session_control is unavailable in Plan mode",
+        )?;
+        let caller = ctx.require_session_id("session_control")?;
         let supervisor = ctx
             .executing_supervisor_for(caller)
             .ok_or_else(|| {
@@ -1065,37 +963,37 @@ impl Tool for SessionControlTool {
         let original = ctx.executing_caller_for(caller).ok_or_else(|| {
             ToolError::execution("session_control requires its original complete caller")
         })?;
-        let followup = match serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("invalid session_control arguments: {error}"))
-        })? {
+        let creator = || {
+            self.root_creator.as_deref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))
+        };
+        let run_port = || {
+            self.root_run
+                .as_deref()
+                .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))
+        };
+        let result = match serde_json::from_value(args).map_err_context(
+            "invalid session_control arguments",
+            ToolError::InvalidArguments,
+        )? {
             SessionControlArgs::DecideApproval {
                 target_session_id,
                 approval_reference,
                 decision,
             } => {
-                if bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id) {
-                    return Err(ToolError::execution(
-                        "Approval replay cannot decide a handoff",
-                    ));
-                }
+                ToolError::fail_if(
+                    bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id),
+                    "Approval replay cannot decide a handoff",
+                )?;
                 bamboo_domain::validate_supervisor_target_id(&target_session_id)
-                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
+                    .map_err(ToolError::invalid_arguments)?;
                 let port = self
                     .root_run
                     .as_ref()
                     .ok_or_else(|| ToolError::execution("managed_approval_handoff_unavailable"))?;
-                return port
-                    .decide_approval(original, target_session_id, &approval_reference, decision)
+                port.decide_approval(original, target_session_id, &approval_reference, decision)
                     .await
-                    .map(ToolOutcome::Completed);
             }
-            SessionControlArgs::Scope => {
-                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))?;
-                return creator
-                    .scope_observed(original)
-                    .await
-                    .map(ToolOutcome::Completed);
-            }
+            SessionControlArgs::Scope => creator()?.scope_observed(original).await,
             SessionControlArgs::Directory {
                 query,
                 limit,
@@ -1108,17 +1006,15 @@ impl Tool for SessionControlTool {
                     cursor,
                 };
                 request.validate()?;
-                return port
-                    .directory(&ctx, request)
+                port.directory(&ctx, request)
                     .await
                     .and_then(|page| {
-                        serde_json::to_string(&page).map_err(|error| {
-                            ToolError::Execution(format!(
-                                "session_directory_response_failed: {error}"
-                            ))
-                        })
+                        serde_json::to_string(&page).map_err_context(
+                            "session_directory_response_failed",
+                            ToolError::Execution,
+                        )
                     })
-                    .map(|serialized| ToolOutcome::Completed(ToolResult::text(true, serialized)));
+                    .map(|serialized| ToolResult::text(true, serialized))
             }
             SessionControlArgs::Create { mut request, goal } => {
                 if let Some(goal) = goal {
@@ -1126,11 +1022,7 @@ impl Tool for SessionControlTool {
                 } else {
                     request.validate()?;
                 }
-                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))?;
-                return creator
-                    .create_observed(original, request)
-                    .await
-                    .map(ToolOutcome::Completed);
+                creator()?.create_observed(original, request).await
             }
             SessionControlArgs::ObserveRun {
                 target_session_id,
@@ -1140,18 +1032,14 @@ impl Tool for SessionControlTool {
                 validate_root_run_caller(original, &supervisor)?;
                 target_ref
                     .validate_root_run_target_id(target_session_id.as_deref())
-                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                let port = self
-                    .root_run
-                    .as_ref()
-                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
-                let result = match input_receipt {
+                    .map_err(ToolError::invalid_arguments)?;
+                let port = run_port()?;
+                match input_receipt {
                     Some(input) => {
-                        if input.generation == 0 {
-                            return Err(ToolError::invalid_arguments(
-                                "input_receipt.generation must be positive",
-                            ));
-                        }
+                        ToolError::invalid_if(
+                            input.generation == 0,
+                            "input_receipt.generation must be positive",
+                        )?;
                         let receipt = SessionInboxReceipt {
                             id: input.receipt_id,
                             generation: input.generation,
@@ -1160,8 +1048,7 @@ impl Tool for SessionControlTool {
                             .await
                     }
                     None => port.observe_run(original, &target_ref).await,
-                };
-                return result.map(ToolOutcome::Completed);
+                }
             }
             SessionControlArgs::WaitRun {
                 target_session_id,
@@ -1169,51 +1056,29 @@ impl Tool for SessionControlTool {
                 expected_run_id,
             } => {
                 validate_root_run_caller(original, &supervisor)?;
-                validate_root_run_target(&target_session_id, &target_ref)?;
-                if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
-                }
-                let port = self
-                    .root_run
-                    .as_ref()
-                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
-                return port
+                validate_expected_run(Some(&target_session_id), &target_ref, &expected_run_id)?;
+                run_port()?
                     .wait_run(original, &target_ref, &expected_run_id)
                     .await
-                    .map(ToolOutcome::Completed);
             }
             SessionControlArgs::WaitOutcomes { outcome_targets } => {
                 validate_root_run_caller(original, &supervisor)?;
                 root_run::validate_outcome_targets(&outcome_targets)?;
                 for selection in &outcome_targets {
-                    validate_root_run_target(
-                        &selection.target_ref.session_id,
+                    validate_expected_run(
+                        Some(&selection.target_ref.session_id),
                         &selection.target_ref,
+                        &selection.expected_run_id,
                     )?;
-                    if !bamboo_domain::valid_session_run_id(&selection.expected_run_id) {
-                        return Err(ToolError::invalid_arguments("invalid expected_run_id"));
-                    }
                 }
-                let port = self
-                    .root_run
-                    .as_ref()
-                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
-                return port
-                    .wait_outcomes(original, &outcome_targets)
-                    .await
-                    .map(ToolOutcome::Completed);
+                run_port()?.wait_outcomes(original, &outcome_targets).await
             }
             SessionControlArgs::VerifyDelivery {
                 target_ref,
                 expected_run_id,
             } => {
                 validate_root_run_caller(original, &supervisor)?;
-                target_ref
-                    .validate_root_run_target_id(None)
-                    .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
-                }
+                validate_expected_run(None, &target_ref, &expected_run_id)?;
                 let port = self
                     .root_run
                     .as_ref()
@@ -1221,10 +1086,8 @@ impl Tool for SessionControlTool {
                     .ok_or_else(|| {
                         ToolError::execution("managed_delivery_verification_unavailable")
                     })?;
-                return port
-                    .verify_delivery(original, &target_ref, &expected_run_id)
+                port.verify_delivery(original, &target_ref, &expected_run_id)
                     .await
-                    .map(ToolOutcome::Completed);
             }
             SessionControlArgs::Cancel {
                 target_session_id,
@@ -1232,20 +1095,12 @@ impl Tool for SessionControlTool {
                 expected_run_id,
             } => {
                 validate_root_run_caller(original, &supervisor)?;
-                validate_root_run_target(&target_session_id, &target_ref)?;
-                if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
-                }
-                let port = self
-                    .root_run
-                    .as_ref()
-                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
+                validate_expected_run(Some(&target_session_id), &target_ref, &expected_run_id)?;
+                let port = run_port()?;
                 let gate = bamboo_domain::AdmissionGate::default();
                 let _pending = CancelPendingRootRun(gate.clone());
-                return port
-                    .cancel_run(original, &target_ref, &expected_run_id, gate)
+                port.cancel_run(original, &target_ref, &expected_run_id, gate)
                     .await
-                    .map(ToolOutcome::Completed);
             }
             SessionControlArgs::Followup {
                 target_session_id,
@@ -1253,13 +1108,76 @@ impl Tool for SessionControlTool {
                 operation_id,
                 message,
                 notify_on_material_event,
-            } => (
-                target_session_id,
-                target_ref,
-                operation_id,
-                message,
-                notify_on_material_event,
-            ),
+            } => {
+                let target_ref = target_ref.filter(|target| target.session_id == target_session_id)
+            .ok_or_else(|| ToolError::invalid_arguments("followup requires the exact current_user_target from session_history list/inspect; no Project grant or attachment is needed"))?;
+                ToolError::invalid_if(
+                    notify_on_material_event && target_ref.kind != bamboo_domain::SessionKind::Root,
+                    "material notifications require an independent Root",
+                )?;
+                let result = self
+                    .messenger
+                    .supervisor_followup_with_material_notifications(
+                        original,
+                        &supervisor,
+                        &target_ref,
+                        &operation_id,
+                        &message,
+                        notify_on_material_event,
+                    )
+                    .await;
+                let (delivery, activation, detail) = match result {
+                    Ok(receipt) => (receipt.delivery, receipt.activation.as_str(), None),
+                    Err(SessionMessengerError::Activation {
+                        receipt, source, ..
+                    }) => (receipt, "activation_pending", Some(source.to_string())),
+                    Err(SessionMessengerError::ActivationEligibility {
+                        receipt, source, ..
+                    }) => (
+                        receipt,
+                        "activation_retry_required",
+                        Some(source.to_string()),
+                    ),
+                    Err(error) => return Err(ToolError::Execution(error.to_string())),
+                };
+                let activation_retry_required = activation == "activation_retry_required";
+                let approval_wait = if activation == "activation_coalesced" {
+                    match self.root_run.as_ref() {
+                        Some(port) => port
+                            .observe_run(original, &target_ref)
+                            .await
+                            .ok()
+                            .filter(|result| result.success)
+                            .and_then(|result| serde_json::from_str::<Value>(&result.result).ok())
+                            .filter(|result| result["status"] == "awaiting_response"),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let note = if approval_wait.is_some() {
+                    "The target is waiting for approval. This receipt does not confirm execution of the new input."
+                } else if activation == "activation_coalesced" {
+                    "Admission coalesced with existing execution state. This receipt does not confirm that the follow-up started."
+                } else if notify_on_material_event {
+                    "After dispatching the ready work, acknowledge it once and end the turn. The Inbox returns material notices. Use the delivery summary for the review and inspect exact evidence when needed."
+                } else {
+                    "Admission is durable. Completion is unconfirmed. A waiting target remains waiting. Retry with the same operation_id and message if activation needs recovery. Read results with session_history.read_messages if available. If session_history is discoverable, load it by name through tool discovery first. If unavailable, report the read blocker."
+                };
+                Ok(ToolResult::text(
+                    !activation_retry_required,
+                    json!({
+                        "action": "followup", "target_session_id": target_session_id,
+                        "operation_id": operation_id, "admitted": true,
+                        "receipt_id": delivery.id, "generation": delivery.generation,
+                        "activation": activation, "activation_error": detail,
+                        "approval_wait": approval_wait,
+                        "notify_on_material_event": notify_on_material_event,
+                        "note": note
+                    })
+                    .to_string(),
+                ))
+            }
             SessionControlArgs::Loop {
                 target_session_id,
                 expected_link_revision,
@@ -1273,11 +1191,10 @@ impl Tool for SessionControlTool {
                     &command,
                     receipt_operation_id.as_deref(),
                 )?;
-                if bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id) {
-                    return Err(ToolError::execution(
-                        "session_control loop requires a fresh command, not approval replay",
-                    ));
-                }
+                ToolError::fail_if(
+                    bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id),
+                    "session_control loop requires a fresh command, not approval replay",
+                )?;
                 let receipt = self
                     .messenger
                     .supervisor_loop_control(
@@ -1291,90 +1208,10 @@ impl Tool for SessionControlTool {
                     .map_err(ToolError::execution)?;
                 // Preserve the host/target's actual queued or committed
                 // result. Delivery alone never manufactures applied=true.
-                return Ok(ToolOutcome::Completed(ToolResult::text(
-                    true,
-                    receipt.to_string(),
-                )));
+                Ok(ToolResult::text(true, receipt.to_string()))
             }
         };
-        let (target_session_id, target_ref, operation_id, message, notify_on_material_event) =
-            followup;
-        let target_ref = target_ref.filter(|target| target.session_id == target_session_id)
-            .ok_or_else(|| ToolError::invalid_arguments("followup requires the exact current_user_target from session_history list/inspect; no Project grant or attachment is needed"))?;
-        if notify_on_material_event && target_ref.kind != bamboo_domain::SessionKind::Root {
-            return Err(ToolError::invalid_arguments(
-                "material notifications require an independent Root",
-            ));
-        }
-        let result = self
-            .messenger
-            .supervisor_followup_with_material_notifications(
-                original,
-                &supervisor,
-                &target_ref,
-                &operation_id,
-                &message,
-                notify_on_material_event,
-            )
-            .await;
-        let (delivery, activation, detail) = match result {
-            Ok(receipt) => {
-                let activation = match receipt.activation {
-                    SessionActivationDisposition::ActiveNotified => "active_notified",
-                    SessionActivationDisposition::ActivationReserved => "activation_reserved",
-                    SessionActivationDisposition::ActivationCoalesced => "activation_coalesced",
-                };
-                (receipt.delivery, activation, None)
-            }
-            Err(SessionMessengerError::Activation {
-                receipt, source, ..
-            }) => (receipt, "activation_pending", Some(source.to_string())),
-            Err(SessionMessengerError::ActivationEligibility {
-                receipt, source, ..
-            }) => (
-                receipt,
-                "activation_retry_required",
-                Some(source.to_string()),
-            ),
-            Err(error) => return Err(ToolError::Execution(error.to_string())),
-        };
-        let activation_retry_required = activation == "activation_retry_required";
-        let approval_wait = if activation == "activation_coalesced" {
-            match self.root_run.as_ref() {
-                Some(port) => port
-                    .observe_run(original, &target_ref)
-                    .await
-                    .ok()
-                    .filter(|result| result.success)
-                    .and_then(|result| serde_json::from_str::<Value>(&result.result).ok())
-                    .filter(|result| result["status"] == "awaiting_response"),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let note = if approval_wait.is_some() {
-            "The target is waiting for approval. This receipt does not confirm execution of the new input."
-        } else if activation == "activation_coalesced" {
-            "Admission coalesced with existing execution state. This receipt does not confirm that the follow-up started."
-        } else if notify_on_material_event {
-            "After dispatching the ready work, acknowledge it once and end the turn. The Inbox returns material notices. Use the delivery summary for the review and inspect exact evidence when needed."
-        } else {
-            "Admission is durable. Completion is unconfirmed. A waiting target remains waiting. Retry with the same operation_id and message if activation needs recovery. Read results with session_history.read_messages if available. If session_history is discoverable, load it by name through tool discovery first. If unavailable, report the read blocker."
-        };
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            !activation_retry_required,
-            json!({
-                "action": "followup", "target_session_id": target_session_id,
-                "operation_id": operation_id, "admitted": true,
-                "receipt_id": delivery.id, "generation": delivery.generation,
-                "activation": activation, "activation_error": detail,
-                "approval_wait": approval_wait,
-                "notify_on_material_event": notify_on_material_event,
-                "note": note
-            })
-            .to_string(),
-        )))
+        result.map(ToolOutcome::Completed)
     }
 }
 
@@ -1382,27 +1219,30 @@ fn validate_root_run_caller(
     caller: &bamboo_domain::SessionCallerReference,
     supervisor: &SupervisorReference,
 ) -> Result<(), ToolError> {
-    if caller.session_id != supervisor.session_id
-        || caller.authority_identity
-            != (bamboo_domain::SessionAuthorityIdentity::Supervisor {
-                incarnation_id: supervisor.incarnation_id,
-            })
-    {
-        return Err(ToolError::execution(
-            "original Supervisor observations disagree",
-        ));
-    }
+    ToolError::fail_if(
+        caller.session_id != supervisor.session_id
+            || caller.authority_identity
+                != (bamboo_domain::SessionAuthorityIdentity::Supervisor {
+                    incarnation_id: supervisor.incarnation_id,
+                }),
+        "original Supervisor observations disagree",
+    )?;
     Ok(())
 }
 
-fn validate_root_run_target(
-    target_session_id: &str,
+fn validate_expected_run(
+    session_id: Option<&str>,
     target: &bamboo_domain::SupervisorCurrentUserTarget,
+    expected_run_id: &str,
 ) -> Result<(), ToolError> {
     target
-        .validate_root_run_target_id(Some(target_session_id))
-        .map(|_| ())
-        .map_err(|error| ToolError::InvalidArguments(error.into()))
+        .validate_root_run_target_id(session_id)
+        .map_err(ToolError::invalid_arguments)?;
+    ToolError::invalid_if(
+        !bamboo_domain::valid_session_run_id(expected_run_id),
+        "invalid expected_run_id",
+    )?;
+    Ok(())
 }
 
 /// Project the shared bounded fields into the remote adapter's strict actions.
@@ -1492,26 +1332,22 @@ fn validate_loop_arguments(
 ) -> Result<(), ToolError> {
     bamboo_domain::validate_supervisor_target_id(target_session_id)
         .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-    if target_session_id == supervisor.session_id {
-        return Err(ToolError::invalid_arguments(
-            "Supervisor loop control cannot target itself",
-        ));
-    }
+    ToolError::invalid_if(
+        target_session_id == supervisor.session_id,
+        "Supervisor loop control cannot target itself",
+    )?;
     bamboo_domain::validate_scoped_loop_control_command(command)
         .map_err(ToolError::InvalidArguments)?;
-    if expected_link_revision == Some(0)
-        || (!matches!(command, LoopControlRequest::Status) && expected_link_revision.is_none())
-    {
-        return Err(ToolError::invalid_arguments(
-            "loop expected_link_revision must be nonzero and is required for mutations",
-        ));
-    }
+    ToolError::invalid_if(
+        expected_link_revision == Some(0)
+            || (!matches!(command, LoopControlRequest::Status) && expected_link_revision.is_none()),
+        "loop expected_link_revision must be nonzero and is required for mutations",
+    )?;
     if let Some(operation_id) = receipt_operation_id {
-        if !matches!(command, LoopControlRequest::Status) {
-            return Err(ToolError::invalid_arguments(
-                "receipt_operation_id is only valid for loop status",
-            ));
-        }
+        ToolError::invalid_if(
+            !matches!(command, LoopControlRequest::Status),
+            "receipt_operation_id is only valid for loop status",
+        )?;
         uuid::Uuid::parse_str(operation_id).map_err(|_| {
             ToolError::invalid_arguments("receipt_operation_id must be a valid UUID")
         })?;
@@ -1522,6 +1358,24 @@ fn validate_loop_arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_run_checks_the_target_before_the_run_id() {
+        let session = bamboo_domain::Session::new("observed", "model");
+        let target = bamboo_domain::SupervisorCurrentUserTarget::capture(&session).unwrap();
+        assert!(validate_expected_run(None, &target, "run-1").is_ok());
+        assert!(validate_expected_run(Some("observed"), &target, "run-1").is_ok());
+        for (id, expected) in [
+            (None, "invalid expected_run_id"),
+            (
+                Some("different"),
+                "exact run control requires the observed ordinary Root target",
+            ),
+        ] {
+            assert!(matches!(validate_expected_run(id, &target, ""),
+                Err(ToolError::InvalidArguments(message)) if message == expected));
+        }
+    }
 
     #[test]
     fn exact_root_run_requires_matching_original_supervisor_incarnation() {

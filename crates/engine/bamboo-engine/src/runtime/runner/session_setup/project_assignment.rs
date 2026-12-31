@@ -45,9 +45,7 @@ pub(crate) async fn project_assignment(
     config: &AgentLoopConfig,
     inputs: &[Message],
 ) -> bool {
-    if worker.metadata.get("session.origin.v1").map(String::as_str)
-        != Some(project_worker::WORKER_ORIGIN)
-    {
+    if worker.raw_metadata("session.origin.v1") != Some(project_worker::WORKER_ORIGIN) {
         return false;
     }
     let previous = config.capability_observations.project_worker;

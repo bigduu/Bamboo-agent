@@ -331,6 +331,20 @@ pub struct PendingRequest {
     pub updated_seq: u64,
 }
 
+impl PendingRequest {
+    /// Compare versions after resolving the request's Work independently.
+    pub fn matches_work_revision(&self, work: &Ticket) -> bool {
+        self.generation == work.generation && self.contract_revision == work.contract_revision
+    }
+
+    pub fn matches_assignment(&self, assignment: &Assignment) -> bool {
+        self.assignment_id.as_deref() == Some(assignment.id.as_str())
+            && self.work_id == assignment.work_id
+            && self.generation == assignment.generation
+            && self.contract_revision == assignment.contract_revision
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DispatchIntent {
     pub assignment_id: String,

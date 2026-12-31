@@ -427,10 +427,7 @@ async fn handle_chat(
         #[cfg(test)]
         barrier,
     };
-    let preview = match boxed_for_debug(|| chat.preview()).await {
-        Ok(preview) => preview,
-        Err(response) => return *response,
-    };
+    let preview = crate::error::or_respond!(direct: boxed_for_debug(|| chat.preview()).await);
     // Serialize the authoritative reload, Project/workspace resolution and all
     // writes for this turn. In particular, Project reassignment PATCH uses the
     // same lock and therefore cannot slip between the second load and a stale
@@ -453,15 +450,12 @@ async fn handle_chat(
         loop_prompt,
         queued_delegation,
         failed_turn,
-    } = match boxed_for_debug(|| chat.prepare(preview, &persistence_guard)).await {
-        Ok(ready) => ready,
-        Err(response) => return *response,
-    };
+    } = crate::error::or_respond!(direct: boxed_for_debug(|| chat.prepare(preview, &persistence_guard)).await);
     #[cfg(test)]
     finish_preparation();
     #[cfg(test)]
     let finish_selection = begin(barrier, Phase::Selection);
-    let mut staged_workflow_activation = match legacy_selection::stage_selection(
+    let mut staged_workflow_activation = crate::error::or_respond!(direct: legacy_selection::stage_selection(
         state.as_ref(),
         &session,
         req.workflow_selection.as_ref(),
@@ -471,11 +465,7 @@ async fn handle_chat(
         #[cfg(test)]
         barrier,
     )
-    .await
-    {
-        Ok(staging) => staging,
-        Err(response) => return *response,
-    };
+    .await);
     #[cfg(test)]
     finish_selection();
     // Publish the prepared checkpoint without any speculative Workflow
@@ -634,7 +624,7 @@ async fn handle_chat(
 
     let native_skills =
         crate::skill_runtime::registered_main(&session) && !ingress::has_input_references(&req);
-    let mut input = match chat
+    let mut input = crate::error::or_respond!(direct: chat
         .receive(
             &mut session,
             &effective_message,
@@ -643,11 +633,7 @@ async fn handle_chat(
             queued_delegation,
             &mut staged_workflow_activation,
         )
-        .await
-    {
-        Ok(input) => input,
-        Err(response) => return *response,
-    };
+        .await);
     if native_skills {
         if let Err(response) = chat
             .prepare_skills(

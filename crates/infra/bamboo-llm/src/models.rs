@@ -27,12 +27,7 @@
 //! let request = ChatCompletionRequest {
 //!     model: "gpt-4o-mini".to_string(),
 //!     messages: vec![
-//!         ChatMessage {
-//!             role: Role::User,
-//!             content: Content::Text("Hello".to_string()),
-//!             tool_calls: None,
-//!             tool_call_id: None,
-//!         }
+//!         ChatMessage::new(Role::User, Content::Text("Hello".into())),
 //!     ],
 //!     tools: None,
 //!     tool_choice: None,
@@ -68,7 +63,7 @@ use std::collections::HashMap;
 /// let request = ChatCompletionRequest {
 ///     model: "gpt-4o-mini".to_string(),
 ///     messages: vec![
-///         ChatMessage::user("What is Rust?"),
+///         ChatMessage::new(Role::User, Content::Text("What is Rust?".into())),
 ///     ],
 ///     stream: Some(true),
 ///     ..Default::default()
@@ -117,6 +112,7 @@ pub struct StreamOptions {
 /// # Fields
 ///
 /// * `role` - Message author role
+/// * `phase` - Optional phase on an assistant message
 /// * `content` - Message contents
 /// * `tool_calls` - Tool calls (for assistant messages)
 /// * `tool_call_id` - Tool call ID (for tool result messages)
@@ -124,18 +120,11 @@ pub struct StreamOptions {
 /// # Example
 ///
 /// ```rust,ignore
-/// let user_msg = ChatMessage {
-///     role: Role::User,
-///     content: Content::Text("Hello".to_string()),
-///     tool_calls: None,
-///     tool_call_id: None,
-/// };
+/// let user_msg = ChatMessage::new(Role::User, Content::Text("Hello".into()));
 ///
 /// let tool_result = ChatMessage {
-///     role: Role::Tool,
-///     content: Content::Text("Result".to_string()),
-///     tool_calls: None,
-///     tool_call_id: Some("call-123".to_string()),
+///     tool_call_id: Some("call-123".into()),
+///     ..ChatMessage::new(Role::Tool, Content::Text("Result".into()))
 /// };
 /// ```
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -154,6 +143,19 @@ pub struct ChatMessage {
     /// The ID of the tool call this message is a response to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    /// A message without a phase, tool calls or a tool result ID.
+    pub fn new(role: Role, content: Content) -> Self {
+        Self {
+            role,
+            content,
+            phase: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
 }
 
 fn deserialize_content<'de, D>(deserializer: D) -> Result<Content, D::Error>

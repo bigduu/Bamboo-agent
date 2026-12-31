@@ -29,8 +29,7 @@ impl McpServerManager {
                 return Ok(());
             }
             if reconnect.max_attempts > 0 && attempt >= reconnect.max_attempts {
-                let sequence = self.event_sequence_lock.clone().lock_owned().await;
-                let reconcile = self.reconcile_lock.lock().await;
+                let (sequence, reconcile) = self.publication_locks().await;
                 if !self.is_current_publication(&expected) {
                     runtime.runtime.reconnecting.store(false, Ordering::SeqCst);
                     return Ok(());
@@ -115,47 +114,11 @@ impl McpServerManager {
         expected: ExpectedPublication,
         prepared: PreparedServerRuntime,
     ) -> Result<bool> {
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
-        if !self.is_current_publication(&expected) {
+        let (sequence, reconcile) = self.publication_locks().await;
+        let Some(base) = self.generation_for(&expected) else {
             return Ok(false);
-        }
-        let replacement = prepared.publication().clone();
-        let base = self.authority.generation();
-        if !Arc::ptr_eq(
-            base.servers
-                .get(expected.server_id())
-                .expect("validated current server"),
-            &expected.publication,
-        ) {
-            return Ok(false);
-        }
-        let next = McpRuntimeGeneration::plan(
-            &base,
-            std::slice::from_ref(&replacement),
-            &[],
-            self.authority.ledger_relationship_limit,
-            true,
-        )?;
-
-        let events = self.prepare_event_batch(
-            sequence,
-            self.runtime_ready_events(&replacement),
-            Vec::new(),
-        );
-        let mut commit = prepared.into_commit();
-
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
-        self.authority.replace_prevalidated_with(&base, next, || {
-            expected.publication.retire_with_runtime();
-            #[cfg(test)]
-            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
-        });
-        commit.mark_published();
-        commit.activate();
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
+        };
+        let events = self.install_prepared(sequence, &base, prepared, Some(&expected))?;
         drop(reconcile);
         events.activate();
         Ok(true)
@@ -180,10 +143,7 @@ impl McpServerManager {
             let init_result = client
                 .initialize_with_diagnostics(config.request_timeout_ms)
                 .await?;
-            let instructions = init_result
-                .instructions
-                .map(|instructions| instructions.trim().to_string())
-                .filter(|instructions| !instructions.is_empty());
+            let instructions = bamboo_domain::trim_optional_string(init_result.instructions);
             startup_stage = "tools_list";
             let tools = client
                 .discover_tools(config.request_timeout_ms)

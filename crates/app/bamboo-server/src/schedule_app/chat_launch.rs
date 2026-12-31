@@ -1,6 +1,7 @@
 //! Activate and dispatch a saved chat. Workflow execution branches off before
 //! this stage and never reserves a chat runner here.
 use super::*;
+use bamboo_domain::io_error::unsupported;
 use bamboo_engine::execution::{
     create_event_forwarder_with_root_actor, spawn_session_execution, SessionExecutionArgs,
 };
@@ -226,12 +227,8 @@ async fn commit_chat_profile(
     session: &mut Session,
     fresh: Option<&Session>,
 ) -> io::Result<()> {
-    let persistence = persistence.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "configured Schedule startup requires a bound Root writer",
-        )
-    })?;
+    let persistence = persistence
+        .ok_or_else(|| unsupported("configured Schedule startup requires a bound Root writer"))?;
     // The saved turn has remained read-only since publication. Only a
     // continuation lacks a pinned cache read, and only it needs a copy.
     let continued;

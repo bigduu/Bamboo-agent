@@ -5,11 +5,12 @@
 use super::result_projection::{decode_report_with_limit, plain_child_report_message, unique_json};
 use super::{ChildSessionError, ChildSessionPort};
 use crate::runtime::execution::{ChildCompletion, ChildCompletionSource};
-use bamboo_domain::{ChildContextBinding, Session};
+use bamboo_domain::json_size;
+use bamboo_domain::sha256_hex as digest;
+use bamboo_domain::{ChildContextBinding, ResultContext, Session};
 use bamboo_memory::plan_store::{PlanSection, PlanStore};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const CONTRACT_KEY: &str = "planner.artifact_contract";
@@ -40,10 +41,6 @@ fn invalid(reason: &str) -> ChildSessionError {
     ChildSessionError::InvalidArguments(format!("planner_artifact: {reason}"))
 }
 
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 struct Artifact {
     revision: String,
     markdown: String,
@@ -53,19 +50,13 @@ struct Artifact {
 
 pub fn uses_artifact_contract(child: &Session) -> bool {
     child.subagent_type().as_deref() == Some("planner")
-        && child.metadata.get(CONTRACT_KEY).map(String::as_str) == Some(CONTRACT_VERSION)
+        && child.raw_metadata(CONTRACT_KEY) == Some(CONTRACT_VERSION)
 }
 
 fn artifact(child: &Session, parent: &Session) -> Result<Artifact, ChildSessionError> {
     if !uses_artifact_contract(child)
-        || !child
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|r| r.read_only)
-        || child
-            .metadata
-            .get("lifecycle")
-            .is_some_and(|v| v == "resident")
+        || !child.runtime_read_only()
+        || child.raw_metadata("lifecycle") == Some("resident")
     {
         return Err(invalid("unsupported_planner"));
     }
@@ -122,7 +113,7 @@ fn artifact(child: &Session, parent: &Session) -> Result<Artifact, ChildSessionE
         section.parent_id = None;
         section.anchor_terms.clear();
     }
-    if serde_json::to_vec(&sections).map_or(true, |bytes| bytes.len() > 6000) {
+    if !json_size::fits(&sections, 6000) {
         return Err(invalid("section_budget_exceeded"));
     }
     let revision = digest(
@@ -213,8 +204,8 @@ pub async fn publish_completion(
     let reference = built.reference.clone();
     tokio::task::spawn_blocking(move || materialize(&home, &built))
         .await
-        .map_err(|e| ChildSessionError::Execution(format!("plan publisher task: {e}")))?
-        .map_err(|e| ChildSessionError::Execution(format!("plan publication failed: {e}")))?;
+        .map_err_context("plan publisher task", ChildSessionError::Execution)?
+        .map_err_context("plan publication failed", ChildSessionError::Execution)?;
     Ok(Some(reference))
 }
 
@@ -265,8 +256,8 @@ pub async fn read(
         Ok::<_, std::io::Error>((built, markdown))
     })
     .await
-    .map_err(|e| ChildSessionError::Execution(e.to_string()))?
-    .map_err(|e| ChildSessionError::Execution(format!("plan read failed: {e}")))?;
+    .map_err_text(ChildSessionError::Execution)?
+    .map_err_context("plan read failed", ChildSessionError::Execution)?;
     let parent = port.load_root_session(parent_id).await?;
     let child = port
         .load_child_for_parent(parent_id, &args.child_session_id)
@@ -317,7 +308,7 @@ pub async fn read(
             "text":&text[args.offset..end],"byte_start":args.offset,"byte_end":end,
             "next_offset":(end < text.len()).then_some(end),"execution_approved":false,
             "evidence_is_reported":true});
-        if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= 8192) {
+        if json_size::fits(&value, 8192) {
             return Ok(value);
         }
         end -= 1;
@@ -438,13 +429,12 @@ fn materialize(home: &Path, artifact: &Artifact) -> std::io::Result<String> {
     if bytes != artifact.markdown.as_bytes() {
         return Err(std::io::Error::other("immutable plan artifact differs"));
     }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::other(e.to_string()))
+    String::from_utf8(bytes).map_err_text(std::io::Error::other)
 }
 
 #[cfg(not(unix))]
 fn materialize(_: &Path, _: &Artifact) -> std::io::Result<String> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "versioned planner artifacts require a nofollow directory-FD publisher",
     ))
 }

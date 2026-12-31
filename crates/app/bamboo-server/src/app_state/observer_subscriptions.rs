@@ -1,9 +1,11 @@
 //! Native Host I/O for Observer subscriptions and managed Session notices.
 use super::AppState;
 use bamboo_agent_core::tools::ToolCtx;
+use bamboo_domain::io_error::{permission_denied, unsupported};
+use bamboo_domain::ManagedRootNotification;
 use bamboo_domain::{
     ObserverChangeKind, ObserverSubscription, ObserverSubscriptionFailure as Failure,
-    SessionCallerReference, SessionInboxPort, Storage, SupervisorReference,
+    ResultContext, SessionCallerReference, SessionInboxPort, Storage, SupervisorReference,
     DEFAULT_SUPERVISOR_SESSION_ID,
 };
 use bamboo_engine::SessionActivationRouter;
@@ -43,8 +45,8 @@ struct CachedMaterialSource {
     hint: String,
     created_at: DateTime<Utc>,
     stamps: bamboo_storage::v2::MaterialNotificationStamps,
-    candidates: Vec<bamboo_domain::ManagedRootNotification>,
-    delivered: Vec<bamboo_domain::ManagedRootNotification>,
+    candidates: Vec<ManagedRootNotification>,
+    delivered: Vec<ManagedRootNotification>,
     delivery_due: bool,
     settled: bool,
     last_used: Instant,
@@ -56,7 +58,7 @@ enum MaterialProofCompletion {
         result: Result<Box<CachedMaterialSource>, String>,
     },
     Delivered {
-        selected: Box<bamboo_domain::ManagedRootNotification>,
+        selected: Box<ManagedRootNotification>,
         result: Result<bool, String>,
     },
 }
@@ -471,10 +473,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
             .collect()
     }
 
-    async fn candidates(
-        &self,
-        source: &str,
-    ) -> Result<Vec<bamboo_domain::ManagedRootNotification>, String> {
+    async fn candidates(&self, source: &str) -> Result<Vec<ManagedRootNotification>, String> {
         if let Some(cached) = self
             .material_cache
             .lock()
@@ -494,7 +493,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
             .store
             .material_notification_stamps(source)
             .await
-            .map_err(|error| error.to_string())?;
+            .stringify_err()?;
         {
             let mut cache = self.material_cache.lock().await;
             if let Some(cached) = cache
@@ -517,7 +516,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
             let result = (|| {
                 let session = runtime
                     .block_on(store.try_load_material_notification_source(&source_id))
-                    .map_err(|error| error.to_string())?
+                    .stringify_err()?
                     .ok_or_else(|| "managed notification source is unavailable".to_string())?;
                 let candidates =
                     bamboo_orchestration::managed_session::notification_candidates(&session)
@@ -544,10 +543,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
         Err("material proof I/O remains pending".into())
     }
 
-    async fn deliver(
-        &self,
-        selected: &bamboo_domain::ManagedRootNotification,
-    ) -> Result<(), String> {
+    async fn deliver(&self, selected: &ManagedRootNotification) -> Result<(), String> {
         let now = Utc::now();
         let already_delivered = self
             .material_cache
@@ -565,7 +561,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
                 let result = runtime
                     .block_on(inbox.deliver_managed_root_notification(&notification, now))
                     .map(|receipt| receipt.is_some())
-                    .map_err(|error| error.to_string());
+                    .stringify_err();
                 let _ = send.send(MaterialProofCompletion::Delivered {
                     selected: Box::new(notification),
                     result,
@@ -576,7 +572,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
         self.activation
             .reconcile_wake(&selected.caller.session_id, now)
             .await
-            .map_err(|error| error.to_string())?;
+            .stringify_err()?;
         let retired_hint = self
             .material_cache
             .lock()
@@ -594,7 +590,7 @@ impl ManagedRootNotificationIo for ObserverSubscriptionCoordinator {
             self.store
                 .clear_material_notification_hint(&selected.target.session_id, birth, &hint)
                 .await
-                .map_err(|error| error.to_string())?;
+                .stringify_err()?;
         }
         Ok(())
     }
@@ -612,8 +608,7 @@ impl AppState {
         request: ObserverSubscriptionStart,
     ) -> io::Result<ObserverSubscription> {
         if !self.spawn_scheduler.supports_native_ticket_budget() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(unsupported(
                 "Observer subscriptions require the native backend",
             ));
         }
@@ -628,10 +623,7 @@ impl AppState {
             )
             .await?;
         if !registration.enabled {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Observer registration is revoked",
-            ));
+            return Err(permission_denied("Observer registration is revoked"));
         }
         let subscription = self
             .session_store

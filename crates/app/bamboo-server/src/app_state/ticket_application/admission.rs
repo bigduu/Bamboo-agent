@@ -64,14 +64,12 @@ impl TicketApplication {
         workspace: Option<&ExecutionWorkspace>,
     ) -> Result<()> {
         let matched = self.validate_project_context(project_id, Some(context), false)?;
-        if matched == Some(WorkContextWorkspace::Descendant)
-            && workspace
-                .is_none_or(|workspace| workspace.worktree != context.workspace_binding.path)
-        {
-            return Err(Error::denied(
-                "The assignment must use the adopted Project worktree",
-            ));
-        }
+        Error::deny_if(
+            matched == Some(WorkContextWorkspace::Descendant)
+                && workspace
+                    .is_none_or(|workspace| workspace.worktree != context.workspace_binding.path),
+            "The assignment must use the adopted Project worktree",
+        )?;
         Ok(())
     }
 
@@ -147,16 +145,15 @@ impl TicketApplication {
         self.preflight_ticket_starts(vec![None]).await?;
         {
             let config = self.config.read().await;
-            if !config.features.ticket_dispatch || !config.features.ticket_mutation {
-                return Err(Error::unavailable(
-                    "Ticket scheduling features are disabled",
-                ));
-            }
+            Error::unavailable_if(
+                !config.features.ticket_dispatch || !config.features.ticket_mutation,
+                "Ticket scheduling features are disabled",
+            )?;
         }
         // Re-read the canonical Supervisor after the asynchronous checks. No
         // observed context or process-local policy is allowed to substitute it.
         let (current, _) = self.authority(Principal::Runtime).await?;
-        if current.published()?.1.binding != service.published()?.1.binding {
+        if current.published_binding()? != service.published_binding()? {
             return Err(Error::denied("Supervisor scope binding changed"));
         }
         let snapshot = current.published()?.1;

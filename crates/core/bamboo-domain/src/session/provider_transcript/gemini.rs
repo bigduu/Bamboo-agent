@@ -1,3 +1,4 @@
+use crate::JsonFields;
 use std::collections::HashSet;
 
 use serde_json::{Map, Value};
@@ -31,20 +32,14 @@ pub(super) fn validate_model_content(
         &["type", "scope_sha256", "parts", "tool_call_ids"],
         "Gemini model content fields",
     )?;
-    if !object
-        .get("scope_sha256")
-        .and_then(Value::as_str)
-        .is_some_and(is_sha256_hex)
-    {
+    if !object.str_field("scope_sha256").is_some_and(is_sha256_hex) {
         return Err(ProviderTranscriptError::InvalidItem("Gemini signing scope"));
     }
     let parts = object
-        .get("parts")
-        .and_then(Value::as_array)
+        .array_field("parts")
         .ok_or(ProviderTranscriptError::InvalidItem("Gemini parts"))?;
     let ids = object
-        .get("tool_call_ids")
-        .and_then(Value::as_array)
+        .array_field("tool_call_ids")
         .ok_or(ProviderTranscriptError::InvalidItem("Gemini tool ids"))?;
     let mut signed = false;
     let mut calls = 0;

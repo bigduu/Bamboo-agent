@@ -142,8 +142,7 @@ impl Book {
                 let language = self
                     .settings
                     .as_ref()
-                    .map(|s| s.language.as_str())
-                    .unwrap_or("auto");
+                    .map_or("auto", |s| s.language.as_str());
                 let message = match language.split('-').next().unwrap_or("") {
                     "zh" if language == "zh-TW" || language.starts_with("zh-Hant") =>
                         "這次未能產生簡報。請檢查個人待辦事項與模型是否可用。",

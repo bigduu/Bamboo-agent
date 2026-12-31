@@ -3,10 +3,8 @@ use super::*;
 use crate::v2::session_metadata;
 use bamboo_domain::{
     is_root_compaction_lease_owner, root_planned_update_predecessor_sha256, AgentRuntimeState,
-    AgentStatusState, LlmRequestDiagnostic, RootActorRuntimeWrite, SessionKind,
-    SupervisedRootOutcomeResult,
+    AgentStatusState, LlmRequestDiagnostic, RootActorRuntimeWrite, SupervisedRootOutcomeResult,
 };
-use sha2::{Digest, Sha256};
 
 pub(super) use crate::v2::ROOT_OBSERVATION;
 const PLANNED_UPDATE_COMPLETED: &str = "runtime.planned_update_completed_v1";
@@ -29,29 +27,26 @@ fn observation(session: &Session, fence: &ActorActivationFence) -> io::Result<Ro
     }
     observation_for_fence_sha256(
         session,
-        format!("{:x}", Sha256::digest(serde_json::to_vec(fence)?)),
+        bamboo_domain::sha256_hex(&serde_json::to_vec(fence)?),
     )
 }
 fn observation_for_fence_sha256(
     session: &Session,
     fence_sha256: String,
 ) -> io::Result<RootObservation> {
-    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+    if !session.has_ordinary_root_authority() {
         return Err(invalid());
     }
     Ok(RootObservation {
         schema_version: 1,
         created_at: session.created_at,
-        project_sha256: format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&session.project_id_meta())?)
-        ),
+        project_sha256: bamboo_domain::sha256_hex(&serde_json::to_vec(&session.project_id_meta())?),
         metadata_version: session.metadata_version,
         fence_sha256,
         conversation_reset_sha256: session
             .conversation_reset_sha256()
             .map_err(|_| invalid())?
-            .unwrap_or_else(|| format!("{:x}", Sha256::digest(b"bamboo.root-runtime.no-reset.v1"))),
+            .unwrap_or_else(|| bamboo_domain::sha256_hex(b"bamboo.root-runtime.no-reset.v1")),
     })
 }
 fn matches_observation(session: &Session, fence: &ActorActivationFence) -> io::Result<bool> {
@@ -118,8 +113,7 @@ pub(super) fn stamp_owned_observation(
         .check_conversation_generation(canonical)
         .map_err(|_| invalid())?;
     if owner.created_at != canonical.created_at
-        || session.created_at != canonical.created_at
-        || session.id != canonical.id
+        || !session.same_birth(canonical)
         || session.project_id_meta() != canonical.project_id_meta()
     {
         return Err(invalid());
@@ -137,9 +131,7 @@ pub(super) fn stamp_owned_observation(
             return Err(invalid());
         }
     }
-    session
-        .metadata
-        .insert(ROOT_OBSERVATION.into(), serde_json::to_string(&current)?);
+    session.set_raw_metadata(ROOT_OBSERVATION, serde_json::to_string(&current)?);
     session
         .metadata
         .remove("runtime.reconciled_activation_fence");
@@ -149,17 +141,13 @@ pub(super) fn stamp_owned_observation(
 fn preserve_completed_update(incoming: &mut Session, canonical: Option<&Session>) {
     incoming.metadata.remove(PLANNED_UPDATE_COMPLETED);
     if let Some(digest) = canonical.and_then(|s| s.metadata.get(PLANNED_UPDATE_COMPLETED)) {
-        incoming
-            .metadata
-            .insert(PLANNED_UPDATE_COMPLETED.into(), digest.clone());
+        incoming.set_raw_metadata(PLANNED_UPDATE_COMPLETED, digest.clone());
     }
 }
 pub(super) fn preserve_observation(incoming: &mut Session, canonical: Option<&Session>) {
     incoming.metadata.remove(ROOT_OBSERVATION);
     if let Some(raw) = canonical.and_then(|s| s.metadata.get(ROOT_OBSERVATION)) {
-        incoming
-            .metadata
-            .insert(ROOT_OBSERVATION.into(), raw.clone());
+        incoming.set_raw_metadata(ROOT_OBSERVATION, raw.clone());
     }
     preserve_completed_update(incoming, canonical);
 }
@@ -167,10 +155,7 @@ fn check_root_session_identity(
     entry: &ActorDirectoryEntry,
     session: &Session,
 ) -> Result<(), &'static str> {
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
-        || !entry.actor.matches_session(session)
-    {
+    if !session.has_ordinary_root_authority() || !entry.actor.matches_session(session) {
         return Err("Session identity differs from the Root Actor");
     }
     if entry.actor.project_id.as_deref() != session.project_id_meta().as_deref() {
@@ -365,7 +350,7 @@ impl SessionStoreV2 {
         incoming: &mut Session,
         entry: &ActorDirectoryEntry,
     ) -> io::Result<()> {
-        if previous.kind != SessionKind::Root || !previous.authority_identity.is_ordinary() {
+        if !previous.has_ordinary_root_authority() {
             return Ok(());
         }
         let Some(activation) = entry.activation.as_ref() else {
@@ -387,9 +372,7 @@ impl SessionStoreV2 {
             };
             observation_for_fence_sha256(incoming, digest)?
         };
-        incoming
-            .metadata
-            .insert(ROOT_OBSERVATION.into(), serde_json::to_string(&updated)?);
+        incoming.set_raw_metadata(ROOT_OBSERVATION, serde_json::to_string(&updated)?);
         Ok(())
     }
 
@@ -485,9 +468,7 @@ impl SessionStoreV2 {
         let (path, mut main) = self.read_root_main_for_terminal(rel).await?;
         let directory = self.abs_path_from_rel(rel);
         let mut outcome = main
-            .runtime_metadata
-            .as_ref()
-            .and_then(|m| m.supervised_root_outcomes.as_ref())
+            .supervised_root_outcomes()
             .map(|outcomes| outcomes.finalized_for_fence(&main, fence))
             .transpose()
             .map_err(ActorDirectoryError::RootTerminalFactInvalid)?
@@ -556,11 +537,7 @@ impl SessionStoreV2 {
         let marker = fs::read(self.abs_path_from_rel(rel).join(ACTOR_INITIALIZED_FILE))
             .await
             .map_err(storage)?;
-        let project = main
-            .project_id_meta()
-            .map(ProjectId::parse)
-            .transpose()
-            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        let project = actor_project(&main).map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&record, &marker, &main, project.as_ref()).map_err(storage)?;
         if outcome.is_some() {
             // A readable AfterReplace result is not a commit acknowledgement.
@@ -677,9 +654,7 @@ impl SessionStoreV2 {
             .ok_or(ActorDirectoryError::InvalidIdentity)?;
         validate_projection_identity(entry, &current)?;
         let mut completed = current.clone();
-        completed
-            .metadata
-            .insert(PLANNED_UPDATE_COMPLETED.into(), digest.into());
+        completed.set_raw_metadata(PLANNED_UPDATE_COMPLETED, digest);
         // Seal the prior handoff before the Actor becomes replaceable by Inbox.
         self.commit_runtime_projection(&current, &completed, rel, guards)
             .await?;
@@ -858,10 +833,8 @@ impl SessionStoreV2 {
                 .agent_runtime_state
                 .get_or_insert_with(|| AgentRuntimeState::new(&marked.id));
             state.status = AgentStatusState::Initializing;
-            marked.metadata.insert(
-                "agent.runtime.state".into(),
-                serde_json::to_string(state).map_err(|_| ActorDirectoryError::Corrupt)?,
-            );
+            let raw = serde_json::to_string(state).map_err(|_| ActorDirectoryError::Corrupt)?;
+            marked.set_raw_metadata("agent.runtime.state", raw);
         }
         self.commit_root_observation(&initial, &marked, &rel, &guards)
             .await?;
@@ -869,9 +842,7 @@ impl SessionStoreV2 {
             .settle_root_entry(&mut entry, &rel, &path, fence, Some(outcome), now, &guards)
             .await?;
         if let Some(digest) = completed_update {
-            marked
-                .metadata
-                .insert(PLANNED_UPDATE_COMPLETED.into(), digest);
+            marked.set_raw_metadata(PLANNED_UPDATE_COMPLETED, digest);
         }
         if main != Some(SupervisedRootOutcomeResult::Suspended)
             && !marked.has_runtime_wait()
@@ -971,8 +942,7 @@ impl SessionStoreV2 {
         expected
             .check_conversation_generation(&latest)
             .map_err(io::Error::other)?;
-        if latest.kind != SessionKind::Root
-            || !latest.authority_identity.is_ordinary()
+        if !latest.has_ordinary_root_authority()
             || serde_json::to_value(expected)? != serde_json::to_value(&latest)?
         {
             return Ok(None);
@@ -1036,9 +1006,7 @@ impl SessionStoreV2 {
                 .await
                 .map_err(io::Error::other)?;
             if let Some(digest) = completed_update {
-                latest
-                    .metadata
-                    .insert(PLANNED_UPDATE_COMPLETED.into(), digest);
+                latest.set_raw_metadata(PLANNED_UPDATE_COMPLETED, digest);
             }
             if main == Some(SupervisedRootOutcomeResult::Suspended) {
                 self.commit_runtime_projection(&latest, &latest, &rel, &guards)

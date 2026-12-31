@@ -7,7 +7,6 @@ use crate::memory_store::{
 };
 use bamboo_domain::Session;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::io;
 
 #[derive(Clone, Copy)]
@@ -104,7 +103,7 @@ impl LessonCheck<'_> {
             ),
         };
         Ok(Evidence {
-            case_id: format!("{:x}", Sha256::digest(input)),
+            case_id: bamboo_domain::sha256_hex(input.as_bytes()),
             kind,
             passed,
         })
@@ -241,7 +240,7 @@ impl MemoryStore {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         if self
-            .pending_withdrawal(scope, &proposal.reflection.id, Some(&proposal.generation))
+            .pending_withdrawal(scope, &proposal.reflection.id, &proposal.generation)
             .await?
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -272,7 +271,7 @@ impl MemoryStore {
             .preview_candidate(&input, lesson, decisions, query)
             .await?;
         let evidence = check.evaluate(query, outcome)?;
-        if self.pending_withdrawal(scope, id, Some(generation)).await?
+        if self.pending_withdrawal(scope, id, generation).await?
             || self.skipped_for_input(session, scope, id, generation)?
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -325,7 +324,7 @@ impl MemoryStore {
                 lesson.id,
                 lesson.generation
             ]);
-            let revision = format!("{:x}", Sha256::digest(binding.to_string()));
+            let revision = bamboo_domain::sha256_hex(binding.to_string().as_bytes());
             if selection.is_some_and(|s| s != revision) {
                 continue;
             }
@@ -417,7 +416,7 @@ impl MemoryStore {
             result => LessonValidation::decode(result?)?,
         };
         if validation.tier != ValidationTier::SkillReady
-            || self.pending_withdrawal(scope, id, Some(generation)).await?
+            || self.pending_withdrawal(scope, id, generation).await?
         {
             return Ok(None);
         }

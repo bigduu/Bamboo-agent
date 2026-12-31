@@ -1,4 +1,5 @@
 use super::catalog;
+use crate::text::styled_line;
 use std::borrow::Cow;
 
 use chrono::Utc;
@@ -48,10 +49,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 
     // Header
     let mut header = if compact {
-        Line::from(Span::styled(
+        styled_line(
             format!(" Schedules · {} configured", app.schedules.schedules.len()),
             crate::theme::bold(colors::brand()),
-        ))
+        )
     } else {
         catalog::action_header(
             app,
@@ -282,13 +283,13 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
     } else {
         footer.push(format!("{close} · {refresh}"));
     }
-    let mut lines = vec![Line::from(Span::styled(
+    let mut lines = vec![styled_line(
         format!(
             "  {}",
             clip_schedule_text(&pane.name, content_width.saturating_sub(2))
         ),
         crate::theme::bold(colors::brand()),
-    ))];
+    )];
     let muted = Style::default().fg(colors::subtle());
     let error_line = |error: &str| {
         Line::styled(
@@ -430,11 +431,10 @@ fn schedule_row_line(
     };
     let marker = if selected { "›" } else { " " };
     let name = schedule.name.as_deref().unwrap_or(&schedule.id);
-    let cron = schedule
-        .cron_expression
-        .as_deref()
-        .map(cron_expression_line)
-        .unwrap_or_else(|| Cow::Borrowed(schedule.cron.as_deref().unwrap_or("-")));
+    let cron = schedule.cron_expression.as_deref().map_or_else(
+        || Cow::Borrowed(schedule.cron.as_deref().unwrap_or("-")),
+        cron_expression_line,
+    );
 
     if width < 80 {
         // marker + two separators + status consume 16 cells; split the rest
@@ -451,10 +451,10 @@ fn schedule_row_line(
             Span::styled(truncate_cells(&cron, cron_width), row_style),
         ])
     } else {
-        let last_run = schedule
-            .last_run
-            .map(|time| time.format("%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let last_run = schedule.last_run.map_or_else(
+            || "-".to_string(),
+            |time| time.format("%m-%d %H:%M").to_string(),
+        );
         let name_width = width.saturating_sub(45).max(1) as usize;
         Line::from(vec![
             Span::styled(format!("{marker} "), row_style),

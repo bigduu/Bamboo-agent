@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::BTreeMap;
 
 use actix_web::{web, HttpResponse};
@@ -26,11 +27,10 @@ pub async fn validate_bamboo_config_patch(
     payload: web::Json<Value>,
 ) -> Result<HttpResponse, AppError> {
     let mut patch_obj = config_manager::root_config_patch(payload.into_inner())?;
-    if patch_obj.contains_key("cluster_fabric") {
-        return Err(AppError::bad_request(
-            "cluster_fabric must be changed through the dedicated revisioned cluster API",
-        ));
-    }
+    AppError::bad_request_if(
+        patch_obj.contains_key("cluster_fabric"),
+        "cluster_fabric must be changed through the dedicated revisioned cluster API",
+    )?;
     let current = app_state.config.read().await.clone();
     config_manager::remove_unchanged_core_proxy_echo(&current, &mut patch_obj)?;
     config_manager::sanitize_root_patch(&mut patch_obj);
@@ -231,7 +231,7 @@ fn validate_codex_subagents_shape(value: &Value) -> Vec<ValidationIssue> {
             ));
         }
     }
-    if let Some(reference) = object.get("codex_provider_key_ref").and_then(Value::as_str) {
+    if let Some(reference) = object.str_field("codex_provider_key_ref") {
         if bamboo_config::CredentialRef::parse(reference.to_string()).is_err() {
             issues.push(issue(
                 "subagents.codex_provider_key_ref",
@@ -335,7 +335,7 @@ fn validate_lifecycle_hooks_shape(value: &Value) -> Vec<ValidationIssue> {
                     issues.push(issue(&hook_path, "hook must be an object"));
                     continue;
                 };
-                match hook.get("type").and_then(Value::as_str) {
+                match hook.str_field("type") {
                     Some("command") => {
                         if !hook.get("command").is_some_and(Value::is_string) {
                             issues.push(issue(
@@ -491,75 +491,28 @@ pub(super) fn provider_validation_issue(
         };
     }
 
-    match effective {
-        "openai" => provider_issue(
-            config
-                .providers()
-                .openai
-                .as_ref()
-                .map(|provider| {
-                    !provider.api_key.trim().is_empty()
-                        || provider
-                            .api_key_encrypted
-                            .as_deref()
-                            .map(|value| !value.trim().is_empty())
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false),
-            "providers.openai.api_key",
-            "OpenAI API key is required",
-            fallback_error,
-        ),
-        "anthropic" => provider_issue(
-            config
-                .providers()
-                .anthropic
-                .as_ref()
-                .map(|provider| {
-                    !provider.api_key.trim().is_empty()
-                        || provider
-                            .api_key_encrypted
-                            .as_deref()
-                            .map(|value| !value.trim().is_empty())
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false),
+    let missing = match effective {
+        "openai" => ("providers.openai.api_key", "OpenAI API key is required"),
+        "anthropic" => (
             "providers.anthropic.api_key",
             "Anthropic API key is required",
-            fallback_error,
         ),
-        "gemini" => provider_issue(
-            config
-                .providers()
-                .gemini
-                .as_ref()
-                .map(|provider| {
-                    !provider.api_key.trim().is_empty()
-                        || provider
-                            .api_key_encrypted
-                            .as_deref()
-                            .map(|value| !value.trim().is_empty())
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false),
-            "providers.gemini.api_key",
-            "Gemini API key is required",
-            fallback_error,
-        ),
-        _ => ("provider", fallback_error),
-    }
-}
-
-fn provider_issue(
-    is_configured: bool,
-    missing_path: &'static str,
-    missing_message: &'static str,
-    fallback_error: String,
-) -> (&'static str, String) {
-    if is_configured {
+        "gemini" => ("providers.gemini.api_key", "Gemini API key is required"),
+        _ => return ("provider", fallback_error),
+    };
+    if config
+        .providers()
+        .builtin(effective)
+        .is_some_and(|provider| {
+            !provider.api_key.trim().is_empty()
+                || provider
+                    .api_key_encrypted
+                    .is_some_and(|value| !value.trim().is_empty())
+        })
+    {
         ("provider", fallback_error)
     } else {
-        (missing_path, missing_message.to_string())
+        (missing.0, missing.1.to_owned())
     }
 }
 

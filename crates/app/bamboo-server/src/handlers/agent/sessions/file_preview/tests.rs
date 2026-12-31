@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::test as http;
+use actix_web::{http::header, test as http};
 use bamboo_domain::{Session, Storage, WorkspaceBinding};
 use formats::{MAX_BINARY, MAX_TEXT};
 use serde_json::{json, Value};

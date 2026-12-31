@@ -16,11 +16,7 @@ const MAX_VALUE_LEN: usize = 65_536;
 
 /// Validate a single env var name.
 pub fn validate_env_var_name(name: &str) -> Result<(), AppError> {
-    if name.is_empty() {
-        return Err(AppError::bad_request(
-            "Environment variable name cannot be empty",
-        ));
-    }
+    AppError::bad_request_if(name.is_empty(), "Environment variable name cannot be empty")?;
     if name.len() > MAX_NAME_LEN {
         return Err(AppError::BadRequest(format!(
             "Environment variable name exceeds {} characters",
@@ -48,17 +44,19 @@ pub fn validate_env_var_value(value: &str) -> Result<(), AppError> {
 }
 
 /// Check for duplicate names in a list of entries.
-pub fn check_duplicate_names(names: &[&str]) -> Result<(), AppError> {
-    let mut seen = std::collections::HashSet::new();
+pub fn unique_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let mut seen = std::collections::BTreeSet::new();
     for name in names {
-        if !seen.insert(*name) {
+        if !seen.insert(name.to_owned()) {
             return Err(AppError::BadRequest(format!(
                 "Duplicate environment variable name: '{}'",
                 name
             )));
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 #[cfg(test)]
@@ -139,32 +137,33 @@ mod tests {
         assert!(validate_env_var_value(&val).is_err());
     }
 
-    // ── check_duplicate_names ────────────────────────────────
+    // ── unique_names ────────────────────────────────
 
     #[test]
     fn duplicates_allows_unique_names() {
-        assert!(check_duplicate_names(&["A", "B", "C"]).is_ok());
+        let names = unique_names(["C", "A", "B"]).unwrap();
+        assert!(names.into_iter().eq(["A", "B", "C"]));
     }
 
     #[test]
     fn duplicates_detects_same_name() {
-        let err = check_duplicate_names(&["TOKEN", "SECRET", "TOKEN"]).unwrap_err();
+        let err = unique_names(["TOKEN", "SECRET", "TOKEN"]).unwrap_err();
         assert!(matches!(err, AppError::BadRequest(msg) if msg.contains("TOKEN")));
     }
 
     #[test]
     fn duplicates_allows_empty_list() {
-        assert!(check_duplicate_names(&[]).is_ok());
+        assert!(unique_names([]).is_ok());
     }
 
     #[test]
     fn duplicates_single_entry() {
-        assert!(check_duplicate_names(&["ONLY_ONE"]).is_ok());
+        assert!(unique_names(["ONLY_ONE"]).is_ok());
     }
 
     #[test]
     fn duplicates_case_sensitive() {
         // "token" and "TOKEN" are different names
-        assert!(check_duplicate_names(&["token", "TOKEN"]).is_ok());
+        assert!(unique_names(["token", "TOKEN"]).is_ok());
     }
 }

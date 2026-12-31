@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -27,18 +29,14 @@ impl Default for WorkspaceTool {
 
 #[async_trait]
 impl Tool for WorkspaceTool {
-    fn name(&self) -> &str {
-        "Workspace"
-    }
-
-    fn description(&self) -> &str {
-        "Get or set the current session workspace directory. Call without 'path' to get the current workspace; call with 'path' to change it."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Workspace",
+        "Get or set the current session workspace directory. Call without 'path' to get the current workspace; call with 'path' to change it.",
+    );
 
     fn classify(&self, args: &serde_json::Value) -> ToolClass {
         let has_path = args
-            .get("path")
-            .and_then(|v| v.as_str())
+            .str_field("path")
             .map(str::trim)
             .is_some_and(|v| !v.is_empty());
         if has_path {
@@ -67,17 +65,13 @@ impl Tool for WorkspaceTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let path_arg = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
+            .str_field("path")
+            .and_then(bamboo_domain::trim_nonempty);
 
         match path_arg {
             // ── SET mode ──────────────────────────────────────────────
             Some(path) => {
-                let session_id = ctx.session_id().ok_or_else(|| {
-                    ToolError::execution("Workspace(set) requires a session_id in tool context")
-                })?;
+                let session_id = ctx.require_session_id("Workspace(set)")?;
 
                 let base = workspace_state::workspace_or_process_cwd(Some(session_id));
                 let raw_path = Path::new(path);
@@ -88,27 +82,23 @@ impl Tool for WorkspaceTool {
                 };
 
                 if !path_obj.exists() {
-                    return Ok(ToolOutcome::Completed(
-                        ToolResult::text(
-                            false,
-                            format!("Path does not exist: {}", path_obj.display()),
-                        )
-                        .with_display_preference("error"),
+                    return Ok(ToolOutcome::text_with_display(
+                        false,
+                        format!("Path does not exist: {}", path_obj.display()),
+                        "error",
                     ));
                 }
                 if !path_obj.is_dir() {
-                    return Ok(ToolOutcome::Completed(
-                        ToolResult::text(
-                            false,
-                            format!("Path is not a directory: {}", path_obj.display()),
-                        )
-                        .with_display_preference("error"),
+                    return Ok(ToolOutcome::text_with_display(
+                        false,
+                        format!("Path is not a directory: {}", path_obj.display()),
+                        "error",
                     ));
                 }
 
-                let absolute_path = path_obj.canonicalize().map_err(|e| {
-                    ToolError::Execution(format!("Failed to canonicalize path: {e}"))
-                })?;
+                let absolute_path = path_obj
+                    .canonicalize()
+                    .map_err_context("Failed to canonicalize path", ToolError::Execution)?;
 
                 // `set_workspace` returns the FINAL stored path, which may
                 // differ from `absolute_path` when workspace-root
@@ -126,8 +116,10 @@ impl Tool for WorkspaceTool {
                         json!(bamboo_config::paths::path_to_display_string(&absolute_path));
                 }
 
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(true, payload.to_string()).with_display_preference("json"),
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    payload.to_string(),
+                    "json",
                 ))
             }
 
@@ -135,24 +127,22 @@ impl Tool for WorkspaceTool {
             None => {
                 if let Some(session_id) = ctx.session_id() {
                     if let Some(workspace) = workspace_state::get_workspace(session_id) {
-                        return Ok(ToolOutcome::Completed(ToolResult::text(
+                        return Ok(ToolOutcome::text(
                             true,
                             bamboo_config::paths::path_to_display_string(&workspace),
-                        )));
+                        ));
                     }
                 }
 
                 match std::env::current_dir() {
-                    Ok(dir) => Ok(ToolOutcome::Completed(ToolResult::text(
+                    Ok(dir) => Ok(ToolOutcome::text(
                         true,
                         bamboo_config::paths::path_to_display_string(&dir),
-                    ))),
-                    Err(error) => Ok(ToolOutcome::Completed(
-                        ToolResult::text(
-                            false,
-                            format!("Failed to get current directory: {error}"),
-                        )
-                        .with_display_preference("error"),
+                    )),
+                    Err(error) => Ok(ToolOutcome::text_with_display(
+                        false,
+                        format!("Failed to get current directory: {error}"),
+                        "error",
                     )),
                 }
             }

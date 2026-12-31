@@ -32,17 +32,16 @@ async fn routing_contract_round_prelude_leaves_background_model_idle() {
         &mut None,
         &mut runtime,
         &config,
-        &bamboo_tools::BuiltinToolExecutor::new(),
         &RoundPreludeFrame {
             execution_id: "synthetic-execution",
             round: 0,
             max_rounds: None,
-            debug_enabled: false,
             cancel_token: &CancellationToken::new(),
             metrics_collector: None,
             session_id: &session_id,
             model_name: "main-a",
         },
+        false,
     )
     .await
     .unwrap();

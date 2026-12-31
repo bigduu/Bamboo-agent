@@ -8,6 +8,7 @@
 //! `bamboo-config`'s `Node` and `bamboo-broker`'s deployers) keeps placement/
 //! auth handling in one place.
 
+use bamboo_domain::ResultContext;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,6 +98,31 @@ fn map_config_store_error(error: ConfigStoreError) -> FabricError {
             FabricError::Internal(format!("cluster configuration watch failed: {error}"))
         }
     }
+}
+
+/// Use durable metadata without hydrating secrets. A stop or an explicit
+/// credential repair must still work if an active ciphertext is corrupt.
+/// The compound writer rechecks this revision before committing.
+pub fn read_cluster_mutation_base(
+    data_dir: &Path,
+    expected: u64,
+) -> Result<bamboo_config::ClusterFabricConfig, ConfigStoreError> {
+    let exact = bamboo_config::read_exact_cluster_fabric_snapshot(data_dir, None)?;
+    if exact.section.revision != expected {
+        return Err(ConfigStoreError::Conflict {
+            expected,
+            actual: exact.section.revision,
+        });
+    }
+    if exact.section.status != SectionStatus::Healthy
+        || exact.section.source_kind != SectionSourceKind::File
+        || exact.credential_health.status == SectionStatus::Degraded
+    {
+        return Err(ConfigStoreError::Validation(
+            "revision-bound cluster mutations require healthy primary authorities".into(),
+        ));
+    }
+    Ok(exact.cluster_fabric)
 }
 
 /// Exact, adopted cluster-fabric snapshot bound to one lifecycle read or
@@ -399,9 +425,7 @@ impl FabricDeployer {
                 )
             })
             .await
-            .map_err(|error| {
-                FabricError::Internal(format!("cluster snapshot task failed: {error}"))
-            })?
+            .map_err_context("cluster snapshot task failed", FabricError::Internal)?
             .map_err(map_config_store_error)?;
             config.cluster_fabric = exact.cluster_fabric;
             return Ok(FabricCommitSnapshot {
@@ -435,10 +459,9 @@ impl FabricDeployer {
     }
 
     fn cluster_revision_locked(&self) -> u64 {
-        self.config_facade
-            .as_ref()
-            .map(|facade| facade.registry().cluster_fabric.snapshot().revision)
-            .unwrap_or(0)
+        self.config_facade.as_ref().map_or(0, |facade| {
+            facade.registry().cluster_fabric.snapshot().revision
+        })
     }
 
     pub async fn current_cluster_revision(&self) -> FabricResult<u64> {
@@ -543,35 +566,12 @@ impl FabricDeployer {
         if let Some(facade) = &self.config_facade {
             let mut candidate = self.config.read().await.clone();
             let snapshot_dir = self.data_dir.clone();
-            // Lifecycle persistence starts from the exact durable metadata
-            // generation without hydrating secrets. In particular, stop must
-            // remain able to clear live state when an unrelated active
-            // credential is corrupt; materialization is reported explicitly
-            // after a changed commit.
-            let exact = tokio::task::spawn_blocking(move || {
-                bamboo_config::read_exact_cluster_fabric_snapshot(&snapshot_dir, None)
+            candidate.cluster_fabric = tokio::task::spawn_blocking(move || {
+                read_cluster_mutation_base(&snapshot_dir, expected_revision)
             })
             .await
-            .map_err(|error| {
-                FabricError::Internal(format!("cluster snapshot task failed: {error}"))
-            })?
+            .map_err_context("cluster snapshot task failed", FabricError::Internal)?
             .map_err(map_config_store_error)?;
-            if exact.section.revision != expected_revision {
-                return Err(FabricError::Conflict {
-                    expected: expected_revision,
-                    actual: exact.section.revision,
-                });
-            }
-            if exact.section.status != SectionStatus::Healthy
-                || exact.section.source_kind != SectionSourceKind::File
-                || exact.credential_health.status == SectionStatus::Degraded
-            {
-                return Err(FabricError::BadRequest(
-                    "revision-bound cluster mutations require healthy primary authorities"
-                        .to_string(),
-                ));
-            }
-            candidate.cluster_fabric = exact.cluster_fabric;
             update(&mut candidate)?;
             let data_dir = self.data_dir.clone();
             let commit_facade = facade.clone();
@@ -594,7 +594,7 @@ impl FabricDeployer {
                 Ok::<_, ConfigStoreError>((candidate, commit))
             })
             .await
-            .map_err(|error| FabricError::Internal(format!("persist task failed: {error}")))?
+            .map_err_context("persist task failed", FabricError::Internal)?
             .map_err(map_config_store_error)?;
 
             // The transaction returns the exact hydrated candidate it
@@ -653,10 +653,45 @@ impl FabricDeployer {
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || durable_candidate.save_to_dir(data_dir))
             .await
-            .map_err(|error| FabricError::Internal(format!("persist task failed: {error}")))?
-            .map_err(|error| FabricError::Internal(format!("save config failed: {error}")))?;
+            .map_err_context("persist task failed", FabricError::Internal)?
+            .map_err_context("save config failed", FabricError::Internal)?;
         *self.config.write().await = candidate;
         self.snapshot_locked(0).await
+    }
+
+    async fn persist_node_state_locked(
+        &self,
+        id: &str,
+        revision: u64,
+        state: NodeState,
+    ) -> FabricResult<FabricCommitSnapshot> {
+        self.persist_node_update_locked(revision, |config| {
+            Self::node_mut(config, id)?.state = Some(state);
+            Ok(())
+        })
+        .await
+    }
+
+    fn node_mut<'a>(config: &'a mut Config, id: &str) -> FabricResult<&'a mut Node> {
+        config
+            .cluster_fabric
+            .node_mut(id)
+            .ok_or_else(|| FabricError::NotFound(format!("Node '{id}'")))
+    }
+
+    // Shutdown may wait for a graceful drain. Never hold the registry lock
+    // across it, even when compensating a failed deploy.
+    async fn shutdown_node(&self, node_id: &str) -> bool {
+        let deployed = self
+            .registry
+            .lock()
+            .await
+            .remove(&crate::registry_keys::node_key(node_id));
+        let Some(deployed) = deployed else {
+            return false;
+        };
+        deployed.handle.shutdown().await;
+        true
     }
 
     /// Deploy a worker onto a node and persist its running state.
@@ -811,14 +846,7 @@ impl FabricDeployer {
         deploying.status = NodeStatus::Deploying;
         deploying.last_error = None;
         let deployment_revision = self
-            .persist_node_update_locked(expected_revision, |config| {
-                let node = config
-                    .cluster_fabric
-                    .node_mut(node_id)
-                    .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                node.state = Some(deploying);
-                Ok(())
-            })
+            .persist_node_state_locked(node_id, expected_revision, deploying)
             .await?
             .section
             .revision;
@@ -827,18 +855,8 @@ impl FabricDeployer {
             self.recovery.lock().await.remove(node_id);
         }
 
-        // Release any prior worker FIRST so its reverse tunnel frees the broker
-        // port before the new deploy requests the same forward. Remove under the
-        // lock, shut down outside it: shutdown is graceful now (SIGTERM + drain
-        // grace, #49) and must not hold the shared registry for its duration.
-        let prev = self
-            .registry
-            .lock()
-            .await
-            .remove(&crate::registry_keys::node_key(node_id));
-        if let Some(prev) = prev {
-            prev.handle.shutdown().await;
-        }
+        // A prior reverse tunnel must release the broker port before redeploy.
+        self.shutdown_node(node_id).await;
 
         let handle = match build.deployer.deploy(&deployment).await {
             Ok(h) => h,
@@ -848,14 +866,11 @@ impl FabricDeployer {
                     last_error: Some(e.to_string()),
                     ..Default::default()
                 };
-                self.persist_node_update_locked(deployment_revision, |config| {
-                    let node = config
-                        .cluster_fabric
-                        .node_mut(node_id)
-                        .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                    node.state = Some(Self::deployment_failure(failed, recovery));
-                    Ok(())
-                })
+                self.persist_node_state_locked(
+                    node_id,
+                    deployment_revision,
+                    Self::deployment_failure(failed, recovery),
+                )
                 .await?;
                 tracing::warn!(
                     audit = "cluster_fabric.deploy",
@@ -912,16 +927,7 @@ impl FabricDeployer {
             verify_worker_connected(&broker, &worker_id, &role, Duration::from_secs(30)).await
         };
         if let Err(e) = verify {
-            // Tear the half-dead worker down and report the real failure.
-            // (Remove under the lock, shut down outside it — see deploy above.)
-            let dead = self
-                .registry
-                .lock()
-                .await
-                .remove(&crate::registry_keys::node_key(node_id));
-            if let Some(d) = dead {
-                d.handle.shutdown().await;
-            }
+            self.shutdown_node(node_id).await;
             let msg = format!(
                 "worker deployed but never came up on the bus (verify failed): {e} — \
                  check that `bamboo` runs on the remote (arch/deps) and see the node log"
@@ -933,14 +939,11 @@ impl FabricDeployer {
                 last_error: Some(msg.clone()),
                 ..Default::default()
             };
-            self.persist_node_update_locked(deployment_revision, |config| {
-                let node = config
-                    .cluster_fabric
-                    .node_mut(node_id)
-                    .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                node.state = Some(Self::deployment_failure(failed, recovery));
-                Ok(())
-            })
+            self.persist_node_state_locked(
+                node_id,
+                deployment_revision,
+                Self::deployment_failure(failed, recovery),
+            )
             .await?;
             tracing::warn!(
                 audit = "cluster_fabric.deploy",
@@ -969,16 +972,12 @@ impl FabricDeployer {
             deployed_at: Some(chrono::Utc::now().to_rfc3339()),
             ..Default::default()
         };
-        let response_state = state.clone();
         let placement = node.placement.clone();
         #[cfg(test)]
         run_deploy_before_final_persist_test_hook(&self.data_dir);
         let snapshot = match self
-            .persist_node_update_locked(deployment_revision, move |config| {
-                let target = config
-                    .cluster_fabric
-                    .node_mut(node_id)
-                    .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
+            .persist_node_update_locked(deployment_revision, |config| {
+                let target = Self::node_mut(config, node_id)?;
                 if target.placement != placement {
                     return Err(FabricError::Internal(
                         "runtime cluster placement diverged from the adopted action snapshot"
@@ -1005,19 +1004,12 @@ impl FabricDeployer {
                 return Err(error);
             }
             Err(error) => {
-                let deployed = self
-                    .registry
-                    .lock()
-                    .await
-                    .remove(&crate::registry_keys::node_key(node_id));
-                if let Some(deployed) = deployed {
-                    deployed.handle.shutdown().await;
-                }
+                self.shutdown_node(node_id).await;
                 return Err(error);
             }
         };
         Ok(FabricActionResult {
-            value: response_state,
+            value: state,
             snapshot,
         })
     }
@@ -1057,7 +1049,7 @@ impl FabricDeployer {
     ) -> FabricResult<FabricActionResult<NodeState>> {
         let _io = self.config_io_lock.lock().await;
         let snapshot = self.snapshot_locked(expected_revision).await?;
-        self.node_snapshot(&snapshot.config, node_id)?;
+        let node = self.node_snapshot(&snapshot.config, node_id)?;
         // The config guard serializes node handle changes through shutdown.
         // An external worker may even be online after an earlier Stopped state.
         let key = crate::registry_keys::node_key(node_id);
@@ -1069,13 +1061,7 @@ impl FabricDeployer {
                 .as_ref()
                 .is_some_and(|(id, revision)| id == node_id && *revision == expected_revision)
             {
-                if let Some(state) = snapshot
-                    .config
-                    .cluster_fabric
-                    .node(node_id)
-                    .and_then(|node| node.state.clone())
-                    .filter(|s| s.status == NodeStatus::Stopped)
-                {
+                if let Some(state) = node.state.filter(|s| s.status == NodeStatus::Stopped) {
                     return Ok(FabricActionResult {
                         value: state,
                         snapshot,
@@ -1091,14 +1077,7 @@ impl FabricDeployer {
             ..Default::default()
         };
         let persisted = match self
-            .persist_node_update_locked(expected_revision, |config| {
-                let node = config
-                    .cluster_fabric
-                    .node_mut(node_id)
-                    .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                node.state = Some(state.clone());
-                Ok(())
-            })
+            .persist_node_state_locked(node_id, expected_revision, state.clone())
             .await
         {
             outcome @ (Ok(_) | Err(FabricError::Committed(_))) => outcome,
@@ -1109,17 +1088,13 @@ impl FabricDeployer {
         // Remove under the registry lock and shut down outside that lock; the
         // configuration guard remains held so no later lifecycle mutation can
         // overtake the stop before the worker has actually exited.
-        let deployment = self.registry.lock().await.remove(&key).ok_or_else(|| {
-            FabricError::Committed(format!(
+        if !self.shutdown_node(node_id).await {
+            return Err(FabricError::Committed(format!(
                 "Node '{node_id}' lost its deployment handle after the stop commit. Worker shutdown could not be confirmed."
-            ))
-        })?;
-        deployment.handle.shutdown().await;
-        let persisted = match persisted {
-            Ok(snapshot) => snapshot,
-            Err(error @ FabricError::Committed(_)) => return Err(error),
-            Err(_) => unreachable!("pre-commit stop errors return before worker shutdown"),
-        };
+            )));
+        }
+        // A committed publication failure still requires shutdown.
+        let persisted = persisted?;
         *self.last_managed_stop.lock().await =
             Some((node_id.to_owned(), persisted.section.revision));
         tracing::info!(
@@ -1161,7 +1136,7 @@ impl FabricDeployer {
             placement = placement_env(&node),
             outcome = if result.is_ok() { "ok" } else { "failed" },
         );
-        let value = result.map_err(|e| FabricError::Internal(format!("preflight failed: {e}")))?;
+        let value = result.map_err_context("preflight failed", FabricError::Internal)?;
         Ok(FabricActionResult { value, snapshot })
     }
 
@@ -1181,7 +1156,7 @@ impl FabricDeployer {
             .deployer
             .tail_log(&log_path, lines)
             .await
-            .map_err(|e| FabricError::Internal(format!("read logs failed: {e}")))
+            .map_err_context("read logs failed", FabricError::Internal)
     }
 
     /// Single-probe timeout. Fast when the worker is present (returns on first
@@ -1211,14 +1186,6 @@ impl FabricDeployer {
         // cancelling or replacing that owner cancels the probe too. Only the
         // short final state transition below is detached once it owns the
         // config guard and has revalidated the observation.
-        self.health_check_within_inner(node_id, probe_timeout).await
-    }
-
-    async fn health_check_within_inner(
-        &self,
-        node_id: &str,
-        probe_timeout: Duration,
-    ) -> FabricResult<NodeState> {
         let (node, broker, observed_revision) = {
             let _io = self.config_io_lock.lock().await;
             let cfg = self.config.read().await;
@@ -1278,26 +1245,13 @@ impl FabricDeployer {
                 return Ok(current);
             };
             let live = node.state.clone().unwrap_or_default();
-            let live_worker_id = live
-                .worker_id
-                .clone()
-                .unwrap_or_else(|| worker_id_for(node));
-            let live_role = node.deploy.worker_role().to_owned();
-            let live_broker = cfg
-                .subagents()
-                .broker
-                .clone()
-                .filter(|candidate| !candidate.endpoint.trim().is_empty());
             let identity_matches = actual_revision == observed_revision
                 && live.status == current.status
-                && live_worker_id == worker_id
-                && live_role == role
-                && live_broker.as_ref() == Some(&broker);
+                && Self::same_worker(node, &live, &worker_id, &role)
+                && cfg.subagents().broker.as_ref() == Some(&broker);
             (live, identity_matches)
         };
-        if !identity_matches
-            || !matches!(live.status, NodeStatus::Running | NodeStatus::Unreachable)
-        {
+        if !identity_matches {
             return Ok(live);
         }
         let from = live.status;
@@ -1313,7 +1267,6 @@ impl FabricDeployer {
             ..live.clone()
         };
         if from != new_status {
-            let committed_next = next.clone();
             let deployer = self.clone();
             let node_id = node_id.to_string();
             let worker_id = worker_id.clone();
@@ -1326,17 +1279,12 @@ impl FabricDeployer {
                     let _io = io;
                     let snapshot = deployer
                         .persist_node_update_locked(observed_revision, |config| {
-                            let node =
-                                config.cluster_fabric.node_mut(&node_id).ok_or_else(|| {
-                                    FabricError::NotFound(format!("Node '{node_id}'"))
-                                })?;
-                            let current = node.state.clone().unwrap_or_default();
-                            node.state = Some(NodeState {
-                                status: committed_next.status,
-                                last_health: committed_next.last_health.clone(),
-                                last_error: committed_next.last_error.clone(),
-                                ..current
-                            });
+                            let state = Self::node_mut(config, &node_id)?
+                                .state
+                                .get_or_insert_default();
+                            state.status = next.status;
+                            state.last_health = next.last_health;
+                            state.last_error = next.last_error;
                             Ok(())
                         })
                         .await?;
@@ -1365,16 +1313,19 @@ impl FabricDeployer {
             return Ok(current);
         };
         let latest = node.state.clone().unwrap_or_default();
-        let latest_worker_id = latest
-            .worker_id
-            .clone()
-            .unwrap_or_else(|| worker_id_for(node));
-        let latest_role = node.deploy.worker_role().to_owned();
-        if latest.status != live.status || latest_worker_id != worker_id || latest_role != role {
+        if latest.status != live.status || !Self::same_worker(node, &latest, &worker_id, &role) {
             return Ok(latest);
         }
         node.state = Some(next.clone());
         Ok(next)
+    }
+
+    fn same_worker(node: &Node, state: &NodeState, id: &str, role: &str) -> bool {
+        node.deploy.worker_role() == role
+            && state
+                .worker_id
+                .as_deref()
+                .map_or_else(|| worker_id_for(node) == id, |current| current == id)
     }
 
     fn can_recover(node: &Node, observed: &NodeState) -> bool {
@@ -1627,11 +1578,7 @@ impl FabricDeployer {
     ) -> FabricResult<FabricCommitSnapshot> {
         let node_id = node_id.to_string();
         self.persist_node_update_at_revision(expected_revision, move |config| {
-            let node = config
-                .cluster_fabric
-                .node_mut(&node_id)
-                .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-            node.state = state;
+            Self::node_mut(config, &node_id)?.state = state;
             Ok(())
         })
         .await
@@ -1746,9 +1693,7 @@ pub(crate) fn build_ondemand_provision_spec(
         return None;
     }
 
-    let role = role
-        .map(str::to_string)
-        .unwrap_or_else(|| "general-purpose".to_string());
+    let role = role.map_or_else(|| "general-purpose".to_string(), str::to_string);
     let mut spec = ProvisionSpec::new(
         ChildIdentity {
             child_id: worker_id.to_string(),
@@ -1879,8 +1824,7 @@ pub fn remote_artifact_path(node: &Node) -> String {
         .artifact_sha256
         .as_deref()
         .filter(|h| h.len() >= 8)
-        .map(|h| format!("bamboo-{}", &h[..8]))
-        .unwrap_or_else(|| "bamboo".to_string());
+        .map_or_else(|| "bamboo".to_string(), |h| format!("bamboo-{}", &h[..8]));
     format!("{dir}/{name}")
 }
 
@@ -1919,7 +1863,7 @@ async fn verify_echo_worker(broker: &BrokerClientConfig, worker_id: &str) -> Res
         )
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .stringify_err()
 }
 
 /// Presence probe for a freshly-deployed **non-echo** worker. Unlike the echo
@@ -1943,7 +1887,7 @@ async fn verify_worker_connected(
     let mut client = BrokerTarget::new(&broker.endpoint, broker.tls_ca_cert.as_deref())
         .connect(me, &broker.token)
         .await
-        .map_err(|e| e.to_string())?;
+        .stringify_err()?;
     let deadline = Instant::now() + timeout;
     let timeout_error = || {
         format!(

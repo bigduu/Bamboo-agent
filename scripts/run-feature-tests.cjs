@@ -724,7 +724,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5495 touches the existing SubAgent diagnostic call site. Brief tests
 // stay in default Engine (packages-3), Server (app-state and tools) and
 // tool suites (packages-2/4). Feature gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "dc60e415f79ece88b0c0633bfc737dae937df8da7d5e22c7a7e1f74f4f4bcad2";
+// Consolidate Ticket publication cfg branches in FileStore::publish_operation.
+// The default path still calls publish. The test-utils fault injection and
+// workspace_files cases keep their owners. Feature contexts are unchanged.
+const FEATURE_SOURCE_SHA256 = "cfbab96614b788fc4cba33c3c6b9e4aafc791fba37f4f68d01fd4f3fd716b5d8";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

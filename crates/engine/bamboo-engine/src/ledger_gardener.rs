@@ -15,6 +15,7 @@
 //!    memories — the ledger feeding the long-term memory system once
 //!    prospective records resolve into retrospective knowledge.
 
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,8 @@ use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordStatus};
 use bamboo_memory::ledger_store::{LedgerScheduleBridge, LedgerStore, RecordFilter};
 use bamboo_memory::memory_store::{DurableMemoryType, MemoryStore};
 
+use crate::auto_dream::MemoryTask;
 use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
-use crate::gardener::{collect_model_json, resolve_background_model};
 
 const LEDGER_GARDENER_TRACING_TARGET: &str = "bamboo.ledger_gardener";
 /// Grace period before a past event/reminder is auto-expired, so "the meeting
@@ -142,8 +143,7 @@ pub async fn run_ledger_gardener_once(
     ctx: &LedgerGardenerContext,
 ) -> Result<Option<LedgerGardenerRunResult>, String> {
     let ledger = LedgerStore::new(ctx.dream.session_store.bamboo_home_dir());
-    let memory = ctx.dream.memory.clone();
-    run_ledger_gardener_once_with_stores(ctx, &ledger, &memory).await
+    run_ledger_gardener_once_with_stores(ctx, &ledger, &ctx.dream.memory).await
 }
 
 async fn run_ledger_gardener_once_with_stores(
@@ -151,8 +151,7 @@ async fn run_ledger_gardener_once_with_stores(
     ledger: &LedgerStore,
     memory: &MemoryStore,
 ) -> Result<Option<LedgerGardenerRunResult>, String> {
-    let config_snapshot = ctx.dream.config.read().await.clone();
-    let memory_cfg = config_snapshot.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.dream.memory_config().await;
     if !memory_cfg.ledger_gardener_enabled {
         return Ok(None);
     }
@@ -162,7 +161,7 @@ async fn run_ledger_gardener_once_with_stores(
     let project_keys = ledger
         .list_project_keys()
         .await
-        .map_err(|error| format!("ledger gardener scope scan failed: {error}"))?;
+        .error_context("ledger gardener scope scan failed")?;
     let scopes = all_scopes(&project_keys);
 
     // Pass 1+2 share one record sweep per scope.
@@ -177,7 +176,7 @@ async fn run_ledger_gardener_once_with_stores(
                 },
             )
             .await
-            .map_err(|error| format!("ledger gardener list failed: {error}"))?;
+            .error_context("ledger gardener list failed")?;
         result.scanned += docs.len();
 
         for doc in docs {
@@ -297,7 +296,7 @@ async fn run_distillation_pass(
                 },
             )
             .await
-            .map_err(|error| format!("distillation list failed: {error}"))?;
+            .error_context("distillation list failed")?;
         pending.extend(
             docs.into_iter()
                 .filter(|doc| !doc.record.tags.iter().any(|tag| tag == DISTILLED_TAG)),
@@ -313,11 +312,7 @@ async fn run_distillation_pass(
         return Ok(());
     }
 
-    let resolved_background = {
-        let current_config = ctx.dream.config.read().await;
-        resolve_background_model(&ctx.dream, &current_config)?
-    };
-    let Some((provider, model)) = resolved_background else {
+    let Some((provider, model)) = ctx.dream.background_target().await? else {
         // No background model → leave records unmarked so a later configured
         // model can still distill them.
         return Ok(());
@@ -340,13 +335,14 @@ async fn run_distillation_pass(
             (record.title.clone(), detail)
         })
         .collect();
-    let raw = collect_model_json(
-        provider,
-        &model,
-        DISTILL_SYSTEM_INSTRUCTION,
-        build_distillation_prompt(&lines),
-    )
-    .await?;
+    let raw = MemoryTask::Gardener
+        .collect(
+            provider.as_ref(),
+            &model,
+            DISTILL_SYSTEM_INSTRUCTION,
+            build_distillation_prompt(&lines),
+        )
+        .await?;
     let candidates = parse_distilled_candidates(&raw);
 
     for candidate in &candidates {
@@ -368,7 +364,7 @@ async fn run_distillation_pass(
                 None,
             )
             .await
-            .map_err(|error| format!("distilled memory write failed: {error}"))?;
+            .error_context("distilled memory write failed")?;
         result.memories_written += 1;
     }
 
@@ -424,20 +420,19 @@ pub fn spawn_guarded_ledger_gardener_task_with_ledger(
         // the interval gate below decides whether a poll becomes a run.
         let poll_secs = 300.min(interval_secs.max(1));
         let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
-        let memory = ctx.dream.memory.clone();
         let mut last_run: Option<Instant> = None;
 
         while admission.while_running(ticker.tick()).await.is_some() {
-            let due = last_run
-                .map(|at| at.elapsed().as_secs() >= interval_secs)
-                .unwrap_or(true);
+            let due = last_run.is_none_or(|at| at.elapsed().as_secs() >= interval_secs);
             if !due {
                 continue;
             }
             let Some(_permit) = admission.enter().await else {
                 break;
             };
-            if let Err(error) = run_ledger_gardener_once_with_stores(&ctx, &ledger, &memory).await {
+            if let Err(error) =
+                run_ledger_gardener_once_with_stores(&ctx, &ledger, &ctx.dream.memory).await
+            {
                 tracing::warn!(
                     target: LEDGER_GARDENER_TRACING_TARGET,
                     event = "run_failed",

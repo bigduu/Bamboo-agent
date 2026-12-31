@@ -39,14 +39,7 @@ impl CanonicalPair {
                 session.root_session_id = session.id.clone();
             }
         }
-        if main.id != runtime.id
-            || main.created_at != runtime.created_at
-            || main.kind != runtime.kind
-            || main.root_session_id != runtime.root_session_id
-            || main.parent_session_id != runtime.parent_session_id
-            || main.parent_created_at != runtime.parent_created_at
-            || main.spawn_depth != runtime.spawn_depth
-            || main.authority_identity != runtime.authority_identity
+        if !super::same_runtime_identity(&main, &runtime)
             || main.project_id_meta() != runtime.project_id_meta()
         {
             return Err(conflict("canonical Session pair identity changed"));
@@ -115,11 +108,7 @@ impl ActorWitness {
         match (&record, &marker) {
             (None, None) => {} // Existing, unactivated legacy answer API.
             (Some(record), Some(marker)) => {
-                let project = session
-                    .project_id_meta()
-                    .map(bamboo_domain::ProjectId::parse)
-                    .transpose()
-                    .map_err(conflict)?;
+                let project = actor_directory::actor_project(session).map_err(conflict)?;
                 actor_directory::validate_census_witnesses(
                     record,
                     marker,
@@ -203,8 +192,8 @@ impl ParentQuestionAnswerProof {
             .ok_or_else(|| conflict("paired result missing"))?;
         paired.content = text.clone();
         paired.tool_success = Some(true);
-        expected.metadata.insert(
-            PARENT_QUESTION_RESOLUTION_KEY.into(),
+        expected.set_raw_metadata(
+            PARENT_QUESTION_RESOLUTION_KEY,
             candidate
                 .metadata
                 .get(PARENT_QUESTION_RESOLUTION_KEY)

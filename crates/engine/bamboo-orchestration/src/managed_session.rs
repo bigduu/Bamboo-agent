@@ -200,11 +200,7 @@ pub fn notification_candidates(
 pub fn notification_source_settled(session: &Session, hint: &str) -> bool {
     use bamboo_domain::SupervisedRootOutcomeResult::{Cancelled, Completed, Failed, Suspended};
 
-    let Some(outcomes) = session
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-    else {
+    let Some(outcomes) = session.supervised_root_outcomes() else {
         return false;
     };
     let background_wait_run = session

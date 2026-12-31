@@ -91,9 +91,7 @@ pub fn enroll(session: &mut Session, result: &str) {
             journal.operations.push(id.into());
         }
     }
-    session
-        .metadata
-        .insert(JOURNAL.into(), json!(journal).to_string());
+    session.set_raw_metadata(JOURNAL, json!(journal).to_string());
 }
 
 #[derive(Debug)]
@@ -332,8 +330,6 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
         Decision::Reconsider(_) => "ready_or_review",
     }
     .into();
-    session
-        .metadata
-        .insert(JOURNAL.into(), json!(journal).to_string());
+    session.set_raw_metadata(JOURNAL, json!(journal).to_string());
     result
 }

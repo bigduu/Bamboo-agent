@@ -3,7 +3,7 @@ use crate::runtime::gold_evaluation::{
     AsyncGoldEvaluationRequest, AsyncGoldEvaluationResult, GoldEvaluationTerminal,
 };
 use crate::runtime::runner::task_lifecycle::{
-    AsyncTaskEvaluationRequest, AsyncTaskEvaluationResult,
+    AsyncTaskEvaluationRequest, AsyncTaskEvaluationResult, TaskEvaluationMetrics,
 };
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::ToolExecutor;
@@ -11,7 +11,6 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::{AgentRuntimeState, AgentStatusState};
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::MetricsCollector;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use super::super::logging::DebugLogger;
@@ -42,13 +41,40 @@ impl OverflowRecoveryState {
     }
 }
 
+// Only the worker owns the request. Retain just enough state in the loop
+// to join the worker and finish its terminal event.
+pub(super) fn spawn_evaluation<T: Send + 'static>(
+    token: tokio_util::sync::CancellationToken,
+    evaluate: impl std::future::Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<Option<T>> {
+    bamboo_tools::local_task_resources::spawn_cancellable(async move {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            result = evaluate => Some(result),
+        }
+    })
+}
+
+// Polling never waits for an unfinished evaluator. Cleanup always joins,
+// harvesting completed work and distinguishing panics from cancellation.
+pub(super) async fn join_evaluation<T>(
+    task: tokio::task::JoinHandle<Option<T>>,
+    cleanup: bool,
+) -> Result<Option<T>, tokio::task::JoinError> {
+    if cleanup && !task.is_finished() {
+        task.abort();
+    }
+    match task.await {
+        Err(error) if cleanup && error.is_cancelled() => Ok(None),
+        result => result,
+    }
+}
+
 pub(super) struct InFlightTaskEvaluation {
-    pub(super) request: AsyncTaskEvaluationRequest,
-    /// Set only at the provider-dispatch boundary, after the low-priority
-    /// budget has admitted this request.
-    pub(super) metrics_started: Arc<AtomicBool>,
-    /// Exactly-once guard shared with the completed result.
-    pub(super) metrics_terminal: Arc<AtomicBool>,
+    pub(super) round_number: usize,
+    pub(super) generation: u64,
+    pub(super) metrics: Arc<TaskEvaluationMetrics>,
     // `Option<..>` output: the spawned future `select!`s on the run's
     // `CancellationToken`, so a cancelled run yields `None` (the eval work was
     // dropped at an await point, stopping the wasted LLM spend) instead of a
@@ -57,7 +83,7 @@ pub(super) struct InFlightTaskEvaluation {
 }
 
 pub(super) struct InFlightGoldEvaluation {
-    pub(super) request: AsyncGoldEvaluationRequest,
+    pub(super) round_number: usize,
     /// Shared with the async evaluator to claim one cancellation event.
     pub(super) terminal_claimed: Arc<GoldEvaluationTerminal>,
     // None is run cancellation; Err is a known local routing refusal, which
@@ -266,8 +292,7 @@ pub(super) async fn initialize_loop_state(
                 .is_some_and(|plan| plan.run_id() == owner.run_id)
             && exact_root_writer;
         let ordinary_root = resources.is_ordinary_root_update_scope()
-            && session.kind == bamboo_domain::SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            && session.has_ordinary_root_authority()
             && exact_root_writer;
         if owner.session_id != session.id
             || owner.child_birth != session.created_at
@@ -325,10 +350,7 @@ pub(super) async fn initialize_loop_state(
         .and_then(|prev| prev.last_human_input.clone());
     // Preserve the incoming typed Child posture when rebuilding this run.
     // Legacy metadata is not authority for granting read-only mode.
-    runtime_state.read_only = session
-        .agent_runtime_state
-        .as_ref()
-        .is_some_and(|previous| previous.read_only);
+    runtime_state.read_only = session.runtime_read_only();
     // Server-owned UserPromptSubmit runs before the engine loop and records
     // into the session state. Carry those current-turn checkpoints into the
     // fresh runner-owned state. This also preserves hook context/checkpoints

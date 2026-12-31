@@ -270,11 +270,14 @@ impl SessionSummary {
         session: &bamboo_domain::Session,
     ) -> Option<actix_web::HttpResponse> {
         let error = session.check_execution_compatibility().err()?;
-        Some(actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {"type":"api_error", "code":"session_execution_incompatible", "message":error.to_string()},
-            "session_id":session.id,
-            "compatibility":error.compatibility,
-        })))
+        Some(
+            actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "session_execution_incompatible",
+                error.to_string(),
+                "session_id": session.id,
+                "compatibility": error.compatibility,
+            )),
+        )
     }
 
     pub(crate) fn from_entry(entry: SessionIndexEntry, is_running: bool) -> Self {
@@ -434,28 +437,22 @@ pub(crate) fn local_placement() -> SessionPlacement {
 /// server applies a bounded default page instead of materializing every session
 /// (the index grows without limit as session count grows forever — #252).
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ListSessionsQuery {
     /// Page size. Server-clamped to `1..=MAX_SESSIONS_PAGE`; omitted → the
     /// server default page size (never unbounded).
-    #[serde(default)]
     pub limit: Option<usize>,
     /// Number of (newest-first) sessions to skip before this page. Omitted → 0.
-    #[serde(default)]
     pub offset: Option<usize>,
     /// Optional session-kind filter, applied before pagination.
-    #[serde(default)]
     pub kind: Option<bamboo_agent_core::SessionKind>,
     /// Optional flattened tree-root filter, applied before pagination.
-    #[serde(default)]
     pub root_session_id: Option<String>,
     /// Match the Session's recorded Project membership before pagination.
-    #[serde(default)]
     pub project_id: Option<bamboo_domain::ProjectId>,
     /// Match a category name exactly after trimming. Requires a Project.
-    #[serde(default)]
     pub category: Option<String>,
     /// Match uncategorized Roots. Requires a Project and an omitted category.
-    #[serde(default)]
     pub uncategorized: bool,
 }
 

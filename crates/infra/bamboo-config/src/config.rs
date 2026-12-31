@@ -57,11 +57,13 @@
 //!   plaintext key in `providers.json`.
 
 use anyhow::{Context, Result};
+use bamboo_domain::io_error::invalid_data;
 use bamboo_domain::patrol_model_limits::{
     MAX_EVIDENCE_BYTES, MAX_EVIDENCE_REFS, MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS,
     MAX_PROVIDER_INPUT_TOKENS,
 };
 use bamboo_domain::poison::PoisonRecover;
+use bamboo_domain::JsonFields;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,18 +82,6 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 1;
 /// stream detection for days while still allowing operators to accommodate
 /// exceptionally slow reasoning models.
 pub const MAX_STREAM_TIMEOUT_SECS: u64 = 86_400;
-
-fn default_transport_idle_timeout_secs() -> u64 {
-    120
-}
-
-fn default_first_semantic_timeout_secs() -> u64 {
-    600
-}
-
-fn default_semantic_idle_timeout_secs() -> u64 {
-    600
-}
 
 fn deserialize_stream_timeout_secs<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
@@ -122,31 +112,22 @@ where
 #[serde(default)]
 pub struct StreamTimeoutConfig {
     /// Maximum gap between valid transport frames, including SSE keepalives.
-    #[serde(
-        default = "default_transport_idle_timeout_secs",
-        deserialize_with = "deserialize_stream_timeout_secs"
-    )]
+    #[serde(deserialize_with = "deserialize_stream_timeout_secs")]
     pub transport_idle_timeout_secs: u64,
     /// Maximum time from request dispatch to the first semantic chunk.
-    #[serde(
-        default = "default_first_semantic_timeout_secs",
-        deserialize_with = "deserialize_stream_timeout_secs"
-    )]
+    #[serde(deserialize_with = "deserialize_stream_timeout_secs")]
     pub first_semantic_timeout_secs: u64,
     /// Maximum gap between semantic chunks after semantic output has started.
-    #[serde(
-        default = "default_semantic_idle_timeout_secs",
-        deserialize_with = "deserialize_stream_timeout_secs"
-    )]
+    #[serde(deserialize_with = "deserialize_stream_timeout_secs")]
     pub semantic_idle_timeout_secs: u64,
 }
 
 impl Default for StreamTimeoutConfig {
     fn default() -> Self {
         Self {
-            transport_idle_timeout_secs: default_transport_idle_timeout_secs(),
-            first_semantic_timeout_secs: default_first_semantic_timeout_secs(),
-            semantic_idle_timeout_secs: default_semantic_idle_timeout_secs(),
+            transport_idle_timeout_secs: 120,
+            first_semantic_timeout_secs: 600,
+            semantic_idle_timeout_secs: 600,
         }
     }
 }
@@ -192,29 +173,6 @@ pub const MAX_LLM_RETRY_ATTEMPT_TIMEOUT_MS: u64 = 600_000;
 pub const MIN_LLM_RETRY_TOTAL_BUDGET_MS: u64 = 1_000;
 pub const MAX_LLM_RETRY_TOTAL_BUDGET_MS: u64 = 3_600_000;
 
-fn default_llm_retry_attempts() -> u32 {
-    // Eight attempts absorb a relay blip or a queue spike instead of losing the
-    // turn. An attempt is only re-sent after the previous one failed, so this
-    // raises tolerance without raising the successful-path cost.
-    8
-}
-
-fn default_llm_retry_attempt_timeout_ms() -> u64 {
-    180_000
-}
-
-fn default_llm_retry_total_budget_ms() -> u64 {
-    900_000
-}
-
-fn default_llm_retry_base_delay_ms() -> u64 {
-    500
-}
-
-fn default_llm_retry_max_delay_ms() -> u64 {
-    30_000
-}
-
 /// Initial-request retry policy, operator-tunable from the settings page.
 ///
 /// Only establishment of the initial HTTP response is retried; a successful
@@ -225,30 +183,28 @@ fn default_llm_retry_max_delay_ms() -> u64 {
 #[serde(default)]
 pub struct LlmRetryConfig {
     /// Total attempts including the first. `1` disables retrying.
-    #[serde(default = "default_llm_retry_attempts")]
     pub max_attempts: u32,
     /// Deadline for response headers on one attempt.
-    #[serde(default = "default_llm_retry_attempt_timeout_ms")]
     pub attempt_timeout_ms: u64,
     /// Absolute budget shared by every attempt of one initial request.
-    #[serde(default = "default_llm_retry_total_budget_ms")]
     pub total_budget_ms: u64,
     /// Base exponential backoff step.
-    #[serde(default = "default_llm_retry_base_delay_ms")]
     pub base_delay_ms: u64,
     /// Upper bound on any single computed backoff sleep.
-    #[serde(default = "default_llm_retry_max_delay_ms")]
     pub max_delay_ms: u64,
 }
 
 impl Default for LlmRetryConfig {
     fn default() -> Self {
         Self {
-            max_attempts: default_llm_retry_attempts(),
-            attempt_timeout_ms: default_llm_retry_attempt_timeout_ms(),
-            total_budget_ms: default_llm_retry_total_budget_ms(),
-            base_delay_ms: default_llm_retry_base_delay_ms(),
-            max_delay_ms: default_llm_retry_max_delay_ms(),
+            // Eight attempts absorb a relay blip or a queue spike instead of losing the
+            // turn. An attempt is only re-sent after the previous one failed, so this
+            // raises tolerance without raising the successful-path cost.
+            max_attempts: 8,
+            attempt_timeout_ms: 180_000,
+            total_budget_ms: 900_000,
+            base_delay_ms: 500,
+            max_delay_ms: 30_000,
         }
     }
 }
@@ -380,37 +336,35 @@ impl WorktreeSettings {
 
 /// Access control configuration for password-based UI/API gating.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AccessControlConfig {
     /// Whether password protection is enabled.
-    #[serde(default)]
     pub password_enabled: bool,
     /// A malformed legacy verifier or device record was isolated into the
     /// encrypted recovery store and needs an explicit user repair. Runtime
     /// authorization treats this as fail-closed even when no usable verifier
     /// can be hydrated.
-    #[serde(default)]
     pub repair_required: bool,
     /// Runtime-only password verifier hash. Legacy documents may still
     /// deserialize it for migration, but ordinary section serialization never
     /// writes verifier material.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub password_hash: Option<String>,
     /// Runtime-only password verifier salt.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub password_salt: Option<String>,
     /// Stable reference to the encrypted verifier record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub password_credential_ref: Option<crate::CredentialRef>,
     /// Durable configured metadata for redacted clients/runtime readiness.
-    #[serde(default)]
     pub password_configured: bool,
     /// Last update timestamp for auditing / debugging.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// v2 (#181): issued per-device tokens. Empty = root-password-only mode
     /// (back-compat with old instances). Each entry stores only the token hash;
     /// the plaintext token is returned to the client once at pairing time.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceCredential>,
 }
 
@@ -451,62 +405,55 @@ pub struct DeviceCredential {
 /// Memory and background summarization configuration.
 // No `Eq`: `dedup_gardener_min_score` is an f64 (PartialEq only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct MemoryConfig {
     /// Optional dedicated model for memory/session summarization and reflection.
     /// Falls back to the provider fast model when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background_model: Option<String>,
     /// Desired conversation-summary size as a fraction of the raw source tokens
     /// represented by that summary. The default keeps roughly 20% of source
     /// content as durable working memory.
-    #[serde(default = "default_summary_target_ratio")]
     pub summary_target_ratio: f64,
     /// Maximum fraction of the summarization model context window consumed by a
     /// fully rendered map/reduce request, including reserved output and safety
     /// margin.
-    #[serde(default = "default_summary_safe_window_percent")]
     pub summary_safe_window_percent: u8,
     /// Whether lightweight automatic Dream-style consolidation should run in the
     /// background. Default ON (memory redesign L4): each tick no-ops when there is
     /// no background model configured or no new candidate sessions, so it is free
     /// until there is real work + a model. Set false to opt out.
-    #[serde(default = "default_true_auto_dream_enabled")]
     pub auto_dream_enabled: bool,
     /// Seconds between background auto-Dream ticks (default 30 minutes).
     /// Each tick still no-ops when there are no new candidate sessions, so raising
     /// this only lowers how often an active user triggers a real consolidation.
-    #[serde(default = "default_auto_dream_interval_secs")]
     pub auto_dream_interval_secs: u64,
     /// Deprecated compatibility input for automatic Project memory index injection. Ignored.
-    #[serde(default, alias = "memory_project_prompt_injection")]
+    #[serde(alias = "memory_project_prompt_injection")]
     pub project_prompt_injection: bool,
     /// Deprecated compatibility input for automatic durable-memory recall. Ignored.
-    #[serde(default, alias = "memory_relevant_recall")]
+    #[serde(alias = "memory_relevant_recall")]
     pub relevant_recall: bool,
     /// Deprecated compatibility input for model reranking of automatic recall. Ignored.
-    #[serde(default, alias = "memory_relevant_recall_rerank")]
+    #[serde(alias = "memory_relevant_recall_rerank")]
     pub relevant_recall_rerank: bool,
     /// Deprecated compatibility input for automatic Dream prompt injection. Ignored.
-    #[serde(default, alias = "memory_project_first_dream")]
+    #[serde(alias = "memory_project_first_dream")]
     pub project_first_dream: bool,
     /// Offer a current Project Dream as orientation in the model request.
-    #[serde(default = "default_true")]
     pub project_dream_on_start: bool,
     /// Opt in to including open ledger records in the main prompt.
-    #[serde(default, alias = "memory_ledger_agenda_injection")]
+    #[serde(alias = "memory_ledger_agenda_injection")]
     pub ledger_agenda_injection: bool,
     /// Whether the background ledger gardener runs (expires past events/reminders,
     /// reconciles record↔schedule drift, distills completed records into durable
     /// memory). Expiry and reconciliation are deterministic and free; only
     /// distillation uses the background model, and it no-ops without one.
-    #[serde(default = "default_true_ledger_gardener_enabled")]
     pub ledger_gardener_enabled: bool,
     /// Seconds between ledger gardener runs (default 6 hours).
-    #[serde(default = "default_ledger_gardener_interval_secs")]
     pub ledger_gardener_interval_secs: u64,
     /// Whether the ledger gardener's distillation pass (completed records →
     /// durable memories via the background model) is enabled.
-    #[serde(default = "default_true_ledger_distillation_enabled")]
     pub ledger_distillation_enabled: bool,
     /// DEPRECATED (memory redesign L3): the "Refine" Dream mode — rewriting the
     /// notebook from its own prior prose — was retired because a self-referential
@@ -514,49 +461,37 @@ pub struct MemoryConfig {
     /// notebook is now always a grounded VIEW of the durable memory index (Rebuild)
     /// or a session bootstrap (Incremental). This field is IGNORED; it is retained
     /// only so existing config files that set it still deserialize.
-    #[serde(default, alias = "memory_dream_refine_mode")]
+    #[serde(alias = "memory_dream_refine_mode")]
     pub dream_refine_mode: bool,
     /// Whether the background "gardener" may use the LLM to split/merge "blob" memories.
     /// Default ON (memory redesign L4). The deterministic blob prefilter is cheap
     /// and each run is bounded by `gardener_max_splits_per_run`; a run that finds
     /// nothing, or finds work but has no background model, spends no tokens. Set
     /// false to opt out.
-    #[serde(
-        default = "default_true_gardener_enabled",
-        alias = "memory_gardener_enabled"
-    )]
+    #[serde(alias = "memory_gardener_enabled")]
     pub gardener_enabled: bool,
     /// Seconds between gardener time-triggered runs (default daily). A run may also
     /// fire early when the library grows — see `gardener_volume_trigger`.
-    #[serde(default = "default_gardener_interval_secs")]
     pub gardener_interval_secs: u64,
     /// Run the gardener maintenance pass early (before the next time tick) once this
     /// many new durable memories have accumulated since the last run, so pileup is
     /// bounded by growth, not only by the clock (memory redesign L4). 0 disables the
     /// volume trigger (time-only). Per-run caps still bound the work done.
-    #[serde(default = "default_gardener_volume_trigger")]
     pub gardener_volume_trigger: usize,
     /// Hard cap on LLM-backed splits per gardener run (cost ceiling per run).
-    #[serde(default = "default_gardener_max_splits_per_run")]
     pub gardener_max_splits_per_run: usize,
     /// Minimum `---` accretions for a memory to be a gardener split candidate.
-    #[serde(default = "default_gardener_min_sections")]
     pub gardener_min_sections: usize,
     /// Whether the background dedup gardener may use the LLM to consolidate
     /// near-duplicate memories. Default ON (memory redesign L4); bounded by
     /// `dedup_gardener_max_merges_per_run` and no-ops without a model. Set false to
     /// opt out.
-    #[serde(
-        default = "default_true_dedup_gardener_enabled",
-        alias = "memory_dedup_gardener_enabled"
-    )]
+    #[serde(alias = "memory_dedup_gardener_enabled")]
     pub dedup_gardener_enabled: bool,
     /// Minimum content-keyword Jaccard (0.0–1.0) for two active memories to be
     /// flagged as dedup candidates by the deterministic prefilter.
-    #[serde(default = "default_dedup_gardener_min_score")]
     pub dedup_gardener_min_score: f64,
     /// Hard cap on LLM-backed consolidations per dedup gardener run (cost ceiling).
-    #[serde(default = "default_dedup_gardener_max_merges_per_run")]
     pub dedup_gardener_max_merges_per_run: usize,
     /// Max RECALLABLE (Active/Stale) memories per scope before the capacity gardener
     /// archives the lowest-value overflow OUT of the recall index (memory redesign
@@ -565,11 +500,9 @@ pub struct MemoryConfig {
     /// most growth. `Reference`/`User`/`Feedback` memories are always exempt — so
     /// the effective floor is the count of exempt Active memories in a scope; set
     /// this comfortably above that (a capacity below it is a no-op, not a purge).
-    #[serde(default)]
     pub memory_active_capacity: usize,
     /// Hard cap on how many memories the capacity gardener archives per run, so a
     /// large overflow drains gradually instead of in one burst.
-    #[serde(default = "default_capacity_max_archivals_per_run")]
     pub capacity_max_archivals_per_run: usize,
     /// Whether the background freshness gardener may conservatively demote Active
     /// day/week-granularity memories to Stale once they cross their documented
@@ -578,7 +511,6 @@ pub struct MemoryConfig {
     /// matching the other gardener passes: deterministic (no LLM, no cost), and
     /// non-destructive — it only ever moves Active → Stale, never archives or
     /// deletes. Set false to opt out.
-    #[serde(default = "default_true_granularity_freshness_gardener_enabled")]
     pub granularity_freshness_gardener_enabled: bool,
 }
 
@@ -586,105 +518,36 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             background_model: None,
-            summary_target_ratio: default_summary_target_ratio(),
-            summary_safe_window_percent: default_summary_safe_window_percent(),
-            auto_dream_enabled: default_true_auto_dream_enabled(),
-            auto_dream_interval_secs: default_auto_dream_interval_secs(),
+            summary_target_ratio: 0.20,
+            summary_safe_window_percent: 80,
+            auto_dream_enabled: true,
+            auto_dream_interval_secs: 60 * 30,
             project_prompt_injection: false,
             relevant_recall: false,
             relevant_recall_rerank: false,
             project_first_dream: false,
             project_dream_on_start: true,
             ledger_agenda_injection: false,
-            ledger_gardener_enabled: default_true_ledger_gardener_enabled(),
-            ledger_gardener_interval_secs: default_ledger_gardener_interval_secs(),
-            ledger_distillation_enabled: default_true_ledger_distillation_enabled(),
+            ledger_gardener_enabled: true,
+            ledger_gardener_interval_secs: 21_600,
+            ledger_distillation_enabled: true,
             dream_refine_mode: false,
-            gardener_enabled: default_true_gardener_enabled(),
-            gardener_interval_secs: default_gardener_interval_secs(),
-            gardener_volume_trigger: default_gardener_volume_trigger(),
-            gardener_max_splits_per_run: default_gardener_max_splits_per_run(),
-            gardener_min_sections: default_gardener_min_sections(),
-            dedup_gardener_enabled: default_true_dedup_gardener_enabled(),
-            dedup_gardener_min_score: default_dedup_gardener_min_score(),
-            dedup_gardener_max_merges_per_run: default_dedup_gardener_max_merges_per_run(),
+            gardener_enabled: true,
+            gardener_interval_secs: 86_400,
+            // Fire the gardener maintenance pass early once ~this many new memories accumulate
+            // since the last run. Conservative: large enough to avoid thrashing on a few
+            // writes, small enough to bound pileup well under a full (daily) interval.
+            gardener_volume_trigger: 25,
+            gardener_max_splits_per_run: 8,
+            gardener_min_sections: 5,
+            dedup_gardener_enabled: true,
+            dedup_gardener_min_score: 0.6,
+            dedup_gardener_max_merges_per_run: 8,
             memory_active_capacity: 0,
-            capacity_max_archivals_per_run: default_capacity_max_archivals_per_run(),
-            granularity_freshness_gardener_enabled:
-                default_true_granularity_freshness_gardener_enabled(),
+            capacity_max_archivals_per_run: 50,
+            granularity_freshness_gardener_enabled: true,
         }
     }
-}
-
-fn default_summary_target_ratio() -> f64 {
-    0.20
-}
-
-fn default_summary_safe_window_percent() -> u8 {
-    80
-}
-
-fn default_true_granularity_freshness_gardener_enabled() -> bool {
-    true
-}
-
-fn default_capacity_max_archivals_per_run() -> usize {
-    50
-}
-
-fn default_true_auto_dream_enabled() -> bool {
-    true
-}
-
-fn default_true_gardener_enabled() -> bool {
-    true
-}
-
-fn default_true_dedup_gardener_enabled() -> bool {
-    true
-}
-
-fn default_true_ledger_gardener_enabled() -> bool {
-    true
-}
-
-fn default_ledger_gardener_interval_secs() -> u64 {
-    21_600
-}
-
-fn default_true_ledger_distillation_enabled() -> bool {
-    true
-}
-
-/// Fire the gardener maintenance pass early once ~this many new memories accumulate
-/// since the last run. Conservative: large enough to avoid thrashing on a few
-/// writes, small enough to bound pileup well under a full (daily) interval.
-fn default_gardener_volume_trigger() -> usize {
-    25
-}
-
-fn default_gardener_interval_secs() -> u64 {
-    86_400
-}
-
-fn default_auto_dream_interval_secs() -> u64 {
-    60 * 30
-}
-
-fn default_gardener_max_splits_per_run() -> usize {
-    8
-}
-
-fn default_gardener_min_sections() -> usize {
-    5
-}
-
-fn default_dedup_gardener_min_score() -> f64 {
-    0.6
-}
-
-fn default_dedup_gardener_max_merges_per_run() -> usize {
-    8
 }
 
 /// Per-run resource guardrails (issue #221): a cost/resource ceiling applied
@@ -1235,31 +1098,28 @@ pub struct DesktopChannelConfig {
 
 /// [ntfy.sh](https://ntfy.sh) push notification channel (self-hostable).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct NtfyChannelConfig {
-    #[serde(default)]
     pub enabled: bool,
     /// ntfy server base URL (public ntfy.sh or a self-hosted instance).
-    #[serde(default = "default_ntfy_base_url")]
     pub base_url: String,
     /// Topic to publish to. Priority mapping from notification category is
     /// left to the delivery sink, not configured here.
-    #[serde(default)]
     pub topic: String,
     /// Access token for a protected/self-hosted ntfy instance (public ntfy.sh
     /// topics need none).
     ///
     /// Secret plaintext hydrated in memory from the isolated credential store;
     /// never serialized in ordinary config.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub token: Option<String>,
     /// Legacy encrypted ciphertext accepted only for migration.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub token_encrypted: Option<String>,
     /// Stable isolated credential-store reference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<crate::CredentialRef>,
     /// Whether the referenced credential is expected to exist.
-    #[serde(default)]
     pub configured: bool,
 }
 
@@ -1267,7 +1127,7 @@ impl Default for NtfyChannelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            base_url: default_ntfy_base_url(),
+            base_url: "https://ntfy.sh".to_string(),
             topic: String::new(),
             token: None,
             token_encrypted: None,
@@ -1277,32 +1137,26 @@ impl Default for NtfyChannelConfig {
     }
 }
 
-fn default_ntfy_base_url() -> String {
-    "https://ntfy.sh".to_string()
-}
-
 /// [Bark](https://github.com/Finb/Bark) iOS push notification channel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct BarkChannelConfig {
-    #[serde(default)]
     pub enabled: bool,
     /// Bark server base URL (public api.day.app or a self-hosted instance).
-    #[serde(default = "default_bark_base_url")]
     pub base_url: String,
     /// Bark device key identifying the target iOS device.
     ///
     /// Secret plaintext hydrated in memory from the isolated credential store;
     /// never serialized in ordinary config.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub device_key: Option<String>,
     /// Legacy encrypted ciphertext accepted only for migration.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub device_key_encrypted: Option<String>,
     /// Stable isolated credential-store reference.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<crate::CredentialRef>,
     /// Whether the referenced credential is expected to exist.
-    #[serde(default)]
     pub configured: bool,
 }
 
@@ -1310,17 +1164,13 @@ impl Default for BarkChannelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            base_url: default_bark_base_url(),
+            base_url: "https://api.day.app".to_string(),
             device_key: None,
             device_key_encrypted: None,
             credential_ref: None,
             configured: false,
         }
     }
-}
-
-fn default_bark_base_url() -> String {
-    "https://api.day.app".to_string()
 }
 
 /// Notification delivery channels: native desktop plus push-relay services.
@@ -1708,18 +1558,6 @@ fn default_context_target_usage_ratio() -> f64 {
     0.25
 }
 
-fn default_retrieval_window_trigger_usage_ratio() -> f64 {
-    0.80
-}
-
-fn default_retrieval_window_target_usage_ratio() -> f64 {
-    0.60
-}
-
-fn default_history_tool_required() -> bool {
-    true
-}
-
 // Older Bamboo versions reject explicit zero on downgrade.
 fn is_zero_recent_turn_setting(value: &usize) -> bool {
     *value == 0
@@ -1736,15 +1574,11 @@ pub struct RetrievalWindowContextConfig {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub semantic_recovery: bool,
     /// Legacy receipt metadata only. Exact-history windows have no retention floor.
-    #[serde(default, skip_serializing_if = "is_zero_recent_turn_setting")]
+    #[serde(skip_serializing_if = "is_zero_recent_turn_setting")]
     pub min_recent_user_turns: usize,
-    #[serde(default = "default_retrieval_window_trigger_usage_ratio")]
     pub trigger_usage_ratio: f64,
-    #[serde(default = "default_retrieval_window_target_usage_ratio")]
     pub target_usage_ratio: f64,
-    #[serde(default = "default_history_tool_required")]
     pub history_tool_required: bool,
-    #[serde(default)]
     pub fallback_strategy: ContextManagementFallbackStrategy,
 }
 
@@ -1754,9 +1588,9 @@ impl Default for RetrievalWindowContextConfig {
             adaptive_remaining_rounds: None,
             semantic_recovery: false,
             min_recent_user_turns: 0,
-            trigger_usage_ratio: default_retrieval_window_trigger_usage_ratio(),
-            target_usage_ratio: default_retrieval_window_target_usage_ratio(),
-            history_tool_required: default_history_tool_required(),
+            trigger_usage_ratio: 0.80,
+            target_usage_ratio: 0.60,
+            history_tool_required: true,
             fallback_strategy: ContextManagementFallbackStrategy::None,
         }
     }
@@ -2610,38 +2444,29 @@ impl ProviderConfigs {
 
 /// Feature flags for incremental rollout of new subsystems.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FeatureFlags {
     /// File-authoritative Tickets for a newly bootstrapped Supervisor only.
-    #[serde(default)]
     pub ticket_mutation: bool,
     /// Actual fresh one-shot dispatch; independent of Ticket record writes.
-    #[serde(default)]
     pub ticket_dispatch: bool,
     /// Defaults and admission capacity for Supervisor Work execution.
-    #[serde(default)]
     pub work_execution: WorkExecutionSettings,
     /// Start new interactive chats in Root Ultra mode.
-    #[serde(default)]
     pub chat_ultra_by_default: bool,
     /// Use the highest supported reasoning tier for new Work. Managed Work
     /// Roots also start in Ultra thinking mode.
-    #[serde(default)]
     pub work_ultra_by_default: bool,
     /// Enable the ProviderModelRef system (multi-provider + unified model selection).
-    #[serde(default)]
     pub provider_model_ref: bool,
     /// Enable MiniLoop-based complexity evaluation and dynamic per-round model switching.
-    #[serde(default)]
     pub dynamic_model_routing: bool,
     /// Check a final answer once against this request's recorded tool evidence.
-    #[serde(default)]
     pub final_evidence_check: bool,
     /// Generate message summaries in the background while the main request fits.
-    #[serde(default)]
     pub async_message_summary: bool,
     /// Allow one speculative history map near the trigger. This can use
     /// additional provider tokens even if the user stops before compaction.
-    #[serde(default)]
     pub background_summary_segments: bool,
 }
 
@@ -2755,10 +2580,6 @@ fn lifecycle_hook_timeout_is_default(value: &u64) -> bool {
     *value == DEFAULT_LIFECYCLE_HOOK_TIMEOUT_MS
 }
 
-fn lifecycle_hook_enabled_default() -> bool {
-    true
-}
-
 fn lifecycle_hook_enabled_is_default(value: &bool) -> bool {
     *value
 }
@@ -2824,17 +2645,14 @@ impl LifecycleHooksConfig {
 
 /// A matcher and its ordered handler list for one lifecycle event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LifecycleHookGroup {
     /// A disabled group remains persisted and editable but is not registered
     /// for execution. Missing values default to true for old config files.
-    #[serde(
-        default = "lifecycle_hook_enabled_default",
-        skip_serializing_if = "lifecycle_hook_enabled_is_default"
-    )]
+    #[serde(skip_serializing_if = "lifecycle_hook_enabled_is_default")]
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
-    #[serde(default)]
     pub hooks: Vec<LifecycleHookHandler>,
 }
 
@@ -3142,99 +2960,105 @@ impl SkillsConfig {
 /// - error fast (preferred for strict setups), or
 /// - degrade gracefully by replacing images with a placeholder text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImageFallbackHookConfig {
-    #[serde(default = "default_true_hooks")]
     pub enabled: bool,
 
     /// "placeholder" (default) or "error"
-    #[serde(default = "default_image_fallback_mode")]
     pub mode: String,
 }
 
 impl Default for ImageFallbackHookConfig {
     fn default() -> Self {
         Self {
-            enabled: default_true_hooks(),
-            mode: default_image_fallback_mode(),
+            // Default to disabled so image inputs are preserved unless the user explicitly
+            // opts into fallback rewriting (placeholder/error/ocr).
+            enabled: false,
+            mode: "placeholder".to_string(),
         }
     }
 }
 
-fn default_image_fallback_mode() -> String {
-    "placeholder".to_string()
-}
-
-fn default_true_hooks() -> bool {
-    // Default to disabled so image inputs are preserved unless the user explicitly
-    // opts into fallback rewriting (placeholder/error/ocr).
-    false
-}
-
-/// OpenAI provider configuration
-///
-/// # Example
-///
-/// ```json
-/// "openai": {
-///   "api_key": "sk-...",
-///   "base_url": "https://api.openai.com/v1",
-///   "model": "gpt-4"
-/// }
-/// ```
+/// Toggle explicit OpenAI prompt cache control in the provider settings.
 pub const OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY: &str = "explicit_prompt_cache";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OpenAIConfig {
-    /// OpenAI API key (plaintext, in-memory only).
-    ///
-    /// On disk this is stored as `api_key_encrypted` and hydrated on load.
-    #[serde(default, skip_serializing)]
-    pub api_key: String,
-    /// Encrypted OpenAI API key (nonce:ciphertext).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_encrypted: Option<String>,
-    /// Stable reference to the isolated credential store.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_ref: Option<crate::CredentialRef>,
-    /// True when `api_key` was supplied via a `BAMBOO_*_API_KEY` env var.
-    /// Such keys are runtime-only and MUST NOT be re-encrypted into
-    /// `api_key_encrypted` on save (that would bake the secret into
-    /// config.json). Not (de)serialized. (#253)
-    #[serde(skip)]
-    pub api_key_from_env: bool,
-    /// Custom API base URL (for Azure or self-hosted deployments)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    /// Default model to use (e.g., "gpt-4", "gpt-3.5-turbo")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Fast/cheap model for lightweight tasks (title generation and summarization).
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fast_model: Option<String>,
-    /// Vision-capable model for image understanding tasks.
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision_model: Option<String>,
-    /// Default reasoning effort for OpenAI requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
+// Keep the flat public fields, field order and credential persistence rules
+// identical across the three direct providers. Gateway settings are different.
+macro_rules! keyed_provider {
+    ($(#[$attr:meta])* pub struct $name:ident { $($settings:tt)* }) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        pub struct $name {
+            /// API key (plaintext, in-memory only).
+            ///
+            /// On disk this is stored as `api_key_encrypted` and hydrated on load.
+            #[serde(default, skip_serializing)]
+            pub api_key: String,
+            /// Encrypted provider API key (nonce:ciphertext).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub api_key_encrypted: Option<String>,
+            /// Stable reference to the isolated credential store.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub credential_ref: Option<crate::CredentialRef>,
+            /// True when `api_key` was supplied via a `BAMBOO_*_API_KEY` env var.
+            /// Such keys are runtime-only and MUST NOT be re-encrypted into
+            /// `api_key_encrypted` on save (that would bake the secret into
+            /// config.json). Not (de)serialized. (#253)
+            #[serde(skip)]
+            pub api_key_from_env: bool,
+            /// Custom API base URL.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub base_url: Option<String>,
+            /// Default model for this provider.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub model: Option<String>,
+            /// Fast/cheap model for lightweight tasks (title generation and summarization).
+            /// Falls back to `model` when not set.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub fast_model: Option<String>,
+            /// Vision-capable model for image understanding tasks.
+            /// Falls back to `model` when not set.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub vision_model: Option<String>,
 
-    /// Models that must use the OpenAI Responses API upstream (instead of chat/completions).
+            $($settings)*
+
+            /// Preserve unknown provider settings when updating individual fields.
+            #[serde(default, flatten)]
+            pub extra: BTreeMap<String, Value>,
+        }
+    };
+}
+
+keyed_provider! {
+    /// OpenAI provider configuration
     ///
-    /// Example:
+    /// # Example
+    ///
     /// ```json
-    /// "responses_only_models": ["gpt-5.3-codex", "gpt-5*"]
+    /// "openai": {
+    ///   "api_key": "sk-...",
+    ///   "base_url": "https://api.openai.com/v1",
+    ///   "model": "gpt-4"
+    /// }
     /// ```
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub responses_only_models: Vec<String>,
-    /// Optional request overrides (headers/body patches/model rules).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_overrides: Option<RequestOverridesConfig>,
+    pub struct OpenAIConfig {
+        /// Default reasoning effort for OpenAI requests.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reasoning_effort: Option<ReasoningEffort>,
 
-    /// Preserve unknown keys under `providers.openai`.
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, Value>,
+        /// Models that must use the OpenAI Responses API upstream (instead of chat/completions).
+        ///
+        /// Example:
+        /// ```json
+        /// "responses_only_models": ["gpt-5.3-codex", "gpt-5*"]
+        /// ```
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub responses_only_models: Vec<String>,
+        /// Optional request overrides (headers/body patches/model rules).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub request_overrides: Option<RequestOverridesConfig>,
+    }
 }
 
 impl OpenAIConfig {
@@ -3246,150 +3070,81 @@ impl OpenAIConfig {
     /// disabling `prompt_cache_key` or the upstream's implicit prompt cache.
     pub fn explicit_prompt_cache_enabled(&self) -> bool {
         self.extra
-            .get(OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
-            .and_then(Value::as_bool)
+            .bool_field(OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
             .unwrap_or(true)
     }
 }
 
-/// Anthropic provider configuration
-///
-/// # Example
-///
-/// ```json
-/// "anthropic": {
-///   "api_key": "sk-ant-...",
-///   "model": "claude-3-5-sonnet-20241022",
-///   "max_tokens": 4096
-/// }
-/// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AnthropicConfig {
-    /// Anthropic API key (plaintext, in-memory only).
+keyed_provider! {
+    /// Anthropic provider configuration
     ///
-    /// On disk this is stored as `api_key_encrypted` and hydrated on load.
-    #[serde(default, skip_serializing)]
-    pub api_key: String,
-    /// Encrypted Anthropic API key (nonce:ciphertext).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_encrypted: Option<String>,
-    /// Stable reference to the isolated credential store.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_ref: Option<crate::CredentialRef>,
-    /// True when `api_key` was supplied via a `BAMBOO_*_API_KEY` env var.
-    /// Such keys are runtime-only and MUST NOT be re-encrypted into
-    /// `api_key_encrypted` on save (that would bake the secret into
-    /// config.json). Not (de)serialized. (#253)
-    #[serde(skip)]
-    pub api_key_from_env: bool,
-    /// Custom API base URL
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    /// Default model to use (e.g., "claude-3-5-sonnet-20241022")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Fast/cheap model for lightweight tasks (title generation, mermaid fix, summarization).
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fast_model: Option<String>,
-    /// Vision-capable model for image understanding tasks.
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision_model: Option<String>,
-    /// Maximum tokens in model response
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    /// Default reasoning effort for Anthropic requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Optional request overrides (headers/body patches/model rules).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_overrides: Option<RequestOverridesConfig>,
+    /// # Example
+    ///
+    /// ```json
+    /// "anthropic": {
+    ///   "api_key": "sk-ant-...",
+    ///   "model": "claude-3-5-sonnet-20241022",
+    ///   "max_tokens": 4096
+    /// }
+    /// ```
+    pub struct AnthropicConfig {
+        /// Maximum tokens in model response
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub max_tokens: Option<u32>,
+        /// Default reasoning effort for Anthropic requests.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reasoning_effort: Option<ReasoningEffort>,
+        /// Optional request overrides (headers/body patches/model rules).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub request_overrides: Option<RequestOverridesConfig>,
 
-    /// Unconditionally replay a prior turn's `reasoning` as a `thinking`
-    /// content block, regardless of whether bamboo captured a valid signature
-    /// for it (issue #520).
-    ///
-    /// Defaults to `false`/absent, which is REQUIRED for real Anthropic: it
-    /// requires `thinking` input blocks to carry a signature it minted itself,
-    /// and bamboo never captures one, so an unconditionally-replayed block is
-    /// always rejected with a 400 (either because it's foreign — minted by a
-    /// different provider after a mid-session model switch — or because it's
-    /// an unsigned copy of Claude's own prior turn).
-    ///
-    /// Set this to `true` only when pointing `base_url` at an
-    /// Anthropic-COMPATIBLE upstream (e.g. GLM's `/anthropic` endpoint) that
-    /// has the opposite contract: it requires the `thinking` block to be
-    /// present whenever thinking is enabled, but never validates its
-    /// signature.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_replay_always: Option<bool>,
-
-    /// Preserve unknown keys under `providers.anthropic`.
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, Value>,
+        /// Unconditionally replay a prior turn's `reasoning` as a `thinking`
+        /// content block, regardless of whether bamboo captured a valid signature
+        /// for it (issue #520).
+        ///
+        /// Defaults to `false`/absent, which is REQUIRED for real Anthropic: it
+        /// requires `thinking` input blocks to carry a signature it minted itself,
+        /// and bamboo never captures one, so an unconditionally-replayed block is
+        /// always rejected with a 400 (either because it's foreign — minted by a
+        /// different provider after a mid-session model switch — or because it's
+        /// an unsigned copy of Claude's own prior turn).
+        ///
+        /// Set this to `true` only when pointing `base_url` at an
+        /// Anthropic-COMPATIBLE upstream (e.g. GLM's `/anthropic` endpoint) that
+        /// has the opposite contract: it requires the `thinking` block to be
+        /// present whenever thinking is enabled, but never validates its
+        /// signature.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub thinking_replay_always: Option<bool>,
+    }
 }
 
-/// Google Gemini provider configuration
-///
-/// # Example
-///
-/// ```json
-/// "gemini": {
-///   "api_key": "AIza...",
-///   "model": "gemini-2.0-flash-exp"
-/// }
-/// ```
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct GeminiConfig {
-    /// Google AI API key (plaintext, in-memory only).
+keyed_provider! {
+    /// Google Gemini provider configuration
     ///
-    /// On disk this is stored as `api_key_encrypted` and hydrated on load.
-    #[serde(default, skip_serializing)]
-    pub api_key: String,
-    /// Encrypted Google AI API key (nonce:ciphertext).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_encrypted: Option<String>,
-    /// Stable reference to the isolated credential store.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_ref: Option<crate::CredentialRef>,
-    /// True when `api_key` was supplied via a `BAMBOO_*_API_KEY` env var.
-    /// Such keys are runtime-only and MUST NOT be re-encrypted into
-    /// `api_key_encrypted` on save (that would bake the secret into
-    /// config.json). Not (de)serialized. (#253)
-    #[serde(skip)]
-    pub api_key_from_env: bool,
-    /// Custom API base URL
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    /// Default model to use (e.g., "gemini-2.0-flash-exp")
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// Fast/cheap model for lightweight tasks (title generation, mermaid fix, summarization).
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fast_model: Option<String>,
-    /// Vision-capable model for image understanding tasks.
-    /// Falls back to `model` when not set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision_model: Option<String>,
-    /// Default reasoning effort for Gemini requests.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    /// Optional request overrides (headers/body patches/model rules).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_overrides: Option<RequestOverridesConfig>,
-
-    /// Preserve unknown keys under `providers.gemini`.
-    #[serde(default, flatten)]
-    pub extra: BTreeMap<String, Value>,
+    /// # Example
+    ///
+    /// ```json
+    /// "gemini": {
+    ///   "api_key": "AIza...",
+    ///   "model": "gemini-2.0-flash-exp"
+    /// }
+    /// ```
+    pub struct GeminiConfig {
+        /// Default reasoning effort for Gemini requests.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reasoning_effort: Option<ReasoningEffort>,
+        /// Optional request overrides (headers/body patches/model rules).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub request_overrides: Option<RequestOverridesConfig>,
+    }
 }
 
 /// Bodhi proxy provider configuration.
 ///
 /// Routes LLM requests through a bodhi-server instance so that raw provider
 /// API keys never reach the client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BodhiConfig {
     /// Bodhi server API key (e.g. "bhi_sk_xxx").  In-memory only.
     #[serde(default, skip_serializing)]
@@ -3531,6 +3286,26 @@ pub const OPENAI_WIRE_PROTOCOL_CONFIG_KEY: &str = "openai_wire_protocol";
 pub const MAGPIE_MANAGEMENT_KEY: &str = "bamboo_magpie_management_v1";
 
 impl ProviderInstanceConfig {
+    /// Create an enabled instance with no credentials, overrides or model bindings.
+    pub fn empty(provider_type: &str) -> Self {
+        Self {
+            provider_type: provider_type.to_string(),
+            label: None,
+            api_key: String::new(),
+            api_key_encrypted: None,
+            credential_ref: None,
+            base_url: None,
+            model: None,
+            fast_model: None,
+            vision_model: None,
+            reasoning_effort: None,
+            responses_only_models: Vec::new(),
+            request_overrides: None,
+            enabled: true,
+            extra: Default::default(),
+        }
+    }
+
     pub fn openai_wire_protocol(&self) -> Result<Option<OpenAiWireProtocol>, String> {
         let Some(value) = self.extra.get(OPENAI_WIRE_PROTOCOL_CONFIG_KEY) else {
             return Ok(None);
@@ -3554,21 +3329,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Returns the default server port (9562)
-fn default_port() -> u16 {
-    9562
-}
-
-/// Returns the default bind address (127.0.0.1)
-fn default_bind() -> String {
-    "127.0.0.1".to_string()
-}
-
-/// Returns the default worker count (10)
-fn default_workers() -> usize {
-    10
-}
-
 /// Returns the default data directory (`BAMBOO_DATA_DIR` or `${HOME}/.bamboo`)
 fn default_data_dir() -> PathBuf {
     super::paths::bamboo_dir()
@@ -3576,20 +3336,18 @@ fn default_data_dir() -> PathBuf {
 
 /// HTTP server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Port to listen on
-    #[serde(default = "default_port")]
     pub port: u16,
 
     /// Bind address (127.0.0.1, 0.0.0.0, etc.)
-    #[serde(default = "default_bind")]
     pub bind: String,
 
     /// Static files directory (for Docker mode)
     pub static_dir: Option<PathBuf>,
 
     /// Worker count for Actix-web
-    #[serde(default = "default_workers")]
     pub workers: usize,
 
     /// v2 (API v2 transport, #181): optional TLS termination config. When both
@@ -3599,21 +3357,21 @@ pub struct ServerConfig {
     /// / `.listen()` path unchanged (desktop loopback stays plaintext). Missing
     /// or unparseable cert/key files are fail-fast at startup, never a silent
     /// downgrade to plaintext.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
 
     /// Preserve unknown keys under `server`.
-    #[serde(default, flatten)]
+    #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            port: default_port(),
-            bind: default_bind(),
+            port: 9562,
+            bind: "127.0.0.1".to_string(),
             static_dir: None,
-            workers: default_workers(),
+            workers: 10,
             tls: None,
             extra: BTreeMap::new(),
         }
@@ -3700,7 +3458,7 @@ fn prompt_safe_env_vars_cache() -> &'static RwLock<Vec<PromptSafeEnvVarEntry>> {
 }
 
 impl Config {
-    fn from_parts(
+    pub(crate) fn from_parts(
         values: ConfigValues,
         memory: Option<MemoryConfig>,
         subagents: SubagentsConfig,
@@ -3717,22 +3475,21 @@ impl Config {
         }
     }
 
-    /// Crate-internal seam used by the modular section facade.
-    ///
-    /// Keeping this conversion here lets the facade exhaustively destructure
-    /// [`ConfigValues`] in both directions without exposing the compatibility
-    /// facade's private storage to downstream crates.
-    pub(crate) fn section_values(&self) -> ConfigValues {
-        self.values.clone()
-    }
-
-    pub(crate) fn from_section_parts(
-        values: ConfigValues,
-        memory: Option<MemoryConfig>,
-        subagents: SubagentsConfig,
-        providers: ProviderConfigs,
-    ) -> Self {
-        Self::from_parts(values, memory, subagents, providers)
+    /// Move the data owned by a sanitized copy into its persistence sections.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ConfigValues,
+        Option<MemoryConfig>,
+        SubagentsConfig,
+        ProviderConfigs,
+    ) {
+        (
+            self.values,
+            self.memory.0,
+            self.subagents.0,
+            self.providers.0,
+        )
     }
 
     /// Compatibility accessor for independently persisted memory settings.
@@ -3815,6 +3572,83 @@ impl Config {
         Self::from_data_dir(None)
     }
 
+    /// Hydrate an effective modular configuration for the live server. Report
+    /// failures by section so the server can preserve its last good generation.
+    #[must_use]
+    pub fn hydrate_facade_credentials(&mut self, data_dir: &Path) -> BTreeSet<crate::SectionId> {
+        self.hydrate_modular_sections(data_dir, |_| {})
+    }
+
+    fn hydrate_modular_sections(
+        &mut self,
+        data_dir: &Path,
+        on_cluster_failure: impl FnOnce(&mut Self),
+    ) -> BTreeSet<crate::SectionId> {
+        use crate::SectionId;
+        let mut failures = BTreeSet::new();
+        if let Err(error) = self.hydrate_proxy_auth_from_store(data_dir) {
+            tracing::warn!(error = %error, "proxy auth credential hydration unavailable");
+            self.proxy_auth = None;
+            failures.insert(SectionId::Core);
+        }
+        if let Err(error) = self.hydrate_provider_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "provider credential hydration unavailable");
+            failures.insert(SectionId::Providers);
+        }
+        if let Err(error) = self.hydrate_mcp_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "MCP credential hydration unavailable");
+            failures.insert(SectionId::Mcp);
+        }
+        if let Err(error) = self.hydrate_env_var_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "env credential hydration unavailable");
+            for entry in &mut self.env_vars {
+                if entry.secret {
+                    entry.value.clear();
+                }
+            }
+            failures.insert(SectionId::Env);
+        }
+        if let Err(error) = self.hydrate_cluster_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "cluster credential hydration unavailable");
+            on_cluster_failure(self);
+            failures.insert(SectionId::ClusterFabric);
+        }
+        if let Err(error) = self.hydrate_notification_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "notification credential hydration unavailable");
+            self.notifications.ntfy.token = None;
+            self.notifications.bark.device_key = None;
+            failures.insert(SectionId::Notifications);
+        }
+        if let Err(error) = self.hydrate_connect_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "connect credential hydration unavailable");
+            for platform in &mut self.connect.platforms {
+                platform.token = None;
+                platform.app_secret = None;
+            }
+            failures.insert(SectionId::Connect);
+        }
+        if let Err(error) = self.hydrate_access_control_credentials_from_store(data_dir) {
+            tracing::warn!(error = %error, "access-control credential hydration unavailable");
+            self.clear_access_control_runtime_verifiers();
+            failures.insert(SectionId::AccessControl);
+        }
+        if self
+            .access_control
+            .as_ref()
+            .is_some_and(|access| access.repair_required)
+        {
+            failures.insert(SectionId::AccessControl);
+        }
+        if let Some(broker) = self.subagents_mut().broker.as_mut() {
+            if let Err(error) = broker.hydrate_credential_from_store(data_dir) {
+                tracing::warn!(error = %error, "external broker credential hydration unavailable");
+                broker.token.clear();
+                failures.insert(SectionId::Subagents);
+            }
+        }
+        failures
+    }
+
     fn from_completed_facade(data_dir: &Path, publish: bool, apply_env: bool) -> Self {
         let mut config = match crate::ConfigFacade::open_or_migrate(data_dir) {
             Ok(facade) => facade.effective_config(),
@@ -3827,62 +3661,9 @@ impl Config {
             }
         };
 
-        if let Err(error) = config.hydrate_proxy_auth_from_store(data_dir) {
-            tracing::warn!(error = %error, "proxy auth credential hydration unavailable");
-            config.proxy_auth = None;
-        }
-        if let Err(error) = config.hydrate_provider_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "provider credential hydration unavailable");
-        }
-        if let Err(error) = config.hydrate_mcp_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "MCP credential hydration unavailable");
-        }
-        if let Err(error) = config.hydrate_env_var_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "env credential hydration unavailable");
-            for entry in &mut config.env_vars {
-                if entry.secret {
-                    entry.value.clear();
-                }
-            }
-        }
-        if let Err(error) = config.hydrate_cluster_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "cluster credential hydration unavailable");
-            config.clear_cluster_runtime_credentials();
-        }
-        if let Err(error) = config.hydrate_notification_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "notification credential hydration unavailable");
-            config.notifications.ntfy.token = None;
-            config.notifications.bark.device_key = None;
-        }
-        if let Err(error) = config.hydrate_connect_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "connect credential hydration unavailable");
-            for platform in &mut config.connect.platforms {
-                platform.token = None;
-                platform.app_secret = None;
-            }
-        }
-        if let Err(error) = config.hydrate_access_control_credentials_from_store(data_dir) {
-            tracing::warn!(error = %error, "access-control credential hydration unavailable");
-            config.clear_access_control_runtime_verifiers();
-        }
-        if let Some(broker) = config.subagents_mut().broker.as_mut() {
-            if let Err(error) = broker.hydrate_credential_from_store(data_dir) {
-                tracing::warn!(error = %error, "external broker credential hydration unavailable");
-                broker.token.clear();
-            }
-        }
-        config.normalize_tool_settings();
-        config.normalize_skill_settings();
-        config.normalize_plugin_trust_settings();
-        config.extra.remove("data_dir");
-        crate::provider_instance::retire_copilot(&mut config);
-        if apply_env {
-            config.apply_env_overrides();
-        }
-        if publish {
-            config.publish_env_vars();
-        }
-        config
+        // A standalone reader has no last good generation to fall back to.
+        config.hydrate_modular_sections(data_dir, Self::clear_cluster_runtime_credentials);
+        config.finish_load(publish, apply_env)
     }
 
     pub(crate) fn apply_first_install_work_defaults(&mut self) {
@@ -3911,23 +3692,18 @@ impl Config {
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
 
-        match crate::modular_authority_boundary_present(&data_dir) {
-            Ok(true) => return Self::from_completed_facade(&data_dir, publish, apply_env),
-            Ok(false) => {}
+        let load_modular = |check: &str| match crate::modular_authority_boundary_present(&data_dir)
+        {
+            Ok(true) => Some(Self::from_completed_facade(&data_dir, publish, apply_env)),
+            Ok(false) => None,
             Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "modular configuration marker is unavailable; refusing legacy-root fallback"
-                );
-                let mut config = Self::create_default();
-                if apply_env {
-                    config.apply_env_overrides();
-                }
-                if publish {
-                    config.publish_env_vars();
-                }
-                return config;
+                tracing::warn!(error = %error,
+                        "modular configuration {check} is unavailable; refusing legacy-root fallback");
+                Some(Self::create_default().with_runtime_env(publish, apply_env))
             }
+        };
+        if let Some(config) = load_modular("marker") {
+            return config;
         }
 
         // Finish any shared manifest-committed credential extraction before
@@ -3953,23 +3729,8 @@ impl Config {
         // completed the modular split. Reclassify immediately before touching
         // config.json so a pending split cannot race this compatibility load
         // back into legacy authority.
-        match crate::modular_authority_boundary_present(&data_dir) {
-            Ok(true) => return Self::from_completed_facade(&data_dir, publish, apply_env),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "modular configuration boundary is unavailable; refusing legacy-root fallback"
-                );
-                let mut config = Self::create_default();
-                if apply_env {
-                    config.apply_env_overrides();
-                }
-                if publish {
-                    config.publish_env_vars();
-                }
-                return config;
-            }
+        if let Some(config) = load_modular("boundary") {
+            return config;
         }
 
         let config_path = data_dir.join("config.json");
@@ -4147,30 +3908,38 @@ impl Config {
         } else {
             config.clear_access_control_runtime_verifiers();
         }
-        config.normalize_tool_settings();
-        config.normalize_skill_settings();
-        config.normalize_plugin_trust_settings();
+        config.finish_load(publish, apply_env)
+    }
+
+    fn finish_load(mut self, publish: bool, apply_env: bool) -> Self {
+        self.normalize_tool_settings();
+        self.normalize_skill_settings();
+        self.normalize_plugin_trust_settings();
 
         // Legacy: `data_dir` is no longer a persisted config field. The data directory is
         // derived from runtime (BAMBOO_DATA_DIR or `${HOME}/.bamboo`).
-        config.extra.remove("data_dir");
-        crate::provider_instance::retire_copilot(&mut config);
+        self.extra.remove("data_dir");
+        crate::provider_instance::retire_copilot(&mut self);
 
+        self.with_runtime_env(publish, apply_env)
+    }
+
+    fn with_runtime_env(mut self, publish: bool, apply_env: bool) -> Self {
         // Apply environment variable overrides (highest priority). Skipped by
         // one-shot CLI writers (`bamboo init` / `config set`) so transient
         // `BAMBOO_*` values are never baked into the persisted config.json.
         if apply_env {
-            config.apply_env_overrides();
+            self.apply_env_overrides();
         }
 
         // Publish env vars to the global cache so Bash tools can inject them —
         // ONLY when the caller owns that cache. Non-owning readers pass
         // publish=false so they don't clobber the server's live env-var cache.
         if publish {
-            config.publish_env_vars();
+            self.publish_env_vars();
         }
 
-        config
+        self
     }
 
     /// Apply `BAMBOO_*` environment overrides (highest priority) onto a loaded
@@ -4205,19 +3974,9 @@ impl Config {
                     let selected = self
                         .provider_instances
                         .contains_key(&provider)
-                        .then_some(provider.clone())
-                        .or_else(|| {
-                            let mut matching = self
-                                .provider_instances
-                                .iter()
-                                .filter(|(_, instance)| {
-                                    instance.enabled && instance.provider_type == provider
-                                })
-                                .map(|(id, _)| id.clone())
-                                .collect::<Vec<_>>();
-                            matching.sort();
-                            matching.into_iter().next()
-                        });
+                        .then_some(provider.as_str())
+                        .or_else(|| self.first_enabled_instance(&provider).map(|(id, _)| id))
+                        .map(str::to_owned);
                     self.default_provider_instance = selected;
                 }
             }
@@ -4504,6 +4263,25 @@ impl Config {
             .map(|config| (config, salvaged))
     }
 
+    fn enabled_defaults(&self) -> Option<&DefaultsConfig> {
+        self.defaults
+            .as_ref()
+            .filter(|_| self.features.provider_model_ref)
+    }
+
+    // Specialist roles fall back within the saved defaults first. The fast
+    // getter itself can still use a legacy fast model before default chat.
+    fn specialist_model(
+        &self,
+        select: impl FnOnce(&DefaultsConfig) -> Option<&bamboo_domain::ProviderModelRef>,
+    ) -> Option<String> {
+        let defaults = self.enabled_defaults()?;
+        let selected = select(defaults)
+            .or(defaults.fast.as_ref())
+            .unwrap_or(&defaults.chat);
+        Some(selected.model.clone())
+    }
+
     /// Get the effective default model for the currently active provider.
     ///
     /// When `features.provider_model_ref` is enabled, reads from `defaults.chat`
@@ -4511,25 +4289,14 @@ impl Config {
     ///
     /// Returns None when no model is configured.
     pub fn get_model(&self) -> Option<String> {
-        if self.features.provider_model_ref {
-            if let Some(model_ref) = self.defaults.as_ref().map(|d| &d.chat) {
-                return Some(model_ref.model.clone());
-            }
+        if let Some(defaults) = self.enabled_defaults() {
+            return Some(defaults.chat.model.clone());
         }
         let provider = self.effective_default_provider();
         if let Some(instance) = self.provider_instances.get(provider) {
             return instance.model.clone();
         }
-        match provider {
-            "openai" => self.providers.openai.as_ref().and_then(|c| c.model.clone()),
-            "anthropic" => self
-                .providers
-                .anthropic
-                .as_ref()
-                .and_then(|c| c.model.clone()),
-            "gemini" => self.providers.gemini.as_ref().and_then(|c| c.model.clone()),
-            _ => None,
-        }
+        self.providers.builtin(provider)?.model.map(str::to_owned)
     }
 
     /// Get the fast/cheap model for the currently active provider.
@@ -4540,33 +4307,17 @@ impl Config {
     /// Used for lightweight tasks like title generation and summarization.
     /// Falls back to `get_model()` when no fast_model is configured.
     pub fn get_fast_model(&self) -> Option<String> {
-        if self.features.provider_model_ref {
-            if let Some(model_ref) = self.defaults.as_ref().and_then(|d| d.fast.as_ref()) {
-                return Some(model_ref.model.clone());
-            }
+        if let Some(fast) = self.enabled_defaults().and_then(|d| d.fast.as_ref()) {
+            return Some(fast.model.clone());
         }
         let provider = self.effective_default_provider();
         let fast = if let Some(instance) = self.provider_instances.get(provider) {
             instance.fast_model.clone()
         } else {
-            match provider {
-                "openai" => self
-                    .providers
-                    .openai
-                    .as_ref()
-                    .and_then(|c| c.fast_model.clone()),
-                "anthropic" => self
-                    .providers
-                    .anthropic
-                    .as_ref()
-                    .and_then(|c| c.fast_model.clone()),
-                "gemini" => self
-                    .providers
-                    .gemini
-                    .as_ref()
-                    .and_then(|c| c.fast_model.clone()),
-                _ => None,
-            }
+            self.providers
+                .builtin(provider)
+                .and_then(|p| p.fast_model)
+                .map(str::to_owned)
         };
         fast.or_else(|| self.get_model())
     }
@@ -4579,19 +4330,8 @@ impl Config {
     ///
     /// This is used for conversation/task summarization and context compression.
     pub fn get_task_summary_model(&self) -> Option<String> {
-        if self.features.provider_model_ref {
-            if let Some(model_ref) = self
-                .defaults
-                .as_ref()
-                .and_then(|d| d.task_summary.as_ref())
-                .or_else(|| self.defaults.as_ref().and_then(|d| d.fast.as_ref()))
-                .or_else(|| self.defaults.as_ref().map(|d| &d.chat))
-            {
-                return Some(model_ref.model.clone());
-            }
-        }
-
-        self.get_fast_model()
+        self.specialist_model(|d| d.task_summary.as_ref())
+            .or_else(|| self.get_fast_model())
     }
 
     /// Get the configured memory/background summarization model.
@@ -4602,27 +4342,14 @@ impl Config {
     ///
     /// Legacy configuration follows the same dedicated → fast → chat order.
     pub fn get_memory_background_model(&self) -> Option<String> {
-        if self.features.provider_model_ref {
-            if let Some(model_ref) = self
-                .defaults
-                .as_ref()
-                .and_then(|d| d.memory_background.as_ref())
-            {
-                return Some(model_ref.model.clone());
-            }
-            if let Some(model_ref) = self.defaults.as_ref().and_then(|d| d.fast.as_ref()) {
-                return Some(model_ref.model.clone());
-            }
-            if let Some(model_ref) = self.defaults.as_ref().map(|d| &d.chat) {
-                return Some(model_ref.model.clone());
-            }
+        if let Some(model) = self.specialist_model(|d| d.memory_background.as_ref()) {
+            return Some(model);
         }
         let configured = self
             .memory
             .as_ref()
-            .and_then(|memory| memory.background_model.as_ref())
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
+            .and_then(|memory| memory.background_model.as_deref())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(ToString::to_string);
         configured.or_else(|| self.get_fast_model())
     }
@@ -4638,27 +4365,18 @@ impl Config {
         let raw = self
             .default_work_area
             .as_ref()
-            .and_then(|config| config.path.as_ref())
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())?;
+            .and_then(|config| config.path.as_deref())
+            .and_then(bamboo_domain::trim_nonempty)?;
 
+        let existing = |path: PathBuf| {
+            (std::fs::canonicalize(&path).is_ok_and(|real| real.is_dir()) || path.is_dir())
+                .then_some(path)
+        };
         let candidate = expand_user_path(raw);
         if candidate.is_absolute() {
-            let canonical = std::fs::canonicalize(&candidate).ok();
-            return canonical
-                .as_ref()
-                .filter(|path| path.is_dir())
-                .map(|_| candidate.clone())
-                .or_else(|| candidate.is_dir().then_some(candidate));
+            return existing(candidate);
         }
-
-        let from_bamboo_dir = crate::paths::bamboo_dir().join(&candidate);
-        let canonical = std::fs::canonicalize(&from_bamboo_dir).ok();
-        canonical
-            .as_ref()
-            .filter(|path| path.is_dir())
-            .map(|_| from_bamboo_dir.clone())
-            .or_else(|| from_bamboo_dir.is_dir().then_some(from_bamboo_dir))
+        existing(crate::paths::bamboo_dir().join(&candidate))
             .or_else(|| candidate.is_dir().then_some(candidate))
     }
 
@@ -4668,43 +4386,17 @@ impl Config {
     /// Falls back to the fast model, then the chat model, when no vision model
     /// is configured.
     pub fn get_vision_model(&self) -> Option<String> {
-        if self.features.provider_model_ref {
-            if let Some(model_ref) = self
-                .defaults
-                .as_ref()
-                .and_then(|defaults| defaults.vision.as_ref())
-                .or_else(|| {
-                    self.defaults
-                        .as_ref()
-                        .and_then(|defaults| defaults.fast.as_ref())
-                })
-                .or_else(|| self.defaults.as_ref().map(|defaults| &defaults.chat))
-            {
-                return Some(model_ref.model.clone());
-            }
+        if let Some(model) = self.specialist_model(|d| d.vision.as_ref()) {
+            return Some(model);
         }
         let provider = self.effective_default_provider();
         let vision = if let Some(instance) = self.provider_instances.get(provider) {
             instance.vision_model.clone()
         } else {
-            match provider {
-                "openai" => self
-                    .providers
-                    .openai
-                    .as_ref()
-                    .and_then(|c| c.vision_model.clone()),
-                "anthropic" => self
-                    .providers
-                    .anthropic
-                    .as_ref()
-                    .and_then(|c| c.vision_model.clone()),
-                "gemini" => self
-                    .providers
-                    .gemini
-                    .as_ref()
-                    .and_then(|c| c.vision_model.clone()),
-                _ => None,
-            }
+            self.providers
+                .builtin(provider)
+                .and_then(|p| p.vision_model)
+                .map(str::to_owned)
         };
         vision.or_else(|| self.get_fast_model())
     }
@@ -4713,12 +4405,11 @@ impl Config {
     ///
     /// A role-specific preference wins over the provider-instance default.
     pub fn get_reasoning_effort(&self) -> Option<ReasoningEffort> {
-        if self.features.provider_model_ref {
-            if let Some(chat) = self.defaults.as_ref().map(|defaults| &defaults.chat) {
-                return chat
-                    .reasoning_effort
-                    .or_else(|| self.reasoning_effort_for_key(&chat.provider));
-            }
+        if let Some(defaults) = self.enabled_defaults() {
+            let chat = &defaults.chat;
+            return chat
+                .reasoning_effort
+                .or_else(|| self.reasoning_effort_for_key(&chat.provider));
         }
         self.reasoning_effort_for_key(self.effective_default_provider())
     }
@@ -4733,10 +4424,7 @@ impl Config {
     /// ([`crate`]'s `get_reasoning_effort_for_provider`) and the session-create
     /// path ([`Self::get_reasoning_effort`]) delegate here so the two cannot drift.
     pub fn reasoning_effort_for_key(&self, key: &str) -> Option<ReasoningEffort> {
-        let trimmed = key.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+        let trimmed = bamboo_domain::trim_nonempty(key)?;
 
         // Multi-instance mode: the routing key is an instance id.
         if let Some(instance) = self.provider_instances.get(trimmed) {
@@ -4744,29 +4432,7 @@ impl Config {
         }
 
         // Legacy mode: the routing key is a provider type.
-        match trimmed {
-            "openai" => self
-                .providers
-                .openai
-                .as_ref()
-                .and_then(|c| c.reasoning_effort),
-            "anthropic" => self
-                .providers
-                .anthropic
-                .as_ref()
-                .and_then(|c| c.reasoning_effort),
-            "gemini" => self
-                .providers
-                .gemini
-                .as_ref()
-                .and_then(|c| c.reasoning_effort),
-            "bodhi" => self
-                .providers
-                .bodhi
-                .as_ref()
-                .and_then(|c| c.reasoning_effort),
-            _ => None,
-        }
+        self.providers.builtin(trimmed)?.reasoning_effort
     }
 
     /// Get exact disabled tool references for catalog-aware resolution.
@@ -4779,8 +4445,7 @@ impl Config {
         self.tools
             .disabled
             .iter()
-            .map(|name| name.trim())
-            .filter(|name| !name.is_empty())
+            .filter_map(|name| bamboo_domain::trim_nonempty(name))
             .map(str::to_string)
             .collect()
     }
@@ -4817,8 +4482,7 @@ impl Config {
         self.skills
             .disabled
             .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
+            .filter_map(|id| bamboo_domain::trim_nonempty(id))
             .map(|id| id.to_string())
             .collect()
     }
@@ -4873,6 +4537,31 @@ impl Config {
         self.retired_provider_env_override = false;
     }
 
+    /// Select an enabled instance by type in stable ID order, ignoring the saved default.
+    pub fn first_enabled_instance(
+        &self,
+        provider_type: &str,
+    ) -> Option<(&str, &ProviderInstanceConfig)> {
+        self.provider_instances
+            .iter()
+            .filter(|(_, instance)| instance.enabled && instance.provider_type == provider_type)
+            .map(|(id, instance)| (id.as_str(), instance))
+            .min_by_key(|(id, _)| *id)
+    }
+
+    /// Type alias lookup after the caller has handled exact IDs and legacy routes.
+    /// A matching disabled default must remain visible to the caller for rejection.
+    pub fn preferred_instance_for_type(
+        &self,
+        provider_type: &str,
+    ) -> Option<(&str, &ProviderInstanceConfig)> {
+        self.default_provider_instance
+            .as_deref()
+            .and_then(|id| self.provider_instances.get(id).map(|entry| (id, entry)))
+            .filter(|(_, instance)| instance.provider_type == provider_type)
+            .or_else(|| self.first_enabled_instance(provider_type))
+    }
+
     pub fn is_retired_provider_alias(&self, id: &str) -> bool {
         self.providers().retired_provider_aliases.contains(id)
             && !self.provider_instances.contains_key(id)
@@ -4911,9 +4600,8 @@ impl Config {
                 secret: entry.secret,
                 description: entry
                     .description
-                    .as_ref()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty()),
+                    .as_deref()
+                    .and_then(bamboo_domain::trim_nonempty_owned),
             })
             .collect()
     }
@@ -5039,30 +4727,9 @@ impl Config {
         let root = serde_json::to_vec_pretty(&root)?;
 
         let mut providers = to_save.providers.0.clone();
-        macro_rules! sanitize_provider {
-            ($field:ident) => {
-                if let Some(provider) = providers.$field.as_mut() {
-                    if !provider.api_key.trim().is_empty()
-                        && !provider.api_key_from_env
-                        && provider.credential_ref.is_none()
-                    {
-                        anyhow::bail!(
-                            "provider secret requires credential transaction before persistence"
-                        );
-                    }
-                    provider.api_key_encrypted = None;
-                }
-            };
-        }
-        sanitize_provider!(openai);
-        sanitize_provider!(anthropic);
-        sanitize_provider!(gemini);
-        if let Some(provider) = providers.bodhi.as_mut() {
-            if !provider.api_key.trim().is_empty() && provider.credential_ref.is_none() {
-                anyhow::bail!("provider secret requires credential transaction before persistence");
-            }
-            provider.api_key_encrypted = None;
-        }
+        providers.prepare_credential_refs(
+            "provider secret requires credential transaction before persistence",
+        )?;
 
         let existing_provider_value = if provider_document.is_empty() {
             None
@@ -5079,12 +4746,10 @@ impl Config {
                     || envelope.contains_key("data") =>
             {
                 let revision = envelope
-                    .get("revision")
-                    .and_then(Value::as_u64)
+                    .u64_field("revision")
                     .ok_or_else(|| anyhow::anyhow!("provider revision envelope is invalid"))?;
                 let schema_version = envelope
-                    .get("schema_version")
-                    .and_then(Value::as_u64)
+                    .u64_field("schema_version")
                     .ok_or_else(|| anyhow::anyhow!("provider revision envelope is invalid"))?;
                 if schema_version != 1 || !envelope.contains_key("data") {
                     anyhow::bail!("provider revision envelope is unsupported");
@@ -5336,13 +5001,9 @@ impl Config {
                 rotate_backups(&path, BAK_GENERATIONS);
                 let backup = backup_path_for(&path, 0);
                 let backup_result = std::fs::read(&path).and_then(|bytes| {
-                    let mut value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                    })?;
+                    let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid_data)?;
                     if sanitize_ref_backed_mcp_json(&mut value) {
-                        let sanitized = serde_json::to_vec_pretty(&value).map_err(|error| {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                        })?;
+                        let sanitized = serde_json::to_vec_pretty(&value).map_err(invalid_data)?;
                         write_atomic(&backup, &sanitized)
                     } else {
                         std::fs::copy(&path, &backup).map(|_| ())
@@ -5362,27 +5023,29 @@ impl Config {
     }
 }
 
+/// Legacy roots give mcpServers precedence even when its value is null.
+pub(crate) fn root_mcp_mut(root: &mut serde_json::Map<String, Value>) -> Option<&mut Value> {
+    let key = if root.contains_key("mcpServers") {
+        "mcpServers"
+    } else {
+        "mcp"
+    };
+    root.get_mut(key)
+}
+
 /// Remove credential-ref-backed MCP values from a raw root document without
 /// otherwise normalizing its compatibility shape. This is used for rotated
 /// root backups as well as the typed disk DTO so a pre-fix root cannot keep a
 /// duplicate secret alive for several more saves.
 fn sanitize_ref_backed_mcp_json(root: &mut Value) -> bool {
-    let Some(object) = root.as_object_mut() else {
-        return false;
-    };
-    let Some(mcp) = (if object.contains_key("mcpServers") {
-        object.get_mut("mcpServers")
-    } else {
-        object.get_mut("mcp")
-    }) else {
+    let Some(mcp) = root.as_object_mut().and_then(root_mcp_mut) else {
         return false;
     };
     let mut changed = false;
-    if let Some(servers) = mcp.get_mut("servers").and_then(Value::as_array_mut) {
+    if let Some(servers) = mcp.array_field_mut("servers") {
         for server in servers {
             if let Some(object) = server.as_object_mut() {
-                if let Some(transport) = object.get_mut("transport").and_then(Value::as_object_mut)
-                {
+                if let Some(transport) = object.object_field_mut("transport") {
                     changed |= sanitize_ref_backed_mcp_transport(transport);
                 }
             }
@@ -5391,8 +5054,7 @@ fn sanitize_ref_backed_mcp_json(root: &mut Value) -> bool {
         for server in servers.values_mut() {
             if let Some(object) = server.as_object_mut() {
                 changed |= sanitize_ref_backed_mcp_transport(object);
-                if let Some(transport) = object.get_mut("transport").and_then(Value::as_object_mut)
-                {
+                if let Some(transport) = object.object_field_mut("transport") {
                     changed |= sanitize_ref_backed_mcp_transport(transport);
                 }
             }
@@ -5404,15 +5066,13 @@ fn sanitize_ref_backed_mcp_json(root: &mut Value) -> bool {
 fn sanitize_ref_backed_mcp_transport(object: &mut serde_json::Map<String, Value>) -> bool {
     let mut changed = false;
     let env_names = object
-        .get("env_credential_refs")
-        .and_then(Value::as_object)
+        .object_field("env_credential_refs")
         .map(|refs| refs.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     for name in env_names {
         for field in ["env", "env_encrypted"] {
             if object
-                .get_mut(field)
-                .and_then(Value::as_object_mut)
+                .object_field_mut(field)
                 .and_then(|values| values.remove(&name))
                 .is_some()
             {
@@ -5421,15 +5081,13 @@ fn sanitize_ref_backed_mcp_transport(object: &mut serde_json::Map<String, Value>
         }
     }
     let header_names = object
-        .get("header_credential_refs")
-        .and_then(Value::as_object)
+        .object_field("header_credential_refs")
         .map(|refs| refs.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     for name in header_names {
         for field in ["headers", "headers_encrypted"] {
             if object
-                .get_mut(field)
-                .and_then(Value::as_object_mut)
+                .object_field_mut(field)
                 .and_then(|values| values.remove(&name))
                 .is_some()
             {
@@ -5437,7 +5095,7 @@ fn sanitize_ref_backed_mcp_transport(object: &mut serde_json::Map<String, Value>
             }
         }
     }
-    if let Some(headers) = object.get_mut("headers").and_then(Value::as_array_mut) {
+    if let Some(headers) = object.array_field_mut("headers") {
         for header in headers {
             let Some(header) = header.as_object_mut() else {
                 continue;
@@ -5725,8 +5383,7 @@ const QUARANTINE_KEEP: usize = 5;
 fn quarantine_corrupt_config(config_path: &std::path::Path) -> Option<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     // Two corrupt loads in the same nanosecond would land on the same name and the
     // second `copy` would silently overwrite the first. Append a counter on
     // collision so each quarantine is preserved distinctly. #135.

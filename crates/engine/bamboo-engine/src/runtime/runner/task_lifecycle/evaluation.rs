@@ -8,10 +8,11 @@ use tokio::sync::mpsc;
 use crate::runtime::task_context::TaskLoopContext;
 use crate::runtime::task_evaluation::{evaluate_task_progress_with_dispatch, TaskEvaluationResult};
 use bamboo_agent_core::{AgentError, AgentEvent, Session};
-use bamboo_domain::task::{TaskBlocker, TaskBlockerKind, TaskEvidence, TaskEvidenceKind};
 use bamboo_domain::{ReasoningEffort, TaskItemStatus, TaskList};
 use bamboo_llm::LLMProvider;
-use bamboo_metrics::{MetricsCollector, TokenUsage as MetricsTokenUsage};
+use bamboo_metrics::{
+    MetricsCollector, RoundStatus as MetricsRoundStatus, TokenUsage as MetricsTokenUsage,
+};
 
 fn task_lists_match(current: &TaskList, expected: &TaskList) -> bool {
     match (
@@ -29,15 +30,12 @@ fn context_matches_plan(ctx: &TaskLoopContext, plan: &TaskList) -> bool {
 
 fn snapshot_matches(
     ctx: &TaskLoopContext,
-    session: &Session,
+    current: Option<&TaskList>,
     version: u64,
     plan: &TaskList,
 ) -> bool {
     ctx.version == version
-        && session
-            .task_list
-            .as_ref()
-            .is_some_and(|current| task_lists_match(current, plan))
+        && current.is_some_and(|current| task_lists_match(current, plan))
         && context_matches_plan(ctx, plan)
 }
 
@@ -73,35 +71,95 @@ impl TaskEvaluationApplyOutcome {
     }
 }
 
+/// The request, join handle and result refer to one metrics round. Only a
+/// provider dispatch can start it, and cleanup competes with normal completion
+/// for the same terminal claim.
+#[derive(Debug)]
+pub(in crate::runtime::runner) struct TaskEvaluationMetrics {
+    pub(in crate::runtime::runner) round_id: String,
+    pub(in crate::runtime::runner) started: AtomicBool,
+    pub(in crate::runtime::runner) terminal: AtomicBool,
+}
+impl TaskEvaluationMetrics {
+    pub(in crate::runtime::runner) fn new(round_id: String) -> Arc<Self> {
+        Arc::new(Self {
+            round_id,
+            started: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+        })
+    }
+    #[cfg(test)]
+    pub(in crate::runtime::runner) fn dispatched(round_id: String) -> Arc<Self> {
+        let this = Self::new(round_id);
+        this.started.store(true, Ordering::Release);
+        this
+    }
+    pub(in crate::runtime::runner) fn finish(
+        &self,
+        collector: Option<&MetricsCollector>,
+        completed_at: DateTime<Utc>,
+        status: MetricsRoundStatus,
+        usage: MetricsTokenUsage,
+        error: Option<String>,
+    ) {
+        if !self.started.load(Ordering::Acquire)
+            || self
+                .terminal
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        if let Some(metrics) = collector {
+            metrics.round_completed(
+                self.round_id.clone(),
+                completed_at,
+                status,
+                usage,
+                0,
+                0,
+                error,
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::runtime::runner) struct AsyncTaskEvaluationRequest {
     pub(in crate::runtime::runner) evaluation_id: String,
-    pub(in crate::runtime::runner) metrics_round_id: String,
+    pub(in crate::runtime::runner) metrics: Arc<TaskEvaluationMetrics>,
     pub(in crate::runtime::runner) session_id: String,
     pub(in crate::runtime::runner) round_number: usize,
     pub(in crate::runtime::runner) based_on_task_context_version: u64,
     pub(in crate::runtime::runner) based_on_task_list: TaskList,
-    pub(in crate::runtime::runner) task_list_title: Option<String>,
     pub(in crate::runtime::runner) model_name: String,
     pub(in crate::runtime::runner) timeout_context:
         crate::runtime::stream::handler::StreamTimeoutContext,
     pub(in crate::runtime::runner) reasoning_effort: Option<ReasoningEffort>,
     pub(in crate::runtime::runner) task_context_snapshot: TaskLoopContext,
-    pub(in crate::runtime::runner) session_snapshot: Session,
 }
 
 #[derive(Debug, Clone)]
 pub(in crate::runtime::runner) struct AsyncTaskEvaluationResult {
-    pub(in crate::runtime::runner) metrics_round_id: String,
+    pub(in crate::runtime::runner) metrics: Arc<TaskEvaluationMetrics>,
     pub(in crate::runtime::runner) round_number: usize,
     pub(in crate::runtime::runner) based_on_task_context_version: u64,
     pub(in crate::runtime::runner) based_on_task_list: TaskList,
-    pub(in crate::runtime::runner) task_list_title: Option<String>,
     pub(in crate::runtime::runner) evaluation_result: TaskEvaluationResult,
     pub(in crate::runtime::runner) finished_at: DateTime<Utc>,
     pub(in crate::runtime::runner) error: Option<String>,
-    pub(in crate::runtime::runner) metrics_started: Arc<AtomicBool>,
-    pub(in crate::runtime::runner) metrics_terminal: Arc<AtomicBool>,
+}
+
+impl AsyncTaskEvaluationResult {
+    pub(in crate::runtime::runner) fn usage(&self) -> MetricsTokenUsage {
+        let prompt_tokens = self.evaluation_result.prompt_tokens;
+        let completion_tokens = self.evaluation_result.completion_tokens;
+        MetricsTokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        }
+    }
 }
 
 impl AsyncTaskEvaluationRequest {
@@ -113,7 +171,7 @@ impl AsyncTaskEvaluationRequest {
         ctx.is_some_and(|ctx| {
             snapshot_matches(
                 ctx,
-                session,
+                session.task_list.as_ref(),
                 self.based_on_task_context_version,
                 &self.based_on_task_list,
             )
@@ -148,17 +206,15 @@ pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
 
     Ok(Some(AsyncTaskEvaluationRequest {
         evaluation_id,
-        metrics_round_id,
+        metrics: TaskEvaluationMetrics::new(metrics_round_id),
         session_id: session_id.to_string(),
         round_number,
         based_on_task_context_version: ctx.version,
         based_on_task_list: plan.clone(),
-        task_list_title: Some(plan.title.clone()),
         model_name: model_name.to_string(),
         timeout_context,
         reasoning_effort,
         task_context_snapshot: ctx.clone(),
-        session_snapshot: session.clone(),
     }))
 }
 
@@ -168,28 +224,15 @@ pub(in crate::runtime::runner) async fn execute_async_task_evaluation(
     event_tx: mpsc::Sender<AgentEvent>,
     configured_limit: usize,
     metrics_collector: Option<MetricsCollector>,
-    metrics_started: Arc<AtomicBool>,
-    metrics_terminal: Arc<AtomicBool>,
 ) -> AsyncTaskEvaluationResult {
-    let budget_provider = llm.clone();
-    let budget_model = request.model_name.clone();
-    let acquire_dispatch_guard = async move {
-        crate::runtime::runner::auxiliary_budget::acquire(
-            &budget_provider,
-            &budget_model,
-            configured_limit,
-        )
-        .await
-    };
-    let metrics_for_dispatch = metrics_collector.clone();
-    let metrics_round_id = request.metrics_round_id.clone();
-    let metrics_session_id = request.session_id.clone();
-    let metrics_model_name = request.model_name.clone();
-    let metrics_started_for_dispatch = metrics_started.clone();
+    let acquire_dispatch_guard = crate::runtime::runner::auxiliary_budget::acquire(
+        &llm,
+        &request.model_name,
+        configured_limit,
+    );
     let evaluation = evaluate_task_progress_with_dispatch(
         &request.task_context_snapshot,
-        &request.session_snapshot,
-        llm,
+        llm.as_ref(),
         &crate::runtime::task_evaluation::TaskEvaluationFrame {
             event_tx: &event_tx,
             session_id: &request.session_id,
@@ -198,16 +241,16 @@ pub(in crate::runtime::runner) async fn execute_async_task_evaluation(
             timeout_context: &request.timeout_context,
         },
         acquire_dispatch_guard,
-        move || {
-            if let Some(metrics) = metrics_for_dispatch.as_ref() {
+        || {
+            if let Some(metrics) = metrics_collector.as_ref() {
                 metrics.round_started(
-                    metrics_round_id,
-                    metrics_session_id,
-                    metrics_model_name,
+                    request.metrics.round_id.clone(),
+                    request.session_id.clone(),
+                    request.model_name.clone(),
                     Utc::now(),
                 );
             }
-            metrics_started_for_dispatch.store(true, Ordering::Release);
+            request.metrics.started.store(true, Ordering::Release);
         },
     )
     .await;
@@ -233,73 +276,23 @@ pub(in crate::runtime::runner) async fn execute_async_task_evaluation(
     };
 
     AsyncTaskEvaluationResult {
-        metrics_round_id: request.metrics_round_id,
+        metrics: request.metrics,
         round_number: request.round_number,
         based_on_task_context_version: request.based_on_task_context_version,
         based_on_task_list: request.based_on_task_list,
-        task_list_title: request.task_list_title,
         evaluation_result,
         finished_at,
         error,
-        metrics_started,
-        metrics_terminal,
     }
 }
 
 pub(in crate::runtime::runner) fn apply_task_evaluation_result(
     task_context: &mut Option<TaskLoopContext>,
-    session: &mut Session,
+    task_list: Option<&TaskList>,
     session_id: &str,
-    evaluation: AsyncTaskEvaluationResult,
+    evaluation: &mut AsyncTaskEvaluationResult,
 ) -> TaskEvaluationApplyOutcome {
-    fn append_structured_fields_to_session_task(
-        session: &mut Session,
-        item_id: &str,
-        evidence: Option<&str>,
-        blocker: Option<&str>,
-    ) -> bool {
-        let Some(task_list) = session.task_list.as_mut() else {
-            return false;
-        };
-        let Some(item) = task_list.items.iter_mut().find(|item| item.id == item_id) else {
-            return false;
-        };
-
-        let mut changed = false;
-        if let Some(summary) = evidence.and_then(bamboo_domain::trim_nonempty) {
-            let previous_len = item.evidence.len();
-            item.push_evidence(TaskEvidence {
-                kind: TaskEvidenceKind::Observation,
-                summary: summary.to_string(),
-                reference: None,
-                tool_name: None,
-                tool_call_id: None,
-                round: None,
-                success: None,
-            });
-            changed |= item.evidence.len() != previous_len;
-        }
-        if let Some(summary) = blocker.and_then(bamboo_domain::trim_nonempty) {
-            let previous_len = item.blockers.len();
-            item.add_blocker(TaskBlocker {
-                kind: TaskBlockerKind::Unknown,
-                summary: summary.to_string(),
-                waiting_on: None,
-            });
-            changed |= item.blockers.len() != previous_len;
-        }
-        if changed {
-            task_list.updated_at = chrono::Utc::now();
-            session.updated_at = chrono::Utc::now();
-        }
-        changed
-    }
-
-    let mut usage = MetricsTokenUsage::default();
-    usage.prompt_tokens = evaluation.evaluation_result.prompt_tokens;
-    usage.completion_tokens = evaluation.evaluation_result.completion_tokens;
-    usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
-
+    let usage = evaluation.usage();
     let Some(ctx) = task_context.as_mut() else {
         tracing::debug!(
             "[{}] Dropping async task evaluation for round {} because task context no longer exists",
@@ -311,7 +304,7 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
 
     if !snapshot_matches(
         ctx,
-        session,
+        task_list,
         evaluation.based_on_task_context_version,
         &evaluation.based_on_task_list,
     ) {
@@ -325,7 +318,7 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
         return TaskEvaluationApplyOutcome::stale(usage);
     }
 
-    let mut updates = evaluation.evaluation_result.updates;
+    let mut updates = std::mem::take(&mut evaluation.evaluation_result.updates);
     crate::runtime::task_evaluation::retain_eligible_updates(ctx, &mut updates);
     if evaluation.evaluation_result.needs_evaluation && !updates.is_empty() {
         tracing::info!(
@@ -338,25 +331,17 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
 
     let mut applied_updates = 0usize;
     for update in updates {
-        let mut status = update.status.clone();
-        let mut notes = update.notes.clone();
-        let mut evidence = update.evidence.clone();
-        let blocker = update.blocker.clone();
+        let mut status = update.status;
+        let mut notes = update.notes;
+        let mut evidence = update.evidence;
         if matches!(status, TaskItemStatus::Completed) {
-            let required_criteria = session
-                .task_list
-                .as_ref()
-                .and_then(|task_list| {
-                    task_list
-                        .items
-                        .iter()
-                        .find(|item| item.id == update.item_id)
-                        .map(|item| item.completion_criteria.clone())
-                })
+            let required = task_list
+                .and_then(|plan| plan.items.iter().find(|item| item.id == update.item_id))
+                .map(|item| item.completion_criteria.as_slice())
                 .unwrap_or_default();
-            if !required_criteria.is_empty() {
-                let criteria_met = update.criteria_met.clone().unwrap_or_default();
-                let missing = missing_completion_criteria(&required_criteria, &criteria_met);
+            if !required.is_empty() {
+                let criteria_met = update.criteria_met.as_deref().unwrap_or_default();
+                let missing = missing_completion_criteria(required, criteria_met);
                 if !missing.is_empty() {
                     status = TaskItemStatus::InProgress;
                     let gate_note = format!(
@@ -386,33 +371,16 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
             }
         }
 
-        let ctx_changed = ctx.apply_evaluated_update(
-            &update.item_id,
-            status.clone(),
-            notes.as_deref(),
-            evidence.as_deref(),
-            blocker.as_deref(),
-        );
-        let previous_session_updated_at = session.updated_at;
-        let _ = session.update_task_item(
+        if ctx.apply_evaluated_update(
             &update.item_id,
             status,
             notes.as_deref(),
-            update.criteria_met.as_deref(),
-        );
-        let session_update_changed = session.updated_at != previous_session_updated_at;
-        let structured_changed = append_structured_fields_to_session_task(
-            session,
-            &update.item_id,
             evidence.as_deref(),
-            blocker.as_deref(),
-        );
-
-        if ctx_changed || session_update_changed || structured_changed {
+            update.blocker.as_deref(),
+        ) {
             applied_updates += 1;
         }
     }
-
     TaskEvaluationApplyOutcome {
         usage,
         applied_updates,
@@ -433,7 +401,7 @@ mod tests {
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
     use chrono::Utc;
     use futures::stream;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -533,16 +501,7 @@ mod tests {
             let provider = provider.clone();
             let event_tx = event_tx.clone();
             handles.push(tokio::spawn(async move {
-                execute_async_task_evaluation(
-                    request,
-                    provider,
-                    event_tx,
-                    2,
-                    None,
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await
+                execute_async_task_evaluation(request, provider, event_tx, 2, None).await
             }));
         }
 
@@ -562,28 +521,27 @@ mod tests {
         let mut metric_ids = std::collections::HashSet::new();
         for handle in handles {
             let result = handle.await.expect("evaluation session joins");
-            assert!(result.metrics_started.load(Ordering::Acquire));
-            assert!(metric_ids.insert(result.metrics_round_id));
+            assert!(result.metrics.started.load(Ordering::Acquire));
+            assert!(metric_ids.insert(result.metrics.round_id.clone()));
         }
         assert_eq!(peak.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn apply_task_evaluation_result_rejects_stale_results() {
-        let (mut session, mut context) = session_with_single_in_progress_task();
+        let (session, mut context) = session_with_single_in_progress_task();
         context.version = 5;
         let based_on_task_list = session.task_list.clone().expect("task list");
 
         let outcome = apply_task_evaluation_result(
             &mut Some(context.clone()),
-            &mut session,
+            session.task_list.as_ref(),
             "task-eval-session",
-            AsyncTaskEvaluationResult {
-                metrics_round_id: "stale-evaluation".to_string(),
+            &mut AsyncTaskEvaluationResult {
+                metrics: super::TaskEvaluationMetrics::dispatched("stale-evaluation".to_string()),
                 round_number: 2,
                 based_on_task_context_version: 4,
                 based_on_task_list,
-                task_list_title: Some("Eval Tasks".to_string()),
                 evaluation_result: crate::runtime::task_evaluation::TaskEvaluationResult {
                     needs_evaluation: true,
                     updates: vec![crate::runtime::task_evaluation::TaskItemUpdate {
@@ -600,8 +558,6 @@ mod tests {
                 },
                 finished_at: Utc::now(),
                 error: None,
-                metrics_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                metrics_terminal: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
 
@@ -627,14 +583,15 @@ mod tests {
 
         let outcome = apply_task_evaluation_result(
             &mut maybe_context,
-            &mut session,
+            session.task_list.as_ref(),
             "task-eval-session",
-            AsyncTaskEvaluationResult {
-                metrics_round_id: "same-version-stale-evaluation".to_string(),
+            &mut AsyncTaskEvaluationResult {
+                metrics: super::TaskEvaluationMetrics::dispatched(
+                    "same-version-stale-evaluation".to_string(),
+                ),
                 round_number: 2,
                 based_on_task_context_version: original_context.version,
                 based_on_task_list,
-                task_list_title: Some("Eval Tasks".to_string()),
                 evaluation_result: crate::runtime::task_evaluation::TaskEvaluationResult {
                     needs_evaluation: true,
                     updates: vec![crate::runtime::task_evaluation::TaskItemUpdate {
@@ -651,8 +608,6 @@ mod tests {
                 },
                 finished_at: Utc::now(),
                 error: None,
-                metrics_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                metrics_terminal: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
 
@@ -669,11 +624,10 @@ mod tests {
         targets: &[(&str, TaskItemStatus)],
     ) -> AsyncTaskEvaluationResult {
         AsyncTaskEvaluationResult {
-            metrics_round_id: "matching-evaluation".to_string(),
+            metrics: super::TaskEvaluationMetrics::dispatched("matching-evaluation".to_string()),
             round_number: 2,
             based_on_task_context_version: context.version,
             based_on_task_list: session.task_list.clone().unwrap(),
-            task_list_title: Some("Eval Tasks".to_string()),
             evaluation_result: crate::runtime::task_evaluation::TaskEvaluationResult {
                 needs_evaluation: true,
                 updates: targets
@@ -695,8 +649,6 @@ mod tests {
             },
             finished_at: Utc::now(),
             error: None,
-            metrics_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            metrics_terminal: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -728,7 +680,7 @@ mod tests {
             .completion_criteria
             .push("reviewed".into());
         let mut ctx = TaskLoopContext::from_session(&session);
-        let evaluation = matching_evaluation(
+        let mut evaluation = matching_evaluation(
             &session,
             ctx.as_ref().unwrap(),
             &[
@@ -742,8 +694,12 @@ mod tests {
                 ("unknown", Completed),
             ],
         );
-        let outcome =
-            apply_task_evaluation_result(&mut ctx, &mut session, "task-eval-session", evaluation);
+        let outcome = apply_task_evaluation_result(
+            &mut ctx,
+            session.task_list.as_ref(),
+            "task-eval-session",
+            &mut evaluation,
+        );
         assert_eq!(outcome.applied_updates, 3);
         let ctx = ctx.unwrap();
         let item = |id: &str| ctx.items.iter().find(|i| i.id == id).unwrap();
@@ -765,25 +721,27 @@ mod tests {
 
     #[test]
     fn apply_task_evaluation_result_applies_matching_results() {
-        let (mut session, context) = session_with_single_in_progress_task();
+        let (session, context) = session_with_single_in_progress_task();
         let mut maybe_context = Some(context.clone());
-        let evaluation =
+        let mut evaluation =
             matching_evaluation(&session, &context, &[("task-1", TaskItemStatus::Completed)]);
         let outcome = apply_task_evaluation_result(
             &mut maybe_context,
-            &mut session,
+            session.task_list.as_ref(),
             "task-eval-session",
-            evaluation,
+            &mut evaluation,
         );
 
         assert!(!outcome.stale);
         assert_eq!(outcome.applied_updates, 1);
         assert_eq!(outcome.usage.total_tokens, 18);
+        let updated_context = maybe_context.expect("context should still exist");
+        let plan = updated_context.to_task_list_with_title(&evaluation.based_on_task_list.title);
+        assert_eq!(plan.items[0].status, TaskItemStatus::Completed);
         assert_eq!(
             session.task_list.as_ref().unwrap().items[0].status,
-            TaskItemStatus::Completed
+            TaskItemStatus::InProgress
         );
-        let updated_context = maybe_context.expect("context should still exist");
         assert!(updated_context.version > context.version);
         assert!(updated_context.items[0]
             .evidence

@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 use bamboo_agent_core::tools::{Tool, ToolExecutor};
-use bamboo_domain::{SessionInboxLimits, SessionInboxPort};
+use bamboo_domain::{ResultContext, SessionInboxLimits, SessionInboxPort};
 use bamboo_engine::{AgentBuilder as EngineAgentBuilder, HookRunner};
 use bamboo_llm::{create_provider_with_dir, Config, LLMProvider};
 use bamboo_mcp::executor::{CompositeToolExecutor, McpToolExecutor};
@@ -77,9 +77,10 @@ impl bamboo_engine::project_context::ProjectContextSource for SdkProjectContextS
                 ));
             }
         };
-        let resources = self.store.resource_summary(project_id).map_err(|error| {
-            bamboo_engine::project_context::ProjectContextError::Source(error.to_string())
-        })?;
+        let resources = self
+            .store
+            .resource_summary(project_id)
+            .map_err_text(bamboo_engine::project_context::ProjectContextError::Source)?;
         Ok(Some(bamboo_engine::project_context::ProjectDescriptor {
             id: manifest.id.clone(),
             name: manifest.name,
@@ -99,9 +100,7 @@ impl bamboo_engine::project_context::ProjectContextSource for SdkProjectContextS
         let ids = self
             .store
             .list()
-            .map_err(|error| {
-                bamboo_engine::project_context::ProjectContextError::Source(error.to_string())
-            })?
+            .map_err_text(bamboo_engine::project_context::ProjectContextError::Source)?
             .into_iter()
             .map(|project| project.id)
             .collect::<Vec<_>>();
@@ -676,7 +675,7 @@ impl AgentBuilder {
                     &provider_scope,
                     self.api_key.is_some(),
                 )
-                .map_err(|error| SdkError::Config(error.to_string()))?,
+                .map_err_text(SdkError::Config)?,
             ));
         }
         if let Some(api_key) = self.api_key.clone() {
@@ -688,7 +687,7 @@ impl AgentBuilder {
                         &provider_scope,
                         self.api_key.is_some(),
                     )
-                    .map_err(|error| SdkError::Config(error.to_string()))?,
+                    .map_err_text(SdkError::Config)?,
                 ));
             }
         }
@@ -721,7 +720,7 @@ impl AgentBuilder {
             Some(
                 create_provider_with_dir(&provider_config, data_dir.clone())
                     .await
-                    .map_err(|e| SdkError::ProviderInit(e.to_string()))?,
+                    .map_err_text(SdkError::ProviderInit)?,
             )
         } else {
             None
@@ -772,12 +771,12 @@ impl AgentBuilder {
         let store = Arc::new(
             SessionStoreV2::new_with_root_child_budget(data_dir.clone(), root_child_budget)
                 .await
-                .map_err(|e| SdkError::StoreInit(e.to_string()))?,
+                .map_err_text(SdkError::StoreInit)?,
         );
         let persistence = Arc::new(LockedSessionStore::new(store.clone()));
         let project_store = Arc::new(
             bamboo_projects::ProjectStore::open(&data_dir)
-                .map_err(|error| SdkError::ProjectStoreInit(error.to_string()))?,
+                .map_err_text(SdkError::ProjectStoreInit)?,
         );
         let project_context_resolver =
             Arc::new(bamboo_engine::project_context::ProjectContextResolver::new(
@@ -802,7 +801,7 @@ impl AgentBuilder {
         skill_manager
             .initialize()
             .await
-            .map_err(|e| SdkError::SkillInit(e.to_string()))?;
+            .map_err_text(SdkError::SkillInit)?;
 
         // 5. Metrics collector.
         let metrics_storage: Arc<dyn bamboo_metrics::storage::MetricsStorage> =
@@ -1066,7 +1065,7 @@ impl AgentBuilder {
                     .register_tool(bamboo_tools::tools::SessionMemoryTool::with_memory_store(
                         memory,
                     ))
-                    .map_err(|error| SdkError::Build(error.to_string()))?;
+                    .map_err_text(SdkError::Build)?;
             }
             if let (Some(sessions), Some(projects)) =
                 (self.project_sessions.clone(), self.project_store.clone())
@@ -1082,10 +1081,10 @@ impl AgentBuilder {
                         sessions.clone(),
                         projects.clone(),
                     ))
-                    .map_err(|error| SdkError::Build(error.to_string()))?;
+                    .map_err_text(SdkError::Build)?;
                 builtin_tools
                     .register_tool(bamboo_server_tools::ProjectTool::new(sessions, projects))
-                    .map_err(|error| SdkError::Build(error.to_string()))?;
+                    .map_err_text(SdkError::Build)?;
             }
             let mut session_message_tool = None;
             if let Some((sessions, messenger)) = session_messenger {
@@ -1101,7 +1100,7 @@ impl AgentBuilder {
                 builtin_tools
                     .registry()
                     .register_shared(tool.clone())
-                    .map_err(|error| SdkError::Build(error.to_string()))?;
+                    .map_err_text(SdkError::Build)?;
                 session_message_tool = Some(tool);
             }
             if let (Some(manager), Some(sessions), Some(projects)) = (
@@ -1159,17 +1158,14 @@ impl AgentBuilder {
         {
             let project = store
                 .get(project_id)
-                .map_err(|error| SdkError::ProjectUnavailable(error.to_string()))?;
+                .map_err_text(SdkError::ProjectUnavailable)?;
             if project.status != bamboo_domain::ProjectStatus::Active {
                 return Err(SdkError::ProjectUnavailable(format!(
                     "Project {project_id} is archived"
                 )));
             }
         }
-        let runtime = self
-            .inner
-            .build()
-            .map_err(|e| SdkError::Build(e.to_string()))?;
+        let runtime = self.inner.build().map_err_text(SdkError::Build)?;
         let mut agent = Agent::from_runtime_with_config(
             runtime,
             self.system_prompt,
@@ -1198,12 +1194,8 @@ impl Default for AgentBuilder {
 
 /// Apply `api_key` to the effective provider's in-memory config slot.
 ///
-/// If the provider stanza already exists, its key is overwritten. If it is
-/// absent (the common default-config / no-`config.json` case), a minimal stanza
-/// is **fabricated** from `{"api_key": …}` — every other field is serde-default
-/// (all `Option`/`Vec`/`flatten`), so `.api_key("sk-…")` alone is enough to make
-/// a fresh data dir usable. Only the keyed providers (`openai` / `anthropic` /
-/// `gemini`) accept an API key supplied through this SDK method.
+/// Update the selected instance, or initialize just the selected legacy
+/// provider with typed defaults. Only OpenAI, Anthropic and Gemini accept keys.
 fn apply_api_key(config: &mut Config, api_key: &str) -> Result<(), SdkError> {
     if config.has_retired_provider_default() {
         return Err(SdkError::UnsupportedApiKeyProvider {
@@ -1224,58 +1216,14 @@ fn apply_api_key(config: &mut Config, api_key: &str) -> Result<(), SdkError> {
         return Ok(());
     }
 
-    // A minimal `{"api_key": …}` stanza; every other provider-config field
-    // deserializes to its serde default, so the target type is inferred from
-    // the assignment below (no `serde` trait import needed).
-    let stanza = || serde_json::json!({ "api_key": api_key });
-
-    let provider = provider_key;
-    let providers = config.providers_mut();
-    match provider.as_str() {
-        "openai" => match providers.openai.as_mut() {
-            Some(c) => {
-                c.api_key = api_key.to_string();
-                Ok(())
-            }
-            None => {
-                providers.openai = Some(serde_json::from_value(stanza()).map_err(|error| {
-                    SdkError::Config(format!(
-                        "could not construct openai API-key config: {error}"
-                    ))
-                })?);
-                Ok(())
-            }
-        },
-        "anthropic" => match providers.anthropic.as_mut() {
-            Some(c) => {
-                c.api_key = api_key.to_string();
-                Ok(())
-            }
-            None => {
-                providers.anthropic = Some(serde_json::from_value(stanza()).map_err(|error| {
-                    SdkError::Config(format!(
-                        "could not construct anthropic API-key config: {error}"
-                    ))
-                })?);
-                Ok(())
-            }
-        },
-        "gemini" => match providers.gemini.as_mut() {
-            Some(c) => {
-                c.api_key = api_key.to_string();
-                Ok(())
-            }
-            None => {
-                providers.gemini = Some(serde_json::from_value(stanza()).map_err(|error| {
-                    SdkError::Config(format!(
-                        "could not construct gemini API-key config: {error}"
-                    ))
-                })?);
-                Ok(())
-            }
-        },
-        _ => Err(SdkError::UnsupportedApiKeyProvider { provider }),
-    }
+    let fields = config
+        .providers_mut()
+        .keyed_or_insert_default(&provider_key)
+        .ok_or(SdkError::UnsupportedApiKeyProvider {
+            provider: provider_key,
+        })?;
+    api_key.clone_into(fields.api_key);
+    Ok(())
 }
 
 /// Apply an SDK provider override without bypassing provider-instance
@@ -1295,20 +1243,12 @@ fn select_provider_override(config: &mut Config, requested: &str) -> Result<(), 
             "Provider instance '{requested_type}' was retired"
         )));
     }
-    let mut matching = config
-        .provider_instances
-        .iter()
-        .filter(|(_, instance)| instance.enabled && instance.provider_type == requested_type)
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
-    matching.sort();
-    if let Some(instance_id) = matching.into_iter().next() {
-        config.default_provider_instance = Some(instance_id);
-        return Ok(());
+    config.default_provider_instance = config
+        .first_enabled_instance(&requested_type)
+        .map(|(id, _)| id.to_owned());
+    if config.default_provider_instance.is_none() {
+        config.provider = requested_type;
     }
-
-    config.default_provider_instance = None;
-    config.provider = requested_type;
     Ok(())
 }
 
@@ -1318,11 +1258,7 @@ fn select_configured_chat_target(
     config: &mut Config,
     target: &bamboo_domain::ProviderModelRef,
 ) -> Result<(), SdkError> {
-    if target.provider.trim().is_empty()
-        || target.model.trim().is_empty()
-        || target.provider.trim() != target.provider
-        || target.model.trim() != target.model
-    {
+    if !target.has_canonical_names() {
         return Err(SdkError::Config(
             "Configured Chat provider/model reference is invalid".into(),
         ));
@@ -1417,6 +1353,13 @@ mod tests {
 
             apply_api_key(&mut config, "sk-test-123").expect("keyed provider accepts api_key");
 
+            let expected: bamboo_config::ProviderConfigs =
+                serde_json::from_value(serde_json::json!({(provider):{"api_key":"sk-test-123"}}))
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(config.providers()).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
             let key = match provider {
                 "openai" => config
                     .providers()

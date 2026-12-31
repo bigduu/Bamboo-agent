@@ -7,24 +7,21 @@ pub(super) use current_user::{DirectorySnapshot, DIRECTORY_CANDIDATE_BATCH};
 #[path = "observer_subscriptions.rs"]
 pub(super) mod subscriptions;
 
+use bamboo_domain::io_error::{invalid_input, would_block};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::default_actor_context::LifecycleGuard;
 use super::*;
 use bamboo_domain::{
-    validate_supervisor_target_id, SessionAuthorityConflict, SupervisorLinkObservation,
-    SupervisorManagedLink, SupervisorManagementMutation, SupervisorManagementReceipt,
-    SupervisorManagementRequest, SupervisorManagementState, SupervisorReference,
-    SupervisorScopeObservation, MAX_SUPERVISOR_LINKS, MAX_SUPERVISOR_PROJECTS,
+    validate_supervisor_target_id, ResultContext, SessionAuthorityConflict,
+    SupervisorLinkObservation, SupervisorManagedLink, SupervisorManagementMutation,
+    SupervisorManagementReceipt, SupervisorManagementRequest, SupervisorManagementState,
+    SupervisorReference, SupervisorScopeObservation, MAX_SUPERVISOR_LINKS, MAX_SUPERVISOR_PROJECTS,
     SUPERVISOR_MANAGEMENT_SCHEMA_VERSION,
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
-
-fn denied(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+    invalid_input(message.into())
 }
 
 fn next_revision(revision: u64) -> io::Result<u64> {
@@ -49,7 +46,7 @@ fn target_id_is_valid(target: &str) -> io::Result<()> {
 }
 
 fn root_project(target: &Session) -> io::Result<Option<ProjectId>> {
-    if !target.authority_identity.is_ordinary() || target.kind != SessionKind::Root {
+    if !target.has_ordinary_root_authority() {
         return Err(denied("a target must be an independent Ordinary Root"));
     }
     target
@@ -72,12 +69,8 @@ pub(super) fn new_root_candidate_project(
     allow_ultra: bool,
 ) -> io::Result<Option<ProjectId>> {
     let project = root_project(candidate)?;
-    candidate
-        .check_execution_compatibility()
-        .map_err(|error| denied(&error.to_string()))?;
-    candidate
-        .validate_conversation_state()
-        .map_err(|error| denied(&error.to_string()))?;
+    candidate.check_execution_compatibility().map_err(denied)?;
+    candidate.validate_conversation_state().map_err(denied)?;
     if candidate.root_session_id != candidate.id
         || candidate.parent_session_id.is_some()
         || candidate.parent_created_at.is_some()
@@ -97,14 +90,13 @@ pub(super) fn new_root_candidate_project(
     if candidate.root_orchestration_only_enabled() {
         candidate
             .validate_root_orchestration_compatibility()
-            .map_err(|error| denied(&error.to_string()))?;
+            .map_err(denied)?;
     }
     Ok(project)
 }
 
 pub(super) fn reserved_root_matches(target: &Session, candidate: &Session) -> bool {
-    target.id == candidate.id
-        && target.created_at == candidate.created_at
+    target.same_birth(candidate)
         && matches!((root_project(target), root_project(candidate)), (Ok(target), Ok(candidate)) if target == candidate)
         && target.workspace_path_meta() == candidate.workspace_path_meta()
         && target.metadata_version == 0
@@ -234,6 +226,44 @@ impl SessionStoreV2 {
         self.load_child_wait_session(parent, child_id, true).await
     }
 
+    async fn observer_target(&self, id: &str) -> io::Result<Session> {
+        self.load_root_authority_unchecked(id)
+            .await?
+            .ok_or_else(|| denied("Observer target is missing"))
+    }
+    async fn observer_child(&self, parent: &Session, id: &str) -> io::Result<Session> {
+        self.strict_observer_child(parent, id)
+            .await?
+            .ok_or_else(|| denied("Observer Child is missing"))
+    }
+    async fn current_observer<'a>(
+        &self,
+        parent: &'a Session,
+        caller: &bamboo_domain::SessionCallerReference,
+        changed: &'static str,
+    ) -> io::Result<(
+        &'a SupervisorManagementState,
+        &'a bamboo_domain::SupervisorObserverRegistration,
+    )> {
+        let state = parent
+            .supervisor_management
+            .as_ref()
+            .ok_or_else(|| denied("Observer state is missing"))?;
+        let child = self.observer_child(parent, &caller.session_id).await?;
+        if !caller.matches_session(&child)
+            || !observer_native_child(&child)
+            || !state.classifies_observer(parent, &child)
+        {
+            return Err(denied(changed));
+        }
+        Ok((
+            state,
+            state
+                .observers
+                .get(&child.id)
+                .expect("classified registration"),
+        ))
+    }
     async fn observer_guards(
         &self,
         child_id: &str,
@@ -242,8 +272,7 @@ impl SessionStoreV2 {
         registering: bool,
     ) -> io::Result<Arc<SupervisorManagementGuards>> {
         target_id_is_valid(child_id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         {
             // Never put an existing Root in the later Child lock position.
             // Reserved Root creation holds exclusive lifecycle, so an absent
@@ -261,10 +290,7 @@ impl SessionStoreV2 {
                     .load_root_authority_unchecked(DEFAULT_SUPERVISOR_SESSION_ID)
                     .await?
                     .ok_or_else(|| denied("Observer parent is missing"))?;
-                let child = self
-                    .strict_observer_child(&parent, child_id)
-                    .await?
-                    .ok_or_else(|| denied("Observer Child is missing"))?;
+                let child = self.observer_child(&parent, child_id).await?;
                 if !observer_native_child(&child) {
                     return Err(denied(
                         "Observer registration requires a read-only native Child",
@@ -331,10 +357,7 @@ impl SessionStoreV2 {
             .supervisor_management
             .clone()
             .unwrap_or_else(|| empty_state(reference.incarnation_id));
-        let child = self
-            .strict_observer_child(&parent, child_id)
-            .await?
-            .ok_or_else(|| denied("Observer Child is missing"))?;
+        let child = self.observer_child(&parent, child_id).await?;
         if let Some(old) = state.observers.get(child_id) {
             if old.operation_id != operation_id
                 || old.parent_created_at != parent.created_at
@@ -354,8 +377,7 @@ impl SessionStoreV2 {
             ));
         }
         if state.revision != expected_revision {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "Supervisor changed before Observer registration",
             ));
         }
@@ -388,9 +410,7 @@ impl SessionStoreV2 {
             || runtime.round.current_round != 0
             || runtime.round.total_tool_calls != 0
             || parent
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|state| state.waiting_for_children.as_ref())
+                .child_wait()
                 .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id))
         {
             return Err(denied(
@@ -400,10 +420,7 @@ impl SessionStoreV2 {
         let mut links = BTreeMap::new();
         let registration_revision = next_revision(state.revision)?;
         for id in &targets {
-            let target = self
-                .load_root_authority_unchecked(id)
-                .await?
-                .ok_or_else(|| denied("Observer target is missing"))?;
+            let target = self.observer_target(id).await?;
             links.insert(
                 id.clone(),
                 SupervisorManagedLink {
@@ -474,10 +491,7 @@ impl SessionStoreV2 {
             ));
         }
         if state.revision != expected_revision {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Supervisor changed before Observer revocation",
-            ));
+            return Err(would_block("Supervisor changed before Observer revocation"));
         }
         state.revision = next_revision(state.revision)?;
         let mut revoked = old;
@@ -574,34 +588,18 @@ impl SessionStoreV2 {
         };
         let _guards = self.observer_guards(&expected.id, ids, None, false).await?;
         let parent = self.management_supervisor_locked(&reference).await?;
-        let state = parent
-            .supervisor_management
-            .as_ref()
-            .ok_or_else(|| denied("Observer state is missing"))?;
-        let child = self
-            .strict_observer_child(&parent, &expected.id)
-            .await?
-            .ok_or_else(|| denied("Observer Child is missing"))?;
-        if !caller.matches_session(&child)
-            || !observer_native_child(&child)
-            || !state.classifies_observer(&parent, &child)
-        {
-            return Err(denied(
+        let (state, registration) = self
+            .current_observer(
+                &parent,
+                &caller,
                 "Observer activation identity or native route changed",
-            ));
-        }
-        let registration = state
-            .observers
-            .get(&child.id)
-            .expect("classified registration");
+            )
+            .await?;
         if !registration.enabled {
             return Err(denied("Observer was revoked"));
         }
         for (id, link) in &registration.target_links {
-            let target = self
-                .load_root_authority_unchecked(id)
-                .await?
-                .ok_or_else(|| denied("Observer target is missing"))?;
+            let target = self.observer_target(id).await?;
             if !observer_link_authorizes_target(state, registration, id, link, &target) {
                 return Err(denied("Observer activation target scope changed"));
             }
@@ -633,33 +631,15 @@ impl SessionStoreV2 {
             .ok_or_else(|| denied("Observer parent is missing"))?;
         let reference = observer_parent_reference(&parent)
             .ok_or_else(|| denied("Observer parent is not the canonical Supervisor"))?;
-        let state = parent
-            .supervisor_management
-            .as_ref()
-            .ok_or_else(|| denied("Observer state is missing"))?;
-        let child = self
-            .strict_observer_child(&parent, &caller.session_id)
-            .await?
-            .ok_or_else(|| denied("Observer Child is missing"))?;
-        if !caller.matches_session(&child)
-            || !observer_native_child(&child)
-            || !state.classifies_observer(&parent, &child)
-        {
-            return Err(denied("Observer original caller changed"));
-        }
-        let registration = state
-            .observers
-            .get(&child.id)
-            .expect("classified registration");
+        let (state, registration) = self
+            .current_observer(&parent, caller, "Observer original caller changed")
+            .await?;
         let link = registration
             .target_links
             .get(target_id)
             .filter(|_| registration.enabled)
             .ok_or_else(|| denied("Observer has no current view grant"))?;
-        let target = self
-            .load_root_authority_unchecked(target_id)
-            .await?
-            .ok_or_else(|| denied("Observer target is missing"))?;
+        let target = self.observer_target(target_id).await?;
         if !observer_link_authorizes_target(state, registration, target_id, link, &target) {
             return Err(denied("Observer view grant changed"));
         }
@@ -668,7 +648,7 @@ impl SessionStoreV2 {
             bamboo_domain::SupervisorObserverContext {
                 supervisor: reference,
                 parent_created_at: parent.created_at,
-                child_created_at: child.created_at,
+                child_created_at: caller.created_at,
                 operation_id: registration.operation_id,
                 registration_revision: registration.revision,
                 target_link: link.clone(),
@@ -684,8 +664,7 @@ impl SessionStoreV2 {
         orchestration_revision: u64,
     ) -> io::Result<SupervisorFollowupGuard> {
         reference_is_valid(reference)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let sessions = self.management_session_locks(None).await?;
         let current = self.management_supervisor_locked(reference).await?;
         self.check_management_session_compatibility(&current)
@@ -728,11 +707,7 @@ impl SessionStoreV2 {
             })
         })
         .await
-        .map_err(|error| {
-            other_io_error(format!(
-                "join Supervisor management filesystem job: {error}"
-            ))
-        })?
+        .map_err_context("join Supervisor management filesystem job", Error::other)?
     }
 
     /// Acquire in the canonical lifecycle → Task → sorted Session order.
@@ -744,8 +719,7 @@ impl SessionStoreV2 {
     ) -> io::Result<SupervisorFollowupGuard> {
         reference_is_valid(reference)?;
         target_id_is_valid(target_id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let sessions = self.management_session_locks(Some(target_id)).await?;
         let current = self.management_supervisor_locked(reference).await?;
         let state = current
@@ -811,10 +785,7 @@ impl SessionStoreV2 {
                 bamboo_domain::resolve_disabled_tool_reference_name(reference, |name| name == tool)
                     .as_deref()
                     == Some(tool)
-            }) || session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|runtime| runtime.read_only || runtime.plan_mode.is_some()))
+            }) || session.runtime_read_only_or_planning())
         };
         if source.supervisor_incarnation_id() != Some(binding.supervisor.incarnation_id)
             || source.root_tool_authority_revision != binding.supervisor_tool_authority_revision
@@ -826,11 +797,7 @@ impl SessionStoreV2 {
             || target.created_at != binding.target_created_at
             || target.metadata_version != binding.target_metadata_version
             || target_project(&target)? != binding.target_project_id
-            || target
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|runtime| runtime.execution_id.as_deref())
-                != Some(binding.execution_id.as_str())
+            || target.runtime_execution_id() != Some(binding.execution_id.as_str())
         {
             return Err(denied("Supervisor Loop canonical authority changed"));
         }
@@ -853,8 +820,7 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<Session>> {
         if target_id == reference.session_id {
             reference_is_valid(reference)?;
-            let _lifecycle = self.lock_session_lifecycle_shared().await?;
-            let _task = self.lock_runtime_task_sidecar_shared().await?;
+            let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
             let _sessions = self.management_session_locks(None).await?;
             self.management_supervisor_locked(reference).await?;
             return self.load_session_unlocked(target_id).await;
@@ -880,8 +846,7 @@ impl SessionStoreV2 {
         operation: Box<dyn FnOnce() -> io::Result<()> + Send>,
     ) -> io::Result<()> {
         reference_is_valid(reference)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let sessions = self.management_session_locks(None).await?;
         let current = self.management_supervisor_locked(reference).await?;
         if current.supervisor_orchestration_revision() != Some(expected_revision) {
@@ -900,7 +865,7 @@ impl SessionStoreV2 {
             operation()
         })
         .await
-        .map_err(|error| other_io_error(format!("join Supervisor publication: {error}")))?
+        .map_err_context("join Supervisor publication", Error::other)?
     }
 
     /// Private loader only: every caller below owns lifecycle, Task and Session
@@ -973,8 +938,7 @@ impl SessionStoreV2 {
         reference: &SupervisorReference,
     ) -> io::Result<SupervisorScopeObservation> {
         reference_is_valid(reference)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _sessions = self.management_session_locks(None).await?;
         let current = self.management_supervisor_locked(reference).await?;
         let state = current
@@ -1019,7 +983,7 @@ impl SessionStoreV2 {
         // Do not call an ordinary save (which must reject relation changes),
         // update a target, or publish a history-free snapshot into a cache.
         let bytes = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(current))
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err_text(Error::other)?;
         self.prepare_supervisor_management_proof(current, guards)
             .await?;
         self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
@@ -1177,8 +1141,7 @@ impl SessionStoreV2 {
                 Some(target_session_id.as_str())
             }
         };
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         // Detach needs only the verified Supervisor and its stored tombstone.
         // Target corruption/deletion must never prevent revocation.
         let lock_target = matches!(

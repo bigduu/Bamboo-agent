@@ -237,13 +237,7 @@ impl App {
         }
         match result {
             Ok(versioned) => {
-                let from = if versioned.summary.permission_mode == SessionPermissionMode::Default
-                    && versioned.summary.bypass_permissions
-                {
-                    SessionPermissionMode::Bypass
-                } else {
-                    versioned.summary.permission_mode
-                };
+                let from = versioned.summary.effective_permission_mode();
                 let to = if from == SessionPermissionMode::Bypass {
                     SessionPermissionMode::Default
                 } else {

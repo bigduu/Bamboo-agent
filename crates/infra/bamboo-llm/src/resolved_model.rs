@@ -4,10 +4,7 @@ use async_trait::async_trait;
 use bamboo_domain::{Message, ProviderModelRef, ReasoningEffort, ToolSchema};
 
 use crate::prompt_ir::PromptIR;
-use crate::provider::{
-    LLMProvider, LLMRequestOptions, LLMStream, ProviderModelInfo, ProviderVisibleToolFootprint,
-    Result,
-};
+use crate::provider::{LLMProvider, LLMRequestOptions, LLMStream, Result};
 
 /// A fully resolved model ready for LLM calls.
 ///
@@ -75,31 +72,14 @@ impl RoleReasoningProvider {
 
 #[async_trait]
 impl LLMProvider for RoleReasoningProvider {
-    fn masking_activity(&self) -> crate::masking::Activity {
-        self.inner.masking_activity()
-    }
-
-    fn holds_unchecked_media(&self) -> bool {
-        self.inner.holds_unchecked_media()
-    }
+    crate::provider::forward_fixed_delegate!(inner, route_and_status);
 
     fn default_compression_reasoning_effort(&self, _model: &str) -> Option<ReasoningEffort> {
         Some(self.reasoning_effort)
     }
 
-    fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
-        Some(self.inner.clone())
-    }
-
-    fn local_dispatch_refused(&self) -> bool {
-        self.inner.local_dispatch_refused()
-    }
-
     fn queue_requires_current_route(&self) -> bool {
         self.inner.queue_requires_current_route()
-    }
-    fn queued_route_identity(&self) -> crate::provider::QueuedRouteIdentity {
-        crate::provider::queued_identity_for(&self.inner)
     }
 
     fn queued_provider_snapshot(&self) -> Result<Option<Arc<dyn LLMProvider>>> {
@@ -112,53 +92,8 @@ impl LLMProvider for RoleReasoningProvider {
         })))
     }
 
-    fn known_pre_dispatch_error(&self) -> Option<crate::provider::LLMError> {
-        self.inner.known_pre_dispatch_error()
-    }
-
     fn resource_allocation_identity(&self) -> Option<usize> {
-        Some(
-            self.inner
-                .resource_allocation_identity()
-                .unwrap_or(Arc::as_ptr(&self.inner) as *const () as usize),
-        )
-    }
-
-    async fn vision_support_override(&self, model: &str) -> Option<bool> {
-        self.inner.vision_support_override(model).await
-    }
-
-    async fn uses_client_tool_search(&self) -> bool {
-        self.inner.uses_client_tool_search().await
-    }
-
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required_tool: Option<&str>,
-    ) -> bamboo_domain::CapabilityLoadingMode {
-        self.inner
-            .capability_loading_mode(model, required_tool)
-            .await
-    }
-
-    async fn request_tool_selection(
-        &self,
-        model: &str,
-    ) -> crate::provider::Result<crate::provider::RequestToolSelection> {
-        self.inner.request_tool_selection(model).await
-    }
-
-    async fn provider_visible_tool_footprint(
-        &self,
-        ir: &PromptIR,
-        tools: &[ToolSchema],
-        model: &str,
-        required_tool: Option<&str>,
-    ) -> Result<ProviderVisibleToolFootprint> {
-        self.inner
-            .provider_visible_tool_footprint(ir, tools, model, required_tool)
-            .await
+        Some(crate::provider::allocation_identity_for(&self.inner))
     }
 
     async fn chat_stream(
@@ -200,18 +135,6 @@ impl LLMProvider for RoleReasoningProvider {
         self.inner
             .chat_stream_ir(ir, tools, max_output_tokens, model, Some(&options))
             .await
-    }
-
-    async fn list_models(&self) -> Result<Vec<String>> {
-        self.inner.list_models().await
-    }
-
-    async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
-        self.inner.list_model_info().await
-    }
-
-    async fn model_info_for_request(&self, model: &str) -> Result<Option<ProviderModelInfo>> {
-        self.inner.model_info_for_request(model).await
     }
 }
 

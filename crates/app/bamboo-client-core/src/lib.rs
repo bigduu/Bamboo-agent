@@ -324,20 +324,14 @@ pub struct TaskProgress {
 
 /// Read-only response from `GET /api/v1/sessions/{id}/task`.
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskListResponse {
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub items: Vec<TaskItem>,
-    #[serde(default)]
     pub progress: TaskProgress,
-    #[serde(default)]
     pub version: u64,
-    #[serde(default)]
     pub created_at: Option<String>,
-    #[serde(default)]
     pub updated_at: Option<String>,
 }
 

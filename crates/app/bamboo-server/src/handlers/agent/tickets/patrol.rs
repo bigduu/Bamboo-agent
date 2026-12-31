@@ -36,9 +36,7 @@ pub async fn observation(
         .await;
     user(&state, &req).await?;
     Ok(match result {
-        Ok(observation) => HttpResponse::Ok()
-            .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-            .json(observation),
+        Ok(observation) => crate::handlers::no_store_json(observation),
         Err(error) => crate::error::json_error(
             StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
             "patrol observation unavailable",

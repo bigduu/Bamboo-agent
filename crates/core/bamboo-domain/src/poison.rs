@@ -14,7 +14,7 @@
 //! Follow-up to #21; see #92.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::PoisonError;
+use std::sync::{LockResult, PoisonError};
 
 /// Whether the process has already logged a poison recovery.
 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -29,6 +29,13 @@ fn warn_once() {
     }
 }
 
+/// Recover the guard without consuming the process-wide warning. Use this
+/// for callers that already handle diagnostics or must not trace under lock.
+/// Like `PoisonRecover`, this does not clear the lock's poison flag.
+pub fn recover_silently<G>(result: LockResult<G>) -> G {
+    result.unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Extension on `std::sync` lock results that recovers from poisoning instead of
 /// panicking. Use it in place of `.unwrap()`, `.expect(..)`, or
 /// `.unwrap_or_else(|e| e.into_inner())` on a `Mutex`/`RwLock` guard.
@@ -39,13 +46,7 @@ pub trait PoisonRecover<G> {
 
 impl<G> PoisonRecover<G> for Result<G, PoisonError<G>> {
     fn recover_poison(self) -> G {
-        match self {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn_once();
-                poisoned.into_inner()
-            }
-        }
+        recover_silently(self.inspect_err(|_| warn_once()))
     }
 }
 
@@ -67,6 +68,8 @@ mod tests {
 
         // A subsequent lock is Err(poisoned), but recover_poison yields the data.
         assert!(lock.lock().is_err(), "the mutex should now be poisoned");
+        assert_eq!(&*super::recover_silently(lock.lock()), &[1, 2, 3]);
+        assert!(lock.is_poisoned());
         assert_eq!(&*lock.lock().recover_poison(), &[1, 2, 3]);
     }
 
@@ -80,6 +83,9 @@ mod tests {
         assert!(poisoned.is_err());
 
         assert_eq!(*lock.read().recover_poison(), 7);
+        *super::recover_silently(lock.write()) = 8;
+        assert_eq!(*super::recover_silently(lock.read()), 8);
+        assert!(lock.is_poisoned());
         *lock.write().recover_poison() = 9;
         assert_eq!(*lock.read().recover_poison(), 9);
     }

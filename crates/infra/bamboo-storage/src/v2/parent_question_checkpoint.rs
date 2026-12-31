@@ -10,25 +10,8 @@ use bamboo_domain::{
 
 pub(super) fn parent_request_is_durable(parent: &Session, question: &ParentQuestion) -> bool {
     let expected = question.envelope();
-    let mut matches = parent
-        .messages
-        .iter()
-        .filter(|message| message.id == expected.id.as_str());
-    let Some(message) = matches.next() else {
-        return false;
-    };
-    matches.next().is_none()
-        && message
-            .metadata_value("session_message")
-            .and_then(|marker| {
-                serde_json::from_value::<SessionMessageEnvelope>(marker.clone()).ok()
-            })
-            .as_ref()
-            == Some(&expected)
-        && is_matching_session_message(message, &expected)
-        && expected.to_provider_message().is_ok_and(|provider| {
-            serde_json::to_value(message).ok() == serde_json::to_value(provider).ok()
-        })
+    SessionMessageEnvelope::from_unique_provider_message(parent, &expected.id).as_ref()
+        == Some(&expected)
 }
 
 impl SessionStoreV2 {
@@ -42,21 +25,14 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let started = Instant::now();
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_write_lock(&expected_child.id, SaveKind::Full)
+        let guards = self
+            .lock_default_writer(&expected_child.id, SaveKind::Full)
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
         let Some(mut child) = self.load_session_unlocked(&expected_child.id).await? else {
             return Ok(None);
         };
-        if child.id != expected_child.id
+        if !child.same_birth_and_position(expected_child)
             || child.kind != SessionKind::Child
-            || child.created_at != expected_child.created_at
-            || child.parent_session_id != expected_child.parent_session_id
-            || child.root_session_id != expected_child.root_session_id
-            || child.spawn_depth != expected_child.spawn_depth
             || child.project_id_meta() != expected_child.project_id_meta()
             || !child.provider_transcript.groups().is_empty()
             || child.parent_session_id.as_deref() != Some(parent.id.as_str())
@@ -137,17 +113,14 @@ impl SessionStoreV2 {
         let mut pending = observation.pending.clone();
         pending.source = PendingQuestionSource::DirectParent;
         child.pending_question = Some(pending);
-        child.metadata.insert(
-            "runtime.suspend_reason".into(),
-            "awaiting_clarification".into(),
-        );
+        child.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
         child.updated_at = Utc::now();
         let Some(question) = ParentQuestion::issue_at(parent, &child, child.updated_at) else {
             return Ok(None);
         };
-        child.metadata.insert(
-            PARENT_QUESTION_REQUEST_KEY.into(),
-            serde_json::to_string(&question).map_err(|error| other_io_error(error.to_string()))?,
+        child.set_raw_metadata(
+            PARENT_QUESTION_REQUEST_KEY,
+            serde_json::to_string(&question).map_err(|error| Error::other(error.to_string()))?,
         );
         self.save_session_after_lock(&child, started, &guards, None)
             .await?;
@@ -191,8 +164,7 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let started = Instant::now();
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
         // Validate the immutable direct-parent ordering before acquiring two
         // Session locks. A forged reverse/self relation must not choose an
         // inconsistent lock order. The complete request is rechecked below.
@@ -229,10 +201,7 @@ impl SessionStoreV2 {
                     "Parent answer Root execution target changed",
                 ));
             }
-            let proof = root_actor_runtime::RootActorWriteProof::new(
-                self.sessions_dir.join(&question.parent.session_id),
-                owner.clone(),
-            );
+            let proof = self.new_root_proof(&question.parent.session_id, owner);
             proof.validate()?;
             Some(proof)
         } else {
@@ -291,10 +260,9 @@ impl SessionStoreV2 {
         else {
             return Ok(None);
         };
-        child.metadata.insert(
-            PARENT_QUESTION_RESOLUTION_KEY.into(),
-            serde_json::to_string(&resolution)
-                .map_err(|error| other_io_error(error.to_string()))?,
+        child.set_raw_metadata(
+            PARENT_QUESTION_RESOLUTION_KEY,
+            serde_json::to_string(&resolution).map_err(|error| Error::other(error.to_string()))?,
         );
         let parent_directory = self.abs_path_from_rel(&Self::default_writer_rel_path(&parent)?);
         let child_directory = self.abs_path_from_rel(&Self::default_writer_rel_path(&child)?);

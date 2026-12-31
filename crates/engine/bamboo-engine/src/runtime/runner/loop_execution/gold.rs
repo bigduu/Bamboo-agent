@@ -11,10 +11,10 @@ use crate::runtime::goal_state::{
 use crate::runtime::gold_evaluation::{
     apply_gold_evaluation_result, build_async_gold_evaluation_request,
     evaluate_gold_with_dispatch_and_terminal, execute_async_gold_evaluation_with_terminal,
-    AsyncGoldEvaluationRequest, GoldEvaluationResult, GoldEvaluationTerminal,
+    gold_prompt, AsyncGoldEvaluationRequest, GoldEvaluationResult, GoldEvaluationTerminal,
 };
 use crate::runtime::runner::loop_execution::startup::{
-    InFlightGoldEvaluation, LoopRunState, QueuedEvaluation,
+    join_evaluation, spawn_evaluation, InFlightGoldEvaluation, LoopRunState, QueuedEvaluation,
 };
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::{
@@ -41,8 +41,7 @@ pub(super) fn select_gold_evaluation_provider(
         config
             .gold_target_resolver
             .as_ref()
-            .map(|resolve| resolve(model, main.clone()))
-            .unwrap_or_else(|| main.clone())
+            .map_or_else(|| main.clone(), |resolve| resolve(model, main.clone()))
     } else {
         fast.cloned().unwrap_or_else(|| main.clone())
     }
@@ -132,21 +131,21 @@ pub(super) async fn evaluate_gold_terminal(
             llm,
         )
     };
-    let budget_provider = llm.clone();
-    let budget_model = model_name.clone();
-    let acquire_dispatch_guard = async move {
-        crate::runtime::runner::auxiliary_budget::acquire(
-            &budget_provider,
-            &budget_model,
-            config.auxiliary_evaluation_max_concurrency,
-        )
-        .await
-    };
+    let acquire_dispatch_guard = crate::runtime::runner::auxiliary_budget::acquire(
+        &llm,
+        &model_name,
+        config.auxiliary_evaluation_max_concurrency,
+    );
     let verdict = match evaluate_gold_with_dispatch_and_terminal(
-        session,
-        task_context.as_ref(),
-        gold_config,
-        llm,
+        || {
+            gold_prompt(
+                session,
+                task_context.as_ref(),
+                gold_config,
+                GoldCheckpoint::Terminal,
+            )
+        },
+        llm.as_ref(),
         &crate::runtime::gold_evaluation::GoldEvalFrame {
             event_tx,
             session_id,
@@ -161,7 +160,7 @@ pub(super) async fn evaluate_gold_terminal(
             iteration,
         },
         acquire_dispatch_guard,
-        crate::runtime::gold_evaluation::ReviewMode::Goal(config),
+        crate::runtime::gold_evaluation::ReviewMode::Goal(session, config),
     )
     .await
     {
@@ -338,51 +337,35 @@ Prioritize the suggested next action when given. Do not ask the user to repeat a
     message
 }
 
-pub(super) async fn poll_completed_gold_evaluation(state: &mut LoopRunState) {
-    let finished = state
+pub(super) async fn finish_gold_evaluation(
+    state: &mut LoopRunState,
+    cleanup: bool,
+) -> Option<Arc<GoldEvaluationTerminal>> {
+    let flight = state
         .gold_evaluation
         .in_flight
-        .as_ref()
-        .is_some_and(|in_flight| in_flight.join_handle.is_finished());
-    if !finished {
-        return;
-    }
-
-    let Some(in_flight) = state.gold_evaluation.in_flight.take() else {
-        return;
-    };
-
-    match in_flight.join_handle.await {
+        .take_if(|f| cleanup || f.join_handle.is_finished())?;
+    let session_id = &state.session_id;
+    let round = flight.round_number;
+    let when = if cleanup { " during cleanup" } else { "" };
+    match join_evaluation(flight.join_handle, cleanup).await {
         Ok(Some(Ok(result))) => {
-            state.gold_evaluation.completed = Some(result);
+            if !cleanup {
+                state.gold_evaluation.completed = Some(result);
+            }
         }
-        Ok(Some(Err(error))) => {
-            tracing::warn!(
-                "[{}] Async Gold evaluation refused for round {}: {}",
-                state.session_id,
-                in_flight.request.round_number,
-                error
-            );
-        }
+        Ok(Some(Err(error))) => tracing::warn!(
+            "[{session_id}] Async Gold evaluation refused{when} for round {round}: {error}"
+        ),
+        Ok(None) if cleanup => return Some(flight.terminal_claimed),
         Ok(None) => {
-            // The run was cancelled while this Gold evaluation was in flight; the
-            // eval future was dropped before completing, so there is no outcome
-            // to apply.
-            tracing::debug!(
-                "[{}] Async Gold evaluation cancelled for round {}",
-                state.session_id,
-                in_flight.request.round_number
-            );
+            tracing::debug!("[{session_id}] Async Gold evaluation cancelled for round {round}")
         }
-        Err(error) => {
-            tracing::warn!(
-                "[{}] Async Gold evaluation join failed for round {}: {}",
-                state.session_id,
-                in_flight.request.round_number,
-                error
-            );
-        }
+        Err(error) => tracing::warn!(
+            "[{session_id}] Async Gold evaluation join failed{when} for round {round}: {error}"
+        ),
     }
+    None
 }
 
 pub(super) async fn apply_completed_gold_evaluation(
@@ -415,17 +398,7 @@ pub(super) async fn apply_completed_gold_evaluation(
         session.messages.len() as u32,
         MetricsRoundStatus::Success,
         usage,
-        session
-            .token_usage
-            .as_ref()
-            .map(|usage| usage.prompt_cached_tool_outputs)
-            .unwrap_or(0)
-            .min(u32::MAX as usize) as u32,
-        session
-            .token_usage
-            .as_ref()
-            .map(|usage| usage.prompt_cached_tool_tokens_saved)
-            .unwrap_or(0),
+        session.token_usage.as_ref(),
         None,
     );
 
@@ -448,40 +421,25 @@ fn spawn_gold_evaluation_request(
     cancel_token: CancellationToken,
     configured_limit: usize,
 ) {
-    let gold_round = request.round_number;
-    let session_id = state.session_id.clone();
-    let event_tx = event_tx.clone();
-    let request_for_spawn = request.clone();
+    let round_number = request.round_number;
     let terminal_claimed = Arc::new(GoldEvaluationTerminal::default());
-    let task_terminal_claimed = terminal_claimed.clone();
-    // Thread the run's cancel token into the detached eval. A cancel makes the
-    // `select!` resolve to `None` at the first await point, dropping the in-flight
-    // LLM request future so a cancelled run stops the wasted spend instead of
-    // running the evaluation to completion (issue #347). `biased` checks
-    // cancellation first so an already-cancelled run never even starts consuming
-    // the eval stream.
-    let join_handle = bamboo_tools::local_task_resources::spawn_cancellable(async move {
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => None,
-            result = execute_async_gold_evaluation_with_terminal(
-                request_for_spawn,
-                llm,
-                event_tx,
-                configured_limit,
-                task_terminal_claimed,
-            ) => Some(result),
-        }
-    });
-
+    let join_handle = spawn_evaluation(
+        cancel_token,
+        execute_async_gold_evaluation_with_terminal(
+            request,
+            llm,
+            event_tx.clone(),
+            configured_limit,
+            terminal_claimed.clone(),
+        ),
+    );
     tracing::debug!(
         "[{}] Spawned async Gold evaluation for round {}",
-        session_id,
-        gold_round
+        state.session_id,
+        round_number
     );
-
     state.gold_evaluation.in_flight = Some(InFlightGoldEvaluation {
-        request,
+        round_number,
         terminal_claimed,
         join_handle,
     });
@@ -842,7 +800,7 @@ mod tests {
         // no evaluation is spawned or left waiting for that permit.
         assert!(state.gold_evaluation.queued_request.is_none());
         assert!(state.gold_evaluation.in_flight.is_none());
-        poll_completed_gold_evaluation(&mut state).await;
+        finish_gold_evaluation(&mut state, false).await;
         apply_completed_gold_evaluation(&mut session, &config, &mut state).await;
         assert!(state.gold_evaluation.completed.is_none());
         assert_eq!(session.metadata, metadata_before);
@@ -887,7 +845,7 @@ mod tests {
             }
         })
         .await;
-        poll_completed_gold_evaluation(&mut state).await;
+        finish_gold_evaluation(&mut state, false).await;
         assert!(state.gold_evaluation.completed.is_none());
         assert_eq!(
             calls.load(Ordering::SeqCst),

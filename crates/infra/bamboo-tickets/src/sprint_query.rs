@@ -87,24 +87,16 @@ impl TicketService {
                     && request.status.is_none_or(|status| s.status == status)
             })
             .collect();
-        let page = crate::query::page(
+        crate::query::page(
             commit,
             &snapshot,
             authority,
-            &rows,
+            rows,
             request.limit,
             request.cursor.as_ref(),
             hash,
-        )?;
-        Ok(ReadEnvelope {
-            snapshot: page.snapshot,
-            index_seq: page.index_seq,
-            coverage: page.coverage,
-            truncated: page.truncated,
-            omitted_count: page.omitted_count,
-            next_cursor: page.next_cursor,
-            data: page.data.into_iter().map(SprintSummary::from).collect(),
-        })
+            |rows| rows.into_iter().map(SprintSummary::from).collect(),
+        )
     }
 }
 
@@ -140,10 +132,8 @@ pub(crate) fn board_members(
                 .sprint
                 .sprints
                 .get(sprint_id)
-                .ok_or_else(|| Error::invalid("Sprint not found"))?;
-            if &sprint.project_id != project_id {
-                return Err(Error::denied("Sprint Project mismatch"));
-            }
+                .or_invalid("Sprint not found")?;
+            Error::deny_if(&sprint.project_id != project_id, "Sprint Project mismatch")?;
             Ok(Some(sprint.members.clone()))
         }
         Some(SprintBoardFilter::Backlog {}) => {

@@ -7,6 +7,7 @@ mod tests;
 mod transport;
 mod worker;
 
+use crate::handlers::no_store_json;
 use crate::{app_state::AppState, AppError};
 use actix_web::{http::header, web, HttpRequest, HttpResponse};
 use bamboo_domain::PermissionMode;
@@ -158,7 +159,7 @@ impl State {
             Some(i) => i.status().await,
             None => Value::Null,
         };
-        response(
+        no_store_json(
             json!({"revision":self.revision,"addresses":transport::addresses(),"host":host,"invitation":invitation,"worker":self.worker.as_ref().map(Worker::status)}),
         )
     }
@@ -260,12 +261,6 @@ fn allowed(config: &bamboo_config::Config, req: &HttpRequest) -> bool {
         && crate::handlers::agent::actor_snapshot::host_owner_for_config(config, req)
 }
 
-fn response(body: Value) -> HttpResponse {
-    HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(body)
-}
-
 pub(crate) async fn status(
     app: web::Data<AppState>,
     req: HttpRequest,
@@ -300,7 +295,7 @@ pub(crate) async fn action(
         let hosts = transport::discover()
             .await
             .map_err(|_| error("Local discovery unavailable"))?;
-        return Ok(response(json!({"hosts":hosts})));
+        return Ok(no_store_json(json!({"hosts":hosts})));
     }
     let revision = fields
         .remove("expected_revision")

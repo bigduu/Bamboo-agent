@@ -20,6 +20,8 @@
 use crate::provider::{LLMError, Result};
 use crate::providers::common::sse::sse_error_is_present;
 use crate::types::{LLMChunk, ProviderUsageInvalidFields, ProviderUsageReplacement};
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use bamboo_domain::ToolCall;
 use serde_json::Value;
 
@@ -271,11 +273,8 @@ fn take_gemini_usage_summary(state: &mut GeminiStreamState, value: &Value) -> Op
         return None;
     }
     let usage = value.get("usageMetadata")?;
-    let output_tokens = usage.get("candidatesTokenCount").and_then(Value::as_u64)?;
-    let thinking_tokens = usage
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let output_tokens = usage.u64_field("candidatesTokenCount")?;
+    let thinking_tokens = usage.u64_field("thoughtsTokenCount").unwrap_or(0);
     state.usage_summary_emitted = true;
     Some(LLMChunk::UsageSummary {
         output_tokens,
@@ -482,14 +481,13 @@ fn parse_gemini_frame(
     let error_field = value.get("error");
     if let Some(error) = error_field.filter(|e| sse_error_is_present(e)) {
         let error_msg = error
-            .get("message")
-            .and_then(|m| m.as_str())
+            .str_field("message")
             .unwrap_or("Unknown Gemini API error");
         return Err(LLMError::Api(error_msg.to_string()));
     }
 
     // Extract candidates array
-    let candidates = match value.get("candidates").and_then(|c| c.as_array()) {
+    let candidates = match value.array_field("candidates") {
         Some(candidates) => candidates,
         // No candidates is normally malformed — EXCEPT a standalone benign no-error
         // marker (`{"error": null}`), which carries an `error` key but no content;
@@ -518,10 +516,8 @@ fn parse_gemini_frame(
     // legacy cache/summary metadata. Content-free usage events remain handled
     // by the early-return paths below. Snapshots are observed on every frame.
     let is_terminal_content_event = candidate
-        .get("finishReason")
-        .and_then(Value::as_str)
-        .map(|finish_reason| !finish_reason.is_empty())
-        .unwrap_or(false);
+        .str_field("finishReason")
+        .is_some_and(|finish_reason| !finish_reason.is_empty());
 
     // Extract content
     let content = match candidate.get("content") {
@@ -530,7 +526,7 @@ fn parse_gemini_frame(
     };
 
     // Extract parts array
-    let parts = match content.get("parts").and_then(|p| p.as_array()) {
+    let parts = match content.array_field("parts") {
         Some(p) => p,
         None => return Ok(take_gemini_event_usage(state, value)),
     };
@@ -550,26 +546,19 @@ fn parse_gemini_frame(
     for part in parts {
         // Signatures can accompany ordinary text and tool parts. Only a
         // thinking marker classifies text as reasoning.
-        let is_thinking_part = part
-            .get("thought")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-            || part.get("thinking").is_some();
+        let is_thinking_part =
+            part.bool_field("thought").unwrap_or(false) || part.get("thinking").is_some();
         state.observed_thinking_signal |=
             is_thinking_part || part.get("thoughtSignature").is_some();
 
         if is_thinking_part {
             state.thinking_parts_count = state.thinking_parts_count.saturating_add(1);
-            let text_len = part
-                .get("text")
-                .and_then(|value| value.as_str())
-                .map(str::len)
-                .unwrap_or(0);
+            let text_len = part.str_field("text").map(str::len).unwrap_or(0);
             state.thinking_text_chars = state.thinking_text_chars.saturating_add(text_len);
         }
 
         // Text content.
-        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+        if let Some(text) = part.str_field("text") {
             if !text.is_empty() {
                 chunks.push(if is_thinking_part {
                     LLMChunk::ReasoningToken(text.to_string())
@@ -582,26 +571,22 @@ fn parse_gemini_frame(
 
         // Function call (tool call).
         if let Some(function_call) = part.get("functionCall") {
-            let name = function_call
-                .get("name")
-                .and_then(|n| n.as_str())
-                .ok_or_else(|| {
-                    LLMError::Stream(format!(
-                        "Missing function name in Gemini response: {}",
-                        data
-                    ))
-                })?;
+            let name = function_call.str_field("name").ok_or_else(|| {
+                LLMError::Stream(format!(
+                    "Missing function name in Gemini response: {}",
+                    data
+                ))
+            })?;
 
             let args = function_call
                 .get("args")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-            let args_str = serde_json::to_string(&args).map_err(|e| {
-                LLMError::Stream(format!("Failed to serialize function args: {}", e))
-            })?;
+            let args_str = serde_json::to_string(&args)
+                .map_err_context("Failed to serialize function args", LLMError::Stream)?;
 
-            let id = match function_call.get("id").and_then(Value::as_str) {
+            let id = match function_call.str_field("id") {
                 #[cfg(feature = "litellm-wire-types")]
                 native_id if state.litellm_tool_ids => {
                     // Native IDs can match the legacy counters, even in a later SSE frame.

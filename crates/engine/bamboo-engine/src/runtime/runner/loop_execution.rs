@@ -1,3 +1,4 @@
+use super::session_finalize::{finalize_session, release_workflow};
 use bamboo_domain::future::boxed_for_debug;
 use std::sync::Arc;
 
@@ -225,11 +226,7 @@ async fn run_agent_loop_with_config_inner(
             // Capture the initialized run before any owner checkpoint or binding can fail. Its first
             // checkpoint error must also terminalize this runtime snapshot for
             // the host's unconditional final error save.
-            counted_runtime_identity = Some((
-                state.runtime_state.run_id.clone(),
-                state.runtime_state.round.last_round_id.clone(),
-                state.runtime_state.execution_id.clone(),
-            ));
+            counted_runtime_identity = Some(state.runtime_identity());
         }
         if let Some(control) = config.loop_control.as_ref() {
             control.bind_execution(&state.execution_id, cancel_token.clone())?;
@@ -312,33 +309,18 @@ async fn run_agent_loop_with_config_inner(
             super::state_bridge::write_runtime_state(session, &state.runtime_state);
             if let Err(error) = hook_result {
                 if error.is_hook_suspended() {
-                    super::session_finalize::finalize_session(
-                        state.task_context.take(),
-                        completed_version_at_start,
-                        session,
-                        &event_tx,
-                        &state.session_id,
-                        &config,
-                        state.metrics_collector.as_ref(),
-                        defers_terminal_complete(&config),
-                        &mut state.runtime_state,
-                    )
-                    .await;
+                    state
+                        .finalize(
+                            session,
+                            &event_tx,
+                            &config,
+                            completed_version_at_start,
+                            false,
+                        )
+                        .await;
                     return Ok(());
                 }
-                if let Some(skill_manager) = config.skill_manager.as_ref() {
-                    let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
-                    if let Err(release_error) = skill_manager
-                        .release_activation_for_workspace(&state.session_id, workspace.as_deref())
-                        .await
-                    {
-                        tracing::warn!(
-                            "[{}] Failed to release hook-aborted workflow activation snapshot: {}",
-                            state.session_id,
-                            release_error
-                        );
-                    }
-                }
+                release_workflow(session, &state.session_id, &config, "hook-aborted").await;
                 return Err(error);
             }
         }
@@ -361,19 +343,11 @@ async fn run_agent_loop_with_config_inner(
                 state.runtime_state.round.total_prompt_tokens,
                 state.runtime_state.round.total_completion_tokens,
             );
-            counted_runtime_identity = Some((
-                state.runtime_state.run_id.clone(),
-                state.runtime_state.round.last_round_id.clone(),
-                state.runtime_state.execution_id.clone(),
-            ));
+            counted_runtime_identity = Some(state.runtime_identity());
         } else {
             // The ordinary loop owns this exact in-memory snapshot too. Its
             // error exit must not leave a terminal run marked Running.
-            ordinary_runtime_identity = Some((
-                state.runtime_state.run_id.clone(),
-                state.runtime_state.round.last_round_id.clone(),
-                state.runtime_state.execution_id.clone(),
-            ));
+            ordinary_runtime_identity = Some(state.runtime_identity());
         }
 
         let sent_complete = match pipeline_result {
@@ -383,18 +357,15 @@ async fn run_agent_loop_with_config_inner(
                     session,
                     &mut state.runtime_state,
                 );
-                super::session_finalize::finalize_session(
-                    state.task_context.take(),
-                    completed_version_at_start,
-                    session,
-                    &event_tx,
-                    &state.session_id,
-                    &config,
-                    state.metrics_collector.as_ref(),
-                    defers_terminal_complete(&config),
-                    &mut state.runtime_state,
-                )
-                .await;
+                state
+                    .finalize(
+                        session,
+                        &event_tx,
+                        &config,
+                        completed_version_at_start,
+                        false,
+                    )
+                    .await;
                 return Ok(());
             }
             Err(error) => {
@@ -409,35 +380,20 @@ async fn run_agent_loop_with_config_inner(
                 // not flow through normal finalization: that would emit a false
                 // Complete event and stamp the runtime state Completed. Release only
                 // the immutable workflow snapshot, then preserve the original error.
-                if let Some(skill_manager) = config.skill_manager.as_ref() {
-                    let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
-                    if let Err(release_error) = skill_manager
-                        .release_activation_for_workspace(&state.session_id, workspace.as_deref())
-                        .await
-                    {
-                        tracing::warn!(
-                            "[{}] Failed to release errored workflow activation snapshot: {}",
-                            state.session_id,
-                            release_error
-                        );
-                    }
-                }
+                release_workflow(session, &state.session_id, &config, "errored").await;
                 return Err(error);
             }
         };
 
-        super::session_finalize::finalize_session(
-            state.task_context,
-            completed_version_at_start,
-            session,
-            &event_tx,
-            &state.session_id,
-            &config,
-            state.metrics_collector.as_ref(),
-            sent_complete || defers_terminal_complete(&config),
-            &mut state.runtime_state,
-        )
-        .await;
+        state
+            .finalize(
+                session,
+                &event_tx,
+                &config,
+                completed_version_at_start,
+                sent_complete,
+            )
+            .await;
         if let Some(usage) = state.terminal_usage_after_task {
             // The terminal frame closes the per-session stream. Send it after
             // the owner's committed Task or managed delivery updates.
@@ -540,6 +496,37 @@ async fn run_agent_loop_with_config_inner(
             }
             completion
         }
+    }
+}
+
+impl LoopRunState {
+    fn runtime_identity(&self) -> (String, Option<String>, Option<String>) {
+        (
+            self.runtime_state.run_id.clone(),
+            self.runtime_state.round.last_round_id.clone(),
+            self.runtime_state.execution_id.clone(),
+        )
+    }
+
+    fn finalize<'a>(
+        &'a mut self,
+        session: &'a mut Session,
+        event_tx: &'a mpsc::Sender<AgentEvent>,
+        config: &'a AgentLoopConfig,
+        completed_version_at_start: Option<u64>,
+        sent_complete: bool,
+    ) -> impl std::future::Future<Output = ()> + 'a {
+        finalize_session(
+            self.task_context.take(),
+            completed_version_at_start,
+            session,
+            event_tx,
+            &self.session_id,
+            config,
+            self.metrics_collector.as_ref(),
+            sent_complete || defers_terminal_complete(config),
+            &mut self.runtime_state,
+        )
     }
 }
 

@@ -1,5 +1,8 @@
 //! Role-neutral discovery through the Host's retained canonical read ports.
 
+use crate::session_control::directory::{
+    directory_page, directory_query, MAX_DIRECTORY_CURSOR_BYTES as MAX_CURSOR_BYTES,
+};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,7 +17,7 @@ use super::discovery::{
     arguments, authority_required, authority_unavailable, caller_fingerprint, progress_observation,
     stale, AuthorizedSessionInspectRequest, AuthorizedSessionListRequest, AuthorizedSessionPage,
     AuthorizedSessionTarget, SessionDiscoveryPort, SessionProgressObservation,
-    SupervisorSessionDiscovery, MAX_CURSOR_BYTES, MAX_DIRECTORY_PAGE_SIZE,
+    SupervisorSessionDiscovery,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -47,12 +50,7 @@ impl HostSessionDiscovery {
         request.validate()?;
         let binding = token.binding();
         let caller_sha256 = caller_fingerprint(caller)?;
-        let query = request
-            .query
-            .as_deref()
-            .and_then(bamboo_domain::trim_nonempty)
-            .map(str::to_lowercase);
-        let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
+        let (query, limit) = directory_query(request.query.as_deref(), request.limit);
         let after = request
             .cursor
             .as_ref()
@@ -108,24 +106,12 @@ impl HostSessionDiscovery {
             });
         }
         authorized.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-        if after
-            .as_ref()
-            .is_some_and(|id| !authorized.iter().any(|target| &target.session_id == id))
-        {
-            return Err(stale("cursor target is no longer in the authorized result"));
-        }
-        let mut sessions: Vec<_> = authorized
-            .into_iter()
-            .filter(|target| {
-                after
-                    .as_ref()
-                    .is_none_or(|after| target.session_id > *after)
+        let (sessions, next_after) =
+            directory_page(authorized, after.as_deref(), limit, |target| {
+                &target.session_id
             })
-            .take(limit + 1)
-            .collect();
-        let has_more = sessions.len() > limit;
-        sessions.truncate(limit);
-        let next_cursor = if has_more {
+            .ok_or_else(|| stale("cursor target is no longer in the authorized result"))?;
+        let next_cursor = if let Some(after) = next_after {
             let value = serde_json::to_string(&HostDirectoryCursor {
                 version: 1,
                 grant_id: binding.grant_id,
@@ -133,11 +119,7 @@ impl HostSessionDiscovery {
                 caller_sha256,
                 query,
                 limit,
-                after: sessions
-                    .last()
-                    .expect("nonempty bounded page")
-                    .session_id
-                    .clone(),
+                after,
             })
             .map_err(authority_unavailable)?;
             if value.len() > MAX_CURSOR_BYTES {

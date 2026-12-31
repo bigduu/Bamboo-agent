@@ -7,6 +7,7 @@
 //! `-s/--session <id>` continues an existing session's loop — the headless
 //! equivalent of sending the next chat message.
 
+use bamboo_domain::ResultContext;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -581,7 +582,7 @@ async fn execute(
             .as_deref()
             .map(RunArtifacts::begin)
             .transpose()
-            .map_err(|error| format!("prepare run artifacts: {error}"))?;
+            .error_context("prepare run artifacts")?;
         validate_timeout_secs(args.timeout_secs)?;
         if control.cancellation.is_cancelled() {
             terminal.termination = Some(RunStatus::Cancelled);
@@ -607,7 +608,7 @@ async fn execute(
             None => {
                 let (state, discovery) = AppState::new_for_headless(args.data_dir.clone())
                     .await
-                    .map_err(|error| format!("boot app state: {error}"))?;
+                    .error_context("boot app state")?;
                 (web::Data::new(state), Some(discovery))
             }
         };
@@ -649,7 +650,7 @@ async fn execute(
                 terminal.artifact_session.as_ref().and(terminal.usage),
                 exit.as_ref().err().map(String::as_str),
             )
-            .map_err(|error| format!("write run artifacts: {error}"));
+            .error_context("write run artifacts");
         if let (Err(_), Err(error)) = (&exit, &export) {
             eprintln!("{error}");
         }
@@ -702,7 +703,7 @@ async fn save_prompt_session(state: &AppState, session: &Session) -> Result<(), 
         .storage
         .save_session(session)
         .await
-        .map_err(|e| format!("save session: {e}"))?;
+        .error_context("save session")?;
     if separate_session_index(state) {
         let _ = state.session_store.save_session(session).await;
     }
@@ -746,7 +747,7 @@ async fn run_session(
         let project = state
             .project_store
             .get(project_id)
-            .map_err(|error| format!("validate --project-id: {error}"))?;
+            .error_context("validate --project-id")?;
         if project.status != bamboo_domain::ProjectStatus::Active {
             return Err(format!("Project '{project_id}' is archived"));
         }
@@ -773,15 +774,13 @@ async fn run_session(
                 return Err(format!("session '{id}' is not a root session"));
             }
             if let Some(project_id) = requested_project.as_ref() {
-                let current = match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(&existing) {
-                    bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => Some(project_id),
-                    bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-                    bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-                        return Err(format!(
-                            "session '{id}' carries an invalid Project identity '{raw}': {message}"
-                        ));
-                    }
-                };
+                let current =
+                    bamboo_engine::project_context::ProjectContextResolver::checked_project_id(
+                        &existing,
+                        |raw, message| {
+                            format!("session '{id}' carries an invalid Project identity '{raw}': {message}")
+                        },
+                    )?;
                 if current.as_ref() != Some(project_id) {
                     return Err(format!(
                         "session '{id}' belongs to Project {}; --project-id cannot reassign it",
@@ -810,25 +809,18 @@ async fn run_session(
                                 &provider,
                                 &state.provider_registry,
                             )
-                            .map_err(|error| {
-                                format!("resolve headless inherited provider: {error}")
-                            })?;
+                            .error_context("resolve headless inherited provider")?;
                         let model =
                             bamboo_engine::model_config_helper::get_default_model_for_provider(
                                 &config_snapshot,
                                 &provider,
                             )
-                            .map_err(|error| {
-                                format!("resolve headless inherited model: {error}")
-                            })?;
+                            .error_context("resolve headless inherited model")?;
                         inherited = Some(bamboo_domain::ProviderModelRef::new(provider, model));
                     }
                 }
                 if let Some(mut target) = inherited {
-                    if target.provider.trim().is_empty()
-                        || target.model.trim().is_empty()
-                        || target.model.trim() == "unknown"
-                    {
+                    if target.is_placeholder() {
                         return Err(
                             "invalid headless inherited provider/model reference".to_string()
                         );
@@ -840,13 +832,13 @@ async fn run_session(
                             &target.provider,
                             &state.provider_registry,
                         )
-                        .map_err(|error| format!("resolve headless inherited provider: {error}"))?;
+                        .error_context("resolve headless inherited provider")?;
                     bamboo_engine::model_config_helper::try_resolve_exact_model(
                         &config_snapshot,
                         &state.provider_registry,
                         &target,
                     )
-                    .map_err(|error| format!("admit headless inherited model: {error}"))?;
+                    .error_context("admit headless inherited model")?;
                     session_model_ref = Some(target);
                 }
             }
@@ -865,7 +857,7 @@ async fn run_session(
                 requested_project.as_ref(),
                 workspace_display.as_deref(),
             )
-            .map_err(|error| format!("validate headless workspace: {error}"))?;
+            .error_context("validate headless workspace")?;
             // A fresh CLI root without a target relies on the execute handler's
             // default route. Check availability without pinning a model or
             // exposing registry details. A resumed root can have its own route.
@@ -913,13 +905,13 @@ async fn run_session(
                     .storage
                     .save_session(&session)
                     .await
-                    .map_err(|e| format!("save session: {e}"))?;
+                    .error_context("save session")?;
                 if separate_session_index(&state) {
                     state
                         .session_store
                         .save_session(&session)
                         .await
-                        .map_err(|e| format!("index session: {e}"))?;
+                        .error_context("index session")?;
                 }
             }
             id
@@ -988,8 +980,8 @@ async fn run_session(
             )
         })
         .await
-        .map_err(|error| format!("prepare local recovery worker: {error}"))?
-        .map_err(|error| format!("prepare local recovery: {error}"))?;
+        .error_context("prepare local recovery worker")?
+        .error_context("prepare local recovery")?;
         terminal.recovery = Some(prepared);
     }
 
@@ -1014,7 +1006,7 @@ async fn run_session(
                 .storage
                 .load_session(&session_id)
                 .await
-                .map_err(|e| format!("load session: {e}"))?
+                .error_context("load session")?
                 .ok_or_else(|| "session vanished".to_string())?,
         };
         terminal.check_saved_approval(&session, output)?;
@@ -1046,7 +1038,7 @@ async fn run_session(
                     .session_store
                     .root_actor_input_required(&session)
                     .await
-                    .map_err(|error| format!("classify headless prompt: {error}"))?);
+                    .error_context("classify headless prompt")?);
         let mut settings_changed = false;
         if !protocol_resume {
             if let Some(mode) = requested_permission_mode {
@@ -1079,7 +1071,7 @@ async fn run_session(
                 bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
             let prompt = envelope
                 .to_provider_message()
-                .map_err(|error| format!("prepare headless prompt: {error}"))?;
+                .error_context("prepare headless prompt")?;
             // Persist changed settings against the original transcript only.
             // The Actor must checkpoint the queued prompt with its Inbox cursor.
             if settings_changed {
@@ -1098,7 +1090,7 @@ async fn run_session(
                     &expected,
                 )
                 .await
-                .map_err(|error| format!("admit headless prompt: {error}"))?;
+                .error_context("admit headless prompt")?;
             prompt
         } else {
             Message::user(args.prompt.clone())
@@ -1123,7 +1115,7 @@ async fn run_session(
                     permission_mode,
                     originals.as_ref(),
                 )
-                .map_err(|error| format!("checkpoint run prompt: {error}"))?;
+                .error_context("checkpoint run prompt")?;
         }
     }
 
@@ -1806,11 +1798,11 @@ fn resolve_headless_target(
             let provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
                 config, provider, registry,
             )
-            .map_err(|error| format!("resolve headless provider: {error}"))?;
+            .error_context("resolve headless provider")?;
             let model = bamboo_engine::model_config_helper::get_default_model_for_provider(
                 config, &provider,
             )
-            .map_err(|error| format!("resolve headless model: {error}"))?;
+            .error_context("resolve headless model")?;
             Some(bamboo_domain::ProviderModelRef::new(provider, model))
         }
         (None, None) => None,
@@ -1821,9 +1813,9 @@ fn resolve_headless_target(
             &target.provider,
             registry,
         )
-        .map_err(|error| format!("resolve headless provider: {error}"))?;
+        .error_context("resolve headless provider")?;
         bamboo_engine::model_config_helper::try_resolve_exact_model(config, registry, target)
-            .map_err(|error| format!("admit headless model: {error}"))?;
+            .error_context("admit headless model")?;
     }
     Ok(session_model_ref)
 }

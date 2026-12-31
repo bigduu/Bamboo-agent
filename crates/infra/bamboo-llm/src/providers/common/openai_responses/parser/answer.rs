@@ -1,4 +1,5 @@
 use crate::types::LLMChunk;
+use bamboo_domain::JsonFields;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -36,9 +37,9 @@ impl SeenOutput {
 impl Answer {
     pub(super) fn part(&mut self, event: &Value, part: &Value, done: bool) -> Option<LLMChunk> {
         // Added parts can include a snapshot that overlaps future deltas.
-        let delta = part.get("delta").and_then(Value::as_str);
+        let delta = part.str_field("delta");
         let text = if done {
-            part.get("text").and_then(Value::as_str).or(delta)
+            part.str_field("text").or(delta)
         } else {
             delta
         }?;
@@ -88,7 +89,7 @@ impl Answer {
             .as_array()?
             .iter()
             .filter(|part| part["type"] == "output_text")
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .filter_map(|part| part.str_field("text"))
             .collect();
         if text.is_empty() || !self.accept_item(id, true) {
             return None;

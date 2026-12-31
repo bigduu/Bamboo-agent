@@ -133,28 +133,19 @@ pub struct ChildSessionRuntimeState {
     pub completed_ids: Vec<String>,
 }
 
-/// When to release a parent wait. Individual child outcomes may open a
-/// reasoning turn while an unfinished wait remains armed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ChildWaitPolicy {
-    /// Release the wait when every tracked child reaches a terminal state.
-    #[default]
-    All,
-    /// Release the wait when any tracked child reaches a terminal state.
-    Any,
-    /// Release the wait immediately on error/timeout/cancelled, otherwise wait
-    /// for all children to complete successfully.
-    FirstError,
-}
-
-impl ChildWaitPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Any => "any",
-            Self::FirstError => "first_error",
-        }
+crate::wire_enum! {
+    /// When to release a parent wait. Individual child outcomes may open a
+    /// reasoning turn while an unfinished wait remains armed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum ChildWaitPolicy {
+        /// Release the wait when every tracked child reaches a terminal state.
+        #[default]
+        All => "all",
+        /// Release the wait when any tracked child reaches a terminal state.
+        Any => "any",
+        /// Release the wait immediately on error/timeout/cancelled, otherwise wait
+        /// for all children to complete successfully.
+        FirstError => "first_error",
     }
 }
 
@@ -476,40 +467,25 @@ pub struct PlanModeState {
     pub status: PlanModeStatus,
 }
 
-/// Session-scoped permission behavior.
-///
-/// `Bypass` preserves the existing behavior: ordinary approval gates are
-/// skipped, while hard-dangerous and explicitly configured always-ask
-/// operations can still require confirmation. `Auto` is the stronger,
-/// explicitly selected mode: no approval request is emitted, while hard policy
-/// denials (for example platform or explicit deny rules) remain denials.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionPermissionMode {
-    #[default]
-    Default,
-    Bypass,
-    Auto,
+crate::wire_enum! {
+    /// Session-scoped permission behavior.
+    ///
+    /// `Bypass` preserves the existing behavior: ordinary approval gates are
+    /// skipped, while hard-dangerous and explicitly configured always-ask
+    /// operations can still require confirmation. `Auto` is the stronger,
+    /// explicitly selected mode: no approval request is emitted, while hard policy
+    /// denials (for example platform or explicit deny rules) remain denials.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum SessionPermissionMode {
+        #[default]
+        Default => "default",
+        Bypass => "bypass",
+        Auto => "auto",
+    }
+    pub fn from_audit_str;
 }
 
 impl SessionPermissionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Bypass => "bypass",
-            Self::Auto => "auto",
-        }
-    }
-
-    pub fn from_audit_str(value: &str) -> Option<Self> {
-        match value {
-            "default" => Some(Self::Default),
-            "bypass" => Some(Self::Bypass),
-            "auto" => Some(Self::Auto),
-            _ => None,
-        }
-    }
-
     fn is_default(&self) -> bool {
         *self == Self::Default
     }
@@ -728,31 +704,7 @@ impl AgentRuntimeState {
 
 impl Default for AgentRuntimeState {
     fn default() -> Self {
-        Self {
-            version: AGENT_RUNTIME_STATE_VERSION,
-            run_id: String::new(),
-            execution_id: None,
-            status: AgentStatusState::Idle,
-            round: RoundRuntimeState::default(),
-            suspension: None,
-            prompt: PromptRuntimeState::default(),
-            tools: ToolRuntimeState::default(),
-            memory: MemoryRuntimeState::default(),
-            llm: LlmRuntimeState::default(),
-            children: ChildSessionRuntimeState::default(),
-            waiting_for_children: None,
-            waiting_for_bash: None,
-            waiting_for_conditions: None,
-            checkpoints: Vec::new(),
-            hook_contexts: Vec::new(),
-            stop_hook_forced_continuations: 0,
-            plan_mode: None,
-            read_only: false,
-            permission_mode: SessionPermissionMode::Default,
-            bypass_permissions: false,
-            no_human_approver: false,
-            last_human_input: None,
-        }
+        Self::new(String::new())
     }
 }
 

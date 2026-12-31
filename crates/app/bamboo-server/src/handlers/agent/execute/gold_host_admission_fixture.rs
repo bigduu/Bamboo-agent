@@ -405,8 +405,8 @@ async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static 
     let id = "host-goal-progress";
     let mut session = owned_http_session(&state, id);
     session.set_workspace_path_meta(workspace.to_string_lossy());
-    session.metadata.insert(
-        GOLD_CONFIG_METADATA_KEY.into(),
+    session.set_raw_metadata(
+        GOLD_CONFIG_METADATA_KEY,
         json!({
             "enabled": true,
             "auto_continue_enabled": true,

@@ -138,9 +138,7 @@ fn selected<'a>(board: &'a Snapshot, project: &ProjectId, ids: &[String]) -> Res
         let Some((work, signals)) = rows.get_mut(request.work_id.as_str()) else {
             continue;
         };
-        if request.generation != work.generation
-            || request.contract_revision != work.contract_revision
-        {
+        if !request.matches_work_revision(work) {
             continue;
         }
         signals.request_seq = signals.request_seq.max(request.updated_seq);

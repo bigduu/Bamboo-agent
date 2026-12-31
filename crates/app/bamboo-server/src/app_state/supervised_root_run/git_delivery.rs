@@ -67,9 +67,7 @@ impl SupervisedRootRunController {
             .store
             .with_unscoped_supervisor_root_state(caller, &supervisor, target, move |_, root| {
                 let fact = root
-                    .runtime_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
+                    .supervised_root_outcomes()
                     .and_then(|outcomes| outcomes.facts.iter().find(|fact| fact.run_id == run));
                 let Some(fact) = fact.filter(|fact| {
                     fact.verified_final_message(root) == Some(&expected.final_message)

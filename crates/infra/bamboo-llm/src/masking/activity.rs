@@ -1,4 +1,5 @@
 //! Totals belong to the provider instance. Keep all samples and tokens out.
+use bamboo_domain::poison::recover_silently;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -42,13 +43,10 @@ pub(crate) struct Counters(Arc<Mutex<Activity>>);
 
 impl Counters {
     pub(crate) fn snapshot(&self) -> Activity {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        recover_silently(self.0.lock()).clone()
     }
 
     pub(super) fn add(&self, delta: Activity) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .merge(delta);
+        recover_silently(self.0.lock()).merge(delta);
     }
 }

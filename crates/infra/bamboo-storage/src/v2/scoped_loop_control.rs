@@ -2,7 +2,7 @@
 //! No new scheduler, recovery permission or second input transaction is created.
 use super::root_actor_runtime::{conflict, RootActorWriteProof};
 use super::*;
-use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
+use crate::session_inbox::{FileSessionInbox, OwnedFilesystem};
 use bamboo_domain::{
     ScopedLoopControlBinding, ScopedLoopControlCheckpoint, ScopedLoopControlClaim,
     SessionActivationPort,
@@ -131,12 +131,10 @@ fn read_committed(directory: &Path) -> io::Result<Session> {
     supervisor::validate_overlay(&main, Some(&side))?;
     main.check_conversation_generation(&side)
         .map_err(conflict)?;
-    if main.id != side.id
-        || main.created_at != side.created_at
-        || main.kind != SessionKind::Root
+    if !main.same_birth(&side)
+        || !main.has_ordinary_root_authority()
         || main.parent_session_id.is_some()
         || main.spawn_depth != 0
-        || !main.authority_identity.is_ordinary()
     {
         return Err(conflict(
             "scoped Loop canonical checkpoint identity changed",
@@ -436,13 +434,8 @@ impl SessionStoreV2 {
                 .and_then(|any| any.downcast_ref::<FileSessionInbox>())
                 .ok_or_else(|| conflict("scoped Loop requires the canonical concrete Inbox"))?
                 .bind_scoped_checkpoint(request.owner, &self.sessions_dir)?;
-            let (directory, filesystem) = inbox
-                .filesystem_with_authority(
-                    &binding.target_session_id,
-                    InboxAuthority::Root {
-                        _guard: guards.physical.clone(),
-                    },
-                )
+            let (directory, filesystem) = guards
+                .inbox_filesystem(&inbox, &binding.target_session_id)
                 .await
                 .map_err(conflict)?;
             let canonical = self
@@ -509,12 +502,7 @@ impl SessionStoreV2 {
                 || request.session.root_tool_authority_revision
                     != canonical.root_tool_authority_revision
                 || request.session.root_orchestration_only != canonical.root_orchestration_only
-                || request
-                    .session
-                    .agent_runtime_state
-                    .as_ref()
-                    .and_then(|runtime| runtime.execution_id.as_deref())
-                    != Some(binding.execution_id.as_str())
+                || request.session.runtime_execution_id() != Some(binding.execution_id.as_str())
             {
                 return Err(conflict(
                     "scoped Loop candidate is not the current canonical lifetime/execution",
@@ -609,10 +597,9 @@ impl SessionStoreV2 {
             match self.load_execution_admission_unchecked(&target).await {
                 Ok(Some(canonical)) => *request.session = canonical,
                 _ => {
-                    request.session.metadata.insert(
-                        bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY.into(),
-                        "true".into(),
-                    );
+                    request
+                        .session
+                        .set_raw_metadata(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY, "true");
                 }
             }
         }
@@ -629,8 +616,7 @@ impl SessionStoreV2 {
     ) -> io::Result<()> {
         let binding = request.binding;
         validate_session_id(&binding.target_session_id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
         let session = self
             .acquire_session_write_lock(&binding.target_session_id, SaveKind::Runtime)
             .await?;
@@ -657,12 +643,7 @@ impl SessionStoreV2 {
             return Err(conflict("target retirement canonical lifetime changed"));
         }
         if !native_inert {
-            if committed
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|state| state.execution_id.as_deref())
-                != Some(binding.execution_id.as_str())
-            {
+            if committed.runtime_execution_id() != Some(binding.execution_id.as_str()) {
                 return Err(conflict("target retirement canonical execution changed"));
             }
             if let Some(root) = &root {
@@ -677,13 +658,8 @@ impl SessionStoreV2 {
             .and_then(|value| value.downcast_ref::<FileSessionInbox>())
             .ok_or_else(|| conflict("target retirement requires its concrete Inbox"))?;
         let inbox = inbox.bind_scoped_checkpoint(request.owner, &self.sessions_dir)?;
-        let (dir, filesystem) = inbox
-            .filesystem_with_authority(
-                &binding.target_session_id,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (dir, filesystem) = guards
+            .inbox_filesystem(&inbox, &binding.target_session_id)
             .await
             .map_err(conflict)?;
         let filesystem = filesystem.with_runtime_retainer(request.retain, binding.clone());

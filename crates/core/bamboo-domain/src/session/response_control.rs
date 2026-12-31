@@ -235,9 +235,7 @@ pub fn consumed_pending_permission(
     }
     let consumed = |session: &Session| {
         session
-            .metadata
-            .get(CONSUMED_RESPONSE_OCCURRENCES_KEY)
-            .and_then(|encoded| serde_json::from_str::<Vec<ResponseOccurrence>>(encoded).ok())
+            .metadata_json::<Vec<ResponseOccurrence>>(CONSUMED_RESPONSE_OCCURRENCES_KEY)
             .is_some_and(|occurrences| occurrences.contains(&occurrence))
     };
     (!consumed(before) && consumed(after)).then_some(occurrence)

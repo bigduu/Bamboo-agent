@@ -52,10 +52,10 @@ pub async fn session_detail(state: web::Data<AppState>, path: web::Path<String>)
     let session_id = path.into_inner();
     match state.metrics_service.session_detail(&session_id).await {
         Ok(Some(detail)) => HttpResponse::Ok().json(detail),
-        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Metrics for session not found"),
-            "session_id": session_id,
-        })),
+        Ok(None) => HttpResponse::NotFound().json(crate::error::session_error_body(
+            "Metrics for session not found",
+            &session_id,
+        )),
         Err(error) => internal_error(error),
     }
 }

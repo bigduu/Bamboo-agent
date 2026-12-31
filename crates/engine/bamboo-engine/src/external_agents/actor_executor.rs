@@ -2,7 +2,7 @@
 //! Protocol routing and worker launch do not interpret vendor-specific fields.
 
 use super::config::ExternalAgentProfile;
-use bamboo_config::{Config, SubagentsConfig};
+use bamboo_config::{CodexApprovalPolicy, CodexAuthMode, CodexSandbox, Config, SubagentsConfig};
 use bamboo_subagent::provision::ExecutorSpec;
 
 /// Convert the durable typed `subagents` section into the exact worker
@@ -86,12 +86,12 @@ fn build(
     })
 }
 
-fn codex_auth_mode_name(mode: bamboo_config::CodexAuthMode) -> String {
+fn codex_auth_mode_name(mode: CodexAuthMode) -> String {
     match mode {
-        bamboo_config::CodexAuthMode::Inherit => "inherit",
-        bamboo_config::CodexAuthMode::ApiKey => "api_key",
-        bamboo_config::CodexAuthMode::Custom => "custom",
-        bamboo_config::CodexAuthMode::Bamboo => "bamboo",
+        CodexAuthMode::Inherit => "inherit",
+        CodexAuthMode::ApiKey => "api_key",
+        CodexAuthMode::Custom => "custom",
+        CodexAuthMode::Bamboo => "bamboo",
     }
     .to_string()
 }
@@ -111,32 +111,28 @@ fn codex_mode_name(mode: bamboo_config::CodexMode) -> String {
     .to_string()
 }
 
-fn codex_sandbox_name(sandbox: bamboo_config::CodexSandbox) -> String {
+fn codex_sandbox_name(sandbox: CodexSandbox) -> String {
     match sandbox {
-        bamboo_config::CodexSandbox::ReadOnly => "read-only",
-        bamboo_config::CodexSandbox::WorkspaceWrite => "workspace-write",
-        bamboo_config::CodexSandbox::DangerFullAccess => "danger-full-access",
+        CodexSandbox::ReadOnly => "read-only",
+        CodexSandbox::WorkspaceWrite => "workspace-write",
+        CodexSandbox::DangerFullAccess => "danger-full-access",
     }
     .to_string()
 }
 
-fn codex_approval_policy_name(policy: bamboo_config::CodexApprovalPolicy) -> String {
+fn codex_approval_policy_name(policy: CodexApprovalPolicy) -> String {
     match policy {
-        bamboo_config::CodexApprovalPolicy::Never => "never",
-        bamboo_config::CodexApprovalPolicy::OnFailure => "on-failure",
-        bamboo_config::CodexApprovalPolicy::OnRequest => "on-request",
+        CodexApprovalPolicy::Never => "never",
+        CodexApprovalPolicy::OnFailure => "on-failure",
+        CodexApprovalPolicy::OnRequest => "on-request",
     }
     .to_string()
 }
 
-fn codex_base_url(
-    config: &Config,
-    mode: bamboo_config::CodexAuthMode,
-    custom: Option<String>,
-) -> Option<String> {
+fn codex_base_url(config: &Config, mode: CodexAuthMode, custom: Option<String>) -> Option<String> {
     match mode {
-        bamboo_config::CodexAuthMode::Custom => custom,
-        bamboo_config::CodexAuthMode::Bamboo => {
+        CodexAuthMode::Custom => custom,
+        CodexAuthMode::Bamboo => {
             let scheme = if config.server.tls.is_some() {
                 "https"
             } else {
@@ -147,7 +143,7 @@ fn codex_base_url(
                 config.server.port
             ))
         }
-        bamboo_config::CodexAuthMode::Inherit | bamboo_config::CodexAuthMode::ApiKey => None,
+        CodexAuthMode::Inherit | CodexAuthMode::ApiKey => None,
     }
 }
 

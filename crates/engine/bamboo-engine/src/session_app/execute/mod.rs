@@ -172,17 +172,15 @@ fn prepare_loaded_execute(
         session.reasoning_effort = effective_reasoning_effort;
     }
 
-    session
-        .metadata
-        .insert("model_source".to_string(), model_source.to_string());
+    session.set_raw_metadata("model_source", model_source.to_string());
 
     if effective_reasoning_effort.is_some() {
-        session.metadata.insert(
-            "reasoning_effort_source".to_string(),
+        session.set_raw_metadata(
+            "reasoning_effort_source",
             reasoning_effort_source.to_string(),
         );
-        session.metadata.insert(
-            "reasoning_effort_compat".to_string(),
+        session.set_raw_metadata(
+            "reasoning_effort_compat",
             effective_reasoning_effort
                 .map(ReasoningEffort::as_str)
                 .unwrap_or_default()

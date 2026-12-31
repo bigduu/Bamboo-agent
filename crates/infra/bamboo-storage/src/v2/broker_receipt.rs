@@ -6,8 +6,7 @@
 
 use super::*;
 use bamboo_domain::{
-    ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution, SessionMessageId,
-    PARENT_QUESTION_REQUEST_KEY,
+    ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution, PARENT_QUESTION_REQUEST_KEY,
 };
 
 const RECEIPTS_FILE: &str = "broker-terminal-receipts.v1.json";
@@ -258,7 +257,7 @@ fn completion_identity_matches(
 ) -> bool {
     let expected_error = match receipt.terminal_error.as_ref() {
         Some(error) => match serde_json::to_vec(error) {
-            Ok(bytes) => Some(format!("{:x}", Sha256::digest(bytes))),
+            Ok(bytes) => Some(bamboo_domain::sha256_hex(&bytes)),
             Err(_) => return false,
         },
         None => None,
@@ -289,9 +288,7 @@ pub(super) fn reject_replaying_published_source(
     let Some(raw) = incoming.metadata.get(COMPLETION_SOURCE_KEY) else {
         return Ok(());
     };
-    if raw.len() > 8192 {
-        return Err(invalid("pending terminal source exceeds bound"));
-    }
+    crate::invalid_data_if(raw.len() > 8192, "pending terminal source exceeds bound")?;
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| invalid("invalid terminal source phase"))?;
     if value.get("pending_confirmation").is_none() {
@@ -302,9 +299,7 @@ pub(super) fn reject_replaying_published_source(
     let Some(raw) = latest.metadata.get(COMPLETION_SOURCE_KEY) else {
         return Ok(());
     };
-    if raw.len() > 8192 {
-        return Err(invalid("canonical terminal source exceeds bound"));
-    }
+    crate::invalid_data_if(raw.len() > 8192, "canonical terminal source exceeds bound")?;
     let current: serde_json::Value = serde_json::from_str(raw)
         .map_err(|_| invalid("invalid canonical terminal source phase"))?;
     if current.get("pending_confirmation").is_some() {
@@ -392,10 +387,7 @@ fn prefix_matches(receipt: &BrokerTerminalReceipt, session: &Session) -> io::Res
     if receipt.terminal_status != "suspended" {
         return Ok(false);
     }
-    let Some(question) = session
-        .metadata
-        .get(PARENT_QUESTION_REQUEST_KEY)
-        .and_then(|raw| serde_json::from_str::<ParentQuestion>(raw).ok())
+    let Some(question) = session.metadata_json::<ParentQuestion>(PARENT_QUESTION_REQUEST_KEY)
     else {
         return Ok(false);
     };
@@ -420,10 +412,8 @@ fn prefix_matches(receipt: &BrokerTerminalReceipt, session: &Session) -> io::Res
         return Ok(false);
     }
     pair.content = format!("Clarification needed: {}", question.question);
-    if SessionMessageId::stable(
-        "direct-parent-question-result-v1",
-        &serde_json::to_value(pair).map_err(|_| invalid("invalid parent question pair"))?,
-    ) != question.paired_result_digest
+    if ParentQuestion::result_digest(pair).ok_or_else(|| invalid("invalid parent question pair"))?
+        != question.paired_result_digest
     {
         return Ok(false);
     }
@@ -435,19 +425,17 @@ async fn read_ledger(dir: &Path) -> io::Result<ReceiptLedger> {
         Ok(bytes) => {
             let ledger: ReceiptLedger = serde_json::from_slice(&bytes)
                 .map_err(|_| invalid("invalid Host broker receipt ledger"))?;
-            if ledger
-                .receipts
-                .iter()
-                .chain(ledger.acknowledged_anchor.iter())
-                .any(|receipt| {
-                    !valid_parent_mailbox(&receipt.parent_mailbox)
-                        || !completeness_matches_receipt(receipt)
-                })
-            {
-                return Err(invalid(
-                    "invalid Host broker receipt route or completeness proof",
-                ));
-            }
+            crate::invalid_data_if(
+                ledger
+                    .receipts
+                    .iter()
+                    .chain(ledger.acknowledged_anchor.iter())
+                    .any(|receipt| {
+                        !valid_parent_mailbox(&receipt.parent_mailbox)
+                            || !completeness_matches_receipt(receipt)
+                    }),
+                "invalid Host broker receipt route or completeness proof",
+            )?;
             Ok(ledger)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ReceiptLedger::default()),
@@ -504,74 +492,65 @@ impl SessionStoreV2 {
     /// after the whole scan has passed, so the existing receipt recovery and
     /// ACK APIs can address them on an independently reopened store.
     pub async fn discover_unconfirmed_broker_terminal_children(&self) -> io::Result<Vec<Session>> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         if !real_receipt_directory(&self.sessions_dir).await? {
             return Ok(Vec::new());
         }
 
         let mut seen_ids = HashSet::new();
-        let mut roots = 0usize;
-        let mut children = 0usize;
+        let mut roots = MAX_RECEIPT_SCAN_ROOTS;
+        let mut children = MAX_RECEIPT_SCAN_CHILDREN;
+        // IDs are global, but root and child directories have distinct budgets.
+        let mut next_session = async |entries: &mut fs::ReadDir, kind: SessionKind| {
+            let (name, remaining) = match kind {
+                SessionKind::Root => ("Root", &mut roots),
+                SessionKind::Child => ("Child", &mut children),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let ty = fs::symlink_metadata(&path).await?.file_type();
+                if ty.is_file() {
+                    continue;
+                }
+                if !ty.is_dir() {
+                    let reason = if ty.is_symlink() {
+                        format!("broker receipt scan encountered a symlinked {name}")
+                    } else {
+                        format!("broker receipt scan encountered an invalid {name} entry")
+                    };
+                    return Err(invalid(reason));
+                }
+                if *remaining == 0 {
+                    return Err(invalid(format!(
+                        "broker receipt {name} scan limit exceeded"
+                    )));
+                }
+                *remaining -= 1;
+                let id = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| invalid(format!("broker receipt {name} ID is not UTF-8")))?;
+                validate_session_id(&id)?;
+                if !seen_ids.insert(id.clone()) {
+                    return Err(invalid("ambiguous broker receipt Session ID"));
+                }
+                return Ok(Some((id, path)));
+            }
+            Ok(None)
+        };
         let mut candidates = Vec::new();
         let mut root_entries = fs::read_dir(&self.sessions_dir).await?;
-        while let Some(root_entry) = root_entries.next_entry().await? {
-            let root_dir = root_entry.path();
-            let root_meta = fs::symlink_metadata(&root_dir).await?;
-            if root_meta.file_type().is_symlink() {
-                return Err(invalid("broker receipt scan encountered a symlinked Root"));
-            }
-            if root_meta.file_type().is_file() {
-                continue;
-            }
-            if !root_meta.file_type().is_dir() {
-                return Err(invalid(
-                    "broker receipt scan encountered an invalid Root entry",
-                ));
-            }
-            roots += 1;
-            if roots > MAX_RECEIPT_SCAN_ROOTS {
-                return Err(invalid("broker receipt Root scan limit exceeded"));
-            }
-            let root_id = root_entry
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("broker receipt Root ID is not UTF-8"))?;
-            validate_session_id(&root_id)?;
-            if !seen_ids.insert(root_id.clone()) {
-                return Err(invalid("ambiguous broker receipt Session ID"));
-            }
+        while let Some((root_id, root_dir)) =
+            next_session(&mut root_entries, SessionKind::Root).await?
+        {
             let children_dir = root_dir.join("children");
             if !real_receipt_directory(&children_dir).await? {
                 continue;
             }
             let mut child_entries = fs::read_dir(&children_dir).await?;
-            while let Some(child_entry) = child_entries.next_entry().await? {
-                let child_dir = child_entry.path();
-                let child_meta = fs::symlink_metadata(&child_dir).await?;
-                if child_meta.file_type().is_symlink() {
-                    return Err(invalid("broker receipt scan encountered a symlinked Child"));
-                }
-                if child_meta.file_type().is_file() {
-                    continue;
-                }
-                if !child_meta.file_type().is_dir() {
-                    return Err(invalid(
-                        "broker receipt scan encountered an invalid Child entry",
-                    ));
-                }
-                children += 1;
-                if children > MAX_RECEIPT_SCAN_CHILDREN {
-                    return Err(invalid("broker receipt Child scan limit exceeded"));
-                }
-                let child_id = child_entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| invalid("broker receipt Child ID is not UTF-8"))?;
-                validate_session_id(&child_id)?;
-                if !seen_ids.insert(child_id.clone()) {
-                    return Err(invalid("ambiguous broker receipt Session ID"));
-                }
+            while let Some((child_id, child_dir)) =
+                next_session(&mut child_entries, SessionKind::Child).await?
+            {
                 let receipt_path = child_dir.join(RECEIPTS_FILE);
                 if !real_receipt_file(&receipt_path).await? {
                     continue;
@@ -672,7 +651,7 @@ impl SessionStoreV2 {
     async fn broker_receipt_dir(&self, session_id: &str) -> io::Result<PathBuf> {
         let path = self
             .session_json_path(session_id)
-            .await?
+            .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Child session missing"))?;
         Ok(path
             .parent()
@@ -740,7 +719,8 @@ impl SessionStoreV2 {
             .await
     }
 
-    async fn prepare_terminal_receipt(
+    /// Stage the exact route with the independently verified tool yield and history, if present.
+    pub async fn prepare_terminal_receipt(
         &self,
         session: &Session,
         route: BrokerTerminalRoute<'_>,
@@ -790,15 +770,13 @@ impl SessionStoreV2 {
             session.last_run_status().as_deref(),
             Some("error" | "cancelled")
         );
-        if failed
-            != terminal_error
-                .as_ref()
-                .is_some_and(|error| !error.is_empty())
-        {
-            return Err(invalid(
-                "Child broker terminal error proof missing or unexpected",
-            ));
-        }
+        crate::invalid_data_if(
+            failed
+                != terminal_error
+                    .as_ref()
+                    .is_some_and(|error| !error.is_empty()),
+            "Child broker terminal error proof missing or unexpected",
+        )?;
         if proof.is_none()
             && session.last_run_status().as_deref() == Some("completed")
             && !session.messages.last().is_some_and(|message| {
@@ -909,7 +887,8 @@ impl SessionStoreV2 {
             .await
     }
 
-    async fn commit_terminal_receipt(
+    /// Confirm a prepared route against canonical storage, including the live history proof when supplied.
+    pub async fn commit_terminal_receipt(
         &self,
         session: &Session,
         activation_run_id: &str,
@@ -931,14 +910,12 @@ impl SessionStoreV2 {
                 item.created_at == session.created_at && item.activation_run_id == activation_run_id
             })
             .ok_or_else(|| invalid("prepared broker receipt missing"))?;
-        if receipt.terminal_completeness.as_ref() != completeness.map(|host| &host.proof)
-            || receipt.required_execution_epoch
-                != completeness.map(HostTerminalCompleteness::execution_epoch)
-        {
-            return Err(invalid(
-                "live Host terminal completeness proof missing or changed",
-            ));
-        }
+        crate::invalid_data_if(
+            receipt.terminal_completeness.as_ref() != completeness.map(|host| &host.proof)
+                || receipt.required_execution_epoch
+                    != completeness.map(HostTerminalCompleteness::execution_epoch),
+            "live Host terminal completeness proof missing or changed",
+        )?;
         let terminal_checkpoint_matches = durable.last_run_status().as_deref()
             == Some(receipt.terminal_status.as_str())
             && durable.last_run_error() == receipt.terminal_error;
@@ -951,15 +928,13 @@ impl SessionStoreV2 {
             && pending_completion_matches(receipt, session)
             && durable.metadata.get(COMPLETION_SOURCE_KEY)
                 == session.metadata.get(COMPLETION_SOURCE_KEY);
-        if !identity_matches(receipt, session)
-            || !prefix_matches(receipt, &durable)?
-            || !completeness_prefix_matches(receipt, &durable)?
-            || !(terminal_checkpoint_matches || staged_checkpoint_matches)
-        {
-            return Err(invalid(
-                "Child broker terminal was not canonically checkpointed",
-            ));
-        }
+        crate::invalid_data_if(
+            !identity_matches(receipt, session)
+                || !prefix_matches(receipt, &durable)?
+                || !completeness_prefix_matches(receipt, &durable)?
+                || !(terminal_checkpoint_matches || staged_checkpoint_matches),
+            "Child broker terminal was not canonically checkpointed",
+        )?;
         let must_publish = !receipt.committed;
         if must_publish {
             receipt.committed = true;
@@ -990,24 +965,20 @@ impl SessionStoreV2 {
         expected: &Session,
         published_source: &str,
     ) -> io::Result<Session> {
-        if !receipt.committed || published_source.len() > 4096 {
-            return Err(invalid(
-                "broker terminal source requires a committed bounded receipt",
-            ));
-        }
+        crate::invalid_data_if(
+            !receipt.committed || published_source.len() > 4096,
+            "broker terminal source requires a committed bounded receipt",
+        )?;
         let published: serde_json::Value = serde_json::from_str(published_source)
             .map_err(|_| invalid("invalid published broker terminal source"))?;
         let published_identity: PendingCompletionIdentity = serde_json::from_str(published_source)
             .map_err(|_| invalid("invalid published broker terminal source identity"))?;
-        if !completion_identity_matches(receipt, &published_identity) {
-            return Err(invalid(
-                "published broker terminal source does not match receipt",
-            ));
-        }
+        crate::invalid_data_if(
+            !completion_identity_matches(receipt, &published_identity),
+            "published broker terminal source does not match receipt",
+        )?;
         let mut published_expected = expected.clone();
-        published_expected
-            .metadata
-            .insert(COMPLETION_SOURCE_KEY.into(), published_source.into());
+        published_expected.set_raw_metadata(COMPLETION_SOURCE_KEY, published_source);
         published_expected.set_last_run_status(&receipt.terminal_status);
         if let Some(error) = receipt.terminal_error.as_ref() {
             published_expected.set_last_run_error(error);
@@ -1015,17 +986,11 @@ impl SessionStoreV2 {
             published_expected.clear_last_run_error();
         }
         published_expected.synchronize_terminal_runtime_status();
-        if expected
-            .metadata
-            .get(COMPLETION_SOURCE_KEY)
-            .map(String::as_str)
-            != Some(published_source)
-        {
-            if !staged_terminal_matches(receipt, expected) {
-                return Err(invalid(
-                    "broker terminal source is not the expected pending Run",
-                ));
-            }
+        if expected.raw_metadata(COMPLETION_SOURCE_KEY) != Some(published_source) {
+            crate::invalid_data_if(
+                !staged_terminal_matches(receipt, expected),
+                "broker terminal source is not the expected pending Run",
+            )?;
             let pending: serde_json::Value = serde_json::from_str(
                 expected
                     .metadata
@@ -1033,11 +998,10 @@ impl SessionStoreV2 {
                     .expect("validated pending source"),
             )
             .map_err(|_| invalid("invalid pending broker terminal source"))?;
-            if pending.get("pending_confirmation") != Some(&published) {
-                return Err(invalid(
-                    "broker terminal published source differs from pending source",
-                ));
-            }
+            crate::invalid_data_if(
+                pending.get("pending_confirmation") != Some(&published),
+                "broker terminal published source differs from pending source",
+            )?;
         } else if expected.last_run_status().as_deref() != Some(receipt.terminal_status.as_str())
             || expected.last_run_error() != receipt.terminal_error
         {
@@ -1045,31 +1009,26 @@ impl SessionStoreV2 {
         }
 
         let started = Instant::now();
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_write_lock(&receipt.session_id, SaveKind::Full)
+        let guards = self
+            .lock_default_writer(&receipt.session_id, SaveKind::Full)
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
         let current = self
             .load_session_unlocked(&receipt.session_id)
             .await?
             .ok_or_else(|| invalid("canonical Child missing at broker source publication"))?;
         let dir = self.broker_receipt_dir(&receipt.session_id).await?;
         let ledger = read_ledger(&dir).await?;
-        if !ledger
-            .receipts
-            .iter()
-            .chain(ledger.acknowledged_anchor.iter())
-            .any(|item| item == receipt && item.committed)
-            || !identity_matches(receipt, &current)
-            || !prefix_matches(receipt, &current)?
-            || !completeness_prefix_matches(receipt, &current)?
-        {
-            return Err(invalid(
-                "broker terminal publication lost its exact committed receipt",
-            ));
-        }
+        crate::invalid_data_if(
+            !ledger
+                .receipts
+                .iter()
+                .chain(ledger.acknowledged_anchor.iter())
+                .any(|item| item == receipt && item.committed)
+                || !identity_matches(receipt, &current)
+                || !prefix_matches(receipt, &current)?
+                || !completeness_prefix_matches(receipt, &current)?,
+            "broker terminal publication lost its exact committed receipt",
+        )?;
         let canonical_value = serde_json::to_value(&current)
             .map_err(|_| invalid("invalid canonical broker terminal snapshot"))?;
         let published_value = serde_json::to_value(&published_expected)
@@ -1095,14 +1054,12 @@ impl SessionStoreV2 {
             .load_session_unlocked(&receipt.session_id)
             .await?
             .ok_or_else(|| invalid("published broker terminal source disappeared"))?;
-        if serde_json::to_value(&confirmed)
-            .map_err(|_| invalid("invalid broker terminal publication readback"))?
-            != published_value
-        {
-            return Err(invalid(
-                "broker terminal source publication readback changed",
-            ));
-        }
+        crate::invalid_data_if(
+            serde_json::to_value(&confirmed)
+                .map_err(|_| invalid("invalid broker terminal publication readback"))?
+                != published_value,
+            "broker terminal source publication readback changed",
+        )?;
         Ok(confirmed)
     }
 
@@ -1139,16 +1096,15 @@ impl SessionStoreV2 {
                 return Err(invalid("unverified old Child broker receipt"));
             }
             if !receipt.committed {
-                if receipt.required_execution_epoch.is_some() {
-                    return Err(invalid(
-                        "strict Child broker completeness was not live committed",
-                    ));
-                }
-                if durable.last_run_status().as_deref() != Some(receipt.terminal_status.as_str())
-                    || durable.last_run_error() != receipt.terminal_error
-                {
-                    return Err(invalid("old Child broker terminal status is unverified"));
-                }
+                crate::invalid_data_if(
+                    receipt.required_execution_epoch.is_some(),
+                    "strict Child broker completeness was not live committed",
+                )?;
+                crate::invalid_data_if(
+                    durable.last_run_status().as_deref() != Some(receipt.terminal_status.as_str())
+                        || durable.last_run_error() != receipt.terminal_error,
+                    "old Child broker terminal status is unverified",
+                )?;
                 receipt.committed = true;
                 changed = true;
             }
@@ -1221,20 +1177,18 @@ impl SessionStoreV2 {
                 && candidate
                     .last_run_error()
                     .is_some_and(|error| !error.is_empty());
-            if !identity_matches(receipt, durable)
-                || !prefix_matches(receipt, candidate)?
-                || !completeness_prefix_matches(receipt, candidate)?
-                || (!receipt.committed
-                    && !strict_failure_projection
-                    && !staged_terminal_matches(receipt, candidate)
-                    && (candidate.last_run_status().as_deref()
-                        != Some(receipt.terminal_status.as_str())
-                        || candidate.last_run_error() != receipt.terminal_error))
-            {
-                return Err(invalid(
-                    "ordinary Session save would rewrite Host broker receipt",
-                ));
-            }
+            crate::invalid_data_if(
+                !identity_matches(receipt, durable)
+                    || !prefix_matches(receipt, candidate)?
+                    || !completeness_prefix_matches(receipt, candidate)?
+                    || (!receipt.committed
+                        && !strict_failure_projection
+                        && !staged_terminal_matches(receipt, candidate)
+                        && (candidate.last_run_status().as_deref()
+                            != Some(receipt.terminal_status.as_str())
+                            || candidate.last_run_error() != receipt.terminal_error)),
+                "ordinary Session save would rewrite Host broker receipt",
+            )?;
             // A Child-local resolution marker is not authority to rewrite an
             // ACKed transcript. While the durable prefix is still the original
             // Worker result, only the dedicated parent-answer CAS below may
@@ -1242,11 +1196,10 @@ impl SessionStoreV2 {
             // may preserve the exact durable bytes but may not change them.
             let candidate_prefix = digest_messages(&candidate.messages[..receipt.message_count])?;
             if durable.messages.len() < receipt.message_count {
-                if candidate_prefix != receipt.messages_sha256 {
-                    return Err(invalid(
-                        "uncommitted broker transcript prefix was rewritten",
-                    ));
-                }
+                crate::invalid_data_if(
+                    candidate_prefix != receipt.messages_sha256,
+                    "uncommitted broker transcript prefix was rewritten",
+                )?;
             } else {
                 let durable_prefix = digest_messages(&durable.messages[..receipt.message_count])?;
                 if durable_prefix != candidate_prefix
@@ -1254,10 +1207,7 @@ impl SessionStoreV2 {
                         || !answer_permit.is_some_and(|question| {
                             receipt.terminal_status == "suspended"
                                 && receipt.parent_question_request.as_deref()
-                                    == candidate
-                                        .metadata
-                                        .get(PARENT_QUESTION_REQUEST_KEY)
-                                        .map(String::as_str)
+                                    == candidate.raw_metadata(PARENT_QUESTION_REQUEST_KEY)
                                 && ParentQuestionResolution::from_orphan_child(
                                     candidate,
                                     &question.id,
@@ -1275,17 +1225,12 @@ impl SessionStoreV2 {
                 }
             }
             if receipt.terminal_status == "suspended" {
-                if candidate.metadata.get(PARENT_QUESTION_REQUEST_KEY)
-                    != receipt.parent_question_request.as_ref()
-                {
-                    return Err(invalid(
-                        "ordinary Session save would change the direct-parent question",
-                    ));
-                }
-                let question = durable
-                    .metadata
-                    .get(PARENT_QUESTION_REQUEST_KEY)
-                    .and_then(|raw| serde_json::from_str::<ParentQuestion>(raw).ok());
+                crate::invalid_data_if(
+                    candidate.metadata.get(PARENT_QUESTION_REQUEST_KEY)
+                        != receipt.parent_question_request.as_ref(),
+                    "ordinary Session save would change the direct-parent question",
+                )?;
+                let question = durable.metadata_json::<ParentQuestion>(PARENT_QUESTION_REQUEST_KEY);
                 if let Some(question) = question {
                     let previous =
                         ParentQuestionResolution::from_orphan_child(durable, &question.id);
@@ -1293,19 +1238,17 @@ impl SessionStoreV2 {
                     // Once the parent answer is saved, no ordinary writer may
                     // revert or change it. Before that transition, only the
                     // original pending question can accept its typed answer.
-                    if previous.as_ref().is_some_and(|resolution| {
-                        matches!(&resolution.outcome, ParentQuestionOutcome::Answer { .. })
-                    }) && next != previous
-                        || next.as_ref().is_some_and(|resolution| {
+                    crate::invalid_data_if(
+                        previous.as_ref().is_some_and(|resolution| {
                             matches!(&resolution.outcome, ParentQuestionOutcome::Answer { .. })
-                        }) && previous.is_none()
-                            && ParentQuestion::for_orphan_pending(durable).as_ref()
-                                != Some(&question)
-                    {
-                        return Err(invalid(
-                            "ordinary Session save would change a direct-parent answer",
-                        ));
-                    }
+                        }) && next != previous
+                            || next.as_ref().is_some_and(|resolution| {
+                                matches!(&resolution.outcome, ParentQuestionOutcome::Answer { .. })
+                            }) && previous.is_none()
+                                && ParentQuestion::for_orphan_pending(durable).as_ref()
+                                    != Some(&question),
+                        "ordinary Session save would change a direct-parent answer",
+                    )?;
                 }
             }
         }
@@ -1314,11 +1257,10 @@ impl SessionStoreV2 {
 
     pub(super) async fn reject_broker_receipts_without_main(&self, dir: &Path) -> io::Result<()> {
         let ledger = read_ledger(dir).await?;
-        if !ledger.receipts.is_empty() || ledger.acknowledged_anchor.is_some() {
-            return Err(invalid(
-                "canonical Child transcript missing while Host broker receipt exists",
-            ));
-        }
+        crate::invalid_data_if(
+            !ledger.receipts.is_empty() || ledger.acknowledged_anchor.is_some(),
+            "canonical Child transcript missing while Host broker receipt exists",
+        )?;
         Ok(())
     }
 }
@@ -2201,7 +2143,7 @@ mod tests {
         );
         // Even bypassing ordinary writer protections cannot make a changed
         // same-length canonical prefix eligible for ACK after restart.
-        let main = reopened.session_json_path(&mutated.id).await?.unwrap();
+        let main = reopened.session_json_path(&mutated.id).await.unwrap();
         fs::write(&main, compact_main::serialize_main(&mutated)?).await?;
         drop(reopened);
         let reopened = SessionStoreV2::new(home.path().into()).await?;
@@ -2222,7 +2164,7 @@ mod tests {
         store
             .commit_broker_terminal_receipt_with_completeness(&completed, "strict-run", &proof)
             .await?;
-        fs::remove_file(store.session_json_path(&completed.id).await?.unwrap()).await?;
+        fs::remove_file(store.session_json_path(&completed.id).await.unwrap()).await?;
         drop(store);
         let reopened = SessionStoreV2::new(home.path().into()).await?;
         assert!(reopened
@@ -2649,7 +2591,7 @@ mod tests {
         successor.add_message(Message::user("next"));
         successor.set_last_run_status("running");
         reopened.save_session(&successor).await?;
-        let main = reopened.session_json_path(&successor.id).await?.unwrap();
+        let main = reopened.session_json_path(&successor.id).await.unwrap();
         fs::remove_file(main).await?;
         assert!(reopened.save_session(&stale).await.is_err());
         Ok(())

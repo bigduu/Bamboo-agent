@@ -6,11 +6,11 @@
 //! cursor. Consumer admission/ACK stays exclusively in the existing Inbox.
 
 use crate::is_lowercase_hex_64;
+use crate::json_size;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::session::inbox::{canonical_json_bytes, SessionInboxReceipt, SessionMessageId};
@@ -46,9 +46,9 @@ pub fn observer_filtered_fingerprint(
             Ok((kind, value))
         })
         .collect::<Result<_, &'static str>>()?;
-    Ok(hex::encode(Sha256::digest(canonical_json_bytes(
+    Ok(crate::sha256_hex(&canonical_json_bytes(
         &serde_json::to_value(selected).map_err(|_| "fingerprint encoding")?,
-    ))))
+    )))
 }
 
 /// The view is already published. These selectors confer no file/read right.
@@ -189,10 +189,7 @@ impl ObserverSubscriptionWindow {
             || self.enqueued_fingerprints.len() > MAX_OBSERVER_WINDOW_TARGETS
             || self.root_outcome_cursors.len() > MAX_OBSERVER_WINDOW_TARGETS
             || self.history.len() > MAX_OBSERVER_CHANGE_HISTORY
-            || serde_json::to_vec(self)
-                .map_err(|_| "window encoding")?
-                .len()
-                > MAX_OBSERVER_WINDOW_BYTES
+            || json_size::measure(self).map_err(|_| "window encoding")? > MAX_OBSERVER_WINDOW_BYTES
         {
             return Err("invalid or oversized Observer subscription window");
         }

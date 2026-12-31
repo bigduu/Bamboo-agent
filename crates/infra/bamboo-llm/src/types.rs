@@ -213,6 +213,33 @@ pub enum LLMChunk {
 }
 
 impl LLMChunk {
+    /// Counts present in this event, before applying any merge policy.
+    /// A `ProviderUsageReplace` clears missing fields. Ordinary partial
+    /// updates can be combined with [`ProviderUsageSnapshot::merge_reported`].
+    pub fn provider_usage_snapshot(&self) -> Option<ProviderUsageSnapshot> {
+        match *self {
+            Self::ProviderUsageReplace(usage) => Some(usage.into()),
+            Self::ProviderUsage {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reasoning_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+            } => Some(ProviderUsageSnapshot {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reasoning_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+            }),
+            _ => None,
+        }
+    }
+
     /// Output already received from the provider that must settle before a
     /// reasoning-only attempt can be discarded.
     pub fn blocks_reasoning_cutoff(&self) -> bool {

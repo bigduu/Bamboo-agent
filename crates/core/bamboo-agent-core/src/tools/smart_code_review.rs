@@ -6,6 +6,7 @@
 //! - Asks for user clarification when critical issues are found
 
 use async_trait::async_trait;
+use bamboo_domain::JsonFields;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -417,11 +418,10 @@ impl AgenticTool for SmartCodeReviewTool {
         context: &mut AgenticContext,
     ) -> Result<AgenticToolResult, ToolError> {
         // Extract parameters
-        let file_path = goal.params.get("file_path").and_then(|v| v.as_str());
+        let file_path = goal.params.str_field("file_path");
         let content = goal
             .params
-            .get("content")
-            .and_then(|v| v.as_str())
+            .str_field("content")
             .ok_or_else(|| ToolError::invalid_arguments("Missing 'content' parameter"))?;
 
         // Record the start of execution

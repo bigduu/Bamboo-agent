@@ -2,7 +2,7 @@
 //! Main, both committed logs, runtime and authority still come from the current
 //! read. No cached Session can be used to make an admission or write decision.
 
-use super::{cold_main, compact_main, history_log, other_io_error};
+use super::{cold_main, compact_main, history_log};
 use bamboo_domain::{Message, Session};
 use std::{
     io,
@@ -112,7 +112,7 @@ impl Prefix {
 pub(super) fn parse_session(bytes: &[u8]) -> io::Result<Session> {
     let raw = std::str::from_utf8(bytes).map_err(crate::invalid_data)?;
     serde_json::from_str(raw)
-        .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
+        .map_err(|error| io::Error::other(format!("invalid session.json: {error}")))
 }
 
 // Admission keeps its own redacted parse error. Every caller still goes

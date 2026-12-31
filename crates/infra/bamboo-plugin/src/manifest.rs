@@ -52,7 +52,7 @@
 //! value in `env` (not env *keys*, and not in `url` for streamable_http —
 //! remote endpoints have no plugin-local path to inject).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -339,18 +339,13 @@ pub enum ShutdownSignal {
     None,
 }
 
-fn default_shutdown_timeout_ms() -> u64 {
-    5_000
-}
-
 /// Graceful-shutdown policy for a [`ServiceManifestEntry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GracefulShutdown {
-    #[serde(default)]
     pub signal: ShutdownSignal,
     /// How long to wait after `signal` before escalating to SIGKILL /
     /// `TerminateProcess`.
-    #[serde(default = "default_shutdown_timeout_ms")]
     pub timeout_ms: u64,
 }
 
@@ -358,7 +353,7 @@ impl Default for GracefulShutdown {
     fn default() -> Self {
         Self {
             signal: ShutdownSignal::default(),
-            timeout_ms: default_shutdown_timeout_ms(),
+            timeout_ms: 5_000,
         }
     }
 }
@@ -449,12 +444,11 @@ pub struct EventSinkProtocolManifest {
 /// Declarative queue/event bounds. The router introduced by #905 owns their
 /// allocation and enforcement; #903 validates the supported v1 envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EventSinkDeliveryLimits {
-    #[serde(default = "default_event_sink_queue_capacity")]
     pub queue_capacity: u32,
-    #[serde(default = "default_event_sink_max_event_bytes")]
     pub max_event_bytes: u32,
-    #[serde(default, flatten)]
+    #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
@@ -473,22 +467,24 @@ pub const MAX_EVENT_SINK_EXTENSION_FIELDS: usize = 16;
 pub const MAX_EVENT_SINK_EXTENSION_KEY_BYTES: usize = 64;
 pub const MAX_EVENT_SINK_EXTENSION_VALUE_BYTES: usize = 4096;
 
-fn default_event_sink_queue_capacity() -> u32 {
-    DEFAULT_EVENT_SINK_QUEUE_CAPACITY
-}
-
-fn default_event_sink_max_event_bytes() -> u32 {
-    MAX_TOOL_EVENT_JSON_BYTES as u32
-}
-
 impl Default for EventSinkDeliveryLimits {
     fn default() -> Self {
         Self {
-            queue_capacity: default_event_sink_queue_capacity(),
-            max_event_bytes: default_event_sink_max_event_bytes(),
+            queue_capacity: DEFAULT_EVENT_SINK_QUEUE_CAPACITY,
+            max_event_bytes: MAX_TOOL_EVENT_JSON_BYTES as u32,
             extensions: BTreeMap::new(),
         }
     }
+}
+
+// Keep the failing expression and its diagnostic together. On success the
+// reason is never evaluated, including potentially expensive extension lists.
+macro_rules! reject_if {
+    ($invalid:expr, $($message:tt)+) => {
+        if $invalid {
+            return Err(PluginError::InvalidManifest(format!($($message)+)));
+        }
+    };
 }
 
 fn validate_event_sink_extensions(
@@ -497,23 +493,20 @@ fn validate_event_sink_extensions(
     extensions: &BTreeMap<String, serde_json::Value>,
     strict_v1: bool,
 ) -> PluginResult<()> {
-    if strict_v1 && !extensions.is_empty() {
-        return Err(PluginError::InvalidManifest(format!(
-            "event sink '{sink_id}' ToolEventV1 {scope} contains unknown field(s): {}",
-            extensions.keys().cloned().collect::<Vec<_>>().join(", ")
-        )));
-    }
-    if extensions.len() > MAX_EVENT_SINK_EXTENSION_FIELDS {
-        return Err(PluginError::InvalidManifest(format!(
-            "event sink '{sink_id}' {scope} exceeds the extension-field limit of {MAX_EVENT_SINK_EXTENSION_FIELDS}"
-        )));
-    }
+    reject_if!(
+        strict_v1 && !extensions.is_empty(),
+        "event sink '{sink_id}' ToolEventV1 {scope} contains unknown field(s): {}",
+        extensions.keys().cloned().collect::<Vec<_>>().join(", "),
+    );
+    reject_if!(
+        extensions.len() > MAX_EVENT_SINK_EXTENSION_FIELDS,
+        "event sink '{sink_id}' {scope} exceeds the extension-field limit of {MAX_EVENT_SINK_EXTENSION_FIELDS}",
+    );
     for (key, value) in extensions {
-        if key.trim().is_empty() || key.len() > MAX_EVENT_SINK_EXTENSION_KEY_BYTES {
-            return Err(PluginError::InvalidManifest(format!(
-                "event sink '{sink_id}' {scope} contains an invalid extension key"
-            )));
-        }
+        reject_if!(
+            key.trim().is_empty() || key.len() > MAX_EVENT_SINK_EXTENSION_KEY_BYTES,
+            "event sink '{sink_id}' {scope} contains an invalid extension key",
+        );
         let value_len = serde_json::to_vec(value)
             .map_err(|error| {
                 PluginError::InvalidManifest(format!(
@@ -521,11 +514,10 @@ fn validate_event_sink_extensions(
                 ))
             })?
             .len();
-        if value_len > MAX_EVENT_SINK_EXTENSION_VALUE_BYTES {
-            return Err(PluginError::InvalidManifest(format!(
-                "event sink '{sink_id}' {scope} extension '{key}' exceeds the value-size limit of {MAX_EVENT_SINK_EXTENSION_VALUE_BYTES} bytes"
-            )));
-        }
+        reject_if!(
+            value_len > MAX_EVENT_SINK_EXTENSION_VALUE_BYTES,
+            "event sink '{sink_id}' {scope} extension '{key}' exceeds the value-size limit of {MAX_EVENT_SINK_EXTENSION_VALUE_BYTES} bytes",
+        );
     }
     Ok(())
 }
@@ -814,10 +806,8 @@ pub struct PluginManifest {
     /// (`~/.bamboo/plugins/<id>/`) and default binary name.
     pub id: String,
     pub name: String,
-    /// Semver-shaped string (`major.minor.patch[-pre][+build]`). Validated
-    /// structurally by [`PluginManifest::validate`]; actual semver comparison
-    /// for upgrade decisions is the installer's job (not depended on here to
-    /// avoid pulling in a semver crate for a foundation crate).
+    /// Strict SemVer (`major.minor.patch[-pre][+build]`). Validation checks the
+    /// syntax. The installer decides whether to upgrade a particular plugin.
     pub version: String,
     /// Manifest schema version. Omitted means `1`; anything other than
     /// [`CURRENT_MANIFEST_SCHEMA_VERSION`] is rejected by [`Self::validate`]
@@ -885,135 +875,16 @@ pub fn is_valid_preset_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
-/// A parsed [SemVer 2.0.0] version: the numeric core plus the dot-separated
-/// pre-release identifiers. Build metadata is syntax-checked but not stored —
-/// it never affects precedence.
-///
-/// [SemVer 2.0.0]: https://semver.org/#spec-item-2
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedSemver {
-    core: [u64; 3],
-    pre: Vec<String>,
-}
-
-/// `N`: ASCII digits, no leading zero, and within `u64`. Out-of-range values
-/// are rejected rather than coerced — a coerced zero would make an impossible
-/// minimum look satisfied.
-fn parse_semver_number(text: &str) -> Option<u64> {
-    if text.is_empty()
-        || !text.bytes().all(|byte| byte.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse::<u64>().ok()
-}
-
-fn is_semver_numeric_identifier(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn is_semver_identifier(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-}
-
-/// Strict SemVer 2.0.0 parse: `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`.
-///
-/// - core numbers have no leading zeros and fit in `u64`;
-/// - pre-release identifiers are non-empty `[0-9A-Za-z-]` runs whose numeric
-///   identifiers have no leading zeros;
-/// - build-metadata identifiers are non-empty `[0-9A-Za-z-]` runs.
-fn parse_semver(value: &str) -> Option<ParsedSemver> {
-    let (rest, build) = match value.split_once('+') {
-        Some((rest, build)) => (rest, Some(build)),
-        None => (value, None),
-    };
-    if let Some(build) = build {
-        if !build.split('.').all(is_semver_identifier) {
-            return None;
-        }
-    }
-    let (core, pre) = match rest.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (rest, None),
-    };
-    let mut numbers = core.split('.');
-    let major = parse_semver_number(numbers.next()?)?;
-    let minor = parse_semver_number(numbers.next()?)?;
-    let patch = parse_semver_number(numbers.next()?)?;
-    if numbers.next().is_some() {
-        return None;
-    }
-    let mut pre_identifiers = Vec::new();
-    if let Some(pre) = pre {
-        for identifier in pre.split('.') {
-            if !is_semver_identifier(identifier) {
-                return None;
-            }
-            if is_semver_numeric_identifier(identifier)
-                && identifier.len() > 1
-                && identifier.starts_with('0')
-            {
-                return None;
-            }
-            pre_identifiers.push(identifier.to_string());
-        }
-    }
-    Some(ParsedSemver {
-        core: [major, minor, patch],
-        pre: pre_identifiers,
-    })
-}
-
-/// Whether `value` is a strict SemVer 2.0.0 string (see [`parse_semver`]).
-/// Manifest validation uses this so an out-of-range or malformed version is
-/// refused instead of being coerced into a comparison this host would
-/// misread.
+/// A strict SemVer version with a numeric core in the u64 range.
 pub fn is_plausible_semver(value: &str) -> bool {
-    parse_semver(value).is_some()
+    semver::Version::parse(value).is_ok()
 }
 
-/// SemVer precedence: numeric core first, then pre-release (absent sorts
-/// higher than present; numeric identifiers compare numerically and sort
-/// below alphanumeric identifiers; a shorter identifier list sorts lower when
-/// all shared identifiers are equal). Build metadata is not part of either
-/// input.
-fn compare_semver(left: &ParsedSemver, right: &ParsedSemver) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let core = left.core.cmp(&right.core);
-    if core != Ordering::Equal {
-        return core;
-    }
-    match (left.pre.is_empty(), right.pre.is_empty()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            for (left_id, right_id) in left.pre.iter().zip(&right.pre) {
-                let left_numeric = is_semver_numeric_identifier(left_id);
-                let right_numeric = is_semver_numeric_identifier(right_id);
-                let ordering = match (left_numeric, right_numeric) {
-                    // Numeric identifiers have no leading zeros, so a longer
-                    // digit string is the larger number (no u64 overflow).
-                    (true, true) => left_id
-                        .len()
-                        .cmp(&right_id.len())
-                        .then_with(|| left_id.cmp(right_id)),
-                    (true, false) => Ordering::Less,
-                    (false, true) => Ordering::Greater,
-                    (false, false) => left_id.cmp(right_id),
-                };
-                if ordering != Ordering::Equal {
-                    return ordering;
-                }
-            }
-            left.pre.len().cmp(&right.pre.len())
-        }
-    }
+/// Build metadata is validated but never influences a minimum-host check.
+fn compare_semver(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    let left = semver::Version::parse(left).ok()?;
+    let right = semver::Version::parse(right).ok()?;
+    Some(left.cmp_precedence(&right))
 }
 
 /// Rejects path separators, `..` traversal, empty strings, and control
@@ -1039,18 +910,14 @@ impl PluginManifest {
     /// Whether a host running `host_version` satisfies this manifest's
     /// `bamboo_min_version` (absent means unrestricted).
     ///
-    /// Both sides must parse as strict SemVer 2.0.0 (see [`parse_semver`]); an
+    /// Both sides must parse as strict SemVer 2.0.0 (see [`is_plausible_semver`]); an
     /// unparsable host version fails closed — the running build cannot prove
     /// compatibility, so the plugin stays inactive.
     pub fn host_satisfies(&self, host_version: &str) -> bool {
         let Some(required) = &self.bamboo_min_version else {
             return true;
         };
-        let (Some(required), Some(host)) = (parse_semver(required), parse_semver(host_version))
-        else {
-            return false;
-        };
-        compare_semver(&host, &required) != std::cmp::Ordering::Less
+        compare_semver(host_version, required).is_some_and(|order| order.is_ge())
     }
 
     /// Enforce `bamboo_min_version` against the host that is about to install
@@ -1074,340 +941,245 @@ impl PluginManifest {
     /// touch disk (skill-dir / workflow-file *existence* checks happen at
     /// install time against a concrete `plugin_dir`, not here).
     pub fn validate(&self) -> PluginResult<()> {
-        if !is_valid_plugin_id(&self.id) {
-            return Err(PluginError::InvalidManifest(format!(
-                "invalid plugin id '{}': must be [a-z0-9-_], <= {} chars",
-                self.id, MAX_PLUGIN_ID_LEN
-            )));
-        }
-        if self.name.trim().is_empty() {
-            return Err(PluginError::InvalidManifest(
-                "plugin name must not be empty".to_string(),
-            ));
-        }
-        if !is_plausible_semver(&self.version) {
-            return Err(PluginError::InvalidManifest(format!(
-                "invalid plugin version '{}': expected major.minor.patch[-pre][+build]",
-                self.version
-            )));
-        }
-        if self.schema_version != CURRENT_MANIFEST_SCHEMA_VERSION {
-            return Err(PluginError::InvalidManifest(format!(
-                "unsupported plugin manifest schema_version {}: this bamboo understands {}",
-                self.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION
-            )));
-        }
+        reject_if!(
+            !is_valid_plugin_id(&self.id),
+            "invalid plugin id '{}': must be [a-z0-9-_], <= {MAX_PLUGIN_ID_LEN} chars",
+            self.id,
+        );
+        reject_if!(self.name.trim().is_empty(), "plugin name must not be empty");
+        reject_if!(
+            !is_plausible_semver(&self.version),
+            "invalid plugin version '{}': expected major.minor.patch[-pre][+build]",
+            self.version,
+        );
+        reject_if!(
+            self.schema_version != CURRENT_MANIFEST_SCHEMA_VERSION,
+            "unsupported plugin manifest schema_version {}: this bamboo understands {CURRENT_MANIFEST_SCHEMA_VERSION}", self.schema_version,
+        );
         if let Some(min_version) = &self.bamboo_min_version {
-            if !is_plausible_semver(min_version) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "invalid bamboo_min_version '{min_version}'"
-                )));
-            }
+            reject_if!(
+                !is_plausible_semver(min_version),
+                "invalid bamboo_min_version '{min_version}'",
+            );
         }
         if let Some(platforms) = &self.platforms {
-            if platforms.is_empty() {
-                return Err(PluginError::InvalidManifest(
-                    "platforms, if present, must not be empty (use `null`/omit for \"all platforms\")"
-                        .to_string(),
-                ));
-            }
+            reject_if!(
+                platforms.is_empty(),
+                "platforms, if present, must not be empty (use `null`/omit for \"all platforms\")",
+            );
         }
 
-        let mut seen_mcp_ids = std::collections::HashSet::new();
+        let mut seen_mcp_ids = HashSet::new();
         for entry in &self.provides.mcp_servers {
-            if entry.id.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(
-                    "mcp server entries must have a non-empty id".to_string(),
-                ));
-            }
-            if !seen_mcp_ids.insert(entry.id.clone()) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "duplicate mcp server id '{}' in provides.mcp_servers",
-                    entry.id
-                )));
-            }
+            let id = entry.id.as_str();
+            reject_if!(
+                id.trim().is_empty(),
+                "mcp server entries must have a non-empty id"
+            );
+            reject_if!(
+                !seen_mcp_ids.insert(id),
+                "duplicate mcp server id '{id}' in provides.mcp_servers",
+            );
             if let McpTransportManifest::Stdio { command, .. } = &entry.transport {
-                if command.trim().is_empty() {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "mcp server '{}' has an empty stdio command",
-                        entry.id
-                    )));
-                }
+                reject_if!(
+                    command.trim().is_empty(),
+                    "mcp server '{id}' has an empty stdio command",
+                );
             }
         }
 
-        let mut seen_service_ids = std::collections::HashSet::new();
+        let mut services = HashMap::new();
         for entry in &self.provides.services {
-            if entry.id.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(
-                    "service entries must have a non-empty id".to_string(),
-                ));
-            }
-            if !seen_service_ids.insert(entry.id.clone()) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "duplicate service id '{}' in provides.services",
-                    entry.id
-                )));
-            }
-            if entry.command.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(format!(
-                    "service '{}' has an empty command",
-                    entry.id
-                )));
-            }
+            let id = entry.id.as_str();
+            reject_if!(
+                id.trim().is_empty(),
+                "service entries must have a non-empty id"
+            );
+            reject_if!(
+                services.insert(id, entry).is_some(),
+                "duplicate service id '{id}' in provides.services",
+            );
+            reject_if!(
+                entry.command.trim().is_empty(),
+                "service '{id}' has an empty command",
+            );
             // Services are the highest-trust artifact kind: no PATH
             // resolution, no ambient binaries. `command` must be EXACTLY the
             // substitution token, never a literal path or shell command —
             // stricter than MCP's free-form stdio `command`.
-            if entry.command != PLATFORM_BIN_TOKEN {
-                return Err(PluginError::InvalidManifest(format!(
-                    "service '{}' command must be exactly '{PLATFORM_BIN_TOKEN}' — services may \
+            reject_if!(
+                entry.command != PLATFORM_BIN_TOKEN,
+                "service '{id}' command must be exactly '{PLATFORM_BIN_TOKEN}' — services may \
                      only execute the plugin's own verified per-platform binary, never an \
                      arbitrary command",
-                    entry.id
-                )));
-            }
+            );
             match entry.health_check.kind {
                 HealthCheckKind::Tcp | HealthCheckKind::Http => {
                     let target_ok = entry
                         .health_check
                         .target
                         .as_deref()
-                        .map(|value| !value.trim().is_empty())
-                        .unwrap_or(false);
-                    if !target_ok {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "service '{}' health_check.kind={:?} requires a non-empty target",
-                            entry.id, entry.health_check.kind
-                        )));
-                    }
+                        .is_some_and(|value| !value.trim().is_empty());
+                    reject_if!(
+                        !target_ok,
+                        "service '{id}' health_check.kind={:?} requires a non-empty target",
+                        entry.health_check.kind,
+                    );
                 }
                 HealthCheckKind::ProcessAlive => {}
             }
         }
 
         let plugin_platforms = self.effective_platforms();
-        if self.provides.event_sinks.len() > MAX_EVENT_SINKS_PER_PLUGIN {
-            return Err(PluginError::InvalidManifest(format!(
-                "provides.event_sinks exceeds the per-plugin limit of {MAX_EVENT_SINKS_PER_PLUGIN}"
-            )));
-        }
-        let mut seen_sink_ids = std::collections::HashSet::new();
+        reject_if!(
+            self.provides.event_sinks.len() > MAX_EVENT_SINKS_PER_PLUGIN,
+            "provides.event_sinks exceeds the per-plugin limit of {MAX_EVENT_SINKS_PER_PLUGIN}",
+        );
+        let mut seen_sink_ids = HashSet::new();
         let mut declared_buffer_bytes = 0_u64;
         for sink in &self.provides.event_sinks {
-            if sink.id.trim().is_empty() || sink.id.len() > MAX_EVENT_SINK_ID_BYTES {
+            let sink_id = sink.id.as_str();
+            reject_if!(
+                sink_id.trim().is_empty() || sink_id.len() > MAX_EVENT_SINK_ID_BYTES,
+                "event sink id '{sink_id}' must be non-empty and no more than {MAX_EVENT_SINK_ID_BYTES} UTF-8 bytes",
+            );
+            reject_if!(
+                !seen_sink_ids.insert(sink_id),
+                "duplicate event sink id '{sink_id}' in provides.event_sinks",
+            );
+            reject_if!(
+                sink.service_id.trim().is_empty()
+                || sink.service_id.len() > MAX_EVENT_SINK_SERVICE_ID_BYTES,
+                "event sink '{sink_id}' must reference a non-empty service id no longer than {MAX_EVENT_SINK_SERVICE_ID_BYTES} UTF-8 bytes",
+            );
+            let Some(service) = services.get(sink.service_id.as_str()) else {
                 return Err(PluginError::InvalidManifest(format!(
-                    "event sink id '{}' must be non-empty and no more than {} UTF-8 bytes",
-                    sink.id, MAX_EVENT_SINK_ID_BYTES
-                )));
-            }
-            if !seen_sink_ids.insert(sink.id.as_str()) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "duplicate event sink id '{}' in provides.event_sinks",
-                    sink.id
-                )));
-            }
-            if sink.service_id.trim().is_empty()
-                || sink.service_id.len() > MAX_EVENT_SINK_SERVICE_ID_BYTES
-            {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' must reference a non-empty service id no longer than {} UTF-8 bytes",
-                    sink.id, MAX_EVENT_SINK_SERVICE_ID_BYTES
-                )));
-            }
-            let Some(service) = self
-                .provides
-                .services
-                .iter()
-                .find(|service| service.id == sink.service_id)
-            else {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' references service '{}' which is not declared by the same plugin",
-                    sink.id, sink.service_id
+                    "event sink '{sink_id}' references service '{}' which is not declared by the same plugin", sink.service_id
                 )));
             };
-            if sink.protocol.name != TOOL_EVENT_PROTOCOL_NAME {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' uses unknown protocol family '{}' (expected '{}')",
-                    sink.id, sink.protocol.name, TOOL_EVENT_PROTOCOL_NAME
-                )));
-            }
-            if sink.protocol.version == 0 {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' protocol version must be non-zero",
-                    sink.id
-                )));
-            }
+            reject_if!(
+                sink.protocol.name != TOOL_EVENT_PROTOCOL_NAME,
+                "event sink '{sink_id}' uses unknown protocol family '{}' (expected '{TOOL_EVENT_PROTOCOL_NAME}')", sink.protocol.name,
+            );
+            reject_if!(
+                sink.protocol.version == 0,
+                "event sink '{sink_id}' protocol version must be non-zero",
+            );
             let strict_v1 = sink.protocol.version == TOOL_EVENT_V1_SCHEMA_VERSION;
-            if strict_v1 && service.input_protocol != ServiceInputProtocol::NdjsonV1 {
-                return Err(PluginError::InvalidManifest(format!(
-                    "ToolEventV1 event sink '{}' requires service '{}' to declare input_protocol 'ndjson_v1'",
-                    sink.id, sink.service_id
-                )));
+            reject_if!(
+                strict_v1 && service.input_protocol != ServiceInputProtocol::NdjsonV1,
+                "ToolEventV1 event sink '{sink_id}' requires service '{}' to declare input_protocol 'ndjson_v1'", sink.service_id,
+            );
+            for (scope, fields) in [
+                ("declaration", &sink.extensions),
+                ("protocol", &sink.protocol.extensions),
+                ("delivery", &sink.delivery.extensions),
+            ] {
+                validate_event_sink_extensions(sink_id, scope, fields, strict_v1)?;
             }
-            validate_event_sink_extensions(&sink.id, "declaration", &sink.extensions, strict_v1)?;
-            validate_event_sink_extensions(
-                &sink.id,
-                "protocol",
-                &sink.protocol.extensions,
-                strict_v1,
-            )?;
-            validate_event_sink_extensions(
-                &sink.id,
-                "delivery",
-                &sink.delivery.extensions,
-                strict_v1,
-            )?;
-            if sink.subscriptions.is_empty()
-                || sink.subscriptions.len() > MAX_EVENT_SINK_SUBSCRIPTIONS
-            {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' must request 1..={MAX_EVENT_SINK_SUBSCRIPTIONS} subscriptions",
-                    sink.id,
-                )));
-            }
-            let mut seen_subscriptions = std::collections::HashSet::new();
+            reject_if!(
+                sink.subscriptions.is_empty()
+                    || sink.subscriptions.len() > MAX_EVENT_SINK_SUBSCRIPTIONS,
+                "event sink '{sink_id}' must request 1..={MAX_EVENT_SINK_SUBSCRIPTIONS} subscriptions",
+            );
+            let mut seen_subscriptions = HashSet::new();
             for subscription in &sink.subscriptions {
                 validate_event_sink_extensions(
-                    &sink.id,
+                    sink_id,
                     "subscription",
                     &subscription.extensions,
                     strict_v1,
                 )?;
                 let subscription_id = subscription.id.as_str();
-                if subscription_id.trim().is_empty()
-                    || subscription_id.len() > MAX_TOOL_EVENT_SUBSCRIPTION_ID_BYTES
-                {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' has an invalid subscription id",
-                        sink.id
-                    )));
-                }
-                if !seen_subscriptions.insert(subscription_id) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' repeats subscription '{}'",
-                        sink.id, subscription_id
-                    )));
-                }
-                if subscription.tool_names.len() > MAX_EVENT_SINK_TOOL_NAMES {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' subscription '{}' exceeds the tool-name limit of {MAX_EVENT_SINK_TOOL_NAMES}",
-                        sink.id, subscription_id
-                    )));
-                }
-                let mut seen_tool_names = std::collections::HashSet::new();
+                reject_if!(
+                    subscription_id.trim().is_empty()
+                        || subscription_id.len() > MAX_TOOL_EVENT_SUBSCRIPTION_ID_BYTES,
+                    "event sink '{sink_id}' has an invalid subscription id",
+                );
+                reject_if!(
+                    !seen_subscriptions.insert(subscription_id),
+                    "event sink '{sink_id}' repeats subscription '{subscription_id}'",
+                );
+                reject_if!(
+                    subscription.tool_names.len() > MAX_EVENT_SINK_TOOL_NAMES,
+                    "event sink '{sink_id}' subscription '{subscription_id}' exceeds the tool-name limit of {MAX_EVENT_SINK_TOOL_NAMES}",
+                );
+                let mut seen_tool_names = HashSet::new();
                 for tool_name in &subscription.tool_names {
-                    if tool_name.trim().is_empty()
-                        || tool_name.len() > MAX_TOOL_EVENT_TOOL_NAME_BYTES
-                    {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "event sink '{}' subscription '{}' has an invalid tool name",
-                            sink.id, subscription_id
-                        )));
-                    }
-                    if !seen_tool_names.insert(tool_name.as_str()) {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "event sink '{}' subscription '{}' repeats tool name '{}'",
-                            sink.id, subscription_id, tool_name
-                        )));
-                    }
+                    reject_if!(
+                        tool_name.trim().is_empty()
+                            || tool_name.len() > MAX_TOOL_EVENT_TOOL_NAME_BYTES,
+                        "event sink '{sink_id}' subscription '{subscription_id}' has an invalid tool name",
+                    );
+                    reject_if!(
+                        !seen_tool_names.insert(tool_name.as_str()),
+                        "event sink '{sink_id}' subscription '{subscription_id}' repeats tool name '{tool_name}'",
+                    );
                 }
             }
-            if sink.requested_permissions.is_empty()
-                || sink.requested_permissions.len() > MAX_EVENT_SINK_PERMISSIONS
-            {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' must request 1..={MAX_EVENT_SINK_PERMISSIONS} observation permissions",
-                    sink.id,
-                )));
-            }
-            let mut seen_permissions = std::collections::HashSet::new();
+            reject_if!(
+                sink.requested_permissions.is_empty()
+                || sink.requested_permissions.len() > MAX_EVENT_SINK_PERMISSIONS,
+                "event sink '{sink_id}' must request 1..={MAX_EVENT_SINK_PERMISSIONS} observation permissions",
+            );
+            let mut seen_permissions = HashSet::new();
             for permission in &sink.requested_permissions {
                 let permission_id = permission.as_str();
-                if permission_id.trim().is_empty()
-                    || permission_id.len() > MAX_EVENT_SINK_PERMISSION_ID_BYTES
-                {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' has an invalid observation permission",
-                        sink.id
-                    )));
-                }
-                if !seen_permissions.insert(permission_id) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' repeats observation permission '{}'",
-                        sink.id, permission_id
-                    )));
-                }
+                reject_if!(
+                    permission_id.trim().is_empty()
+                        || permission_id.len() > MAX_EVENT_SINK_PERMISSION_ID_BYTES,
+                    "event sink '{sink_id}' has an invalid observation permission",
+                );
+                reject_if!(
+                    !seen_permissions.insert(permission_id),
+                    "event sink '{sink_id}' repeats observation permission '{permission_id}'",
+                );
             }
-            if sink.delivery.queue_capacity == 0
-                || sink.delivery.queue_capacity > MAX_EVENT_SINK_QUEUE_CAPACITY
-                || sink.delivery.max_event_bytes == 0
-                || sink.delivery.max_event_bytes > MAX_EVENT_SINK_EVENT_BYTES
-            {
-                return Err(PluginError::InvalidManifest(format!(
-                    "event sink '{}' delivery limits exceed absolute host bounds",
-                    sink.id
-                )));
-            }
-            let sink_buffer_bytes = u64::from(sink.delivery.queue_capacity)
-                .checked_mul(u64::from(sink.delivery.max_event_bytes))
-                .ok_or_else(|| {
-                    PluginError::InvalidManifest(format!(
-                        "event sink '{}' delivery buffer size overflows",
-                        sink.id
-                    ))
-                })?;
-            declared_buffer_bytes = declared_buffer_bytes
-                .checked_add(sink_buffer_bytes)
-                .ok_or_else(|| {
-                    PluginError::InvalidManifest(
-                        "event sink aggregate delivery buffer size overflows".to_string(),
-                    )
-                })?;
-            if declared_buffer_bytes > MAX_EVENT_SINK_MANIFEST_BUFFER_BYTES {
-                return Err(PluginError::InvalidManifest(format!(
-                    "provides.event_sinks requests more than {MAX_EVENT_SINK_MANIFEST_BUFFER_BYTES} bytes of aggregate delivery buffering"
-                )));
-            }
+            reject_if!(
+                sink.delivery.queue_capacity == 0
+                    || sink.delivery.queue_capacity > MAX_EVENT_SINK_QUEUE_CAPACITY
+                    || sink.delivery.max_event_bytes == 0
+                    || sink.delivery.max_event_bytes > MAX_EVENT_SINK_EVENT_BYTES,
+                "event sink '{sink_id}' delivery limits exceed absolute host bounds",
+            );
+            // A product of two u32 limits fits in u64. Saturation also keeps
+            // the aggregate above the manifest cap on overflow.
+            let sink_buffer_bytes =
+                u64::from(sink.delivery.queue_capacity) * u64::from(sink.delivery.max_event_bytes);
+            declared_buffer_bytes = declared_buffer_bytes.saturating_add(sink_buffer_bytes);
+            reject_if!(
+                declared_buffer_bytes > MAX_EVENT_SINK_MANIFEST_BUFFER_BYTES,
+                "provides.event_sinks requests more than {MAX_EVENT_SINK_MANIFEST_BUFFER_BYTES} bytes of aggregate delivery buffering",
+            );
             if let Some(platforms) = &sink.platforms {
-                if platforms.is_empty() {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' platforms, if present, must not be empty",
-                        sink.id
-                    )));
-                }
+                reject_if!(
+                    platforms.is_empty(),
+                    "event sink '{sink_id}' platforms, if present, must not be empty",
+                );
                 let mut seen_platforms = Vec::new();
                 for platform in platforms {
-                    if seen_platforms.contains(platform) {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "event sink '{}' repeats platform '{}'",
-                            sink.id, platform
-                        )));
-                    }
+                    reject_if!(
+                        seen_platforms.contains(platform),
+                        "event sink '{sink_id}' repeats platform '{platform}'",
+                    );
                     seen_platforms.push(*platform);
-                    if !plugin_platforms.contains(platform) {
-                        return Err(PluginError::InvalidManifest(format!(
-                            "event sink '{}' platform gate must be a subset of the plugin platform gate",
-                            sink.id
-                        )));
-                    }
+                    reject_if!(
+                        !plugin_platforms.contains(platform),
+                        "event sink '{sink_id}' platform gate must be a subset of the plugin platform gate",
+                    );
                 }
             }
 
             // Future versions preserve bounded opaque subscription/permission
             // strings and reconcile inactive. Only implemented v1 values are
             // interpreted here.
-            if sink.protocol.version == TOOL_EVENT_V1_SCHEMA_VERSION {
-                if sink
-                    .subscriptions
-                    .iter()
-                    .any(|subscription| subscription.id.as_str() != FILE_CHANGED_SUBSCRIPTION_ID_V1)
-                {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' requests an unsupported ToolEventV1 subscription",
-                        sink.id
-                    )));
-                }
+            if strict_v1 {
+                reject_if!(
+                    seen_subscriptions
+                        .iter()
+                        .any(|id| *id != FILE_CHANGED_SUBSCRIPTION_ID_V1),
+                    "event sink '{sink_id}' requests an unsupported ToolEventV1 subscription",
+                );
                 const V1_PERMISSIONS: &[&str] = &[
                     OBSERVE_METADATA_PERMISSION,
                     OBSERVE_TOOL_NAME_PERMISSION,
@@ -1415,81 +1187,60 @@ impl PluginManifest {
                     OBSERVE_DIFF_PERMISSION,
                     OBSERVE_CONTENT_PERMISSION,
                 ];
-                if sink
-                    .requested_permissions
-                    .iter()
-                    .any(|permission| !V1_PERMISSIONS.contains(&permission.as_str()))
-                {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' requests an unsupported ToolEventV1 observation permission",
-                        sink.id
-                    )));
-                }
-                if !seen_permissions.contains(OBSERVE_METADATA_PERMISSION) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' ToolEventV1 permissions must include '{}'",
-                        sink.id, OBSERVE_METADATA_PERMISSION
-                    )));
-                }
+                reject_if!(
+                    seen_permissions.iter().any(|id| !V1_PERMISSIONS.contains(id)),
+                    "event sink '{sink_id}' requests an unsupported ToolEventV1 observation permission",
+                );
+                reject_if!(
+                    !seen_permissions.contains(OBSERVE_METADATA_PERMISSION),
+                    "event sink '{sink_id}' ToolEventV1 permissions must include '{OBSERVE_METADATA_PERMISSION}'",
+                );
                 let requests_payload = seen_permissions.contains(OBSERVE_DIFF_PERMISSION)
                     || seen_permissions.contains(OBSERVE_CONTENT_PERMISSION);
-                if requests_payload && !seen_permissions.contains(OBSERVE_PATHS_PERMISSION) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' requests diff/content without the required paths permission",
-                        sink.id
-                    )));
-                }
-                if sink.delivery.max_event_bytes > MAX_TOOL_EVENT_JSON_BYTES as u32 {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "event sink '{}' ToolEventV1 delivery limits exceed host bounds",
-                        sink.id
-                    )));
-                }
+                reject_if!(
+                    requests_payload && !seen_permissions.contains(OBSERVE_PATHS_PERMISSION),
+                    "event sink '{sink_id}' requests diff/content without the required paths permission",
+                );
+                reject_if!(
+                    sink.delivery.max_event_bytes > MAX_TOOL_EVENT_JSON_BYTES as u32,
+                    "event sink '{sink_id}' ToolEventV1 delivery limits exceed host bounds",
+                );
             }
         }
 
         for skill_dir in &self.provides.skills {
-            if !is_safe_relative_name(skill_dir) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "invalid skill directory name '{skill_dir}' in provides.skills"
-                )));
-            }
+            reject_if!(
+                !is_safe_relative_name(skill_dir),
+                "invalid skill directory name '{skill_dir}' in provides.skills",
+            );
         }
 
-        let mut seen_preset_ids = std::collections::HashSet::new();
+        let mut seen_preset_ids = HashSet::new();
         for preset in &self.provides.prompts {
-            if !is_valid_preset_id(&preset.id) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "invalid prompt preset id '{}': must be [a-z0-9_], <= {} chars",
-                    preset.id, MAX_PRESET_ID_LEN
-                )));
-            }
-            if !seen_preset_ids.insert(preset.id.clone()) {
-                return Err(PluginError::InvalidManifest(format!(
-                    "duplicate prompt preset id '{}' in provides.prompts",
-                    preset.id
-                )));
-            }
-            if preset.name.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(format!(
-                    "prompt preset '{}' has an empty name",
-                    preset.id
-                )));
-            }
-            if preset.content.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(format!(
-                    "prompt preset '{}' has empty content",
-                    preset.id
-                )));
-            }
+            let id = preset.id.as_str();
+            reject_if!(
+                !is_valid_preset_id(id),
+                "invalid prompt preset id '{id}': must be [a-z0-9_], <= {MAX_PRESET_ID_LEN} chars",
+            );
+            reject_if!(
+                !seen_preset_ids.insert(id),
+                "duplicate prompt preset id '{id}' in provides.prompts",
+            );
+            reject_if!(
+                preset.name.trim().is_empty(),
+                "prompt preset '{id}' has an empty name",
+            );
+            reject_if!(
+                preset.content.trim().is_empty(),
+                "prompt preset '{id}' has empty content",
+            );
         }
 
         for workflow_file in &self.provides.workflows {
-            if !is_safe_relative_name(workflow_file) || !workflow_file.ends_with(".md") {
-                return Err(PluginError::InvalidManifest(format!(
-                    "invalid workflow filename '{workflow_file}' in provides.workflows (must be a bare '<name>.md')"
-                )));
-            }
+            reject_if!(
+                !is_safe_relative_name(workflow_file) || !workflow_file.ends_with(".md"),
+                "invalid workflow filename '{workflow_file}' in provides.workflows (must be a bare '<name>.md')",
+            );
         }
 
         for (platform_key, artifact) in &self.artifacts {
@@ -1502,28 +1253,25 @@ impl PluginManifest {
             // is dead weight at best and a sign of a mistake at worst — reject
             // it so the manifest can't drift out of sync with its own gate.
             if let Some(gate) = &self.platforms {
-                if !gate.contains(&artifact_platform) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "artifacts contains platform '{platform_key}' which is not in the \
+                reject_if!(
+                    !gate.contains(&artifact_platform),
+                    "artifacts contains platform '{platform_key}' which is not in the \
                          `platforms` gate {:?}",
-                        gate.iter()
-                            .map(|platform| platform.as_str())
-                            .collect::<Vec<_>>()
-                    )));
-                }
+                    gate.iter()
+                        .map(|platform| platform.as_str())
+                        .collect::<Vec<_>>(),
+                );
             }
-            if artifact.url.trim().is_empty() {
-                return Err(PluginError::InvalidManifest(format!(
-                    "artifact for platform '{platform_key}' has an empty url"
-                )));
-            }
+            reject_if!(
+                artifact.url.trim().is_empty(),
+                "artifact for platform '{platform_key}' has an empty url",
+            );
             let sha_is_hex64 = artifact.sha256.len() == 64
                 && artifact.sha256.chars().all(|ch| ch.is_ascii_hexdigit());
-            if !sha_is_hex64 {
-                return Err(PluginError::InvalidManifest(format!(
-                    "artifact for platform '{platform_key}' has an invalid sha256 (expected 64 lowercase hex chars)"
-                )));
-            }
+            reject_if!(
+                !sha_is_hex64,
+                "artifact for platform '{platform_key}' has an invalid sha256 (expected 64 lowercase hex chars)",
+            );
         }
 
         // Binary-backed URL install: if a per-platform binary is needed
@@ -1535,15 +1283,14 @@ impl PluginManifest {
         // installs ship `bin/` directly and declare no `artifacts`, so this is
         // (correctly) skipped for them.
         if !self.artifacts.is_empty() && self.uses_platform_bin_token() {
-            for platform in self.effective_platforms() {
-                if !self.artifacts.contains_key(platform.as_str()) {
-                    return Err(PluginError::InvalidManifest(format!(
-                        "plugin uses ${{platform_bin}} and ships URL artifacts, but has no \
+            for platform in plugin_platforms {
+                reject_if!(
+                    !self.artifacts.contains_key(platform.as_str()),
+                    "plugin uses ${{platform_bin}} and ships URL artifacts, but has no \
                          artifact for supported platform '{}' (every supported platform needs a \
                          downloadable binary bundle)",
-                        platform.as_str()
-                    )));
-                }
+                    platform.as_str(),
+                );
             }
         }
 
@@ -1982,12 +1729,7 @@ mod tests {
     #[test]
     fn compares_semver_precedence_and_ignores_build_metadata() {
         use std::cmp::Ordering;
-        let cmp = |left: &str, right: &str| {
-            compare_semver(
-                &parse_semver(left).expect("left semver"),
-                &parse_semver(right).expect("right semver"),
-            )
-        };
+        let cmp = |left: &str, right: &str| compare_semver(left, right).expect("valid versions");
         assert_eq!(cmp("2026.12.14", "2026.7.0"), Ordering::Greater);
         assert_eq!(cmp("2026.7.0", "2026.12.14"), Ordering::Less);
         assert_eq!(cmp("1.2.3", "1.2.3"), Ordering::Equal);

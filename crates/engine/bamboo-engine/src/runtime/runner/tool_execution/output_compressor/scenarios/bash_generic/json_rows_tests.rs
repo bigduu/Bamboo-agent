@@ -1,4 +1,4 @@
-use super::{compress, json_rows, CompressionTier, MAX_STDOUT_LINES};
+use super::{compress, json_rows, MAX_STDOUT_LINES};
 use crate::auto_dream_privacy::contains_secret_like_value;
 use crate::runtime::runner::tool_execution::output_compressor;
 use crate::runtime::runner::tool_execution::per_call::ToolExecutionOutcome;
@@ -70,7 +70,7 @@ fn json_rows_preserve_order_and_repeats_without_text_deduplication() {
     rows[3] = rows[0].clone();
     rows[4] = rows[0].clone();
     let stdout = serde_json::to_string_pretty(&rows).unwrap();
-    let result = compress(&envelope(&stdout, ""), CompressionTier::Standard);
+    let result = compress(&envelope(&stdout, ""));
     let parsed: Value = serde_json::from_str(&result.compressed).unwrap();
     assert!(result.was_compressed);
     assert_eq!(read_table(parsed["stdout"].as_str().unwrap()), rows);
@@ -85,7 +85,7 @@ fn json_rows_keep_exact_numeric_literals_and_escaped_strings() {
         r#"{{"scalar_integer_value":18446744073709551616,"scalar_decimal_value":0.12345678901234567890123456789,"scalar_exponent_value":1e400,"scalar_boolean_value":true,"scalar_null_value":null,"scalar_string_value":{encoded}}}"#
     );
     let stdout = format!("[{}]", vec![row; 40].join(","));
-    let result = compress(&envelope(&stdout, ""), CompressionTier::Standard);
+    let result = compress(&envelope(&stdout, ""));
     let parsed: Value = serde_json::from_str(&result.compressed).unwrap();
     let table = parsed["stdout"].as_str().unwrap();
     let mut lines = table.lines();
@@ -150,7 +150,7 @@ fn json_rows_encode_unusual_headers_and_accept_different_field_order() {
 #[test]
 fn json_rows_small_and_unsupported_shapes_retain_the_generic_path() {
     let small = envelope(r#"[{"a":1},{"a":2}]"#, "");
-    let result = compress(&small, CompressionTier::Standard);
+    let result = compress(&small);
     assert!(!result.was_compressed);
     assert_eq!(result.compressed, small);
 
@@ -166,7 +166,7 @@ fn json_rows_small_and_unsupported_shapes_retain_the_generic_path() {
     ] {
         assert!(json_rows::compact(stdout).is_none(), "{stdout}");
         let stderr = "a normal diagnostic line\n".repeat(100);
-        let result = compress(&envelope(stdout, &stderr), CompressionTier::Standard);
+        let result = compress(&envelope(stdout, &stderr));
         let parsed: Value = serde_json::from_str(&result.compressed).unwrap();
         assert_eq!(parsed["stdout"], format!("{stdout}\n"));
         assert!(!result.compressed.contains("JSON table ("));
@@ -178,13 +178,10 @@ fn json_rows_preserve_bash_metadata_and_existing_stderr_processing() {
     let stdout = serde_json::to_string_pretty(&sample_rows(30)).unwrap();
     let stderr = "\x1b[33mrepeated warning\x1b[0m\n".repeat(100);
     let original = envelope(&stdout, &stderr);
-    let result = compress(&original, CompressionTier::Standard);
+    let result = compress(&original);
     let mut parsed: Value = serde_json::from_str(&result.compressed).unwrap();
     let mut expected: Value = serde_json::from_str(&original).unwrap();
-    let text_result = compress(
-        &envelope("plain stdout", &stderr),
-        CompressionTier::Standard,
-    );
+    let text_result = compress(&envelope("plain stdout", &stderr));
     let text_parsed: Value = serde_json::from_str(&text_result.compressed).unwrap();
     assert_eq!(parsed["stderr"], text_parsed["stderr"]);
     parsed.as_object_mut().unwrap().remove("stdout");
@@ -197,7 +194,12 @@ fn json_rows_preserve_bash_metadata_and_existing_stderr_processing() {
 #[test]
 fn json_rows_still_obey_generic_line_and_byte_caps() {
     let stdout = serde_json::to_string_pretty(&sample_rows(300)).unwrap();
-    let result = compress(&envelope(&stdout, ""), CompressionTier::Aggressive);
+    let result = output_compressor::compress_at_tier(
+        output_compressor::OutputScenario::BashGeneric,
+        &envelope(&stdout, ""),
+        output_compressor::CompressionTier::Aggressive,
+    )
+    .unwrap();
     let parsed: Value = serde_json::from_str(&result.compressed).unwrap();
     let table = parsed["stdout"].as_str().unwrap();
     assert!(table.contains("lines omitted"));
@@ -207,7 +209,12 @@ fn json_rows_still_obey_generic_line_and_byte_caps() {
 
     let rows = vec![json!({"long_scalar_column_name": "汉".repeat(20_000)}); 4];
     let stdout = serde_json::to_string(&rows).unwrap();
-    let result = compress(&envelope(&stdout, ""), CompressionTier::Aggressive);
+    let result = output_compressor::compress_at_tier(
+        output_compressor::OutputScenario::BashGeneric,
+        &envelope(&stdout, ""),
+        output_compressor::CompressionTier::Aggressive,
+    )
+    .unwrap();
     let parsed: Value = serde_json::from_str(&result.compressed).unwrap();
     let table = parsed["stdout"].as_str().unwrap();
     assert!(table.contains("output truncated"));

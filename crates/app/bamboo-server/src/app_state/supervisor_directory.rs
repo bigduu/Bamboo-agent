@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolCtx, ToolError};
-use bamboo_domain::{Storage, SupervisorManagementState, MAX_SUPERVISOR_LINKS};
+use bamboo_domain::{ResultContext, Storage, SupervisorManagementState, MAX_SUPERVISOR_LINKS};
 use bamboo_server_tools::session_control::directory::{
-    SessionDirectoryEntry, SessionDirectoryOrigin, SupervisorDirectoryPage,
-    SupervisorDirectoryPort, SupervisorDirectoryRequest, MAX_DIRECTORY_PAGE_SIZE,
+    directory_page, directory_query, SessionDirectoryEntry, SessionDirectoryOrigin,
+    SupervisorDirectoryPage, SupervisorDirectoryPort, SupervisorDirectoryRequest,
 };
 use bamboo_storage::SessionStoreV2;
 use serde::{Deserialize, Serialize};
@@ -68,22 +68,22 @@ impl SupervisorSessionDirectory {
         let session = self
             .storage
             .load_root_authority(id)
-            .await
-            .map_err(|e| ToolError::Execution(format!("session_directory_authority_unavailable: {e}")))?
+            .await.map_err_context("session_directory_authority_unavailable", ToolError::Execution)?
             .ok_or_else(|| {
                 ToolError::execution("session_directory_authority_required: original authorized caller identity is required")
             })?;
-        if bamboo_agent_core::tools::ExecutingSupervisorObservation::capture_from_executing_session(
-            &session,
-        ) != Some(observation)
-        {
-            return Err(ToolError::execution("session_directory_authority_required: original authorized caller identity is required"));
-        }
+        ToolError::fail_if(
+            bamboo_agent_core::tools::ExecutingSupervisorObservation::capture_from_executing_session(
+                &session,
+            ) != Some(observation),
+            "session_directory_authority_required: original authorized caller identity is required",
+        )?;
         let state = session.supervisor_management.clone();
         if let Some(state) = &state {
-            state.validate(reference.incarnation_id).map_err(|e| {
-                ToolError::Execution(format!("session_directory_authority_unavailable: {e}"))
-            })?;
+            state.validate(reference.incarnation_id).map_err_context(
+                "session_directory_authority_unavailable",
+                ToolError::Execution,
+            )?;
         }
         Ok(CallerAuthority {
             session_id: reference.session_id.clone(),
@@ -101,11 +101,10 @@ impl SupervisorSessionDirectory {
         let mut entries: Vec<SessionDirectoryEntry> = Vec::new();
         let state = caller.state.as_ref();
         if let Some(state) = state {
-            if state.links.len() > MAX_SUPERVISOR_LINKS {
-                return Err(ToolError::execution(
-                    "session_directory_authority_unavailable: management link capacity exceeded",
-                ));
-            }
+            ToolError::fail_if(
+                state.links.len() > MAX_SUPERVISOR_LINKS,
+                "session_directory_authority_unavailable: management link capacity exceeded",
+            )?;
         }
         // Scope follows the current-user authority contract: the canonical
         // Supervisor manages every Project/Session in this user's domain by
@@ -193,69 +192,56 @@ impl SupervisorDirectoryPort for SupervisorSessionDirectory {
     ) -> Result<SupervisorDirectoryPage, ToolError> {
         request.validate()?;
         let caller = self.caller_authority(ctx).await?;
-        let query = request
-            .query
-            .as_deref()
-            .and_then(bamboo_domain::trim_nonempty)
-            .map(str::to_lowercase);
-        let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
+        let (query, limit) = directory_query(request.query.as_deref(), request.limit);
+        let malformed = |part: &str| {
+            ToolError::invalid_arguments(format!(
+                "session_directory_invalid_request: malformed {part}"
+            ))
+        };
+        let stale = |reason: &str| {
+            ToolError::execution(format!("session_directory_cursor_stale: {reason}"))
+        };
         let after = request
             .cursor
             .as_ref()
             .map(|value| {
-                let cursor: DirectoryCursor = serde_json::from_str(value).map_err(|_| {
-                    ToolError::invalid_arguments("session_directory_invalid_request: malformed directory cursor")
-                })?;
+                let cursor: DirectoryCursor =
+                    serde_json::from_str(value).map_err(|_| malformed("directory cursor"))?;
                 if cursor.version != 1
                     || cursor.incarnation != caller.reference.incarnation_id
                     || cursor.scope_revision != caller.scope_revision
                     || cursor.query != query
                     || cursor.limit != limit
                 {
-                    return Err(ToolError::execution("session_directory_cursor_stale: caller scope or query changed; start a new page"));
+                    return Err(stale("caller scope or query changed; start a new page"));
                 }
-                bamboo_domain::validate_supervisor_target_id(&cursor.after).map_err(|_| {
-                    ToolError::invalid_arguments("session_directory_invalid_request: malformed cursor target")
-                })?;
+                bamboo_domain::validate_supervisor_target_id(&cursor.after)
+                    .map_err(|_| malformed("cursor target"))?;
                 Ok(cursor.after)
             })
             .transpose()?;
 
-        let mut entries = self.collect_entries(&caller, query.as_deref()).await?;
-        if let Some(after) = after.as_ref() {
-            if !entries.iter().any(|entry| &entry.session_id == after) {
-                return Err(ToolError::execution("session_directory_cursor_stale: cursor target is no longer in the current scope"));
-            }
-        }
-        let mut page: Vec<_> = entries
-            .iter()
-            .filter(|entry| after.as_ref().is_none_or(|after| entry.session_id > *after))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let has_more = page.len() > limit;
-        page.truncate(limit);
-        let next_cursor = if has_more {
+        let entries = self.collect_entries(&caller, query.as_deref()).await?;
+        let (page, next_after) =
+            directory_page(entries, after.as_deref(), limit, |entry| &entry.session_id)
+                .ok_or_else(|| stale("cursor target is no longer in the current scope"))?;
+        let next_cursor = if let Some(after) = next_after {
             let value = serde_json::to_string(&DirectoryCursor {
                 version: 1,
                 incarnation: caller.reference.incarnation_id,
                 scope_revision: caller.scope_revision,
                 query,
                 limit,
-                after: page
-                    .last()
-                    .expect("nonempty bounded page")
-                    .session_id
-                    .clone(),
+                after,
             })
-            .map_err(|e| {
-                ToolError::Execution(format!("session_directory_authority_unavailable: {e}"))
-            })?;
+            .map_err_context(
+                "session_directory_authority_unavailable",
+                ToolError::Execution,
+            )?;
             Some(value)
         } else {
             None
         };
-        entries.clear();
         Ok(SupervisorDirectoryPage {
             caller_session_id: caller.session_id,
             scope_revision: caller.scope_revision,

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use serde_json::json;
 
 /// Server-side control for explicitly requesting a retrieval-window archive.
@@ -11,15 +11,13 @@ pub struct ArchiveContextTool;
 
 #[async_trait]
 impl Tool for ArchiveContextTool {
-    fn name(&self) -> &str {
-        "archive_context"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "archive_context",
         "Request a summary-free retrieval-window archive of older exact conversation history. \
          Use only when context_management.strategy is retrieval_window or state_first. The engine validates \
-         the strategy and keeps archived messages recoverable through session_history_current."
-    }
+         the strategy and keeps archived messages recoverable through session_history_current.",
+        ToolClass::MUTATING_SERIAL.promotable(),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -27,10 +25,6 @@ impl Tool for ArchiveContextTool {
             "properties": {},
             "additionalProperties": false
         })
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::MUTATING_SERIAL.promotable()
     }
 
     async fn invoke(
@@ -42,7 +36,7 @@ impl Tool for ArchiveContextTool {
             return Err(ToolError::execution("archive_context accepts no arguments"));
         }
 
-        Ok(ToolOutcome::Completed(ToolResult::text(true, "Retrieval-window archive requested. The engine will validate the active strategy and apply it at the next safe context boundary.").with_display_preference("Collapsible")))
+        Ok(ToolOutcome::text_with_display(true, "Retrieval-window archive requested. The engine will validate the active strategy and apply it at the next safe context boundary.", "Collapsible"))
     }
 }
 

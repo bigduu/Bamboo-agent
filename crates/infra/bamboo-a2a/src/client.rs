@@ -63,13 +63,8 @@ impl A2AJsonRpcClient {
     pub fn new(config: A2AClientConfig) -> A2AClientResult<Self> {
         let http = reqwest::Client::builder()
             .timeout(config.request_timeout)
-            .build()
-            .map_err(A2AClientError::Http)?;
-        Ok(Self {
-            http,
-            config,
-            resolved_rpc_url: tokio::sync::RwLock::new(None),
-        })
+            .build()?;
+        Ok(Self::new_with_http_client(http, config))
     }
 
     pub fn new_with_http_client(http: reqwest::Client, config: A2AClientConfig) -> Self {
@@ -88,26 +83,16 @@ impl A2AJsonRpcClient {
         } else {
             "application/json"
         };
-        headers.insert(
-            "Accept",
-            HeaderValue::from_str(accept).map_err(|e| {
-                A2AClientError::InvalidStreamResponse(format!("Invalid accept header: {}", e))
-            })?,
-        );
-
+        headers.insert("Accept", HeaderValue::from_static(accept));
+        let header_value = |raw: &str, field: &str| {
+            HeaderValue::from_str(raw)
+                .map_err(|e| A2AClientError::InvalidStreamResponse(format!("Invalid {field}: {e}")))
+        };
         match &self.config.auth {
             A2AAuth::None => {}
             A2AAuth::Bearer(token) => {
-                let value = format!("Bearer {}", token);
-                headers.insert(
-                    AUTHORIZATION,
-                    HeaderValue::from_str(&value).map_err(|e| {
-                        A2AClientError::InvalidStreamResponse(format!(
-                            "Invalid authorization header: {}",
-                            e
-                        ))
-                    })?,
-                );
+                let value = header_value(&format!("Bearer {token}"), "authorization header")?;
+                headers.insert(AUTHORIZATION, value);
             }
             A2AAuth::ApiKeyHeader { header, value } => {
                 let name = reqwest::header::HeaderName::from_str(header).map_err(|e| {
@@ -116,38 +101,20 @@ impl A2AJsonRpcClient {
                         e
                     ))
                 })?;
-                headers.insert(
-                    name,
-                    HeaderValue::from_str(value).map_err(|e| {
-                        A2AClientError::InvalidStreamResponse(format!(
-                            "Invalid API key header value: {}",
-                            e
-                        ))
-                    })?,
-                );
+                headers.insert(name, header_value(value, "API key header value")?);
             }
         }
 
         headers.insert(
             "A2A-Version",
-            HeaderValue::from_str(&self.config.protocol_version).map_err(|e| {
-                A2AClientError::InvalidStreamResponse(format!("Invalid A2A-Version header: {}", e))
-            })?,
+            header_value(&self.config.protocol_version, "A2A-Version header")?,
         );
-
         if !self.config.extensions.is_empty() {
-            let extensions = self.config.extensions.join(",");
             headers.insert(
                 "A2A-Extensions",
-                HeaderValue::from_str(&extensions).map_err(|e| {
-                    A2AClientError::InvalidStreamResponse(format!(
-                        "Invalid A2A-Extensions header: {}",
-                        e
-                    ))
-                })?,
+                header_value(&self.config.extensions.join(","), "A2A-Extensions header")?,
             );
         }
-
         Ok(headers)
     }
 
@@ -200,8 +167,39 @@ impl A2AJsonRpcClient {
         Ok(jsonrpc_interface.url)
     }
 
-    fn make_request_id(&self) -> JsonRpcId {
-        JsonRpcId::String(uuid::Uuid::new_v4().to_string())
+    async fn send_rpc(
+        &self,
+        method: &'static str,
+        params: impl serde::Serialize + Send,
+        streaming: bool,
+    ) -> A2AClientResult<reqwest::Response> {
+        let url = self.resolve_rpc_url().await?;
+        let headers = self.build_headers(streaming)?;
+        let request = JsonRpcRequest {
+            jsonrpc: super::jsonrpc::JSONRPC_VERSION,
+            id: JsonRpcId::String(uuid::Uuid::new_v4().to_string()),
+            method,
+            params: Some(params),
+        };
+
+        let body = serde_json::to_string(&request)?;
+        let response = self
+            .http
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(A2AClientError::Sse(format!(
+                "HTTP error {}: {}",
+                status, text
+            )));
+        }
+
+        Ok(response)
     }
 
     async fn do_jsonrpc_call<Req, Resp>(
@@ -213,38 +211,9 @@ impl A2AJsonRpcClient {
         Req: serde::Serialize + Send,
         Resp: serde::de::DeserializeOwned,
     {
-        let url = self.resolve_rpc_url().await?;
-        let headers = self.build_headers(false)?;
-        let request = JsonRpcRequest {
-            jsonrpc: super::jsonrpc::JSONRPC_VERSION,
-            id: self.make_request_id(),
-            method,
-            params: Some(params),
-        };
-
-        let body = serde_json::to_string(&request).map_err(A2AClientError::Json)?;
-        let response = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(A2AClientError::Http)?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(A2AClientError::Sse(format!(
-                "HTTP error {}: {}",
-                status, text
-            )));
-        }
-
-        let body = response.bytes().await.map_err(A2AClientError::Http)?;
-        let envelope: JsonRpcResponse<Resp> =
-            serde_json::from_slice(&body).map_err(A2AClientError::Json)?;
-
+        let response = self.send_rpc(method, params, false).await?;
+        let body = response.bytes().await?;
+        let envelope: JsonRpcResponse<Resp> = serde_json::from_slice(&body)?;
         if let Some(err) = envelope.error {
             return Err(map_jsonrpc_error(err, None));
         }
@@ -260,13 +229,7 @@ impl A2AJsonRpcClient {
 #[async_trait]
 impl A2AClient for A2AJsonRpcClient {
     async fn fetch_agent_card(&self) -> A2AClientResult<AgentCard> {
-        let response = self
-            .http
-            .get(&self.config.agent_card_url)
-            .send()
-            .await
-            .map_err(A2AClientError::Http)?;
-
+        let response = self.http.get(&self.config.agent_card_url).send().await?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -276,7 +239,7 @@ impl A2AClient for A2AJsonRpcClient {
             )));
         }
 
-        response.json().await.map_err(A2AClientError::Http)
+        Ok(response.json().await?)
     }
 
     async fn send_message(
@@ -290,34 +253,9 @@ impl A2AClient for A2AJsonRpcClient {
         &self,
         request: SendMessageRequest,
     ) -> A2AClientResult<A2AStream> {
-        let url = self.resolve_rpc_url().await?;
-        let headers = self.build_headers(true)?;
-        let jsonrpc_request = JsonRpcRequest {
-            jsonrpc: super::jsonrpc::JSONRPC_VERSION,
-            id: self.make_request_id(),
-            method: methods::SEND_STREAMING_MESSAGE,
-            params: Some(request),
-        };
-
-        let body = serde_json::to_string(&jsonrpc_request).map_err(A2AClientError::Json)?;
         let response = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(A2AClientError::Http)?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(A2AClientError::Sse(format!(
-                "HTTP error {}: {}",
-                status, text
-            )));
-        }
-
+            .send_rpc(methods::SEND_STREAMING_MESSAGE, request, true)
+            .await?;
         Ok(stream_response_from_sse(response))
     }
 

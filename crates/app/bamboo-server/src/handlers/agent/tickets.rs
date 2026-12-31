@@ -31,15 +31,14 @@ pub(crate) async fn user(state: &AppState, req: &HttpRequest) -> Result<Principa
     let config = state.config.read().await;
     // A run-scoped Worker credential cannot be promoted to a User by reaching
     // this endpoint. Remote open-instance traffic also needs verified access.
-    if req
-        .extensions()
-        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
-        .is_some()
-        || bootstrap_access_snapshot(&config, req).request_state
-            == BootstrapRequestState::Unauthenticated
-    {
-        return Err(Error::denied("verified owner access required"));
-    }
+    Error::deny_if(
+        req.extensions()
+            .get::<crate::codex_run_tokens::CodexRunAuthContext>()
+            .is_some()
+            || bootstrap_access_snapshot(&config, req).request_state
+                == BootstrapRequestState::Unauthenticated,
+        "verified owner access required",
+    )?;
     Ok(Principal::User {
         user_id: "host-owner".into(),
     })
@@ -259,11 +258,10 @@ impl InspectRequest {
             let [work_id] = self.ids.as_slice() else {
                 return Err(Error::invalid("handoff requires one Work ID"));
             };
-            if self.depth != 0 || self.sections.as_ref().is_some_and(|s| !s.is_empty()) {
-                return Err(Error::invalid(
-                    "handoff requires depth 0 and no history sections",
-                ));
-            }
+            Error::invalid_if(
+                self.depth != 0 || self.sections.as_ref().is_some_and(|s| !s.is_empty()),
+                "handoff requires depth 0 and no history sections",
+            )?;
             return app
                 .inspect_handoff(
                     service,
@@ -389,9 +387,9 @@ pub async fn control_receipt(
     body: web::Json<UpdateRequest>,
 ) -> std::result::Result<HttpResponse, TicketHttpError> {
     let (service, authority) = state.tickets.authority(user(&state, &req).await?).await?;
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(service.owner_control_receipt(&authority, &body.into_inner().command())?))
+    Ok(crate::handlers::no_store_json(
+        service.owner_control_receipt(&authority, &body.into_inner().command())?,
+    ))
 }
 
 pub async fn update(
@@ -477,12 +475,7 @@ pub async fn respond(
         .get(&body.target.request_id)
         .ok_or_else(|| Error::denied("request not in this scope"))?;
     let t = &body.target;
-    if q.work_id != t.work_id
-        || q.assignment_id != t.assignment_id
-        || q.generation != t.generation
-        || q.contract_revision != t.contract_revision
-        || q.prompt_revision != t.prompt_revision
-    {
+    if !t.matches_revision(q) {
         return Err(Error::RevisionConflict.into());
     }
     let operation = match (&body.decision, &q.kind) {

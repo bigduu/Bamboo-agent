@@ -338,14 +338,11 @@ pub async fn get_session(
                         "failed to load authoritative session detail"
                     );
                     if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
-                        return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                            "error": {
-                                "type": "api_error",
-                                "code": "session_authority_unavailable",
-                                "message": "Session authority could not be verified; recover the session before retrying",
-                            },
+                        return Ok(HttpResponse::Conflict().json(crate::error::api_error_body!(
+                            "session_authority_unavailable",
+                            "Session authority could not be verified; recover the session before retrying",
                             "session_id": session_id,
-                        })));
+                        )));
                     }
                     return Ok(crate::error::json_error(
                         actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,

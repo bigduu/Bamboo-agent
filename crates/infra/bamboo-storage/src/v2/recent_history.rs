@@ -1,7 +1,7 @@
 //! Process-local copy of a bounded visible tail from the committed Main file.
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -149,40 +149,6 @@ pub(super) fn opened_file_version(_file: &std::fs::File) -> Option<FileVersion> 
     None
 }
 
-pub(super) struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl BoundedBytes {
-    pub(super) fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-
-    pub(super) fn into_boxed_slice(self) -> Box<[u8]> {
-        self.bytes.into_boxed_slice()
-    }
-}
-
-impl Write for BoundedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("history window exceeds its byte budget"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Store encoded bytes so the byte accounting includes arbitrary metadata and
-/// tool results without holding a much larger deserialized Session.
 #[derive(Debug)]
 struct CachedHistory {
     version: CommittedVersion,
@@ -198,9 +164,12 @@ impl CachedHistory {
         messages: &[impl serde::Serialize],
         total_message_count: usize,
     ) -> Option<Self> {
-        let authority = serde_json::to_vec(authority).ok()?.into_boxed_slice();
-        let mut encoded = BoundedBytes::new(MAX_SESSION_CACHE_BYTES.checked_sub(authority.len())?);
-        serde_json::to_writer(&mut encoded, messages).ok()?;
+        let authority = bamboo_domain::json_size::encode(authority, MAX_SESSION_CACHE_BYTES)
+            .ok()?
+            .into_boxed_slice();
+        let encoded =
+            bamboo_domain::json_size::encode(messages, MAX_SESSION_CACHE_BYTES - authority.len())
+                .ok()?;
         Some(Self {
             version,
             authority,
@@ -326,10 +295,9 @@ impl SessionStoreV2 {
         let mut prefetched = None;
         let mut waited_for_session = false;
         loop {
-            let lifecycle = self.lock_session_lifecycle_shared().await?;
-            let task = self.lock_runtime_task_sidecar_shared().await?;
+            let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
             // Unknown GET targets must not create persistent per-Session locks.
-            let Some(indexed_path) = self.session_json_path(id).await? else {
+            let Some(indexed_path) = self.session_json_path(id).await else {
                 self.ensure_no_unindexed_root(id).await?;
                 return Ok(None);
             };
@@ -350,7 +318,7 @@ impl SessionStoreV2 {
                 }
                 Err(error) => return Err(error),
             };
-            let Some(path) = self.session_json_path(id).await? else {
+            let Some(path) = self.session_json_path(id).await else {
                 RECENT_HISTORY.put(&indexed_path, None);
                 self.ensure_no_unindexed_root(id).await?;
                 return Ok(None);
@@ -571,7 +539,7 @@ mod tests {
         // Simulate an independent process applying Main without having access
         // to this process-local cache. The old stamp must fail its comparison.
         external.add_message(Message::assistant("new Main outside the cache", None));
-        let main = store.session_json_path(id).await?.unwrap();
+        let main = store.session_json_path(id).await.unwrap();
         super::super::durable_atomic_write(
             &main,
             &super::super::compact_main::serialize_main(&external)?,
@@ -585,7 +553,7 @@ mod tests {
         );
         assert_eq!(cold_reads.load(Ordering::Relaxed), 2);
 
-        let runtime_path = store.runtime_json_path(id).await?.unwrap();
+        let runtime_path = store.runtime_json_path(id).await.unwrap();
         tokio::fs::write(runtime_path, b"{ incomplete runtime").await?;
         let error = match store.load_recent_session_history(id).await {
             Err(error) => error,

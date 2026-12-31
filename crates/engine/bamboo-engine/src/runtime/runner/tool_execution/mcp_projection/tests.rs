@@ -7,6 +7,7 @@ use bamboo_domain::AgentRuntimeState;
 use bamboo_mcp::{CompositeToolExecutor, McpServerConfig, StreamableHttpConfig, TransportConfig};
 use bamboo_storage::SessionStoreV2;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicUsize, Ordering},

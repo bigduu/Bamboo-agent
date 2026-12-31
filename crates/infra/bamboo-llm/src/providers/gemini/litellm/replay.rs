@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     Message, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptGroup,
     ProviderTranscriptItem, ProviderTranscriptOrigin,
@@ -72,11 +73,7 @@ impl<'a> NativeReplay<'a> {
                 let normalized = calls.get(index)?;
                 if ids[index].as_str() != Some(normalized.id.as_str())
                     || call["name"].as_str() != Some(normalized.function.name.as_str())
-                    || call
-                        .get("args")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default()
+                    || call.object_field("args").cloned().unwrap_or_default()
                         != serde_json::from_str::<Map<String, Value>>(
                             &normalized.function.arguments,
                         )

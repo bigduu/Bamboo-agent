@@ -4,6 +4,7 @@
 //! These views bound what enters the parent's tool result; cursors bind to the
 //! selected persisted prefix so a resident reset or rewrite fails closed.
 
+use bamboo_domain::sha256_hex as sha256;
 use bamboo_domain::{Message, MessagePhase, Role, Session};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -61,10 +62,6 @@ fn decode_cursor(raw: &str) -> Result<InspectionCursor, ChildSessionError> {
 
 fn encode_cursor(cursor: InspectionCursor) -> String {
     URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("inspection cursor serializes"))
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 /// Imported transcripts can contain arbitrary message ids. Keep the public
@@ -345,9 +342,7 @@ fn content_slice(
         && message.phase != Some(MessagePhase::Commentary)
         && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
         && child
-            .messages
-            .iter()
-            .rposition(|candidate| matches!(candidate.role, Role::User))
+            .last_user_message_index()
             .is_none_or(|last_user_index| index > last_user_index);
     Ok(json!({
         "child_session_id": child.id,
@@ -552,11 +547,7 @@ async fn inspect_child_report_action_inner(
         Ok(None) => return Ok(unavailable(view, "typed_result_unsupported")),
         Err(_) => return Ok(unavailable(view, "result_binding_invalid")),
     };
-    if child
-        .metadata
-        .get("lifecycle")
-        .is_some_and(|s| s == "resident")
-    {
+    if child.raw_metadata("lifecycle") == Some("resident") {
         return Ok(unavailable(view, "typed_result_unsupported"));
     }
     if selectors.is_some_and(|(birth, digest)| {
@@ -594,9 +585,7 @@ async fn inspect_child_report_action_inner(
     if child.last_run_status().as_deref() != Some("completed")
         || !plain_child_report_message(message)
         || child
-            .messages
-            .iter()
-            .rposition(|m| m.role == Role::User)
+            .last_user_message_index()
             .is_some_and(|last| index <= last)
     {
         return Ok(unavailable(view, "report_not_current_final"));

@@ -268,7 +268,7 @@ pub enum AnthropicContentBlock {
 }
 
 /// Image source formats for Anthropic image content blocks.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnthropicImageSource {
     /// Base64-encoded image bytes.

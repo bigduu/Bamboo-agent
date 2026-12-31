@@ -2,9 +2,8 @@
 //! A program can act on its own. Declining ACP requests is not a sandbox.
 
 use async_trait::async_trait;
-use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session, TokenUsage};
+use bamboo_agent_core::{AgentError, AgentEvent, Message, Session, TokenUsage};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -63,11 +62,7 @@ impl AcpRunner {
                     || audit.resolution.effective != bamboo_config::PermissionMode::Default
             },
         ) || self.profile.permission_profile != "trusted-acp"
-            || session
-                .metadata
-                .get("external.permission_profile")
-                .map(String::as_str)
-                != Some("trusted-acp")
+            || session.raw_metadata("external.permission_profile") != Some("trusted-acp")
             || session.agent_runtime_state.as_ref().is_some_and(|s| {
                 s.read_only
                     || s.plan_mode.is_some()
@@ -114,14 +109,8 @@ impl AcpRunner {
 impl ExternalChildRunner for AcpRunner {
     async fn should_handle(&self, session: &Session) -> bool {
         session.kind == bamboo_domain::SessionKind::Child
-            && session
-                .metadata
-                .get("runtime.kind")
-                .is_some_and(|s| s == "external")
-            && session
-                .metadata
-                .get("external.protocol")
-                .is_some_and(|s| s == "acp_stdio")
+            && session.raw_metadata("runtime.kind") == Some("external")
+            && session.raw_metadata("external.protocol") == Some("acp_stdio")
             && session.metadata.get("external.agent_id") == Some(&self.profile.agent_id)
     }
 
@@ -137,10 +126,7 @@ impl ExternalChildRunner for AcpRunner {
         }
         let (program, cwd) = self.launch_spec(session, job)?;
         let input = session
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
+            .last_user_message()
             .filter(|m| !m.content.trim().is_empty() && m.content.len() < MAX_FRAME as usize)
             .ok_or_else(|| error("a bounded text assignment is required"))?;
         let binding = json!([
@@ -151,7 +137,7 @@ impl ExternalChildRunner for AcpRunner {
             session.id,
             session.created_at
         ]);
-        let binding = hex::encode(Sha256::digest(binding.to_string().as_bytes()));
+        let binding = bamboo_domain::sha256_hex(binding.to_string().as_bytes());
         let previous = session
             .metadata
             .get(SESSION)
@@ -184,8 +170,8 @@ impl ExternalChildRunner for AcpRunner {
         transport.stop().await;
         outcome?;
         let id = active.ok_or_else(|| error("missing session identity"))?;
-        session.metadata.insert(
-            SESSION.into(),
+        session.set_raw_metadata(
+            SESSION,
             json!({"binding":binding,"sessionId":id}).to_string(),
         );
         if !text.is_empty() {

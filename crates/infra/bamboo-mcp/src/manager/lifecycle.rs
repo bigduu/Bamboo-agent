@@ -41,70 +41,108 @@ impl Drop for PreparedEventBatch {
     }
 }
 
+fn tools_changed(publication: &ServerPublication) -> McpEvent {
+    McpEvent::ToolsChanged {
+        server_id: publication.server_id.clone(),
+        tools: publication
+            .catalog
+            .aliases()
+            .into_iter()
+            .map(|alias| alias.alias)
+            .collect(),
+    }
+}
+
 impl McpServerManager {
-    /// Start and publish one fully initialized MCP server.
-    pub async fn start_server(&self, config: McpServerConfig) -> Result<()> {
+    // Writers acquire the event slot first. The batch owns it beyond the
+    // reconcile lock, so delivery cannot overtake an earlier generation.
+    pub(super) async fn publication_locks(
+        &self,
+    ) -> (OwnedMutexGuard<()>, tokio::sync::MutexGuard<'_, ()>) {
         let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
-        let events = self.start_server_unlocked(config, sequence).await;
-        drop(reconcile);
-        match events {
-            Ok(events) => {
-                events.activate();
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        (sequence, self.reconcile_lock.lock().await)
     }
 
-    async fn start_server_unlocked(
+    pub(super) fn plan_generation(
         &self,
-        config: McpServerConfig,
+        base: &Arc<McpRuntimeGeneration>,
+        replacements: &[Arc<ServerPublication>],
+        removals: &[String],
+    ) -> Result<Arc<McpRuntimeGeneration>> {
+        McpRuntimeGeneration::plan(
+            base,
+            replacements,
+            removals,
+            self.authority.ledger_relationship_limit,
+            true,
+        )
+    }
+
+    // Complete all fallible planning before the durable callback.
+    // Retire admission under the generation write lock, activate after swap.
+    pub(super) fn publish_generation(
+        &self,
+        base: &Arc<McpRuntimeGeneration>,
+        next: Arc<McpRuntimeGeneration>,
+        candidates: &mut [PreparedServerRuntime],
+        retire: impl FnOnce(),
+    ) {
+        #[cfg(test)]
+        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
+        self.authority.replace_prevalidated_with(base, next, || {
+            retire();
+            #[cfg(test)]
+            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
+        });
+        for candidate in candidates.iter_mut() {
+            candidate.mark_published();
+        }
+        for candidate in candidates {
+            candidate.activate();
+        }
+        #[cfg(test)]
+        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
+    }
+
+    pub(super) fn install_prepared(
+        &self,
         sequence: OwnedMutexGuard<()>,
+        base: &Arc<McpRuntimeGeneration>,
+        mut prepared: PreparedServerRuntime,
+        previous: Option<&ExpectedPublication>,
     ) -> Result<PreparedEventBatch> {
+        let next = self.plan_generation(base, std::slice::from_ref(&prepared.publication), &[])?;
+        let events = self.prepare_event_batch(
+            sequence,
+            self.runtime_ready_events(&prepared.publication),
+            Vec::new(),
+        );
+        debug_assert!(self.authority.is_current(base));
+        self.publish_generation(base, next, std::slice::from_mut(&mut prepared), || {
+            if let Some(old) = previous {
+                old.publication.retire_with_runtime();
+            }
+        });
+        Ok(events)
+    }
+
+    /// Start and publish one fully initialized MCP server.
+    pub async fn start_server(&self, config: McpServerConfig) -> Result<()> {
+        let (sequence, reconcile) = self.publication_locks().await;
         let server_id = config.id.clone();
         if self.is_server_running(&server_id) {
             return Err(McpError::AlreadyRunning(server_id));
         }
 
         info!(server_id = %diagnostic_id("server", &[&server_id]), phase = "start", "Starting MCP server");
-        let prepared = self.prepare_server_runtime(config, "start").await?;
-        let publication = prepared.publication().clone();
-        let base = self.authority.generation();
-        let next = McpRuntimeGeneration::plan(
-            &base,
-            std::slice::from_ref(&publication),
-            &[],
-            self.authority.ledger_relationship_limit,
-            true,
-        )?;
-        let events = self.prepare_event_batch(
-            sequence,
-            self.runtime_ready_events(&publication),
-            Vec::new(),
-        );
-        let mut commit = prepared.into_commit();
-        debug_assert!(self.authority.is_current(&base));
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
-        self.authority.replace_prevalidated_with(&base, next, || {
-            #[cfg(test)]
-            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
-        });
-        commit.mark_published();
-        commit.activate();
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
-        Ok(events)
-    }
-
-    pub(super) async fn prepare_server_runtime(
-        &self,
-        config: McpServerConfig,
-        phase: &'static str,
-    ) -> Result<PreparedServerRuntime> {
-        self.prepare_server_runtime_with_restart(config, phase, 0)
-            .await
+        let prepared = self
+            .prepare_server_runtime_with_restart(config, "start", 0)
+            .await?;
+        let events =
+            self.install_prepared(sequence, &self.authority.generation(), prepared, None)?;
+        drop(reconcile);
+        events.activate();
+        Ok(())
     }
 
     pub(super) async fn prepare_server_runtime_with_restart(
@@ -171,10 +209,7 @@ impl McpServerManager {
         let publication =
             ServerPublication::new(self.allocate_publication_id()?, runtime, catalog, tools)?;
         let activation = self.prepare_runtime_tasks(publication.clone(), notification_rx);
-        Ok(PreparedServerRuntime {
-            publication: Some(publication),
-            activation: Some(activation),
-        })
+        Ok(PreparedServerRuntime::new(publication, activation))
     }
 
     pub(super) fn prepare_runtime_tasks(
@@ -217,15 +252,7 @@ impl McpServerManager {
                 status: ServerStatus::Ready,
                 error: None,
             },
-            McpEvent::ToolsChanged {
-                server_id: publication.server_id.clone(),
-                tools: publication
-                    .catalog
-                    .aliases()
-                    .into_iter()
-                    .map(|alias| alias.alias)
-                    .collect(),
-            },
+            tools_changed(publication),
         ]
     }
 
@@ -277,25 +304,7 @@ impl McpServerManager {
 
     /// Remove one server publication and retire its exact transport runtime.
     pub async fn stop_server(&self, server_id: &str) -> Result<()> {
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
-        let events = self.stop_server_unlocked(server_id, sequence);
-        drop(reconcile);
-        match events {
-            Ok(events) => {
-                events.activate();
-                info!(server_id = %diagnostic_id("server", &[server_id]), phase = "stop", status = "stopped", "MCP server stopped");
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn stop_server_unlocked(
-        &self,
-        server_id: &str,
-        sequence: OwnedMutexGuard<()>,
-    ) -> Result<PreparedEventBatch> {
+        let (sequence, reconcile) = self.publication_locks().await;
         info!(server_id = %diagnostic_id("server", &[server_id]), phase = "stop", "Stopping MCP server");
         let base = self.authority.generation();
         let publication = base
@@ -303,13 +312,7 @@ impl McpServerManager {
             .get(server_id)
             .cloned()
             .ok_or_else(|| McpError::NotRunning(server_id.to_string()))?;
-        let next = McpRuntimeGeneration::plan(
-            &base,
-            &[],
-            &[server_id.to_string()],
-            self.authority.ledger_relationship_limit,
-            true,
-        )?;
+        let next = self.plan_generation(&base, &[], &[server_id.to_string()])?;
         let events = self.prepare_event_batch(
             sequence,
             vec![McpEvent::ServerStatusChanged {
@@ -321,16 +324,11 @@ impl McpServerManager {
                 runtime: publication.runtime.clone(),
             }],
         );
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
-        self.authority.replace_prevalidated_with(&base, next, || {
-            publication.retire_with_runtime();
-            #[cfg(test)]
-            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
-        });
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
-        Ok(events)
+        self.publish_generation(&base, next, &mut [], || publication.retire_with_runtime());
+        drop(reconcile);
+        events.activate();
+        info!(server_id = %diagnostic_id("server", &[server_id]), phase = "stop", status = "stopped", "MCP server stopped");
+        Ok(())
     }
 
     /// Execute an original server tool name through one resolved generation.
@@ -460,8 +458,7 @@ impl McpServerManager {
         };
 
         let expected = admitted.resolved.expected();
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
+        let (sequence, reconcile) = self.publication_locks().await;
         let events = self.is_current_publication(&expected).then(|| {
             self.prepare_event_batch(
                 sequence,
@@ -535,11 +532,10 @@ impl McpServerManager {
         new_tools: impl Into<crate::protocol::client::Discovery>,
     ) -> Result<bool> {
         let new_tools = new_tools.into();
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
-        if !self.is_current_publication(&expected) {
+        let (sequence, reconcile) = self.publication_locks().await;
+        let Some(base) = self.generation_for(&expected) else {
             return Ok(false);
-        }
+        };
         let server_id = expected.server_id().to_string();
         let config = &expected.runtime().runtime.config;
         let catalog = self.index.plan_server_tools(
@@ -554,44 +550,13 @@ impl McpServerManager {
             catalog,
             new_tools,
         )?;
-        let base = self.authority.generation();
-        if !Arc::ptr_eq(
-            base.servers
-                .get(&server_id)
-                .expect("validated current server"),
-            &expected.publication,
-        ) {
-            return Ok(false);
-        }
-        let next = McpRuntimeGeneration::plan(
-            &base,
-            std::slice::from_ref(&replacement),
-            &[],
-            self.authority.ledger_relationship_limit,
-            true,
-        )?;
-        let events = self.prepare_event_batch(
-            sequence,
-            vec![McpEvent::ToolsChanged {
-                server_id,
-                tools: replacement
-                    .catalog
-                    .aliases()
-                    .into_iter()
-                    .map(|alias| alias.alias)
-                    .collect(),
-            }],
-            Vec::new(),
-        );
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
-        self.authority.replace_prevalidated_with(&base, next, || {
-            expected.publication.close_admission();
-            #[cfg(test)]
-            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
+        let next = self.plan_generation(&base, std::slice::from_ref(&replacement), &[])?;
+        let events =
+            self.prepare_event_batch(sequence, vec![tools_changed(&replacement)], Vec::new());
+        // Discovery replaces the catalog but retains this transport.
+        self.publish_generation(&base, next, &mut [], || {
+            expected.publication.close_admission()
         });
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
         drop(reconcile);
         events.activate();
         Ok(true)
@@ -651,8 +616,7 @@ impl McpServerManager {
         expected: ExpectedPublication,
         result: std::result::Result<(), String>,
     ) -> Option<bool> {
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
+        let (sequence, reconcile) = self.publication_locks().await;
         if !self.is_current_publication(&expected) {
             return None;
         }

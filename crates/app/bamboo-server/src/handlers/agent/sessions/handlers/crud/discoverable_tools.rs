@@ -1,5 +1,6 @@
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::Session;
+use bamboo_domain::ResultContext;
 
 use crate::app_state::AppState;
 use crate::error::json_error;
@@ -87,9 +88,10 @@ async fn update_discoverable_tools(
         .storage
         .load_session(&session_id)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
-        })?
+        .map_err_context(
+            "Failed to load session",
+            crate::error::json_internal_server_error,
+        )?
     else {
         return Ok(session_not_found(&session_id));
     };
@@ -101,9 +103,10 @@ async fn update_discoverable_tools(
         .persistence
         .merge_save_runtime(&mut session)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to save session: {error}"))
-        })?;
+        .map_err_context(
+            "Failed to save session",
+            crate::error::json_internal_server_error,
+        )?;
 
     let activated = bamboo_tools::exposure::activated_discoverable_tools(&session);
     state.sessions.insert(

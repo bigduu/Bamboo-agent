@@ -62,6 +62,20 @@ impl std::fmt::Debug for ToolOutcome {
 }
 
 impl ToolOutcome {
+    /// A completed text result with no images or display override.
+    pub fn text(success: bool, result: impl Into<String>) -> Self {
+        Self::Completed(ToolResult::text(success, result))
+    }
+
+    /// A completed text result with an explicit client presentation hint.
+    pub fn text_with_display(
+        success: bool,
+        result: impl Into<String>,
+        display: impl Into<String>,
+    ) -> Self {
+        Self::Completed(ToolResult::text(success, result).with_display_preference(display))
+    }
+
     /// Observe any scoped Running. In denial, consume without driving or acking;
     /// the owner MUST fail its activation after pairing the false result.
     pub fn enforce_suspension_restriction(self) -> Self {
@@ -86,7 +100,7 @@ impl ToolOutcome {
                     (false, true) => "completion drop panicked",
                     (false, false) => "cleanup requested",
                 };
-                ToolOutcome::Completed(ToolResult::text(false,format!("suspension_disabled: detached Running outcome refused; {diagnostic}; stop unconfirmed")))
+                ToolOutcome::text(false,format!("suspension_disabled: detached Running outcome refused; {diagnostic}; stop unconfirmed"))
             }
             outcome => outcome,
         }
@@ -283,6 +297,15 @@ impl ToolCtx {
     /// The session id as `&str`, if present.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// Require the session ID for a session-bound tool, without changing its spelling.
+    pub fn require_session_id(&self, tool: &str) -> Result<&str, crate::tools::ToolError> {
+        self.session_id().ok_or_else(|| {
+            crate::tools::ToolError::Execution(format!(
+                "{tool} requires a session_id in tool context"
+            ))
+        })
     }
 
     /// Only retain the incoming lifetime for nested work by the same caller.

@@ -1,3 +1,6 @@
+use bamboo_domain::io_error;
+use bamboo_domain::io_error::would_block;
+use bamboo_notification::policy::truncate_chars;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -17,34 +20,10 @@ use bamboo_storage::LockedSessionStore;
 
 use crate::app_state::update_admission::{DispatchHold, UntrackedUpdateAdmission};
 
-use super::store::{ClaimedScheduleRun, ScheduleStore};
+pub use super::store::ClaimedScheduleRun as ScheduleRunJob;
+use super::store::ScheduleStore;
 use super::trigger_engine::{DynTriggerEngine, TriggerEngine};
-use bamboo_domain::{ScheduleRunConfig, ScheduleRunStatus};
-
-#[derive(Debug, Clone)]
-pub struct ScheduleRunJob {
-    pub run_id: String,
-    pub schedule_id: String,
-    pub schedule_name: String,
-    pub run_config: ScheduleRunConfig,
-    pub scheduled_for: chrono::DateTime<chrono::Utc>,
-    pub claimed_at: chrono::DateTime<chrono::Utc>,
-    pub was_catch_up: bool,
-}
-
-impl From<ClaimedScheduleRun> for ScheduleRunJob {
-    fn from(claimed: ClaimedScheduleRun) -> Self {
-        Self {
-            run_id: claimed.run_id,
-            schedule_id: claimed.schedule_id,
-            schedule_name: claimed.schedule_name,
-            run_config: claimed.run_config,
-            scheduled_for: claimed.scheduled_for,
-            claimed_at: claimed.claimed_at,
-            was_catch_up: claimed.was_catch_up,
-        }
-    }
-}
+use bamboo_domain::{ResultContext, ScheduleRunConfig, ScheduleRunStatus};
 
 pub(crate) struct ScheduleSubmission {
     pub(crate) schedule_id: String,
@@ -650,7 +629,7 @@ impl ScheduleManager {
         // when a queue send has to wait for capacity.
         let queued: Vec<_> = claimed
             .into_iter()
-            .map(|claim| QueuedScheduleRun::new(claim.into(), &self.scheduled_workflows))
+            .map(|claim| QueuedScheduleRun::new(claim, &self.scheduled_workflows))
             .collect();
         if queued.iter().any(|run| run.workflow_work.is_none()) {
             admission.record_dispatch();
@@ -758,16 +737,12 @@ impl ScheduleManager {
         )?;
         let workflows = self.scheduled_workflows.lock().unwrap();
         if workflows.unconfirmed {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "A scheduled Workflow has an unconfirmed outcome for this update",
             ));
         }
         if workflows.active != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Waiting for scheduled Workflows to finish",
-            ));
+            return Err(would_block("Waiting for scheduled Workflows to finish"));
         }
         Ok(hold)
     }
@@ -801,7 +776,7 @@ impl ScheduleManager {
                 run_id: claimed.run_id.clone(),
                 enqueued_at: claimed.claimed_at,
             };
-            let queued = QueuedScheduleRun::new(claimed.into(), &scheduled_workflows);
+            let queued = QueuedScheduleRun::new(claimed, &scheduled_workflows);
             let untracked = queued.workflow_work.is_none();
             if let Err(mpsc::error::SendError(rejected)) = tx.send(queued).await {
                 store
@@ -820,11 +795,7 @@ impl ScheduleManager {
 
     /// Enqueue an occurrence that the caller has already claimed.
     pub async fn enqueue_run_now(&self, job: ScheduleRunJob) -> Result<(), String> {
-        let mut admission = self
-            .update_admission
-            .enter()
-            .await
-            .map_err(|error| error.to_string())?;
+        let mut admission = self.update_admission.enter().await.stringify_err()?;
         // Retain a live sender through handoff. A preclaimed occurrence still
         // needs its dispatch bookkeeping if the worker has already closed.
         let tx = self.queue_sender();
@@ -855,17 +826,6 @@ impl ScheduleManager {
 /// `bamboo_notification::policy`'s `RUN_FAILED_BODY_MAX`, which isn't
 /// exported for reuse here).
 const SCHEDULE_NOTIFY_BODY_MAX: usize = 200;
-
-/// Unicode-safe truncation to at most `max` chars, appending an ellipsis when
-/// cut.
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
-}
 
 /// Builds the "Schedule '<name>' completed|failed" notification title.
 fn schedule_run_title(schedule_name: &str, success: bool) -> String {
@@ -1033,7 +993,7 @@ async fn run_schedule_job_with_owners(
 ) -> Result<ScheduleRunLifecycleResult, String> {
     if let Some(status) = super::log_monitor::run_log_monitor(&ctx, &job)
         .await
-        .map_err(|error| error.to_string())?
+        .stringify_err()?
     {
         return Ok(ScheduleRunLifecycleResult::Terminal(status));
     }
@@ -2252,17 +2212,6 @@ budgets:
         build_schedule_context(base, state.config.clone(), state.provider_registry.clone())
     }
 
-    fn job(claim: &ClaimedScheduleRun) -> ScheduleRunJob {
-        ScheduleRunJob {
-            run_id: claim.run_id.clone(),
-            schedule_id: claim.schedule_id.clone(),
-            schedule_name: claim.schedule_name.clone(),
-            run_config: claim.run_config.clone(),
-            scheduled_for: claim.scheduled_for,
-            claimed_at: claim.claimed_at,
-            was_catch_up: claim.was_catch_up,
-        }
-    }
     #[derive(Clone, Copy)]
     struct GuardRecord {
         status: ScheduleRunStatus,
@@ -2516,7 +2465,7 @@ budgets:
             .await
             .unwrap()
             .unwrap();
-        let started = run_schedule_job(ctx, job(&claim), None).await.unwrap();
+        let started = run_schedule_job(ctx, claim.clone(), None).await.unwrap();
         assert!(matches!(
             started,
             ScheduleRunLifecycleResult::BackgroundExecutionInProgress
@@ -3079,7 +3028,7 @@ budgets:
             7
         );
         let guard = WorkflowGuard::new(&manager, &claims[0].run_id, &provider, &tools, 0);
-        manager.enqueue_run_now(job(&claims[0])).await.unwrap();
+        manager.enqueue_run_now(claims[0].clone()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(30), tools.entered.acquire())
             .await
             .unwrap_or_else(|_| guard.failed("readonly_tool_entry", None, None))
@@ -3101,7 +3050,7 @@ budgets:
                 .running_run_count,
             1
         );
-        manager.enqueue_run_now(job(&claims[0])).await.unwrap();
+        manager.enqueue_run_now(claims[0].clone()).await.unwrap();
         tools.release.add_permits(1);
         let completed = terminal(&store, &claims[0].run_id, &guard).await;
         assert_eq!(completed.status, ScheduleRunStatus::Success);
@@ -3250,7 +3199,7 @@ budgets:
                 .unwrap()
                 .unwrap();
             let guard = WorkflowGuard::new(&manager, &claim.run_id, &provider, &tools, case);
-            manager.enqueue_run_now(job(&claim)).await.unwrap();
+            manager.enqueue_run_now(claim.clone()).await.unwrap();
             let record = terminal(&state.schedule_store, &claim.run_id, &guard).await;
             assert_eq!(record.status, ScheduleRunStatus::Failed, "{name}");
             assert!(record.workflow_run_id.is_none(), "{name}");
@@ -3300,7 +3249,7 @@ budgets:
                 .unwrap()
                 .unwrap();
             let guard = WorkflowGuard::new(&manager, &claim.run_id, &provider, &tools, case);
-            manager.enqueue_run_now(job(&claim)).await.unwrap();
+            manager.enqueue_run_now(claim.clone()).await.unwrap();
             tokio::time::timeout(Duration::from_secs(30), tools.entered.acquire())
                 .await
                 .unwrap_or_else(|_| guard.failed("readonly_tool_entry", None, None))
@@ -3394,7 +3343,7 @@ budgets:
             .start_workflow_occurrence(&schedule.id, &claim.run_id)
             .await
             .unwrap();
-        let job = job(&claim);
+        let job = claim.clone();
         let mut session = super::super::session_factory::create_schedule_session(
             &job,
             "bookkeeping-model",
@@ -3506,7 +3455,7 @@ budgets:
         tokio::fs::write(&journal, b"injected unavailable journal")
             .await
             .unwrap();
-        manager.enqueue_run_now(job(&claim)).await.unwrap();
+        manager.enqueue_run_now(claim.clone()).await.unwrap();
         let record = within_secs(30, async {
             loop {
                 let record = state
@@ -3542,7 +3491,7 @@ budgets:
         })
         .await;
         assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
-        manager.enqueue_run_now(job(&claim)).await.unwrap();
+        manager.enqueue_run_now(claim.clone()).await.unwrap();
         assert_eq!(
             state
                 .schedule_store

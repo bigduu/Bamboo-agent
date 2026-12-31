@@ -46,16 +46,10 @@ fn fast_target(config: &Config) -> Option<ProviderModelRef> {
         return defaults.fast.clone();
     }
     let provider = config.effective_default_provider();
-    let legacy = config.providers();
     let model = if let Some(instance) = config.provider_instances.get(provider) {
-        instance.fast_model.as_ref()
+        instance.fast_model.as_deref()
     } else {
-        match provider {
-            "openai" => legacy.openai.as_ref()?.fast_model.as_ref(),
-            "anthropic" => legacy.anthropic.as_ref()?.fast_model.as_ref(),
-            "gemini" => legacy.gemini.as_ref()?.fast_model.as_ref(),
-            _ => None,
-        }
+        config.providers().builtin(provider)?.fast_model
     }?;
     Some(ProviderModelRef::new(provider, model))
 }

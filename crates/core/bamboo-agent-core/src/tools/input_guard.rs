@@ -1,7 +1,16 @@
 //! Reject oversized arguments before invoking a tool; never truncate a request.
 
 use super::ToolError;
+use bamboo_domain::json_size;
 use serde_json::Value;
+
+/// A required text argument rejects both absent and whitespace-only values.
+pub fn normalize_required_text(value: Option<String>, field: &str) -> Result<String, ToolError> {
+    value
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty_owned)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("{field} must be non-empty")))
+}
 
 const DEFAULT_LIMIT: usize = 256 * 1024;
 const WRITE_LIMIT: usize = 1024 * 1024;
@@ -41,9 +50,8 @@ pub fn check_raw_tool_input(execution_name: &str, raw: &str) -> Result<(), ToolE
 /// Check synthesized/preparsed arguments too. The wire check alone does not
 /// constrain values supplied by callers through ToolExecutionContext.
 pub fn check_parsed_tool_input(execution_name: &str, args: &Value) -> Result<(), ToolError> {
-    let size = serde_json::to_vec(args)
-        .map_err(|_| ToolError::invalid_arguments("Could not measure tool arguments"))?
-        .len();
+    let size = json_size::measure(args)
+        .map_err(|_| ToolError::invalid_arguments("Could not measure tool arguments"))?;
     check_size(execution_name, size, input_limit(execution_name, args))
 }
 

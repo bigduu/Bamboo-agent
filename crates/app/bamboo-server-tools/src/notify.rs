@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 
 /// Maximum `title` length, in characters.
 const MAX_TITLE_CHARS: usize = 100;
@@ -69,17 +69,14 @@ impl NotifyTool {
 
 #[async_trait]
 impl Tool for NotifyTool {
-    fn name(&self) -> &str {
-        "notify"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "notify",
         "Proactively alert the human owner OUTSIDE this conversation (OS desktop popup and/or any push channels \
          they've configured), for things worth interrupting them for even if they are not watching this session \
          right now: a scheduled reminder firing, a long-running task finishing, or something that needs their \
          attention. Do NOT use this for a normal conversational reply — that already reaches the user through the \
-         chat transcript itself. Use it sparingly, only when the message has standalone value outside the chat."
-    }
+         chat transcript itself. Use it sparingly, only when the message has standalone value outside the chat.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -120,20 +117,13 @@ impl Tool for NotifyTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let session_id = ctx
-            .session_id()
-            .ok_or_else(|| ToolError::execution("notify requires a session_id in tool context"))?
-            .to_string();
+        let session_id = ctx.require_session_id("notify")?.to_string();
 
         let parsed: NotifyArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid notify args: {e}")))?;
 
         let title = parsed.title.trim();
-        if title.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "notify: `title` must not be empty",
-            ));
-        }
+        ToolError::invalid_if(title.is_empty(), "notify: `title` must not be empty")?;
         if title.chars().count() > MAX_TITLE_CHARS {
             return Err(ToolError::InvalidArguments(format!(
                 "notify: `title` must be at most {MAX_TITLE_CHARS} characters (got {})",
@@ -142,11 +132,7 @@ impl Tool for NotifyTool {
         }
 
         let message = parsed.message.trim();
-        if message.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "notify: `message` must not be empty",
-            ));
-        }
+        ToolError::invalid_if(message.is_empty(), "notify: `message` must not be empty")?;
         if message.chars().count() > MAX_MESSAGE_CHARS {
             return Err(ToolError::InvalidArguments(format!(
                 "notify: `message` must be at most {MAX_MESSAGE_CHARS} characters (got {})",
@@ -171,11 +157,11 @@ impl Tool for NotifyTool {
         self.dispatcher
             .dispatch(&session_id, title, message, priority, url);
 
-        Ok(ToolOutcome::Completed(ToolResult::text(true, format!(
+        Ok(ToolOutcome::text_with_display(true, format!(
                 "Notification \"{title}\" (priority: {priority}) sent to every notification channel currently \
                  enabled in settings (in-app plus any configured desktop/push channels). This confirms the request \
                  was dispatched, not that it was delivered or read."
-            )).with_display_preference("Collapsible")))
+            ), "Collapsible"))
     }
 }
 

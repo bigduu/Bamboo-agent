@@ -87,11 +87,8 @@ fn agent_loop_config_default() {
     assert_eq!(config.run_budget.max_rounds, None);
 }
 
-/// Issue #221 plumb-through (engine hop): `ExecuteRequestBuilder::run_budget`
-/// is the exact setter the server's `agent_spawn::build_execute_request`
-/// calls when the HTTP request carried an override — verify it lands
-/// unmodified on the built `ExecuteRequest`, ready for
-/// `AgentRuntime::execute` to merge against the config-level default.
+/// SDK overrides reach the same request field that the host supplies.
+/// The runtime merges this value against the configured budget.
 #[test]
 fn execute_request_builder_carries_run_budget_override_through_to_the_request() {
     use super::runtime::ExecuteRequestBuilder;

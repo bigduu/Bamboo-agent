@@ -4,6 +4,8 @@
 //! `model_limits.json`. The registry resolves the local settings and supplies
 //! a planning estimate for models with unknown limits.
 
+use bamboo_domain::io_error::invalid_data;
+use bamboo_domain::ResultContext;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -104,8 +106,7 @@ impl ModelLimitsRegistry {
         }
 
         let content = tokio::fs::read_to_string(&path).await?;
-        let value: Value = serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let value: Value = serde_json::from_str(&content).map_err_text(invalid_data)?;
         let data = value
             .as_object()
             .filter(|object| {
@@ -116,8 +117,7 @@ impl ModelLimitsRegistry {
             .and_then(|object| object.get("data"))
             .cloned()
             .unwrap_or(value);
-        let limits: Vec<ModelLimit> = serde_json::from_value(data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let limits: Vec<ModelLimit> = serde_json::from_value(data).map_err_text(invalid_data)?;
 
         self.user_limits = limits
             .into_iter()
@@ -188,8 +188,7 @@ impl ModelLimitsRegistry {
         }
 
         let limits: Vec<&ModelLimit> = self.user_limits.values().collect();
-        let content = serde_json::to_string_pretty(&limits)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let content = serde_json::to_string_pretty(&limits).map_err_text(invalid_data)?;
         tokio::fs::write(&path, content).await?;
 
         Ok(())

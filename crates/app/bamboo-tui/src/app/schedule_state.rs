@@ -1,6 +1,7 @@
 //! Schedule list and editor state, including independent save generations.
 use super::*;
 
+#[derive(Default)]
 pub struct SchedulesState {
     pub schedules: Vec<Schedule>,
     pub selected: usize,
@@ -18,14 +19,16 @@ pub(super) struct ScheduleUpdate<T> {
     pub(super) pending: Option<(String, T)>,
 }
 
-impl<T> ScheduleUpdate<T> {
-    pub(super) fn new() -> Self {
+impl<T> Default for ScheduleUpdate<T> {
+    fn default() -> Self {
         Self {
             generation: 0,
             pending: None,
         }
     }
+}
 
+impl<T> ScheduleUpdate<T> {
     pub(super) fn start(&mut self, id: &str, expected: T) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.pending = Some((id.to_owned(), expected));
@@ -43,23 +46,6 @@ impl<T> ScheduleUpdate<T> {
         self.pending
             .take_if(|(row, _)| row == id)
             .map(|(_, value)| value)
-    }
-}
-
-impl ScheduleUpdate<String> {
-    /// Ignore an unrelated response before comparing the server echo.
-    pub(super) fn finish_text(
-        &mut self,
-        generation: u64,
-        id: &str,
-        result: Result<String, String>,
-        invalid: &'static str,
-    ) -> Option<Result<String, String>> {
-        let expected = self.finish(generation, id)?;
-        Some(match result {
-            Ok(value) if value != expected => Err(invalid.into()),
-            other => other,
-        })
     }
 }
 
@@ -248,18 +234,6 @@ pub(crate) struct SchedulePromptEdit {
 }
 
 impl SchedulesState {
-    pub fn new() -> Self {
-        Self {
-            schedules: Vec::new(),
-            selected: 0,
-            loading: false,
-            error: None,
-            catalog_generation: 0,
-            toggle: ScheduleUpdate::new(),
-            toggle_error: None,
-        }
-    }
-
     pub(crate) fn has_pending_toggle(&self) -> bool {
         self.toggle.pending.is_some()
     }

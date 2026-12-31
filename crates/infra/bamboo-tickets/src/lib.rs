@@ -69,6 +69,18 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Only missing inputs classified as invalid transitions use this conversion.
+/// Absent permissions, unavailable storage and blocked resources stay distinct.
+trait TransitionInput<T> {
+    fn or_invalid(self, reason: &'static str) -> Result<T>;
+}
+
+impl<T> TransitionInput<T> for Option<T> {
+    fn or_invalid(self, reason: &'static str) -> Result<T> {
+        self.ok_or_else(|| Error::invalid(reason))
+    }
+}
+
 impl Error {
     /// Reject a request outside the caller’s authority.
     pub fn denied(reason: impl std::fmt::Display) -> Self {
@@ -88,6 +100,42 @@ impl Error {
     /// Report a blocked resource without classifying it as a permission failure.
     pub fn blocked(reason: impl std::fmt::Display) -> Self {
         Self::ResourceBlocked(reason.to_string())
+    }
+
+    /// Reject an invalid state transition if the condition is true.
+    pub fn invalid_if(condition: bool, reason: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::invalid(reason))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reject an operation outside the caller’s authority if the condition is true.
+    pub fn deny_if(condition: bool, reason: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::denied(reason))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Report an operation blocked by a resource if the condition is true.
+    pub fn block_if(condition: bool, reason: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::blocked(reason))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Report missing or unhealthy authority if the condition is true.
+    pub fn unavailable_if(condition: bool, reason: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::unavailable(reason))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn status_code(&self) -> u16 {
@@ -124,6 +172,5 @@ pub fn canonical_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 pub fn content_hash(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
+    bamboo_domain::sha256_hex(bytes)
 }

@@ -5,6 +5,7 @@
 //! `openai/helpers/reasoning.rs`, which the anthropic handler reached into —
 //! moving it here removes that cross-protocol coupling.
 
+use bamboo_domain::JsonFields;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -14,32 +15,18 @@ use bamboo_domain::reasoning::ReasoningEffort;
 pub(crate) fn parse_reasoning_effort(
     parameters: &HashMap<String, Value>,
 ) -> Option<ReasoningEffort> {
-    // OpenAI-style flat field: { "reasoning_effort": "medium" }
-    if let Some(value) = parameters.get("reasoning_effort").and_then(|v| v.as_str()) {
-        if let Some(effort) = ReasoningEffort::parse(value) {
-            return Some(effort);
-        }
-    }
-
-    // Responses-style object: { "reasoning": { "effort": "medium" } }
-    if let Some(value) = parameters
-        .get("reasoning")
-        .and_then(|v| v.get("effort"))
-        .and_then(|v| v.as_str())
-    {
-        if let Some(effort) = ReasoningEffort::parse(value) {
-            return Some(effort);
-        }
-    }
-
-    // Legacy/alternate: { "reasoning": "high" }
-    if let Some(value) = parameters.get("reasoning").and_then(|v| v.as_str()) {
-        if let Some(effort) = ReasoningEffort::parse(value) {
-            return Some(effort);
-        }
-    }
-
-    None
+    // An invalid flat preference can still fall back to a nested or
+    // legacy value. The two nested forms are mutually exclusive.
+    parameters
+        .str_field("reasoning_effort")
+        .and_then(ReasoningEffort::parse)
+        .or_else(|| {
+            let reasoning = parameters.get("reasoning")?;
+            let effort = reasoning
+                .str_field("effort")
+                .or_else(|| reasoning.as_str())?;
+            ReasoningEffort::parse(effort)
+        })
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
-use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session};
 use bamboo_domain::AgentRuntimeState;
 use bamboo_metrics::MetricsCollector;
@@ -15,18 +14,18 @@ use super::prompt_context::{
     refresh_external_memory_context, PromptMemoryExposureProvenance,
     PROMPT_MEMORY_OBSERVABILITY_KEY,
 };
-use super::session_setup::prompt_setup::{persist_prompt_snapshot_metadata, PromptAssemblyReport};
+use super::session_setup::prompt_setup::{
+    persist_prompt_snapshot_metadata, read_prompt_snapshot_metadata, set_snapshot_memory,
+    workspace_context_from_session, PromptAssemblyReport,
+};
 use bamboo_agent_core::PromptSnapshot;
 
-/// Round-prelude frame bundling per-round identification and observability
-/// parameters.  Passed into [`prepare_round`] to keep its parameter count
-/// below the clippy threshold.
+/// The lifecycle adapter's round identity, limits and telemetry.
 pub(crate) struct RoundPreludeFrame<'a> {
     pub execution_id: &'a str,
     pub round: usize,
     /// Round cap; `None` = unlimited. Logging surfaces it as `null`.
     pub max_rounds: Option<usize>,
-    pub debug_enabled: bool,
     pub cancel_token: &'a CancellationToken,
     pub metrics_collector: Option<&'a MetricsCollector>,
     pub session_id: &'a str,
@@ -93,59 +92,7 @@ async fn refresh_project_context(
 ///
 /// The main pipeline and lifecycle adapter admit current input before rebuilding
 /// Project, ledger and context-usage information for the next request.
-pub(crate) async fn refresh_round_boundary_and_prompt_context(
-    session: &mut Session,
-    runtime_state: &mut AgentRuntimeState,
-    config: &AgentLoopConfig,
-    event_tx: Option<&mpsc::Sender<AgentEvent>>,
-    cancel_token: &CancellationToken,
-    metrics_collector: Option<&MetricsCollector>,
-) -> Result<PromptMemoryExposureProvenance, AgentError> {
-    refresh_round_boundary_inner(
-        session,
-        runtime_state,
-        config,
-        event_tx,
-        cancel_token,
-        metrics_collector,
-        None,
-    )
-    .await
-    .map(|(memory, _, _)| memory)
-}
-
-pub(crate) async fn refresh_round_boundary_with_observation(
-    session: &mut Session,
-    runtime_state: &mut AgentRuntimeState,
-    config: &AgentLoopConfig,
-    event_tx: Option<&mpsc::Sender<AgentEvent>>,
-    cancel_token: &CancellationToken,
-    metrics_collector: Option<&MetricsCollector>,
-    execution_id: &str,
-    continuing_run: bool,
-) -> Result<
-    (
-        PromptMemoryExposureProvenance,
-        crate::runtime::managers::lifecycle::InputObservation,
-        Vec<Message>,
-    ),
-    AgentError,
-> {
-    bamboo_domain::future::boxed_for_debug(|| {
-        refresh_round_boundary_inner(
-            session,
-            runtime_state,
-            config,
-            event_tx,
-            cancel_token,
-            metrics_collector,
-            Some((execution_id, continuing_run)),
-        )
-    })
-    .await
-}
-
-async fn refresh_round_boundary_inner(
+pub(crate) async fn refresh_round_boundary(
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
     config: &AgentLoopConfig,
@@ -390,7 +337,7 @@ async fn observe_publishing_sibling(
 
 // ---- round_state functions ----
 
-pub(super) fn update_task_round_state(
+fn update_task_round_state(
     task_context: &mut Option<TaskLoopContext>,
     round: usize,
     max_rounds: Option<usize>,
@@ -426,26 +373,6 @@ pub(super) fn build_auxiliary_round_id(
     format!("{session_id}-run-{execution_id}-{purpose}-round-{round_number}")
 }
 
-pub(super) fn log_round_start(
-    debug_enabled: bool,
-    session_id: &str,
-    round: usize,
-    max_rounds: Option<usize>,
-    message_count: usize,
-) {
-    if debug_enabled {
-        tracing::debug!(
-            "[{}] round_start: {}",
-            session_id,
-            serde_json::json!({
-                "round": round + 1,
-                "round_cap": max_rounds,
-                "message_count": message_count,
-            })
-        );
-    }
-}
-
 // ---- cancellation ----
 
 fn ensure_not_cancelled(
@@ -478,70 +405,41 @@ fn persist_round_prompt_metadata(session: &mut Session, prompt: &str) {
         external_memory.as_deref().unwrap_or_default(),
     );
     let report = PromptAssemblyReport::from_sections(sections, prompt);
-    session.metadata.insert(
-        RUNTIME_PROMPT_FLAGS_KEY.to_string(),
-        report.component_flags_value(),
-    );
-    session.metadata.insert(
-        RUNTIME_PROMPT_LENGTHS_KEY.to_string(),
-        report.component_lengths_value(),
-    );
-    session.metadata.insert(
-        RUNTIME_PROMPT_SECTION_LAYOUT_KEY.to_string(),
+    session.set_raw_metadata(RUNTIME_PROMPT_FLAGS_KEY, report.component_flags_value());
+    session.set_raw_metadata(RUNTIME_PROMPT_LENGTHS_KEY, report.component_lengths_value());
+    session.set_raw_metadata(
+        RUNTIME_PROMPT_SECTION_LAYOUT_KEY,
         report.section_layout_value(),
     );
 
     let task_list = (!task_list_text.trim().is_empty()).then(|| task_list_text.clone());
 
-    let mut snapshot = super::session_setup::prompt_setup::read_prompt_snapshot_metadata(session)
-        .unwrap_or_else(|| PromptSnapshot {
-            base_system_prompt: session
-                .metadata
-                .get("base_system_prompt")
-                .cloned()
-                .unwrap_or_default(),
-            enhancement_prompt: session.enhance_prompt(),
-            project_context: session
-                .metadata
-                .get(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
-                .cloned(),
-            workspace_context: super::session_setup::prompt_setup::workspace_context_from_session(
-                session,
-            ),
-            instruction_context: session.workspace_path_meta().and_then(|workspace_path| {
-                crate::runtime::context::instruction::build_instruction_prompt_context(
-                    &workspace_path,
-                )
-            }),
-            env_context: crate::runtime::context::build_env_prompt_context(),
-            skill_context: session.metadata.get("skill.context").cloned(),
-            tool_guide_context: None,
-            dream_notebook: None,
-            session_memory_note: None,
-            project_memory_index: None,
-            relevant_durable_memories: None,
-            project_dream: None,
-            global_dream_fallback: None,
-            prompt_memory_observability: None,
-            external_memory: None,
-            task_list: None,
-            effective_system_prompt: prompt.trim().to_string(),
-        });
-    let external_memory_parts =
-        bamboo_agent_core::parse_prompt_external_memory_sections(external_memory.as_deref());
-    snapshot.dream_notebook = external_memory_parts.dream_notebook;
-    snapshot.session_memory_note = external_memory_parts.session_memory_note;
-    snapshot.project_memory_index = external_memory_parts.project_memory_index;
-    snapshot.relevant_durable_memories = external_memory_parts.relevant_durable_memories;
-    snapshot.project_dream = external_memory_parts.project_dream;
-    snapshot.global_dream_fallback = external_memory_parts.global_dream_fallback;
+    let mut snapshot = read_prompt_snapshot_metadata(session).unwrap_or_else(|| PromptSnapshot {
+        base_system_prompt: session
+            .metadata
+            .get("base_system_prompt")
+            .cloned()
+            .unwrap_or_default(),
+        enhancement_prompt: session.enhance_prompt(),
+        project_context: session
+            .metadata
+            .get(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
+            .cloned(),
+        workspace_context: workspace_context_from_session(session),
+        instruction_context: session.workspace_path_meta().and_then(|workspace_path| {
+            crate::runtime::context::instruction::build_instruction_prompt_context(&workspace_path)
+        }),
+        env_context: crate::runtime::context::build_env_prompt_context(),
+        skill_context: session.metadata.get("skill.context").cloned(),
+        ..PromptSnapshot::default()
+    });
+    set_snapshot_memory(&mut snapshot, external_memory);
     snapshot.prompt_memory_observability = session
         .metadata
         .get(PROMPT_MEMORY_OBSERVABILITY_KEY)
         .and_then(|raw| {
             serde_json::from_str::<bamboo_agent_core::PromptMemoryObservability>(raw).ok()
         });
-    snapshot.external_memory = external_memory;
     snapshot.task_list = task_list;
     snapshot.effective_system_prompt = prompt.trim().to_string();
     persist_prompt_snapshot_metadata(session, snapshot);
@@ -586,89 +484,29 @@ pub(crate) async fn prepare_round(
     task_context: &mut Option<TaskLoopContext>,
     runtime_state: &mut AgentRuntimeState,
     config: &AgentLoopConfig,
-    _tools: &dyn ToolExecutor,
-    frame: &RoundPreludeFrame<'_>,
-) -> Result<String, AgentError> {
-    prepare_round_inner(
-        session,
-        task_context,
-        runtime_state,
-        config,
-        _tools,
-        frame,
-        false,
-    )
-    .await
-    .map(|prepared| prepared.round_id)
-}
-
-pub(crate) async fn prepare_round_with_observation(
-    session: &mut Session,
-    task_context: &mut Option<TaskLoopContext>,
-    runtime_state: &mut AgentRuntimeState,
-    config: &AgentLoopConfig,
-    _tools: &dyn ToolExecutor,
-    frame: &RoundPreludeFrame<'_>,
-) -> Result<crate::runtime::managers::lifecycle::ObservedRoundPreparation, AgentError> {
-    prepare_round_inner(
-        session,
-        task_context,
-        runtime_state,
-        config,
-        _tools,
-        frame,
-        true,
-    )
-    .await
-}
-
-async fn prepare_round_inner(
-    session: &mut Session,
-    task_context: &mut Option<TaskLoopContext>,
-    runtime_state: &mut AgentRuntimeState,
-    config: &AgentLoopConfig,
-    _tools: &dyn ToolExecutor,
     frame: &RoundPreludeFrame<'_>,
     capture: bool,
 ) -> Result<crate::runtime::managers::lifecycle::ObservedRoundPreparation, AgentError> {
-    // Bind frame fields as locals so the rest of the function body stays unchanged.
-    let round = frame.round;
-    let max_rounds = frame.max_rounds;
-    let cancel_token = frame.cancel_token;
-    let metrics_collector = frame.metrics_collector;
-    let session_id = frame.session_id;
-    let model_name = frame.model_name;
-    let debug_enabled = frame.debug_enabled;
-
-    let (_, observation, _) = refresh_round_boundary_inner(
+    let (_, observation, _) = refresh_round_boundary(
         session,
         runtime_state,
         config,
         None,
-        cancel_token,
-        metrics_collector,
+        frame.cancel_token,
+        frame.metrics_collector,
         capture.then_some((
             frame.execution_id,
-            round > 0 || config.initial_untrusted_inputs().is_some(),
+            frame.round > 0 || config.initial_untrusted_inputs().is_some(),
         )),
     )
     .await?;
-    update_task_round_state(task_context, round, max_rounds);
-
-    let round_id = build_round_id(session_id, frame.execution_id, round);
-    log_round_start(
-        debug_enabled,
-        session_id,
-        round,
-        max_rounds,
-        session.messages.len(),
-    );
-
+    update_task_round_state(task_context, frame.round, frame.max_rounds);
+    let round_id = build_round_id(frame.session_id, frame.execution_id, frame.round);
     super::metrics_lifecycle::record_round_started(
-        metrics_collector,
+        frame.metrics_collector,
         &round_id,
-        session_id,
-        model_name,
+        frame.session_id,
+        frame.model_name,
     );
 
     Ok(

@@ -1,4 +1,5 @@
 use crate::FileSessionInbox;
+use bamboo_domain::json_size;
 use bamboo_domain::{
     SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope, SessionMessageKind,
 };
@@ -37,7 +38,7 @@ impl ChildOutcomeBudget {
             return Ok(Some(0));
         }
         // Count the same serialized envelope that the Inbox limits on write.
-        let bytes = serde_json::to_vec(envelope)?.len();
+        let bytes = json_size::measure(envelope)?;
         // The first outcome can advance even if it was saved under a larger
         // limit. Subsequent fresh outcomes then wait behind this boundary.
         if self.admitted_bytes == 0 || self.admitted_bytes.saturating_add(bytes) <= self.limit_bytes

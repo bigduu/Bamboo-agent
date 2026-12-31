@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bamboo_domain::ResultContext;
 use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use super::{ScheduleManager, ScheduleRunConfig, ScheduleStore, ScheduleTrigger};
 use crate::handlers::agent::schedules::ScheduleView;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome};
 use bamboo_agent_core::{Session, SessionKind};
 use bamboo_llm::Config;
 use bamboo_storage::SessionStoreV2;
@@ -63,11 +64,10 @@ impl ScheduleTasksTool {
         &self,
         run_config: ScheduleRunConfig,
     ) -> Result<ScheduleRunConfig, ToolError> {
-        if run_config.workflow_target.is_some() {
-            return Err(ToolError::invalid_arguments(
-                "Workflow schedule targets require explicit human HTTP configuration",
-            ));
-        }
+        ToolError::invalid_if(
+            run_config.workflow_target.is_some(),
+            "Workflow schedule targets require explicit human HTTP configuration",
+        )?;
         super::run_config::validate_run_config(
             run_config,
             &self.project_store,
@@ -79,19 +79,12 @@ impl ScheduleTasksTool {
     }
 
     fn caller_project_id(caller: &Session) -> Result<Option<bamboo_domain::ProjectId>, ToolError> {
-        match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
+        bamboo_engine::project_context::ProjectContextResolver::checked_project_id(
             caller,
-        ) {
-            bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                Ok(Some(project_id))
-            }
-            bamboo_engine::project_context::SessionProjectIdentity::Unassigned => Ok(None),
-            bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-                Err(ToolError::InvalidArguments(format!(
-                    "invalid_caller_project_identity: session carries invalid Project identity '{raw}': {message}"
-                )))
-            }
-        }
+            |raw, message| {
+                ToolError::InvalidArguments(format!("invalid_caller_project_identity: session carries invalid Project identity '{raw}': {message}"))
+            },
+        )
     }
 
     fn apply_caller_project_identity(
@@ -115,27 +108,23 @@ impl ScheduleTasksTool {
         Ok(run_config)
     }
 
-    fn schedule_in_caller_scope(
-        caller_project_id: Option<&bamboo_domain::ProjectId>,
-        schedule: &super::ScheduleEntry,
-    ) -> bool {
-        schedule.run_config.project_id.as_ref() == caller_project_id
+    fn checked_id(value: &str) -> Result<&str, ToolError> {
+        bamboo_domain::trim_nonempty(value)
+            .ok_or_else(|| ToolError::invalid_arguments("schedule_id must be a non-empty string"))
     }
 
-    fn require_schedule_in_caller_scope(
-        caller_project_id: Option<&bamboo_domain::ProjectId>,
-        schedule: &super::ScheduleEntry,
-    ) -> Result<(), ToolError> {
-        if Self::schedule_in_caller_scope(caller_project_id, schedule) {
-            Ok(())
-        } else {
-            // Do not disclose the existence or identity of another Project's
-            // schedule through this session-scoped tool.
-            Err(ToolError::Execution(format!(
-                "Schedule not found: {}",
-                schedule.id
-            )))
-        }
+    fn validate_trigger(trigger: &ScheduleTrigger) -> Result<(), ToolError> {
+        ToolError::invalid_if(
+            matches!(
+                trigger,
+                ScheduleTrigger::Interval {
+                    every_seconds: 0,
+                    ..
+                }
+            ),
+            "trigger.every_seconds must be > 0",
+        )?;
+        Ok(())
     }
 }
 
@@ -220,13 +209,10 @@ enum ScheduleTasksArgs {
 
 #[async_trait]
 impl Tool for ScheduleTasksTool {
-    fn name(&self) -> &str {
-        "scheduler"
-    }
-
-    fn description(&self) -> &str {
-        "Manage scheduled tasks from a root session."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "scheduler",
+        "Manage scheduled tasks from a root session.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         // Keep schema permissive; the Rust parser enforces the action-specific requirements.
@@ -292,20 +278,36 @@ impl Tool for ScheduleTasksTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let caller_session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::execution("scheduler requires a session_id in tool context")
-        })?;
+        let caller_session_id = ctx.require_session_id("scheduler")?;
 
         let caller = self.load_caller_session(caller_session_id).await?;
-        if caller.kind != SessionKind::Root {
-            return Err(ToolError::execution(
-                "scheduler is not allowed inside child sessions",
-            ));
-        }
+        ToolError::fail_if(
+            caller.kind != SessionKind::Root,
+            "scheduler is not allowed inside child sessions",
+        )?;
 
         let parsed: ScheduleTasksArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid scheduler args: {e}")))?;
+            .map_err_context("Invalid scheduler args", ToolError::InvalidArguments)?;
         let caller_project_id = Self::caller_project_id(&caller)?;
+        let project = caller_project_id.as_ref();
+        let in_scope =
+            |schedule: &super::ScheduleEntry| schedule.run_config.project_id.as_ref() == project;
+        let missing = |id: &str| ToolError::Execution(format!("Schedule not found: {id}"));
+        let lookup = async |id: &str| {
+            let schedule = self
+                .schedule_store
+                .get_schedule(id)
+                .await
+                .ok_or_else(|| missing(id))?;
+            if !in_scope(&schedule) {
+                return Err(missing(&schedule.id));
+            }
+            Ok(schedule)
+        };
+        let prepare = async |cfg| {
+            let cfg = Self::apply_caller_project_identity(project, cfg)?;
+            self.validate_auto_execute_run_config(cfg).await
+        };
 
         match parsed {
             ScheduleTasksArgs::List {} => {
@@ -314,14 +316,13 @@ impl Tool for ScheduleTasksTool {
                     .list_schedules()
                     .await
                     .into_iter()
-                    .filter(|schedule| {
-                        Self::schedule_in_caller_scope(caller_project_id.as_ref(), schedule)
-                    })
+                    .filter(in_scope)
                     .map(ScheduleView::from)
                     .collect::<Vec<_>>();
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(true, json!({ "schedules": items }).to_string())
-                        .with_display_preference("Collapsible"),
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({ "schedules": items }).to_string(),
+                    "Collapsible",
                 ))
             }
             ScheduleTasksArgs::Create {
@@ -336,28 +337,9 @@ impl Tool for ScheduleTasksTool {
                 run_config,
             } => {
                 let name = name.trim().to_string();
-                if name.is_empty() {
-                    return Err(ToolError::invalid_arguments(
-                        "name must be a non-empty string",
-                    ));
-                }
-                if matches!(
-                    trigger,
-                    ScheduleTrigger::Interval {
-                        every_seconds: 0,
-                        ..
-                    }
-                ) {
-                    return Err(ToolError::invalid_arguments(
-                        "trigger.every_seconds must be > 0",
-                    ));
-                }
-                let run_config = Self::apply_caller_project_identity(
-                    caller_project_id.as_ref(),
-                    run_config.unwrap_or_default(),
-                )?;
-                let run_config = self.validate_auto_execute_run_config(run_config).await?;
-
+                ToolError::invalid_if(name.is_empty(), "name must be a non-empty string")?;
+                Self::validate_trigger(&trigger)?;
+                let run_config = prepare(run_config.unwrap_or_default()).await?;
                 let created = self
                     .schedule_store
                     .create_schedule_with_definition(
@@ -374,12 +356,12 @@ impl Tool for ScheduleTasksTool {
                         },
                     )
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to create schedule: {e}")))?;
-                Ok(ToolOutcome::Completed(ToolResult::text(true, json!({
+                    .map_err_context("Failed to create schedule", ToolError::Execution)?;
+                Ok(ToolOutcome::text_with_display(true, json!({
                         "schedule": ScheduleView::from(created),
                         "note": "With auto_execute false, each trigger saves the task for manual execution."
                     })
-                    .to_string()).with_display_preference("Collapsible")))
+                    .to_string(), "Collapsible"))
             }
             ScheduleTasksArgs::Patch {
                 schedule_id,
@@ -393,50 +375,25 @@ impl Tool for ScheduleTasksTool {
                 overlap_policy,
                 run_config,
             } => {
-                if schedule_id.trim().is_empty() {
-                    return Err(ToolError::invalid_arguments(
-                        "schedule_id must be a non-empty string",
-                    ));
+                let schedule_id = Self::checked_id(&schedule_id)?;
+                if let Some(trigger) = &trigger {
+                    Self::validate_trigger(trigger)?;
                 }
-                if matches!(
-                    trigger,
-                    Some(ScheduleTrigger::Interval {
-                        every_seconds: 0,
-                        ..
-                    })
-                ) {
-                    return Err(ToolError::invalid_arguments(
-                        "trigger.every_seconds must be > 0",
-                    ));
-                }
-
                 let run_config = match run_config {
-                    Some(cfg) => {
-                        let cfg =
-                            Self::apply_caller_project_identity(caller_project_id.as_ref(), cfg)?;
-                        Some(self.validate_auto_execute_run_config(cfg).await?)
-                    }
+                    Some(cfg) => Some(prepare(cfg).await?),
                     None => None,
                 };
-                let existing = self
-                    .schedule_store
-                    .get_schedule(schedule_id.trim())
-                    .await
-                    .ok_or_else(|| {
-                        ToolError::Execution(format!("Schedule not found: {}", schedule_id.trim()))
-                    })?;
-                Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &existing)?;
-                if existing.run_config.workflow_target.is_some() {
-                    return Err(ToolError::invalid_arguments(
-                        "Workflow schedules can only be updated through human HTTP configuration",
-                    ));
-                }
+                let existing = lookup(schedule_id).await?;
+                ToolError::invalid_if(
+                    existing.run_config.workflow_target.is_some(),
+                    "Workflow schedules can only be updated through human HTTP configuration",
+                )?;
 
-                let updated = self
+                let schedule = self
                     .schedule_store
                     .patch_schedule_with_definition_in_project(
-                        schedule_id.trim(),
-                        name.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+                        schedule_id,
+                        bamboo_domain::trim_optional_string(name),
                         enabled,
                         run_config,
                         super::store::ScheduleDefinitionChanges {
@@ -447,138 +404,78 @@ impl Tool for ScheduleTasksTool {
                             misfire_policy,
                             overlap_policy,
                         },
-                        caller_project_id.as_ref(),
+                        project,
                     )
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to patch schedule: {e}")))?;
+                    .map_err_context("Failed to patch schedule", ToolError::Execution)?
+                    .ok_or_else(|| missing(schedule_id))?;
 
-                let Some(schedule) = updated else {
-                    return Err(ToolError::Execution(format!(
-                        "Schedule not found: {}",
-                        schedule_id.trim()
-                    )));
-                };
-
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        true,
-                        json!({ "schedule": ScheduleView::from(schedule) }).to_string(),
-                    )
-                    .with_display_preference("Collapsible"),
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({ "schedule": ScheduleView::from(schedule) }).to_string(),
+                    "Collapsible",
                 ))
             }
             ScheduleTasksArgs::Delete { schedule_id } => {
-                if schedule_id.trim().is_empty() {
-                    return Err(ToolError::invalid_arguments(
-                        "schedule_id must be a non-empty string",
-                    ));
-                }
-                let schedule_id = schedule_id.trim();
-                let schedule = self
-                    .schedule_store
-                    .get_schedule(schedule_id)
-                    .await
-                    .ok_or_else(|| {
-                        ToolError::Execution(format!("Schedule not found: {schedule_id}"))
-                    })?;
-                Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &schedule)?;
+                let schedule_id = Self::checked_id(&schedule_id)?;
+                lookup(schedule_id).await?;
                 let deleted = self
                     .schedule_store
-                    .delete_schedule_in_project(schedule_id, caller_project_id.as_ref())
+                    .delete_schedule_in_project(schedule_id, project)
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to delete schedule: {e}")))?;
+                    .map_err_context("Failed to delete schedule", ToolError::Execution)?;
                 if !deleted {
-                    return Err(ToolError::Execution(format!(
-                        "Schedule not found: {}",
-                        schedule_id
-                    )));
+                    return Err(missing(schedule_id));
                 }
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        true,
-                        json!({ "success": true, "schedule_id": schedule_id }).to_string(),
-                    )
-                    .with_display_preference("Default"),
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({ "success": true, "schedule_id": schedule_id }).to_string(),
+                    "Default",
                 ))
             }
             ScheduleTasksArgs::RunNow { schedule_id } => {
-                if schedule_id.trim().is_empty() {
-                    return Err(ToolError::invalid_arguments(
-                        "schedule_id must be a non-empty string",
-                    ));
-                }
-                let schedule_id = schedule_id.trim();
-                let Some(schedule) = self.schedule_store.get_schedule(schedule_id).await else {
-                    return Err(ToolError::Execution(format!(
-                        "Schedule not found: {schedule_id}"
-                    )));
-                };
-                Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &schedule)?;
+                let schedule_id = Self::checked_id(&schedule_id)?;
+                let schedule = lookup(schedule_id).await?;
                 self.validate_auto_execute_run_config(schedule.run_config.clone())
                     .await?;
-                let Some(submitted) = self
+                let submitted = self
                     .schedule_manager
                     .submit_run_now(schedule_id.to_owned(), schedule.run_config)
                     .await
-                    .map_err(|e| {
-                        ToolError::Execution(format!("Failed to submit schedule run: {e}"))
-                    })?
-                else {
-                    return Err(ToolError::Execution(format!(
-                        "Schedule not found: {schedule_id}"
-                    )));
-                };
-
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        true,
-                        json!({
-                            "success": true,
-                            "schedule_id": submitted.schedule_id,
-                            "run_id": submitted.run_id,
-                            "enqueued_at": submitted.enqueued_at
-                        })
-                        .to_string(),
-                    )
-                    .with_display_preference("Default"),
+                    .map_err_context("Failed to submit schedule run", ToolError::Execution)?
+                    .ok_or_else(|| missing(schedule_id))?;
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({
+                        "success": true,
+                        "schedule_id": submitted.schedule_id,
+                        "run_id": submitted.run_id,
+                        "enqueued_at": submitted.enqueued_at
+                    })
+                    .to_string(),
+                    "Default",
                 ))
             }
             ScheduleTasksArgs::ListSessions { schedule_id } => {
-                if schedule_id.trim().is_empty() {
-                    return Err(ToolError::invalid_arguments(
-                        "schedule_id must be a non-empty string",
-                    ));
-                }
-                let schedule_id = schedule_id.trim().to_string();
-                let schedule = self
-                    .schedule_store
-                    .get_schedule(&schedule_id)
-                    .await
-                    .ok_or_else(|| {
-                        ToolError::Execution(format!("Schedule not found: {schedule_id}"))
-                    })?;
-                Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &schedule)?;
+                let schedule_id = Self::checked_id(&schedule_id)?;
+                lookup(schedule_id).await?;
+                let project_id = project.map(|id| id.as_str());
                 let sessions = self
                     .session_store
                     .list_index_entries()
                     .await
                     .into_iter()
                     .filter(|entry| {
-                        entry.created_by_schedule_id.as_deref() == Some(schedule_id.as_str())
-                            && entry.project_id.as_deref()
-                                == caller_project_id
-                                    .as_ref()
-                                    .map(|project_id| project_id.as_str())
+                        entry.created_by_schedule_id.as_deref() == Some(schedule_id)
+                            && entry.project_id.as_deref() == project_id
                     })
                     .map(|e| crate::handlers::agent::sessions::SessionSummary::from_entry(e, false))
                     .collect::<Vec<_>>();
 
-                Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        true,
-                        json!({ "schedule_id": schedule_id, "sessions": sessions }).to_string(),
-                    )
-                    .with_display_preference("Collapsible"),
+                Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({ "schedule_id": schedule_id, "sessions": sessions }).to_string(),
+                    "Collapsible",
                 ))
             }
         }

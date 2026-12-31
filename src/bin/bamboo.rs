@@ -2,6 +2,7 @@
 //!
 //! Standalone HTTP server for Bamboo
 
+use bamboo_agent::admin_cli::{ConnArgs, ScheduleCreateArgs};
 use bamboo_llm::Config;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -494,22 +495,13 @@ enum Commands {
 
     /// Probe a running server's health endpoint. Exits non-zero if it is
     /// unreachable or reports unhealthy — usable as a readiness check.
-    Health {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Health(ConnArgs),
 
     /// One-screen overview of a running server: address, health, session counts.
-    Status {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Status(ConnArgs),
 
     /// List sessions on a running server (stop one with `bamboo stop <id>`).
-    Sessions {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Sessions(ConnArgs),
 
     /// Stop a running agent session's loop by id (POST /api/v1/stop/{id}).
     Stop {
@@ -947,55 +939,8 @@ enum SchedulesCommands {
         bamboo schedules create --json schedule.json\n  \
         cat schedule.json | bamboo schedules create --json -")]
     Create {
-        /// Schedule name.
-        #[arg(long, required_unless_present = "json")]
-        name: Option<String>,
-
-        /// Cron trigger: a seconds-first cron expression,
-        /// e.g. '0 30 9 * * *' = every day at 09:30:00.
-        #[arg(long, value_name = "EXPR")]
-        cron: Option<String>,
-
-        /// Interval trigger: fire every N seconds.
-        #[arg(long, value_name = "SECONDS")]
-        every: Option<u64>,
-
-        /// Daily trigger at a wall-clock time, e.g. '09:30' or '09:30:15'.
-        #[arg(long, value_name = "HH:MM[:SS]")]
-        daily: Option<String>,
-
-        /// Task prompt: each fire creates a fresh session with this user
-        /// message and auto-executes it.
-        #[arg(long, required_unless_present = "json")]
-        prompt: Option<String>,
-
-        /// Model as 'provider:model' for the fired sessions (defaults to the
-        /// server's configured schedule model).
-        #[arg(long)]
-        model: Option<String>,
-
-        /// Working directory for the fired sessions' file tools.
-        #[arg(long)]
-        workspace: Option<String>,
-
-        /// IANA timezone for wall-clock triggers, e.g. 'Asia/Shanghai'
-        /// (defaults to the server's timezone handling).
-        #[arg(long)]
-        timezone: Option<String>,
-
-        /// Create the schedule disabled (it won't fire until enabled).
-        #[arg(long)]
-        disabled: bool,
-
-        /// Raw CreateScheduleRequest JSON: a FILE path or '-' for stdin,
-        /// POSTed verbatim. Conflicts with the flag-based fields.
-        #[arg(
-            long,
-            value_name = "FILE|-",
-            conflicts_with_all = ["name", "prompt", "model", "workspace", "timezone", "disabled"]
-        )]
-        json: Option<String>,
-
+        #[command(flatten)]
+        args: ScheduleCreateArgs,
         #[command(flatten)]
         conn: ConnArgs,
     },
@@ -1034,35 +979,6 @@ enum SchedulesCommands {
         #[command(flatten)]
         conn: ConnArgs,
     },
-}
-
-/// Connection options shared by the admin subcommands (`health` / `status` /
-/// `sessions` / `session` / `stop` / `respond` / `history`). Resolves which
-/// running server to talk to.
-#[derive(clap::Args, Clone)]
-struct ConnArgs {
-    /// Full base URL of the server, e.g. `http://127.0.0.1:9562`.
-    /// Overrides `--port` / `--data-dir`.
-    #[arg(long)]
-    server_url: Option<String>,
-
-    /// Server port (defaults to the configured port, normally 9562).
-    #[arg(long)]
-    port: Option<u16>,
-
-    /// Data dir holding config.json, to resolve the port/bind (defaults to ~/.bamboo).
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-}
-
-impl From<ConnArgs> for bamboo_agent::admin_cli::ConnArgs {
-    fn from(c: ConnArgs) -> Self {
-        bamboo_agent::admin_cli::ConnArgs {
-            server_url: c.server_url,
-            port: c.port,
-            data_dir: c.data_dir,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -1685,13 +1601,11 @@ async fn run(telemetry: &mut TelemetryGuard) {
             }
         }
 
-        Commands::Health { conn } => report(telemetry, admin_cli::health(conn.into()).await),
-        Commands::Status { conn } => report(telemetry, admin_cli::status(conn.into()).await),
-        Commands::Sessions { conn } => {
-            report(telemetry, admin_cli::sessions_list(conn.into()).await)
-        }
+        Commands::Health(conn) => report(telemetry, admin_cli::health(conn).await),
+        Commands::Status(conn) => report(telemetry, admin_cli::status(conn).await),
+        Commands::Sessions(conn) => report(telemetry, admin_cli::sessions_list(conn).await),
         Commands::Stop { session_id, conn } => {
-            report(telemetry, admin_cli::stop(conn.into(), &session_id).await)
+            report(telemetry, admin_cli::stop(conn, &session_id).await)
         }
         Commands::Respond {
             session_id,
@@ -1702,12 +1616,12 @@ async fn run(telemetry: &mut TelemetryGuard) {
             conn,
         } => {
             let result = if pending {
-                admin_cli::respond_pending(conn.into(), &session_id, json).await
+                admin_cli::respond_pending(conn, &session_id, json).await
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
                 admin_cli::respond_checked(
-                    conn.into(),
+                    conn,
                     &session_id,
                     &answer,
                     request_generation.as_deref(),
@@ -1718,10 +1632,9 @@ async fn run(telemetry: &mut TelemetryGuard) {
             report(telemetry, result);
         }
         Commands::Session { command } => report(telemetry, command.run().await),
-        Commands::History { session_id, conn } => report(
-            telemetry,
-            admin_cli::history(conn.into(), &session_id).await,
-        ),
+        Commands::History { session_id, conn } => {
+            report(telemetry, admin_cli::history(conn, &session_id).await)
+        }
         Commands::Schedules { command } => report(telemetry, command.run().await),
         Commands::Skills {
             command: SkillsCommands::List { data_dir },

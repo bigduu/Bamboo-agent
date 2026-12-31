@@ -1,4 +1,5 @@
 use bamboo_config::paths::{is_safe_workflow_name, workflows_dir};
+use bamboo_domain::ResultContext;
 use tokio::fs;
 
 /// Save a workflow to disk
@@ -10,12 +11,12 @@ pub async fn save_workflow(name: String, content: String) -> Result<String, Stri
     let dir = workflows_dir();
     fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("Failed to create workflows dir: {e}"))?;
+        .error_context("Failed to create workflows dir")?;
 
     let file_path = dir.join(format!("{name}.md"));
     fs::write(&file_path, content)
         .await
-        .map_err(|e| format!("Failed to save workflow: {e}"))?;
+        .error_context("Failed to save workflow")?;
 
     Ok(file_path.to_string_lossy().to_string())
 }
@@ -34,7 +35,7 @@ pub async fn delete_workflow(name: String) -> Result<(), String> {
     }
     fs::remove_file(&file_path)
         .await
-        .map_err(|e| format!("Failed to delete workflow: {e}"))?;
+        .error_context("Failed to delete workflow")?;
 
     Ok(())
 }

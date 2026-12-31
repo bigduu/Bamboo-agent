@@ -130,11 +130,10 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
         } else {
             "process"
         };
-        let ids = wait
-            .conditions
-            .as_ref()
-            .map(|w| w.conditions.iter().map(|c| c.target.clone()).collect())
-            .unwrap_or_else(|| wait.bash_ids.clone());
+        let ids = wait.conditions.as_ref().map_or_else(
+            || wait.bash_ids.clone(),
+            |w| w.conditions.iter().map(|c| c.target.clone()).collect(),
+        );
         (
             kind,
             ids,
@@ -199,18 +198,10 @@ pub fn assess_targets(
     binding: Binding,
     bindings: &[Binding],
 ) -> DeliveryAssessment {
-    let read = |key| {
-        session
-            .metadata
-            .get(key)
-            .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
-    };
+    let read = |key| session.metadata_json::<WaitReceipt>(key);
     let mut delivery = read(DELIVERY);
     let targets = crate::delivery_targets::checked(session, now, bindings);
-    let tasks = session
-        .task_list
-        .as_ref()
-        .filter(|l| l.session_id == session.id);
+    let tasks = session.own_task_list();
     let graph = tasks.map(|list| bamboo_domain::TaskGraph::new(&list.items));
     // An observed process can prove execution while the owning Task
     // still has declared acceptance criteria outstanding.
@@ -264,10 +255,7 @@ pub fn assess_targets(
     } else {
         "untracked"
     };
-    let progress = session
-        .metadata
-        .get(PROGRESS)
-        .and_then(|v| serde_json::from_str::<Value>(v).ok());
+    let progress = session.metadata_json::<Value>(PROGRESS);
     let ready = tasks
         .zip(graph.as_ref())
         .and_then(|(list, graph)| crate::parent_work::select_with_graph(&list.items, graph));

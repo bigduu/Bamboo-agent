@@ -158,7 +158,7 @@ pub struct PromptMemoryMetricsSummary {
 }
 
 /// Query parameters for memory metrics summary and timeline requests
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct MemoryMetricsQuery {
     /// Optional scope filter. When omitted, aggregate across global + project durable memory.
     pub scope: Option<MemoryScope>,

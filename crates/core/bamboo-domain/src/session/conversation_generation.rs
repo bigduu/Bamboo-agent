@@ -125,8 +125,7 @@ impl Session {
         if self.conversation_reset.is_none() && canonical.conversation_reset.is_none() {
             return Ok(());
         }
-        if self.id != canonical.id
-            || self.created_at != canonical.created_at
+        if !self.same_birth(canonical)
             || self.kind != canonical.kind
             || self.authority_identity != canonical.authority_identity
         {

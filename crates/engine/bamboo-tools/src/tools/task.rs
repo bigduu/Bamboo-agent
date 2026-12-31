@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::input_guard::normalize_required_text;
+use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::trim_optional_string;
 use bamboo_domain::{task_status_label, TaskEvidence, TaskItem, TaskItemStatus, TaskList};
 use bamboo_domain::{TaskPhase, TaskPriority};
 use serde::Deserialize;
@@ -87,27 +89,6 @@ struct TaskWriteItem {
     criteria_met: Vec<String>,
 }
 
-fn normalize_required_text(value: Option<String>, field_name: &str) -> Result<String, ToolError> {
-    let Some(value) = value else {
-        return Err(ToolError::InvalidArguments(format!(
-            "{field_name} must be non-empty"
-        )));
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(ToolError::InvalidArguments(format!(
-            "{field_name} must be non-empty"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 fn normalize_string_list(values: Vec<String>) -> Vec<String> {
     let mut deduped = HashSet::new();
     let mut normalized = Vec::new();
@@ -127,8 +108,8 @@ fn parse_requested_task_id(
     id: Option<String>,
     task_id: Option<String>,
 ) -> Result<Option<String>, ToolError> {
-    let id = normalize_optional_text(id);
-    let task_id = normalize_optional_text(task_id);
+    let id = trim_optional_string(id);
+    let task_id = trim_optional_string(task_id);
     match (id, task_id) {
         (Some(id), Some(task_id)) if id != task_id => Err(ToolError::InvalidArguments(format!(
             "Conflicting task identifiers in tasks[]: id='{}' does not match taskId='{}'",
@@ -209,7 +190,7 @@ fn update_task_statuses(
             }
         }
         item.transition_to(update.status, None, None);
-        if let Some(summary) = normalize_optional_text(update.evidence) {
+        if let Some(summary) = trim_optional_string(update.evidence) {
             let note = TaskEvidence {
                 summary,
                 ..Default::default()
@@ -385,11 +366,10 @@ impl TaskTool {
         session_id: &str,
         existing: Option<&TaskList>,
     ) -> Result<TaskList, ToolError> {
-        if args["updates"].is_array() {
-            return Err(ToolError::invalid_arguments(
-                "Private Work plans require the full `tasks` list",
-            ));
-        }
+        ToolError::invalid_if(
+            args["updates"].is_array(),
+            "Private Work plans require the full `tasks` list",
+        )?;
         Self::parse_task_list(args, session_id, existing, None, None)
     }
 
@@ -432,7 +412,7 @@ impl TaskTool {
                 }
             };
 
-            let active_form = normalize_optional_text(task.active_form);
+            let active_form = trim_optional_string(task.active_form);
             let existing_item = existing_items
                 .iter()
                 .find(|item| item.id == task_id)
@@ -447,8 +427,7 @@ impl TaskTool {
                                 || (old.notes != old.description
                                     && old.active_form.as_deref() != Some(old.notes.as_str()))
                         })
-                        .map(|item| item.notes.trim().to_string())
-                        .filter(|notes| !notes.is_empty())
+                        .and_then(|item| bamboo_domain::trim_nonempty_owned(&item.notes))
                 })
                 .unwrap_or_else(|| description.clone());
             let mut depends_on = normalize_string_list(task.depends_on);
@@ -463,7 +442,7 @@ impl TaskTool {
             depends_on.retain(|dependency_id| dependency_id != &task_id);
             let mut completion_criteria = normalize_string_list(task.completion_criteria);
             completion_criteria.retain(|criterion| !criterion.is_empty());
-            let mut parent_id = normalize_optional_text(task.parent_id);
+            let mut parent_id = trim_optional_string(task.parent_id);
             if parent_id.as_deref() == Some(task_id.as_str()) {
                 parent_id = None;
             }
@@ -553,11 +532,8 @@ impl Default for TaskTool {
 
 #[async_trait]
 impl Tool for TaskTool {
-    fn name(&self) -> &str {
-        "Task"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "Task",
         concat!(
             "Use one of tasks, updates or replan. ",
             "Replan adds steps with content or edits pending/blocked steps. ",
@@ -568,8 +544,8 @@ impl Tool for TaskTool {
             "Start only ready steps, one local step in_progress. ",
             "Completion needs all verified criteriaMet. ",
             "Host observations verify delivery.",
-        )
-    }
+        ),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         let criteria_met = json!({
@@ -663,9 +639,7 @@ impl Tool for TaskTool {
             TaskWrite::Replace(items) => format!("Task list updated with {} items", items.len()),
             TaskWrite::Update(items) => format!("Validated {} Task status updates", items.len()),
         };
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, result).with_display_preference("Default"),
-        ))
+        Ok(ToolOutcome::text_with_display(true, result, "Default"))
     }
 }
 

@@ -1,4 +1,5 @@
 //! One listener's cached identity. No disk I/O or parsing in the handshake.
+use bamboo_domain::poison::recover_silently;
 use std::{
     fmt,
     fs::{File, OpenOptions},
@@ -174,7 +175,7 @@ impl ReloadingCertificate {
             .name("bamboo-tls-reload".into())
             .spawn(move || loop {
                 let (lock, wake) = &*stop;
-                let stopped = lock.lock().unwrap_or_else(|error| error.into_inner());
+                let stopped = recover_silently(lock.lock());
                 let (stopped, _) = wake
                     .wait_timeout_while(stopped, POLL_INTERVAL, |stopped| !*stopped)
                     .unwrap_or_else(|error| error.into_inner());
@@ -192,29 +193,17 @@ impl ReloadingCertificate {
     }
 
     pub(in crate::server) fn refresh(&self) -> Result<bool, ReloadError> {
-        let _serial = self
-            .refresh_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _serial = recover_silently(self.refresh_lock.lock());
         let candidate = (|| {
             let pair = PemPair::read(&self.paths)?;
-            if pair.fingerprint
-                == self
-                    .current
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .fingerprint
-            {
+            if pair.fingerprint == recover_silently(self.current.read()).fingerprint {
                 return Ok(None);
             }
             let fingerprint = pair.fingerprint;
             let key = Arc::new(pair.certified_key(&self.provider)?);
             Ok(Some((key, fingerprint)))
         })();
-        let mut current = self
-            .current
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut current = recover_silently(self.current.write());
         match candidate {
             Ok(candidate) => {
                 let changed = candidate.is_some();
@@ -255,20 +244,14 @@ impl ReloadingCertificate {
 
 impl ResolvesServerCert for ReloadingCertificate {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(
-            self.current
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .key
-                .clone(),
-        )
+        Some(recover_silently(self.current.read()).key.clone())
     }
 }
 
 impl Drop for ReloadingCertificate {
     fn drop(&mut self) {
         let (lock, wake) = &*self.stop;
-        *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        *recover_silently(lock.lock()) = true;
         wake.notify_all();
     }
 }

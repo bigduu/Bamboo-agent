@@ -8,9 +8,8 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
 
 #[cfg(test)]
 use super::bash::MIN_COMPRESS_LEN;
@@ -21,114 +20,78 @@ const MAX_OUTPUT_LINES: usize = 80;
 
 // ── npm ──
 
-/// Matches: `added 150 packages in 8s` or `added 150 packages, and audited 200 packages in 12s`
-static NPM_ADDED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"added (\d+) packages?(?:.*in\s+(\S+))?").expect("NPM_ADDED_RE must compile")
-});
+regex_patterns! {
+    /// Matches: `added 150 packages in 8s` or `added 150 packages, and audited 200 packages in 12s`
+    NPM_ADDED_RE = r"added (\d+) packages?(?:.*in\s+(\S+))?";
 
-/// Matches npm audit summary: `found 0 vulnerabilities`
-static NPM_AUDIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"found (\d+) vulnerabilit").expect("NPM_AUDIT_RE must compile"));
+    /// Matches npm audit summary: `found 0 vulnerabilities`
+    NPM_AUDIT_RE = r"found (\d+) vulnerabilit";
 
-/// Matches npm progress/download noise
-static NPM_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:npm (?:warn|notice|http)|GET |reify:|timing |idealTree)")
-        .expect("NPM_NOISE_RE must compile")
-});
+    /// Matches npm progress/download noise
+    NPM_NOISE_RE = r"(?:npm (?:warn|notice|http)|GET |reify:|timing |idealTree)";
 
-// ── cargo build ──
+    // ── cargo build ──
 
-/// Matches: `Compiling foo v0.1.0`
-static CARGO_COMPILE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+(Compiling|Downloading|Downloaded|Updating)\s+\S+")
-        .expect("CARGO_COMPILE_RE must compile")
-});
+    /// Matches: `Compiling foo v0.1.0`
+    CARGO_COMPILE_RE = r"^\s+(Compiling|Downloading|Downloaded|Updating)\s+\S+";
 
-/// Matches: `Finished dev [unoptimized + debuginfo] target(s) in 12.34s`
-static CARGO_FINISHED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"Finished\s+.+in\s+(\S+)").expect("CARGO_FINISHED_RE must compile")
-});
+    /// Matches: `Finished dev [unoptimized + debuginfo] target(s) in 12.34s`
+    CARGO_FINISHED_RE = r"Finished\s+.+in\s+(\S+)";
 
-// ── pip ──
+    // ── pip ──
 
-/// Matches: `Successfully installed foo-1.0.0 bar-2.0.0`
-static PIP_INSTALLED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"Successfully installed (.+)").expect("PIP_INSTALLED_RE must compile")
-});
+    /// Matches: `Successfully installed foo-1.0.0 bar-2.0.0`
+    PIP_INSTALLED_RE = r"Successfully installed (.+)";
 
-/// Matches pip download progress: `Downloading foo-1.0.tar.gz (100 kB)` or `━━━━`
-static PIP_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:Downloading |━+|Collecting |Using cached |Preparing metadata)")
-        .expect("PIP_NOISE_RE must compile")
-});
+    /// Matches pip download progress: `Downloading foo-1.0.tar.gz (100 kB)` or `━━━━`
+    PIP_NOISE_RE = r"(?:Downloading |━+|Collecting |Using cached |Preparing metadata)";
 
-// ── yarn / pnpm ──
+    // ── yarn / pnpm ──
 
-/// Matches: `Done in 3.5s.` or `✨ Done in 3.5s.`
-static YARN_DONE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"Done in\s+(\S+)").expect("YARN_DONE_RE must compile"));
+    /// Matches: `Done in 3.5s.` or `✨ Done in 3.5s.`
+    YARN_DONE_RE = r"Done in\s+(\S+)";
 
-// ── Go ──
+    // ── Go ──
 
-/// Matches: `go: downloading github.com/foo/bar v1.2.3`
-static GO_DOWNLOAD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^go: (?:downloading|finding|extracting)\s+\S+")
-        .expect("GO_DOWNLOAD_RE must compile")
-});
+    /// Matches: `go: downloading github.com/foo/bar v1.2.3`
+    GO_DOWNLOAD_RE = r"(?m)^go: (?:downloading|finding|extracting)\s+\S+";
 
-/// Matches: `go: added github.com/foo/bar v1.2.3` (go get output)
-static GO_ADDED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^go: added\s+\S+").expect("GO_ADDED_RE must compile"));
+    /// Matches: `go: added github.com/foo/bar v1.2.3` (go get output)
+    GO_ADDED_RE = r"(?m)^go: added\s+\S+";
 
-// ── Composer (PHP) ──
+    // ── Composer (PHP) ──
 
-/// Matches: `- Installing foo/bar (v1.2.3)` or `- Upgrading foo/bar (v1.0 => v2.0)`
-static COMPOSER_INSTALL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+-\s+(?:Installing|Upgrading|Removing)\s+\S+")
-        .expect("COMPOSER_INSTALL_RE must compile")
-});
+    /// Matches: `- Installing foo/bar (v1.2.3)` or `- Upgrading foo/bar (v1.0 => v2.0)`
+    COMPOSER_INSTALL_RE = r"(?m)^\s+-\s+(?:Installing|Upgrading|Removing)\s+\S+";
 
-/// Matches: `Downloading (100%)`
-static COMPOSER_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:\s+Downloading|\s+-\s+Loading)").expect("COMPOSER_NOISE_RE must compile")
-});
+    /// Matches: `Downloading (100%)`
+    COMPOSER_NOISE_RE = r"(?m)^(?:\s+Downloading|\s+-\s+Loading)";
 
-/// Matches: `Package manifest generated successfully.` or `Generating optimized autoload files`
-static COMPOSER_DONE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:Package manifest generated|Generating (?:optimized )?autoload)")
-        .expect("COMPOSER_DONE_RE must compile")
-});
+    /// Matches: `Package manifest generated successfully.` or `Generating optimized autoload files`
+    COMPOSER_DONE_RE = r"(?m)^(?:Package manifest generated|Generating (?:optimized )?autoload)";
 
-// ── Bundler (Ruby) ──
+    // ── Bundler (Ruby) ──
 
-/// Matches: `Fetching gem metadata from https://rubygems.org/`
-static BUNDLER_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:Fetching |Downloading |Installing )\S+")
-        .expect("BUNDLER_FETCH_RE must compile")
-});
+    /// Matches: `Fetching gem metadata from https://rubygems.org/`
+    BUNDLER_FETCH_RE = r"(?m)^(?:Fetching |Downloading |Installing )\S+";
 
-/// Matches: `Bundle complete! 42 Gemfile dependencies, 120 gems now installed.`
-static BUNDLER_DONE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Bundle complete!\s+(\d+)\s+Gemfile dependencies?,\s+(\d+)\s+gems?")
-        .expect("BUNDLER_DONE_RE must compile")
-});
+    /// Matches: `Bundle complete! 42 Gemfile dependencies, 120 gems now installed.`
+    BUNDLER_DONE_RE = r"(?m)^Bundle complete!\s+(\d+)\s+Gemfile dependencies?,\s+(\d+)\s+gems?";
 
-// ── Gradle deps ──
+    // ── Gradle deps ──
 
-/// Matches Gradle dependency tree lines: `+--- org.foo:bar:1.0`
-static GRADLE_DEP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^[|+\\]\-\-\-").expect("GRADLE_DEP_RE must compile"));
+    /// Matches Gradle dependency tree lines: `+--- org.foo:bar:1.0`
+    GRADLE_DEP_RE = r"(?m)^[|+\\]\-\-\-";
 
-// ── dotnet restore / NuGet ──
+    // ── dotnet restore / NuGet ──
 
-/// Matches: `  Restored /path/project.csproj`
-static DOTNET_PKG_RESTORE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+Restored\s+\S+\.csproj").expect("DOTNET_PKG_RESTORE_RE must compile")
-});
+    /// Matches: `  Restored /path/project.csproj`
+    DOTNET_PKG_RESTORE_RE = r"(?m)^\s+Restored\s+\S+\.csproj";
+}
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+pub(crate) fn compress(raw_result: &str) -> CompressionResult {
     bash::compress(raw_result, compress_plain_package_text, compress_json)
 }
 
@@ -173,367 +136,206 @@ fn compress_json(output: BashOutput<'_>) -> CompressionResult {
     super::bash_generic::compress_json(output)
 }
 
-fn compress_npm(combined: &str, exit_code: i64) -> Option<String> {
-    if !NPM_ADDED_RE.is_match(combined) && !NPM_AUDIT_RE.is_match(combined) {
+fn compress_npm(text: &str, exit: i64) -> Option<String> {
+    let added = NPM_ADDED_RE.captures(text);
+    let audit = NPM_AUDIT_RE.captures(text);
+    if added.is_none() && audit.is_none() {
         return None;
     }
-
-    if exit_code == 0 {
-        // Extract summary info
-        let added = NPM_ADDED_RE.captures(combined).map(|c| {
-            let pkgs = &c[1];
-            let time = c.get(2).map(|m| m.as_str()).unwrap_or("");
-            if time.is_empty() {
-                format!("added {} packages", pkgs)
-            } else {
-                format!("added {} packages in {}", pkgs, time)
-            }
-        });
-
-        let audit = NPM_AUDIT_RE
-            .captures(combined)
-            .map(|c| {
-                let vulns = c[1].parse::<u32>().unwrap_or(0);
-                if vulns == 0 {
-                    String::new()
-                } else {
-                    format!(", {} vulnerabilities", vulns)
-                }
-            })
-            .unwrap_or_default();
-
-        let summary = match added {
-            Some(added_str) => format!("✅ npm install: {}{}", added_str, audit),
-            None => "✅ npm install completed".to_string(),
-        };
-
-        // Also keep any npm warn lines
-        let warnings = extract_warnings(combined);
-        let mut result = summary;
-        if !warnings.is_empty() {
-            result.push('\n');
-            result.push_str(&warnings);
-        }
-
-        return Some(result);
+    if exit != 0 {
+        return Some(important_lines(text));
     }
-
-    // Failed npm install: keep error lines, drop noise
-    Some(compress_keeping_important_lines(combined))
+    let summary = if let Some(packages) = added {
+        let mut summary = format!("✅ npm install: added {} packages", &packages[1]);
+        if let Some(time) = packages.get(2) {
+            summary.push_str(&format!(" in {}", time.as_str()));
+        }
+        if let Some(n) = audit
+            .and_then(|c| c[1].parse::<u32>().ok())
+            .filter(|n| *n > 0)
+        {
+            summary.push_str(&format!(", {n} vulnerabilities"));
+        }
+        summary
+    } else {
+        "✅ npm install completed".to_string()
+    };
+    Some(with_warnings(summary, warnings(text)))
 }
 
-// ── cargo build ─────────────────────────────────────────────────────────────
-
-fn compress_cargo_build(combined: &str, exit_code: i64) -> Option<String> {
-    if !CARGO_FINISHED_RE.is_match(combined) && !CARGO_COMPILE_RE.is_match(combined) {
+fn compress_cargo_build(text: &str, exit: i64) -> Option<String> {
+    let finished = CARGO_FINISHED_RE.captures(text);
+    if finished.is_none() && !CARGO_COMPILE_RE.is_match(text) {
         return None;
     }
-
-    // Count compiled crates
-    let compiled_count = combined
+    if exit != 0 {
+        return Some(important_lines(text));
+    }
+    let compiled = text
         .lines()
         .filter(|l| l.trim_start().starts_with("Compiling"))
         .count();
-
-    if exit_code == 0 {
-        let time = CARGO_FINISHED_RE
-            .captures(combined)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-
-        let mut summary = format!("✅ cargo build: compiled {} crates", compiled_count);
-        if !time.is_empty() {
-            summary.push_str(&format!(" in {}", time));
-        }
-
-        // Keep warnings from stderr
-        let warnings = extract_rust_warnings(combined);
-        if !warnings.is_empty() {
-            summary.push('\n');
-            summary.push_str(&warnings);
-        }
-
-        return Some(summary);
+    let mut summary = format!("✅ cargo build: compiled {compiled} crates");
+    if let Some(cap) = finished {
+        summary.push_str(&format!(" in {}", &cap[1]));
     }
-
-    // Failed build: keep error lines
-    Some(compress_keeping_important_lines(combined))
+    let diagnostics = select_lines(text, |line| {
+        let line = line.trim();
+        line.starts_with("warning:") || line.starts_with("error:")
+    });
+    Some(with_warnings(
+        summary,
+        filters::cap_lines(&diagnostics, 30).0,
+    ))
 }
 
-// ── pip ─────────────────────────────────────────────────────────────────────
-
-fn compress_pip(combined: &str, exit_code: i64) -> Option<String> {
-    if !PIP_INSTALLED_RE.is_match(combined) && !PIP_NOISE_RE.is_match(combined) {
+fn compress_pip(text: &str, exit: i64) -> Option<String> {
+    let installed = PIP_INSTALLED_RE.captures(text);
+    if installed.is_none() && !PIP_NOISE_RE.is_match(text) {
         return None;
     }
-
-    if exit_code == 0 {
-        let installed = PIP_INSTALLED_RE
-            .captures(combined)
-            .map(|c| c[1].to_string())
-            .unwrap_or_else(|| "packages".to_string());
-
-        // Count installed packages
-        let pkg_count = installed.split_whitespace().count();
-        let summary = format!("✅ pip install: {} packages installed", pkg_count);
-
-        return Some(summary);
+    if exit != 0 {
+        return Some(important_lines(text));
     }
-
-    Some(compress_keeping_important_lines(combined))
+    // The legacy noise-only success message counts one placeholder package.
+    let n = installed.map_or(1, |c| c[1].split_whitespace().count());
+    Some(format!("✅ pip install: {n} packages installed"))
 }
 
-// ── yarn / pnpm ─────────────────────────────────────────────────────────────
-
-fn compress_yarn_pnpm(combined: &str, exit_code: i64) -> Option<String> {
-    if exit_code == 0 {
-        let time = YARN_DONE_RE
-            .captures(combined)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or("");
-
-        if !time.is_empty() {
-            let summary = format!("✅ install completed in {}", time);
-            return Some(summary);
+fn compress_yarn_pnpm(text: &str, exit: i64) -> Option<String> {
+    if exit == 0 {
+        if let Some(c) = YARN_DONE_RE.captures(text) {
+            return Some(format!("✅ install completed in {}", &c[1]));
         }
     }
-
-    // Fallback
-    Some(compress_keeping_important_lines(combined))
+    Some(important_lines(text))
 }
 
-// ── Shared Helpers ──────────────────────────────────────────────────────────
+fn select_lines(text: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut result = String::new();
+    for line in text.lines().filter(|line| keep(line)) {
+        result.push_str(line);
+        result.push('\n');
+    }
+    result
+}
 
-/// Extract warning/notice lines from combined output.
-fn extract_warnings(text: &str) -> String {
-    let mut warnings = String::new();
-    for line in text.lines() {
+fn warnings(text: &str) -> String {
+    let selected = select_lines(text, |line| {
         let lower = line.to_lowercase();
-        if (lower.contains("warn") || lower.contains("deprecated"))
+        (lower.contains("warn") || lower.contains("deprecated"))
             && (!NPM_NOISE_RE.is_match(line) || line.contains("WARN"))
-        {
-            warnings.push_str(line);
-            warnings.push('\n');
-        }
-    }
-    let (capped, _) = filters::cap_lines(&warnings, 20);
-    capped
+    });
+    filters::cap_lines(&selected, 20).0
 }
 
-/// Extract Rust warning/error lines.
-fn extract_rust_warnings(text: &str) -> String {
-    let mut result = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("warning:") || trimmed.starts_with("error:") {
-            result.push_str(line);
-            result.push('\n');
-        }
+fn with_warnings(mut summary: String, warnings: String) -> String {
+    if !warnings.is_empty() {
+        summary.push('\n');
+        summary.push_str(&warnings);
     }
-    let (capped, _) = filters::cap_lines(&result, 30);
-    capped
+    summary
 }
 
-/// For failed installs: keep error/warning lines, drop progress noise.
-fn compress_keeping_important_lines(text: &str) -> String {
-    let mut result = String::new();
-
-    for line in text.lines() {
+fn important_lines(text: &str) -> String {
+    let selected = select_lines(text, |line| {
         let lower = line.to_lowercase();
-        // Keep: error lines, warning lines, summary lines
-        if lower.contains("error")
-            || lower.contains("warn")
-            || lower.contains("fail")
-            || lower.contains("not found")
-            || lower.contains("permission denied")
-            || lower.contains("EACCES")
-            || lower.contains("ENOENT")
-            || lower.contains("ERR!")
-            || lower.contains("Could not")
-        {
-            result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        // Keep added/finished summary lines
-        if NPM_ADDED_RE.is_match(line)
+        ["error", "warn", "fail", "not found", "permission denied"]
+            .iter()
+            .any(|word| lower.contains(word))
+            || NPM_ADDED_RE.is_match(line)
             || CARGO_FINISHED_RE.is_match(line)
             || PIP_INSTALLED_RE.is_match(line)
             || YARN_DONE_RE.is_match(line)
-        {
-            result.push_str(line);
-            result.push('\n');
-        }
-    }
-
-    if result.is_empty() {
-        // Nothing important extracted — fall back to capped full output
-        let (capped, _) = filters::cap_lines(text, MAX_OUTPUT_LINES);
-        return capped;
-    }
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    capped
+    });
+    filters::cap_lines(
+        if selected.is_empty() { text } else { &selected },
+        MAX_OUTPUT_LINES,
+    )
+    .0
 }
 
-// ── Go mod ──────────────────────────────────────────────────────────────────
+fn package_report(mut summary: String, text: &str, stripped: usize, label: &str) -> String {
+    summary.push('\n');
+    if stripped > 0 {
+        summary.push_str(&format!("[{stripped} {label} lines stripped]\n"));
+    }
+    summary.push_str(&warnings(text));
+    filters::cap_lines(&summary, MAX_OUTPUT_LINES).0
+}
 
-fn compress_go_mod(combined: &str, exit_code: i64) -> Option<String> {
-    let download_count = GO_DOWNLOAD_RE.captures_iter(combined).count();
-    let added_count = GO_ADDED_RE.captures_iter(combined).count();
-
-    if download_count == 0 && added_count == 0 {
+fn compress_go_mod(text: &str, exit: i64) -> Option<String> {
+    let downloaded = GO_DOWNLOAD_RE.find_iter(text).count();
+    let added = GO_ADDED_RE.find_iter(text).count();
+    if downloaded == 0 && added == 0 {
         return None;
     }
-
-    let mut result = String::new();
-    if exit_code == 0 {
-        result.push_str("✅ go mod:");
+    let mut summary = String::from(if exit == 0 {
+        "✅ go mod:"
     } else {
-        result.push_str("❌ go mod failed:");
+        "❌ go mod failed:"
+    });
+    if downloaded > 0 {
+        summary.push_str(&format!(" {downloaded} modules downloaded"));
     }
-    if download_count > 0 {
-        result.push_str(&format!(" {} modules downloaded", download_count));
+    if added > 0 {
+        summary.push_str(&format!(" {added} added"));
     }
-    if added_count > 0 {
-        result.push_str(&format!(" {} added", added_count));
-    }
-    result.push('\n');
-
-    let warnings = extract_warnings(combined);
-    if !warnings.is_empty() {
-        result.push_str(&warnings);
-    }
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(capped)
+    Some(package_report(summary, text, 0, ""))
 }
 
-// ── Composer ────────────────────────────────────────────────────────────────
-
-fn compress_composer(combined: &str, exit_code: i64) -> Option<String> {
-    let install_count = COMPOSER_INSTALL_RE.captures_iter(combined).count();
-    let noise_count = COMPOSER_NOISE_RE.captures_iter(combined).count();
-
-    if install_count == 0 && !COMPOSER_DONE_RE.is_match(combined) {
+fn compress_composer(text: &str, exit: i64) -> Option<String> {
+    let n = COMPOSER_INSTALL_RE.find_iter(text).count();
+    if n == 0 && !COMPOSER_DONE_RE.is_match(text) {
         return None;
     }
-
-    let mut result = String::new();
-    if exit_code == 0 {
-        result.push_str(&format!(
-            "✅ composer: {} packages installed",
-            install_count
-        ));
+    let summary = if exit == 0 {
+        format!("✅ composer: {n} packages installed")
     } else {
-        result.push_str(&format!("❌ composer failed ({} packages)", install_count));
-    }
-    result.push('\n');
-
-    if noise_count > 0 {
-        result.push_str(&format!(
-            "[{} download/progress lines stripped]\n",
-            noise_count
-        ));
-    }
-
-    let warnings = extract_warnings(combined);
-    if !warnings.is_empty() {
-        result.push_str(&warnings);
-    }
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(capped)
+        format!("❌ composer failed ({n} packages)")
+    };
+    Some(package_report(
+        summary,
+        text,
+        COMPOSER_NOISE_RE.find_iter(text).count(),
+        "download/progress",
+    ))
 }
 
-// ── Bundler ─────────────────────────────────────────────────────────────────
-
-fn compress_bundler(combined: &str, exit_code: i64) -> Option<String> {
-    let fetch_count = BUNDLER_FETCH_RE.captures_iter(combined).count();
-
-    let mut result = String::new();
-
-    if let Some(cap) = BUNDLER_DONE_RE.captures(combined) {
-        let deps = cap.get(1).map(|m| m.as_str()).unwrap_or("?");
-        let gems = cap.get(2).map(|m| m.as_str()).unwrap_or("?");
-        result.push_str(&format!(
-            "✅ bundle: {} dependencies, {} gems installed\n",
-            deps, gems
-        ));
-    } else if exit_code == 0 {
-        result.push_str(&format!(
-            "✅ bundle install complete ({} fetched)\n",
-            fetch_count
-        ));
+fn compress_bundler(text: &str, exit: i64) -> Option<String> {
+    let n = BUNDLER_FETCH_RE.find_iter(text).count();
+    let summary = if let Some(c) = BUNDLER_DONE_RE.captures(text) {
+        format!(
+            "✅ bundle: {} dependencies, {} gems installed",
+            &c[1], &c[2]
+        )
+    } else if exit == 0 {
+        format!("✅ bundle install complete ({n} fetched)")
     } else {
-        result.push_str("❌ bundle install failed\n");
-    }
-
-    if fetch_count > 0 {
-        result.push_str(&format!("[{} fetch/install lines stripped]\n", fetch_count));
-    }
-
-    let warnings = extract_warnings(combined);
-    if !warnings.is_empty() {
-        result.push_str(&warnings);
-    }
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(capped)
+        "❌ bundle install failed".to_owned()
+    };
+    Some(package_report(summary, text, n, "fetch/install"))
 }
 
-// ── Gradle dependencies ─────────────────────────────────────────────────────
+fn compress_gradle_deps(text: &str, _exit: i64) -> Option<String> {
+    let n = GRADLE_DEP_RE.find_iter(text).count();
+    (n > 0).then(|| format!("Gradle dependency tree: {n} entries\n[tree output stripped]\n"))
+}
 
-fn compress_gradle_deps(combined: &str, _exit_code: i64) -> Option<String> {
-    let dep_count = GRADLE_DEP_RE.captures_iter(combined).count();
-    if dep_count == 0 {
+fn compress_dotnet_restore(text: &str, exit: i64) -> Option<String> {
+    let n = DOTNET_PKG_RESTORE_RE.find_iter(text).count();
+    if n == 0 {
         return None;
     }
-
-    let result = format!(
-        "Gradle dependency tree: {} entries\n[tree output stripped]\n",
-        dep_count
-    );
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(capped)
-}
-
-// ── dotnet restore ──────────────────────────────────────────────────────────
-
-fn compress_dotnet_restore(combined: &str, exit_code: i64) -> Option<String> {
-    let restore_count = DOTNET_PKG_RESTORE_RE.captures_iter(combined).count();
-    if restore_count == 0 {
-        return None;
-    }
-
-    let mut result = String::new();
-    if exit_code == 0 {
-        result.push_str(&format!(
-            "✅ dotnet restore: {} projects restored\n",
-            restore_count
-        ));
+    let mut result = if exit == 0 {
+        format!("✅ dotnet restore: {n} projects restored\n")
     } else {
-        result.push_str(&format!(
-            "❌ dotnet restore failed ({} partial)\n",
-            restore_count
-        ));
-    }
-
-    // Keep error lines
-    for line in combined.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("error NU") || trimmed.contains("error :") {
-            result.push_str(line);
-            result.push('\n');
-        }
-    }
-
-    let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(capped)
+        format!("❌ dotnet restore failed ({n} partial)\n")
+    };
+    result.push_str(&select_lines(text, |line| {
+        line.contains("error NU") || line.contains("error :")
+    }));
+    Some(filters::cap_lines(&result, MAX_OUTPUT_LINES).0)
 }
 
 fn compress_plain_package_text(text: &str) -> CompressionResult {
@@ -561,7 +363,7 @@ mod tests {
             ("added 100 packages in 5s\n5 vulnerabilities (3 moderate, 2 high)\nfound 5 vulnerabilities\n", "added 100 packages in 5s, 5 vulnerabilities"),
         ] {
             let input = make_bash_json("npm install", &pad(log), "", 0);
-            let result = compress(&input, CompressionTier::Standard);
+            let result = compress(&input);
             assert!(result.was_compressed);
             let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
             assert_eq!(parsed["stdout"], format!("✅ npm install: {summary}"));
@@ -581,7 +383,7 @@ mod tests {
     Finished dev [unoptimized + debuginfo] target(s) in 12.34s
 ");
         let input = make_bash_json("cargo build", "", stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ cargo build"));
         assert!(result.compressed.contains("5 crates"));
@@ -601,7 +403,7 @@ Collecting urllib3<3,>=1.21.1
 Successfully installed certifi-2023.11.17 charset-normalizer-3.3.2 idna-3.6 requests-2.31.0 urllib3-2.1.0
 ");
         let input = make_bash_json("pip install requests", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pip install"));
         assert!(result.compressed.contains("5 packages"));
@@ -620,7 +422,7 @@ yarn install v1.22.19
 Done in 3.5s.
 ");
         let input = make_bash_json("yarn install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅"));
         assert!(result.compressed.contains("3.5s"));
@@ -638,7 +440,7 @@ npm ERR! Could not resolve dependency:
 npm ERR! peer react@\"^16.8.0\" from some-package@1.0.0
 ");
         let input = make_bash_json("npm install", "", stderr, 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("ERR!") || result.compressed.contains("ERESOLVE"));
     }
@@ -657,7 +459,7 @@ go: finding github.com/foo/bar v1.2.3
 go: extracting github.com/foo/bar v1.2.3
 ");
         let input = make_bash_json("go mod download", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ go mod:"));
         assert!(result.compressed.contains("modules downloaded"));
@@ -672,7 +474,7 @@ go: added github.com/dep/one v0.3.0
 go: added github.com/dep/two v0.7.1
 ");
         let input = make_bash_json("go get github.com/new/pkg", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ go mod:"));
         assert!(result.compressed.contains("added"));
@@ -697,7 +499,7 @@ Generating optimized autoload files
 Package manifest generated successfully.
 ");
         let input = make_bash_json("composer install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed
@@ -724,7 +526,7 @@ Installing rails 7.1.3
 Bundle complete! 42 Gemfile dependencies, 120 gems now installed.
 ");
         let input = make_bash_json("bundle install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed
@@ -745,7 +547,7 @@ Bundle complete! 42 Gemfile dependencies, 120 gems now installed.
 \\--- org.projectlombok:lombok:1.18.30
 ");
         let input = make_bash_json("gradle dependencies", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("Gradle dependency tree:"));
         assert!(result.compressed.contains("entries"));
@@ -762,7 +564,7 @@ Bundle complete! 42 Gemfile dependencies, 120 gems now installed.
   Restored /src/Tests/Tests.csproj (in 0.67 s).
 ");
         let input = make_bash_json("dotnet restore", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed

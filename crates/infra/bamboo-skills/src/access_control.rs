@@ -39,23 +39,20 @@ pub fn parse_loaded_skill_ids(raw: &str) -> HashSet<String> {
     if let Ok(ids) = serde_json::from_str::<Vec<String>>(trimmed) {
         return ids
             .into_iter()
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty())
+            .filter_map(|id| bamboo_domain::trim_nonempty_owned(&id))
             .collect();
     }
 
     trimmed
         .split(',')
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
+        .filter_map(bamboo_domain::trim_nonempty_owned)
         .collect()
 }
 
 pub fn serialize_loaded_skill_ids(ids: &HashSet<String>) -> String {
     let sorted: BTreeSet<String> = ids
         .iter()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
+        .filter_map(|id| bamboo_domain::trim_nonempty_owned(id))
         .collect();
     serde_json::to_string(&sorted.into_iter().collect::<Vec<String>>()).unwrap_or("[]".to_string())
 }

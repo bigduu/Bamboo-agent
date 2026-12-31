@@ -7,8 +7,7 @@ pub(in super::super) async fn handle_tool_execution_error(
     error_message: &str,
     checkpointed_failure: bool,
 ) {
-    ctx.state
-        .mark_tool_execution_error(error_message.to_string());
+    ctx.state.result.round_error = Some(error_message.to_string());
 
     events::send_event_with_metrics(
         ctx.event_tx,

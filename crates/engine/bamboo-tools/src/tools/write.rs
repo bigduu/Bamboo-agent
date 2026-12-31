@@ -1,9 +1,9 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use std::path::Path;
 
-use super::read_tracker::ReadState;
 use super::{content_diagnostics, file_change, parameter_schema, read_tracker};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -31,13 +31,10 @@ impl Default for WriteTool {
 
 #[async_trait]
 impl Tool for WriteTool {
-    fn name(&self) -> &str {
-        "Write"
-    }
-
-    fn description(&self) -> &str {
-        "Write a local file (create or replace full content). IMPORTANT: for existing files, call Read first in this session or Write will fail."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Write",
+        "Write a local file (create or replace full content). IMPORTANT: for existing files, call Read first in this session or Write will fail.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<WriteArgs>()
@@ -49,93 +46,45 @@ impl Tool for WriteTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: WriteArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Write args: {}", e)))?;
+            .map_err_context("Invalid Write args", ToolError::InvalidArguments)?;
 
         let file_path = parsed.file_path.trim();
         let path = Path::new(file_path);
 
-        if !path.is_absolute() {
-            return Err(ToolError::invalid_arguments(
-                "file_path must be an absolute path",
-            ));
-        }
+        ToolError::invalid_if(!path.is_absolute(), "file_path must be an absolute path")?;
 
-        let session_id = ctx.session_id().map(str::to_owned);
         let target_existed = tokio::fs::try_exists(path)
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to inspect target file: {}", e)))?;
-        let validated_read = if target_existed {
-            if let Some(session_id) = session_id.as_deref() {
-                match read_tracker::read_if_fresh(session_id, file_path).await {
-                    Ok(validated) => Some(validated),
-                    Err(ReadState::Unread) => {
-                        return Err(read_tracker::missing_overwrite_snapshot_error())
-                    }
-                    Err(ReadState::Stale) => {
-                        return Err(ToolError::execution(
-                            "Target file changed after last Read; call Read again before Write",
-                        ));
-                    }
-                    Err(ReadState::Fresh) => {
-                        unreachable!("Fresh is returned as a validated read")
-                    }
-                }
-            } else {
-                None
+            .map_err_context("Failed to inspect target file", ToolError::Execution)?;
+        let (previous, slot) = match (ctx.session_id(), target_existed) {
+            (Some(session), true) => {
+                let (bytes, slot) = read_tracker::require_fresh_read(
+                    session,
+                    file_path,
+                    self.name(),
+                    read_tracker::missing_overwrite_snapshot_error,
+                )
+                .await?;
+                (Some(bytes), Some(slot))
             }
-        } else {
-            None
+            (Some(session), false) => (
+                None,
+                Some(read_tracker::capture_write_slot(session, file_path).await),
+            ),
+            (None, true) => (file_change::read_existing_bytes(path).await?, None),
+            (None, false) => (None, None),
         };
-        let new_file_slot =
-            if let (Some(session_id), false) = (session_id.as_deref(), target_existed) {
-                Some(read_tracker::capture_write_slot(session_id, file_path).await)
-            } else {
-                None
-            };
-
-        let previous_bytes = if let Some(validated) = validated_read.as_ref() {
-            Some(validated.bytes().to_vec())
-        } else if target_existed {
-            file_change::read_existing_bytes(path).await?
-        } else {
-            None
-        };
-        let mut checkpoint =
-            file_change::create_checkpoint(path, previous_bytes.as_deref()).await?;
         let next_content = parsed.content;
-
-        let write_expectation = if let Some(validated) = validated_read.as_ref() {
-            file_change::AtomicWriteExpectation::Exact(validated.bytes())
-        } else if session_id.is_some() && !target_existed {
-            file_change::AtomicWriteExpectation::Missing
-        } else {
-            file_change::AtomicWriteExpectation::Unchecked
-        };
-        file_change::atomic_write_text_with_expectation(path, &next_content, write_expectation)
-            .await?;
-
-        let mutation_slot = validated_read
-            .as_ref()
-            .map(|validated| validated.slot())
-            .or(new_file_slot.as_ref());
-        read_tracker::verify_committed_write(
-            "Write",
+        let checkpoint = file_change::commit_text(
+            &ctx,
+            self.name(),
             file_path,
-            mutation_slot,
-            next_content.as_bytes(),
+            previous.as_deref(),
+            slot.as_ref(),
+            &next_content,
         )
         .await?;
-
-        let previous_text = file_change::bytes_to_lossy_text(previous_bytes.as_deref());
-        file_change::receipt::record(
-            &ctx,
-            "Write",
-            path,
-            previous_bytes.as_deref(),
-            next_content.as_bytes(),
-            &mut checkpoint,
-        )
-        .await;
+        let previous_text = file_change::bytes_to_lossy_text(previous.as_deref());
         let mut payload = file_change::build_file_change_payload_value(
             "Write",
             path,
@@ -146,14 +95,17 @@ impl Tool for WriteTool {
         );
         content_diagnostics::attach_file_diagnostics(&mut payload, path, &next_content);
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, payload.to_string()).with_display_preference("Default"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            payload.to_string(),
+            "Default",
         ))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::read_tracker::ReadState;
     use super::*;
     use crate::tools::ReadTool;
     use serde_json::json;

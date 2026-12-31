@@ -235,10 +235,7 @@ pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSc
         SKILL_RUNTIME_SELECTION_SOURCE_KEY,
     };
     is_read_projection(wire)
-        && session
-            .metadata
-            .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-            .is_some_and(|v| v == "auto")
+        && session.raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY) == Some("auto")
         && ![
             LOADED_SKILL_IDS_METADATA_KEY,
             SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,

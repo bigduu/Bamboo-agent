@@ -116,7 +116,7 @@ impl TicketService {
         }
         let path = Path::new(&workspace.worktree).join(relative);
         let (dir, name) = {
-            let store = self.inner.lock().expect("store mutex");
+            let store = self.lock_store();
             let root = file_root(&store, workspace, &path)?;
             physical::parent(root, &path)?
         };
@@ -153,7 +153,7 @@ impl TicketService {
         op: &FileOperation,
         source: Option<&PatchSource>,
     ) -> Result<FileReply> {
-        let mut store = self.inner.lock().expect("store mutex");
+        let mut store = self.lock_store();
         let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         let Principal::Worker { assignment_id, .. } = &authority.principal else {
@@ -216,11 +216,10 @@ impl TicketService {
         if !assignment.allowed_tools.contains(op.tool()) {
             return Err(Error::denied("file tool outside contract"));
         }
-        if assignment.effects.contains_key(&operation_id) {
-            return Err(Error::blocked(
-                "file effect outcome requires reconciliation; no automatic retry",
-            ));
-        }
+        Error::block_if(
+            assignment.effects.contains_key(&operation_id),
+            "file effect outcome requires reconciliation; no automatic retry",
+        )?;
         let workspace = assignment
             .workspace
             .as_ref()
@@ -228,30 +227,20 @@ impl TicketService {
         let path = Path::new(op.path());
         let root = file_root(&store, workspace, path)?;
         let required_new_files = &snapshot.tickets[&assignment.work_id].required_new_files;
-        if matches!(op, FileOperation::Write { .. })
-            && !required_new_files.is_empty()
-            && !path
-                .strip_prefix(&workspace.worktree)
-                .ok()
-                .and_then(Path::to_str)
-                .is_some_and(|relative| required_new_files.contains(relative))
-        {
-            return Err(Error::denied(
-                "Write target is outside the Work's declared new files",
-            ));
-        }
-        if matches!(op, FileOperation::Write { .. })
-            && assignment.effects.values().any(|effect| {
-                matches!(
-                    effect.state,
-                    EffectState::Started | EffectState::OutcomeUnknown
-                )
-            })
-        {
-            return Err(Error::blocked(
-                "unresolved Assignment effect; no new file writes",
-            ));
-        }
+        Error::deny_if(
+            matches!(op, FileOperation::Write { .. })
+                && !required_new_files.is_empty()
+                && !path
+                    .strip_prefix(&workspace.worktree)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|relative| required_new_files.contains(relative)),
+            "Write target is outside the Work's declared new files",
+        )?;
+        Error::block_if(
+            matches!(op, FileOperation::Write { .. }) && assignment.has_unresolved_effects(),
+            "unresolved Assignment effect; no new file writes",
+        )?;
         let (dir, name) = physical::parent(root, path)?;
         if let FileOperation::ReadPage {
             offset_bytes,
@@ -305,9 +294,10 @@ impl TicketService {
         if prior.as_ref().map(|file| content_hash(&file.bytes)) != *expected_sha256 {
             return Err(Error::RevisionConflict);
         }
-        if prior.is_some() {
-            return Err(Error::denied("existing-file replacement requires atomic content CAS and is unsupported; create a new file instead"));
-        }
+        Error::deny_if(
+            prior.is_some(),
+            "existing-file replacement requires atomic content CAS and is unsupported; create a new file instead",
+        )?;
         let artifact = store.store_artifact(content.as_bytes())?;
         let mut started = snapshot.clone();
         started.seq += 1;
@@ -316,8 +306,7 @@ impl TicketService {
             .assignments
             .get_mut(assignment_id)
             .expect("verified Assignment");
-        a.record_revision += 1;
-        a.updated_seq = started.seq;
+        a.touch(started.seq);
         a.effects.insert(
             operation_id.clone(),
             Effect {
@@ -345,8 +334,7 @@ impl TicketService {
             .assignments
             .get_mut(assignment_id)
             .expect("verified Assignment");
-        a.record_revision += 1;
-        a.updated_seq = next.seq;
+        a.touch(next.seq);
         // A second path with identical bytes adds no new managed Artifact.
         let already_produced = a.effects.values().any(|effect| {
             effect.file_intent.is_some()
@@ -373,10 +361,7 @@ impl TicketService {
         };
         next.receipts.insert(operation_id.clone(), receipt);
         validate_snapshot(&next)?;
-        #[cfg(feature = "test-utils")]
         store.publish_operation(next, &operation_id)?;
-        #[cfg(not(feature = "test-utils"))]
-        store.publish(next)?;
         Ok(FileReply {
             content: None,
             sha256: artifact.sha256.clone(),

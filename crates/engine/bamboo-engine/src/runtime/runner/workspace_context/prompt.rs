@@ -20,12 +20,12 @@ pub(in crate::runtime::runner) fn apply_workspace_path_to_session(
     }
 
     session.set_workspace_path_meta(workspace_path);
-    session.metadata.insert(
-        WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+    session.set_raw_metadata(
+        WORKSPACE_SOURCE_METADATA_KEY,
         WorkspaceSource::Explicit.as_str().to_string(),
     );
-    session.metadata.insert(
-        WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+    session.set_raw_metadata(
+        WORKSPACE_BINDING_STATUS_METADATA_KEY,
         binding_status.as_str().to_string(),
     );
 

@@ -189,18 +189,10 @@ pub(super) fn opening_has_human_input(session: &Session) -> bool {
 
 pub(in crate::runtime::runner) fn human_input(message: &Message) -> bool {
     message.role == Role::User
-        && if message
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.get("session_message").is_some())
-        {
+        && if message.metadata_value("session_message").is_some() {
             admitted_human_input(message)
         } else {
-            !is_hidden_from_ui(message)
-                && message
-                    .metadata
-                    .as_ref()
-                    .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+            !is_hidden_from_ui(message) && message.metadata_value("runtime_kind").is_none()
         }
 }
 

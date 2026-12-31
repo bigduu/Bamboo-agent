@@ -5,13 +5,14 @@
 //! The write path writes only to the structured field; the legacy metadata
 //! mirror is no longer maintained.
 
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Message, Session};
 use bamboo_domain::{
-    AgentRuntimeState, SessionInboxPort, SessionInboxReceipt, SessionMessageBody,
-    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SessionRuntimeInstruction,
+    AgentRuntimeState, PermissionAuditSnapshot, ResultContext, SessionInboxPort,
+    SessionInboxReceipt, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
+    SessionMessageId, SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
 };
 use bamboo_storage::ChildOutcomeBudget;
 
@@ -19,6 +20,7 @@ use crate::execution::child_completion::{
     CHILD_PROGRESS_INSTRUCTION, CHILD_STOP_UNCONFIRMED_INSTRUCTION, CHILD_WAIT_WATCHDOG_SUBSYSTEM,
 };
 
+#[cfg(test)]
 const METADATA_KEY: &str = "agent.runtime.state";
 const INBOX_ACK_UNRESOLVED: &str =
     "SessionInbox ACK unresolved; durable input is preserved; retry this activation";
@@ -151,31 +153,15 @@ fn measure_input_request_view(
     execution_id: &str,
     records: impl serde::Serialize,
 ) -> Option<usize> {
-    struct CountingWrite(usize);
-    impl std::io::Write for CountingWrite {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .filter(|n| *n <= 262144)
-                .ok_or_else(|| std::io::Error::other("compact input byte limit"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = CountingWrite(0);
-    serde_json::to_writer(
-        &mut count,
+    bamboo_domain::json_size::measure_up_to(
         &InputRequestMeasurement {
             session_id,
             execution_id,
             records,
         },
+        262144,
     )
-    .ok()?;
-    Some(count.0)
+    .ok()
 }
 
 // Borrow the canonical request representation, including absent/default fields.
@@ -258,7 +244,7 @@ fn raw_request(value: &serde_json::Value) -> Option<RawRequest<'_>> {
         .ok()?;
         if selections[..index]
             .iter()
-            .any(|prior| prior.get("id").and_then(|v| v.as_str()) == Some(selection.id))
+            .any(|prior| prior.str_field("id") == Some(selection.id))
         {
             return None;
         }
@@ -454,11 +440,10 @@ fn adopt_root_tool_authority(session: &mut Session, latest: &Session) -> Result<
     check_conversation_readback(session, Some(latest))?;
     session
         .adopt_root_tool_authority_from(latest)
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "authoritative Root tool authority refresh failed closed: {error}"
-            ))
-        })
+        .map_err_context(
+            "authoritative Root tool authority refresh failed closed",
+            AgentError::Tool,
+        )
 }
 
 /// Validate the original operation before adopting any canonical fields. A
@@ -472,11 +457,11 @@ pub(crate) fn check_conversation_readback(
         |reason: String| AgentError::Tool(format!("session_conversation_changed: {reason}"));
     original
         .validate_conversation_state()
-        .map_err(|error| conflict(error.to_string()))?;
+        .map_err_text(conflict)?;
     match canonical {
         Some(canonical) => original
             .check_conversation_generation(canonical)
-            .map_err(|error| conflict(error.to_string())),
+            .map_err_text(conflict),
         None if original.conversation_reset.is_some() => Err(conflict(
             "canonical conversation unavailable; reload required".into(),
         )),
@@ -485,9 +470,7 @@ pub(crate) fn check_conversation_readback(
 }
 
 fn ordinary_root_uses_tool_authority_proof(session: &Session) -> bool {
-    session.kind == bamboo_domain::SessionKind::Root
-        && session.parent_session_id.is_none()
-        && session.authority_identity.is_ordinary()
+    session.has_ordinary_root_authority() && session.parent_session_id.is_none()
 }
 
 /// Publish a genuinely new SDK Root through the Storage creation contract
@@ -507,26 +490,23 @@ pub async fn ensure_initial_root_tool_authority(
     let mut latest = storage
         .load_runtime_control_plane(&session.id)
         .await
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "initial Root tool authority read failed closed: {error}"
-            ))
-        })?;
+        .map_err_context(
+            "initial Root tool authority read failed closed",
+            AgentError::Tool,
+        )?;
     check_conversation_readback(session, latest.as_ref())?;
     if latest.is_none() {
-        storage.save_session(session).await.map_err(|error| {
-            AgentError::Tool(format!(
-                "initial Root authority publication failed closed: {error}"
-            ))
-        })?;
+        storage.save_session(session).await.map_err_context(
+            "initial Root authority publication failed closed",
+            AgentError::Tool,
+        )?;
         latest = storage
             .load_runtime_control_plane(&session.id)
             .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "initial Root tool authority read failed closed: {error}"
-                ))
-            })?;
+            .map_err_context(
+                "initial Root tool authority read failed closed",
+                AgentError::Tool,
+            )?;
     }
     let latest = latest.ok_or_else(|| {
         AgentError::Tool("initial Root tool authority read failed closed: session missing".into())
@@ -553,11 +533,10 @@ pub async fn refresh_round_root_tool_authority(
     } else {
         storage.load_root_authority(&session.id).await
     };
-    let latest = latest_read.map_err(|error| {
-        AgentError::Tool(format!(
-            "authoritative Root tool authority refresh failed closed: {error}"
-        ))
-    })?;
+    let latest = latest_read.map_err_context(
+        "authoritative Root tool authority refresh failed closed",
+        AgentError::Tool,
+    )?;
     let latest = latest.ok_or_else(|| {
         AgentError::Tool(
             "authoritative Root tool authority refresh failed closed: session missing".to_string(),
@@ -571,12 +550,7 @@ pub async fn refresh_round_root_tool_authority(
 /// Tries the structured field first, falls back to the metadata key.
 #[allow(dead_code)]
 pub fn read_runtime_state(session: &Session) -> Option<AgentRuntimeState> {
-    session.agent_runtime_state.clone().or_else(|| {
-        session
-            .metadata
-            .get(METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<AgentRuntimeState>(raw).ok())
-    })
+    session.runtime_state().map(|state| state.into_owned())
 }
 
 /// Write `AgentRuntimeState` to the structured session field.
@@ -675,6 +649,38 @@ pub struct TurnBoundaryRefresh {
     pub disk_permission_mode: Option<bamboo_domain::SessionPermissionMode>,
 }
 
+/// Check the durable permission posture before adopting any authority.
+/// With equal modes an absent audit means "keep ours". A mode change
+/// always needs a complete audit, including for legacy sessions.
+pub(crate) fn authoritative_permissions<'a>(
+    session: &Session,
+    latest: &'a Session,
+    fallback: bamboo_domain::SessionPermissionMode,
+    context: &str,
+) -> Result<(&'a AgentRuntimeState, Option<PermissionAuditSnapshot>), AgentError> {
+    let runtime = latest
+        .agent_runtime_state
+        .as_ref()
+        .ok_or_else(|| AgentError::Tool(format!("{context}: typed mode missing")))?;
+    let disk_mode = runtime.effective_permission_mode();
+    let current_mode = session
+        .agent_runtime_state
+        .as_ref()
+        .map_or(fallback, AgentRuntimeState::effective_permission_mode);
+    let audit = bamboo_domain::fresher_disk_permission_audit(
+        current_mode,
+        &session.metadata,
+        disk_mode,
+        &latest.metadata,
+    );
+    if disk_mode != current_mode && audit.is_none() {
+        return Err(AgentError::Tool(format!(
+            "{context}: complete audit unavailable"
+        )));
+    }
+    Ok((runtime, audit))
+}
+
 /// Refresh the authoritative permission posture and Root tool authority at a
 /// tool-dispatch safe boundary.
 ///
@@ -694,59 +700,20 @@ pub async fn refresh_tool_boundary_authorities(
     let Some(storage) = storage else {
         return check_conversation_readback(session, None);
     };
+    const REFRESH_ERROR: &str = "authoritative permission posture refresh failed closed";
     let latest = storage
         .load_tool_control_plane(&session.id, owner.as_ref())
         .await
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "authoritative permission posture refresh failed closed: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            AgentError::Tool(
-                "authoritative permission posture refresh failed closed: session missing"
-                    .to_string(),
-            )
-        })?;
+        .map_err_context(REFRESH_ERROR, AgentError::Tool)?
+        .ok_or_else(|| AgentError::Tool(format!("{REFRESH_ERROR}: session missing")))?;
     check_conversation_readback(session, Some(&latest))?;
-    let disk_mode = latest
-        .agent_runtime_state
-        .as_ref()
-        .map(AgentRuntimeState::effective_permission_mode)
-        .ok_or_else(|| {
-            AgentError::Tool(
-                "authoritative permission posture refresh failed closed: typed mode missing"
-                    .to_string(),
-            )
-        })?;
-    let current_mode = session
-        .agent_runtime_state
-        .as_ref()
-        .map(AgentRuntimeState::effective_permission_mode)
-        .unwrap_or_else(|| runtime_state.effective_permission_mode());
-
-    let should_adopt_audit = bamboo_domain::disk_permission_posture_is_fresher(
-        current_mode,
-        &session.metadata,
-        disk_mode,
-        &latest.metadata,
-    );
-    let fresher_audit = bamboo_domain::fresher_disk_permission_audit(
-        current_mode,
-        &session.metadata,
-        disk_mode,
-        &latest.metadata,
-    );
-    if should_adopt_audit && fresher_audit.is_none() {
-        return Err(AgentError::Tool(
-            "authoritative permission posture refresh failed closed: complete audit unavailable"
-                .to_string(),
-        ));
-    }
-
-    // Commit the coherent pair only after every fallible validation above. A
-    // failed refresh leaves the owned snapshot untouched and dispatch never
-    // enters the executor.
+    let (latest_runtime, fresher_audit) = authoritative_permissions(
+        session,
+        &latest,
+        runtime_state.effective_permission_mode(),
+        REFRESH_ERROR,
+    )?;
+    let disk_mode = latest_runtime.effective_permission_mode();
     adopt_root_tool_authority(session, &latest)?;
     if let Some(audit) = fresher_audit {
         audit.write_to(&mut session.metadata);
@@ -792,10 +759,8 @@ fn legacy_envelope(
     value: &serde_json::Value,
 ) -> SessionMessageEnvelope {
     let content = value
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| value.to_string());
+        .str_field("content")
+        .map_or_else(|| value.to_string(), ToOwned::to_owned);
     SessionMessageEnvelope {
         id: SessionMessageId::legacy(session_id, index, value),
         source: SessionMessageSource::Runtime {
@@ -1468,7 +1433,7 @@ pub(super) async fn refresh_bound_root_turn(
             config.guidance_active_run_id.as_deref(),
         )
         .await
-        .map_err(|error| AgentError::Tool(format!("Root turn observation failed: {error}")))?
+        .map_err_context("Root turn observation failed", AgentError::Tool)?
     else {
         return Ok(None);
     };
@@ -1702,7 +1667,7 @@ async fn refresh_turn_boundary_inner(
     let mut merged = 0usize;
     let mut appended_messages = Vec::new();
     for msg in messages {
-        if let Some(content) = msg.get("content").and_then(|v| v.as_str()) {
+        if let Some(content) = msg.str_field("content") {
             let message = bamboo_agent_core::Message::user(content.to_string());
             appended_messages.push(message.clone());
             session.add_message(message);
@@ -1841,15 +1806,14 @@ mod tests {
             let cancel = tokio_util::sync::CancellationToken::new();
             let memory = if rich {
                 let (memory, observation, _) =
-                    crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation(
+                    crate::runtime::runner::round_prelude::refresh_round_boundary(
                         &mut session,
                         &mut runtime,
                         &config,
                         Some(&tx),
                         &cancel,
                         None,
-                        "actual-parity-run",
-                        true,
+                        Some(("actual-parity-run", true)),
                     )
                     .await
                     .unwrap();
@@ -1859,16 +1823,18 @@ mod tests {
                 );
                 memory
             } else {
-                crate::runtime::runner::round_prelude::refresh_round_boundary_and_prompt_context(
+                crate::runtime::runner::round_prelude::refresh_round_boundary(
                     &mut session,
                     &mut runtime,
                     &config,
                     Some(&tx),
                     &cancel,
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
+                .0
             };
             let provider = AckBoundaryProvider(AtomicUsize::new(0));
             let stream = bamboo_llm::LLMProvider::chat_stream(

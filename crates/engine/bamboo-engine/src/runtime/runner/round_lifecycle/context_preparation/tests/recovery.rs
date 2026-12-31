@@ -1,3 +1,4 @@
+use super::super::RequestProjection;
 use super::*;
 use crate::runtime::context_compaction::{BackgroundMessageSummaries, ContextCompactions};
 use std::time::Duration;
@@ -273,13 +274,10 @@ async fn failed_checkpoint_is_terminal_and_never_publishes_a_candidate() {
         let budget = session.token_budget.clone().unwrap();
         for pass in 1..=if mode == "rebase_message" { 2 } else { 1 } {
             let mut prepared = None;
-            let result = maybe_apply_summary_context_compression_with_budget(
+            let result = apply_summary_compression(
                 &mut session,
-                &config,
-                "test-model",
+                RequestProjection::new(&config, "test-model", &[], &noop_llm()),
                 &id,
-                &[],
-                &noop_llm(),
                 &budget,
                 Some(&tx),
                 "pre-turn",
@@ -641,7 +639,7 @@ async fn summary_deadline_reuses_verified_prefix_after_an_appended_turn() {
 
 #[tokio::test]
 async fn interrupted_final_reduce_explains_why_the_original_request_cannot_fit() {
-    use super::super::super::{prepare_round_context_with_summary_deadline, RoundPreparation};
+    use super::super::super::{prepare_dispatch_context, RoundPreparation};
     let _env = isolate_prompt_safe_env_cache().await;
     let id = "over-limit-summary-deadline";
     let mut session = Session::new(id, "test-model");
@@ -672,15 +670,12 @@ async fn interrupted_final_reduce_explains_why_the_original_request_cannot_fit()
         provider.announce.store(true, Ordering::Relaxed);
         let maps_before = provider.maps.load(Ordering::Relaxed);
         let result = {
-            let prepare = prepare_round_context_with_summary_deadline(
+            let prepare = prepare_dispatch_context(
                 &mut session,
-                &config,
-                "test-model",
+                RequestProjection::new(&config, "test-model", &[], &main),
                 id,
-                &[],
-                &main,
                 Some((&tx, &cancel)),
-                &round,
+                Some(&round),
             );
             tokio::pin!(prepare);
             tokio::select! {
@@ -725,15 +720,12 @@ async fn interrupted_final_reduce_explains_why_the_original_request_cannot_fit()
 
         // A refit keeps the same diagnosis without a receipt or a second call.
         config.context_compactions = None;
-        let again = prepare_round_context_with_summary_deadline(
+        let again = prepare_dispatch_context(
             &mut session,
-            &config,
-            "test-model",
+            RequestProjection::new(&config, "test-model", &[], &main),
             id,
-            &[],
-            &main,
             Some((&tx, &cancel)),
-            &round,
+            Some(&round),
         )
         .await
         .unwrap_err();

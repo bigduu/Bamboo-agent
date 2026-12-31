@@ -1,8 +1,8 @@
+use bamboo_domain::trim_nonempty_owned;
 use std::collections::HashSet;
 
 use super::storage::{
-    ensure_unique_preset_id, normalize_content, normalize_name, normalize_optional_description,
-    sanitize_store, slugify_name,
+    ensure_unique_preset_id, normalize_optional_description, sanitize_store, slugify_name,
 };
 use super::types::{PromptPresetStore, StoredPromptPreset, DEFAULT_PRESET_ID};
 
@@ -75,11 +75,14 @@ fn sanitize_store_removes_invalid_and_reserved_items() {
 
 #[test]
 fn normalize_helpers_trim_and_filter_empty_values() {
-    assert_eq!(normalize_name("  name ").as_deref(), Some("name"));
-    assert_eq!(normalize_name("   "), None);
+    assert_eq!(trim_nonempty_owned("  name ").as_deref(), Some("name"));
+    assert_eq!(trim_nonempty_owned("   "), None);
 
-    assert_eq!(normalize_content("  content ").as_deref(), Some("content"));
-    assert_eq!(normalize_content("  "), None);
+    assert_eq!(
+        trim_nonempty_owned("  content ").as_deref(),
+        Some("content")
+    );
+    assert_eq!(trim_nonempty_owned("  "), None);
 
     assert_eq!(
         normalize_optional_description(Some("  desc ")).as_deref(),

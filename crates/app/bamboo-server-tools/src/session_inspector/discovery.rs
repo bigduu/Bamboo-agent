@@ -4,6 +4,7 @@
 //! below uses the existing Supervisor relationship readers. Other callers need
 //! an explicitly installed adapter with equivalent final-read authorization.
 
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,12 +20,10 @@ use bamboo_engine::ticket_runtime::{
 use bamboo_orchestration::worker_matching::{assess, Route, WorkerMatch};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-pub const MAX_DIRECTORY_PAGE_SIZE: usize = 20;
+pub use crate::session_control::directory::MAX_DIRECTORY_PAGE_SIZE;
+use crate::session_control::directory::{check_bounds, directory_query};
 pub const MAX_PROGRESS_EXCERPT_CHARS: usize = 8_000;
-const MAX_QUERY_BYTES: usize = 128;
-pub(super) const MAX_CURSOR_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Default)]
 pub struct AuthorizedSessionListRequest {
@@ -35,24 +34,8 @@ pub struct AuthorizedSessionListRequest {
 
 impl AuthorizedSessionListRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
-        if self
-            .limit
-            .is_some_and(|limit| !(1..=MAX_DIRECTORY_PAGE_SIZE).contains(&limit))
-        {
-            return Err(arguments("list limit must be between 1 and 20"));
-        }
-        if self
-            .query
-            .as_ref()
-            .is_some_and(|query| query.len() > MAX_QUERY_BYTES)
-            || self
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.len() > MAX_CURSOR_BYTES)
-        {
-            return Err(arguments("list query or cursor exceeds its bound"));
-        }
-        Ok(())
+        check_bounds(self.query.as_deref(), self.limit, self.cursor.as_deref())
+            .map_err(|message| arguments(format_args!("list {message}")))
     }
 }
 
@@ -179,7 +162,7 @@ impl SupervisorSessionDiscovery {
         Self { storage, tickets }
     }
 
-    async fn caller(&self, ctx: &ToolCtx) -> Result<CallerSnapshot, ToolError> {
+    async fn caller(&self, ctx: &ToolCtx) -> Result<CallerBinding, ToolError> {
         let id = ctx.session_id().ok_or_else(authority_required)?;
         let observation = ctx
             .executing_supervisor_for(id)
@@ -213,27 +196,25 @@ impl SupervisorSessionDiscovery {
             return Err(authority_required());
         }
         let original_caller_sha256 = Some(caller_fingerprint(original)?);
-        let state = session.supervisor_management.clone();
-        if let Some(state) = &state {
+        let state = session.supervisor_management.as_ref();
+        if let Some(state) = state {
             state
                 .validate(reference.incarnation_id)
                 .map_err(authority_unavailable)?;
         }
-        Ok(CallerSnapshot {
-            binding: CallerBinding {
-                reference,
-                created_at: session.created_at,
-                tool_revision: session.root_tool_authority_revision,
-                business_revision: scope.orchestration_revision,
-                session_version: session.session_version,
-                scope_revision: state.as_ref().map_or(0, |state| state.revision),
-                original_caller_sha256,
-            },
+        Ok(CallerBinding {
+            reference,
+            created_at: session.created_at,
+            tool_revision: session.root_tool_authority_revision,
+            business_revision: scope.orchestration_revision,
+            session_version: session.session_version,
+            scope_revision: state.map_or(0, |state| state.revision),
+            original_caller_sha256,
         })
     }
 
     async fn unchanged(&self, ctx: &ToolCtx, binding: &CallerBinding) -> Result<(), ToolError> {
-        if self.caller(ctx).await?.binding != *binding {
+        if self.caller(ctx).await? != *binding {
             return Err(stale(
                 "caller or scope changed during discovery; start a new page",
             ));
@@ -255,10 +236,6 @@ struct CallerBinding {
     original_caller_sha256: Option<String>,
 }
 
-struct CallerSnapshot {
-    binding: CallerBinding,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryCursor {
@@ -278,12 +255,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
     ) -> Result<AuthorizedSessionPage, ToolError> {
         request.validate()?;
         let caller = self.caller(ctx).await?;
-        let query = request
-            .query
-            .as_deref()
-            .and_then(bamboo_domain::trim_nonempty)
-            .map(str::to_lowercase);
-        let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
+        let (query, limit) = directory_query(request.query.as_deref(), request.limit);
         let after = request
             .cursor
             .as_ref()
@@ -291,7 +263,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
                 let cursor: DirectoryCursor = serde_json::from_str(value)
                     .map_err(|_| arguments("malformed authorized Session cursor"))?;
                 if cursor.version != 2
-                    || cursor.caller != caller.binding
+                    || cursor.caller != caller
                     || cursor.query != query
                     || cursor.limit != limit
                 {
@@ -307,17 +279,17 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         let page = self
             .storage
             .list_supervisor_current_user_targets(
-                &caller.binding.reference,
+                &caller.reference,
                 query.as_deref(),
                 after.as_deref(),
                 limit,
             )
             .await
             .map_err(authority_unavailable)?;
-        if page.scope.supervisor != caller.binding.reference
-            || page.scope.created_at != caller.binding.created_at
-            || page.scope.orchestration_revision != caller.binding.business_revision
-            || page.scope.legacy_state_revision != caller.binding.scope_revision
+        if page.scope.supervisor != caller.reference
+            || page.scope.created_at != caller.created_at
+            || page.scope.orchestration_revision != caller.business_revision
+            || page.scope.legacy_state_revision != caller.scope_revision
         {
             return Err(stale("canonical Supervisor directory caller changed"));
         }
@@ -334,12 +306,12 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
                 current_user_target: Some(target),
             })
             .collect();
-        self.unchanged(ctx, &caller.binding).await?;
+        self.unchanged(ctx, &caller).await?;
         let next_cursor = if let Some(after) = page.next_after {
             Some(
                 serde_json::to_string(&DirectoryCursor {
                     version: 2,
-                    caller: caller.binding.clone(),
+                    caller: caller.clone(),
                     query,
                     limit,
                     after,
@@ -350,8 +322,8 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             None
         };
         Ok(AuthorizedSessionPage {
-            caller_session_id: caller.binding.reference.session_id,
-            scope_revision: caller.binding.scope_revision,
+            caller_session_id: caller.reference.session_id,
+            scope_revision: caller.scope_revision,
             sessions,
             next_cursor,
         })
@@ -367,10 +339,10 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         // History and the followup selector must describe the same protected
         // target lifetime. Two separate reads can pair old progress with a
         // deleted/recreated Session's new selector.
-        let (session, target) = if request.session_id == caller.binding.reference.session_id {
+        let (session, target) = if request.session_id == caller.reference.session_id {
             let own = self
                 .storage
-                .load_supervisor_managed_session(&caller.binding.reference, &request.session_id)
+                .load_supervisor_managed_session(&caller.reference, &request.session_id)
                 .await
                 .map_err(authority_unavailable)?
                 .ok_or_else(|| authority_unavailable("canonical caller is unavailable"))?;
@@ -379,17 +351,17 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
             let (session, target) = self
                 .storage
                 .load_supervisor_current_user_observed_session(
-                    &caller.binding.reference,
+                    &caller.reference,
                     &request.session_id,
                 )
                 .await
                 .map_err(authority_unavailable)?;
             (session, Some(target))
         };
-        self.unchanged(ctx, &caller.binding).await?;
+        self.unchanged(ctx, &caller).await?;
         let mut result = progress_observation(
             &session,
-            caller.binding.scope_revision,
+            caller.scope_revision,
             request.max_chars.unwrap_or(2_000),
         );
         result.orchestration = if target.is_none() {
@@ -399,18 +371,14 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         };
         if session.metadata.contains_key(TICKET_DISPATCH_KEY) {
             result.followup_blocker = Some("tracked_work".into());
-            result.ticket_link =
-                supervisor_link(&self.tickets, &caller.binding.reference, &session);
+            result.ticket_link = supervisor_link(&self.tickets, &caller.reference, &session);
         }
         if target.is_some() {
             // This is persisted history, not a live idle check or an implicit
             // invitation to reuse user-opened Sessions.
             let route = if result.followup_blocker.is_some() {
                 Route::InspectTicket
-            } else if session
-                .metadata
-                .get("session.origin.v1")
-                .is_some_and(|s| s == "supervisor_created")
+            } else if session.raw_metadata("session.origin.v1") == Some("supervisor_created")
                 && session.kind == bamboo_domain::SessionKind::Root
                 && !session
                     .agent_runtime_state
@@ -456,12 +424,10 @@ pub(super) fn progress_observation(
         .find(|message| {
             message.role == Role::Assistant
                 && !message.content.trim().is_empty()
-                && !message.metadata.as_ref().is_some_and(|metadata| {
-                    metadata
-                        .get("hidden_from_ui")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                })
+                && !message
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.bool_field("hidden_from_ui") == Some(true))
         })
         .map(|message| VisibleAssistantExcerpt {
             message_id: (message.id.len() <= 256).then(|| message.id.clone()),
@@ -509,7 +475,7 @@ pub(super) fn caller_fingerprint(caller: &SessionCallerReference) -> Result<Stri
     // Includes the complete original conversation-reset state without putting
     // its bounded receipt ledger or caller workspace bytes into model context.
     let bytes = serde_json::to_vec(caller).map_err(authority_unavailable)?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    Ok(bamboo_domain::sha256_hex(&bytes))
 }
 
 pub(super) fn arguments(message: impl std::fmt::Display) -> ToolError {

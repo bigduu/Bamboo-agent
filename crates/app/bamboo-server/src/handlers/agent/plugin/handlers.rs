@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 use bamboo_plugin::{InstallDisposition, PluginInstaller, PluginSource};
 
 use crate::app_state::AppState;
@@ -89,28 +89,7 @@ pub async fn install_plugin(
     state: web::Data<AppState>,
     body: web::Json<InstallPluginRequest>,
 ) -> impl Responder {
-    let installer = ServerPluginInstaller::new(state.clone());
-    let root = plugins_root(&state);
-    let request = body.into_inner();
-    let grants = request.event_sink_grants;
-    let input = to_source_input(request.source);
-    let trust = state.config.read().await.plugin_trust.clone();
-
-    match install_server_plugin_from_source_with_event_sink_grants(
-        &installer,
-        input,
-        &root,
-        &trust,
-        InstallDisposition::FailIfInstalled,
-        None,
-        grants.as_deref(),
-    )
-    .await
-    {
-        Ok(entry) => HttpResponse::Created()
-            .json(to_view(entry, &state.service_manager, &state.tool_event_router).await),
-        Err(error) => plugin_error_response(&error),
-    }
+    install_or_update(state, body.into_inner(), None).await
 }
 
 /// `POST /api/v1/plugins/{id}/update` — `InstallDisposition::Upgrade`.
@@ -127,10 +106,21 @@ pub async fn update_plugin(
     path: web::Path<String>,
     body: web::Json<InstallPluginRequest>,
 ) -> impl Responder {
-    let path_id = path.into_inner();
+    install_or_update(state, body.into_inner(), Some(path.as_str())).await
+}
+
+async fn install_or_update(
+    state: web::Data<AppState>,
+    request: InstallPluginRequest,
+    expected_id: Option<&str>,
+) -> HttpResponse {
+    let (disposition, success) = if expected_id.is_some() {
+        (InstallDisposition::Upgrade, StatusCode::OK)
+    } else {
+        (InstallDisposition::FailIfInstalled, StatusCode::CREATED)
+    };
     let installer = ServerPluginInstaller::new(state.clone());
     let root = plugins_root(&state);
-    let request = body.into_inner();
     let grants = request.event_sink_grants;
     let input = to_source_input(request.source);
     let trust = state.config.read().await.plugin_trust.clone();
@@ -140,13 +130,13 @@ pub async fn update_plugin(
         input,
         &root,
         &trust,
-        InstallDisposition::Upgrade,
-        Some(&path_id),
+        disposition,
+        expected_id,
         grants.as_deref(),
     )
     .await
     {
-        Ok(entry) => HttpResponse::Ok()
+        Ok(entry) => HttpResponse::build(success)
             .json(to_view(entry, &state.service_manager, &state.tool_event_router).await),
         Err(error) => plugin_error_response(&error),
     }

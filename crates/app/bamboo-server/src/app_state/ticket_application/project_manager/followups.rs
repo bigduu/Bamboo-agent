@@ -2,9 +2,10 @@
 //! presentation only. Each operation has its own durable Inbox address.
 use super::*;
 use crate::app_state::{supervised_root_create::ProjectManagerRootProof, AgentStatus};
+use bamboo_domain::io_error::permission_denied;
 use bamboo_domain::{
-    ProjectManagerRootProof as _, ProjectWorkerFollowupProof, SessionActivationDisposition,
-    SessionActivationPort, SessionInboxError,
+    ProjectManagerRootProof as _, ProjectWorkerFollowupProof, SessionActivationPort,
+    SessionInboxError,
 };
 use bamboo_engine::{session_messaging::ProjectWorkerReceipt, SessionMessengerError};
 use bamboo_orchestration::managed_session::project_worker::{self, MAX_FOLLOWUPS};
@@ -147,10 +148,7 @@ impl ProjectWorkerFollowupProof for WorkerProof<'_> {
             || !worker_reference(self.caller, self.project, worker)
                 .is_ok_and(|current| current.as_str() == self.current_ref)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Project Worker changed",
-            ));
+            return Err(permission_denied("Project Worker changed"));
         }
         Ok(lease)
     }
@@ -284,9 +282,7 @@ async fn send(
         Ok(ProjectWorkerReceipt::Deferred(receipt)) => (receipt, "pending_activation_deferred"),
         Ok(ProjectWorkerReceipt::Peer(delivery)) => {
             let activation = match delivery.activation {
-                Some(SessionActivationDisposition::ActiveNotified) => "active_notified",
-                Some(SessionActivationDisposition::ActivationReserved) => "activation_reserved",
-                Some(SessionActivationDisposition::ActivationCoalesced) => "activation_coalesced",
+                Some(activation) => activation.as_str(),
                 None if delivery.active_delivery_notified => "active_notified",
                 None if item.expected_run_id.is_some() => "run_bound",
                 None => "delivery_not_pending",

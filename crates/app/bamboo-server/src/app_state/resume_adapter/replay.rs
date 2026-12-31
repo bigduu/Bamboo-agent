@@ -55,9 +55,9 @@ pub(crate) enum Origin<'a> {
 }
 
 pub(crate) enum PendingReplay {
-    Ordinary,
-    OrphanedGeneration,
+    Ordinary(Successor),
     Approved {
+        next: Successor,
         call_id: String,
         generation: Option<String>,
     },
@@ -204,16 +204,45 @@ impl Origin<'_> {
 }
 
 impl Successor {
-    pub(crate) fn pending_replay(&self) -> PendingReplay {
+    /// A response batch must be visible in history before either path starts.
+    /// On failure relinquish the reservation without consuming the handoff.
+    pub(crate) async fn prepare(mut self, connect: bool) -> Option<PendingReplay> {
+        let events = self.execution_reservation.take_root_response_events();
+        if !events.is_empty() {
+            for event in events {
+                if self.mpsc_tx.send(event).await.is_err() {
+                    self.execution_reservation.abandon().await;
+                    return None;
+                }
+            }
+            if !self
+                .history_commit_barrier
+                .send_and_wait(&self.mpsc_tx, self.session_id.clone())
+                .await
+            {
+                report!(connect,warn,[session_id=%self.session_id],
+                    "Root response publication was not confirmed",
+                    "Root Connect response publication was not confirmed");
+                self.execution_reservation.abandon().await;
+                return None;
+            }
+        }
+
         let data = &self.session.metadata;
         let generation = data.get(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY);
         match data.get(PERMISSION_REEXECUTE_METADATA_KEY) {
-            Some(call_id) => PendingReplay::Approved {
+            Some(call_id) => Some(PendingReplay::Approved {
                 call_id: call_id.clone(),
                 generation: generation.cloned(),
-            },
-            None if generation.is_some() => PendingReplay::OrphanedGeneration,
-            None => PendingReplay::Ordinary,
+                next: self,
+            }),
+            None if generation.is_some() => {
+                report!(connect,error,[session_id=%self.session_id],
+                    "orphaned permission replay generation marker; refusing to resume",
+                    "connect found orphaned permission replay generation marker; refusing to resume");
+                None
+            }
+            None => Some(PendingReplay::Ordinary(self)),
         }
     }
 

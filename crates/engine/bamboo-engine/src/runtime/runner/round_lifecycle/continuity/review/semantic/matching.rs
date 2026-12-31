@@ -1,31 +1,16 @@
 //! Narrow bilingual checks. Findings are review prompts, not semantic scores.
 use super::HashSet;
-use regex::Regex;
-use std::sync::LazyLock;
 
-static GOAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)^(?:(?:当前|最终|我的|本次)?目标(?:是|为|[：:])|(?:current |primary |my )?(?:goal|objective)(?: is\b|:)|请帮我|我想要|please help me\b)\s*(.+)$"
-).unwrap()
-});
-static WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*|\p{Han}+").unwrap());
-static NEGATIVE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)\b(?:not|never|without|forbidden|prohibited|revoked|no|cannot|don't|can't|disallowed|disabled|blocked|avoid|unauthorized|unauthorised|forbid|nothing|rejected)\b|禁止|不得|不要|不能|不允许|不再|未授权|未获授权|未批准|不准|撤销|撤回|不可|严禁|不保存"
-).unwrap()
-});
-static DONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(?:completed|done|finished|resolved|passed)\b|\[x\]|已完成|已解决|已通过|已修复",
-    )
-    .unwrap()
-});
-static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)\b(?:pending|unverified|incomplete|if|once|when|until|would|could|might|should|will|previously|planned|obsolete|superseded|withdrawn|inactive|old|former|historical|canceled|cancelled)\b|未完成|未通过|尚未|待核|待确认|若|如果|计划|曾经|之前|已取消|已废弃|原先|历史|已失效|作废|[?？]"
-).unwrap()
-});
+regex_patterns! {
+    GOAL =
+        r"(?i)^(?:(?:当前|最终|我的|本次)?目标(?:是|为|[：:])|(?:current |primary |my )?(?:goal|objective)(?: is\b|:)|请帮我|我想要|please help me\b)\s*(.+)$";
+    WORD = r"[a-z0-9]+(?:[-_.][a-z0-9]+)*|\p{Han}+";
+    NEGATIVE =
+        r"(?i)\b(?:not|never|without|forbidden|prohibited|revoked|no|cannot|don't|can't|disallowed|disabled|blocked|avoid|unauthorized|unauthorised|forbid|nothing|rejected)\b|禁止|不得|不要|不能|不允许|不再|未授权|未获授权|未批准|不准|撤销|撤回|不可|严禁|不保存";
+    DONE = r"(?i)\b(?:completed|done|finished|resolved|passed)\b|\[x\]|已完成|已解决|已通过|已修复";
+    UNCERTAIN =
+        r"(?i)\b(?:pending|unverified|incomplete|if|once|when|until|would|could|might|should|will|previously|planned|obsolete|superseded|withdrawn|inactive|old|former|historical|canceled|cancelled)\b|未完成|未通过|尚未|待核|待确认|若|如果|计划|曾经|之前|已取消|已废弃|原先|历史|已失效|作废|[?？]";
+}
 
 pub(super) fn goal(text: &str) -> Option<&str> {
     GOAL.captures(text)?

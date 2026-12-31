@@ -6,6 +6,7 @@ use bamboo_agent_core::tools::{
     FrameworkSessionToolKind as SessionToolKind, Tool, ToolExecutor, ToolSchema,
 };
 use bamboo_agent_core::Session;
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     resolve_disabled_tool_reference_name, ClassifiedToolSchema, SessionKind,
     PACED_LOOP_WAKEUP_TOOL_NAME, SESSION_COORDINATION_TOOL_NAME, SESSION_LOOP_TOOL_NAME,
@@ -133,9 +134,7 @@ pub(crate) fn effective_guide_activation(
 ) -> std::collections::BTreeSet<String> {
     let mut activated = if config.freeze_tool_exposure_for_cache {
         session
-            .metadata
-            .get(EXPOSURE_ACTIVATED)
-            .and_then(|raw| serde_json::from_str(raw).ok())
+            .metadata_json(EXPOSURE_ACTIVATED)
             .unwrap_or_else(|| activated_discoverable_tools(session))
     } else {
         activated_discoverable_tools(session)
@@ -171,11 +170,9 @@ pub(crate) fn resolve_tool_schemas_for_round(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         if session.metadata.get(EXPOSURE_SIGNATURE) != Some(&signature) {
-            session
-                .metadata
-                .insert(EXPOSURE_SIGNATURE.into(), signature);
-            session.metadata.insert(
-                EXPOSURE_ACTIVATED.into(),
+            session.set_raw_metadata(EXPOSURE_SIGNATURE, signature);
+            session.set_raw_metadata(
+                EXPOSURE_ACTIVATED,
                 serde_json::to_string(&activated_discoverable_tools(session))
                     .expect("activation names serialize"),
             );
@@ -464,11 +461,8 @@ pub(crate) fn authorized_catalog(
                     *description =
                         bamboo_orchestration::managed_session::SUPERVISOR_STANDALONE_SPAWN_GUIDANCE
                             .into();
-                    if let Some(properties) = schema
-                        .function
-                        .parameters
-                        .get_mut("properties")
-                        .and_then(serde_json::Value::as_object_mut)
+                    if let Some(properties) =
+                        schema.function.parameters.object_field_mut("properties")
                     {
                         properties.remove("project_id");
                         properties.remove("workspace_path");
@@ -494,12 +488,7 @@ pub(crate) fn authorized_catalog(
             if !shell_pair.contains(&name) || !owned_shell(name) {
                 continue;
             }
-            let Some(properties) = schema
-                .function
-                .parameters
-                .get_mut("properties")
-                .and_then(serde_json::Value::as_object_mut)
-            else {
+            let Some(properties) = schema.function.parameters.object_field_mut("properties") else {
                 continue;
             };
             if name == "exec_command" {

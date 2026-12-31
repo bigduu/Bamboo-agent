@@ -1,3 +1,5 @@
+use bamboo_domain::trim_nonempty_owned;
+use bamboo_domain::ResultContext;
 use std::collections::HashSet;
 
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
@@ -6,9 +8,9 @@ use crate::app_state::AppState;
 use crate::error::json_error;
 
 use super::storage::{
-    ensure_unique_preset_id, load_store, normalize_content, normalize_name,
-    normalize_optional_description, read_default_prompt_content, save_store, slugify_name,
-    store_file_path, to_custom_item, validate_preset_id,
+    ensure_unique_preset_id, load_store, normalize_optional_description,
+    read_default_prompt_content, save_store, slugify_name, store_file_path, to_custom_item,
+    validate_preset_id,
 };
 use super::types::{
     CreatePromptPresetRequest, PatchPromptPresetRequest, PromptPresetItem,
@@ -46,11 +48,10 @@ fn normalize_requested_id(value: Option<&str>) -> Option<String> {
 /// `GET /api/v1/prompt-presets`
 pub async fn list_prompt_presets(state: web::Data<AppState>) -> Result<HttpResponse> {
     let store_path = store_file_path(&state.app_data_dir);
-    let store = load_store(&store_path).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to load prompt preset store: {error}"
-        ))
-    })?;
+    let store = load_store(&store_path).await.map_err_context(
+        "Failed to load prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     let mut prompts = Vec::with_capacity(store.prompts.len() + 1);
     prompts.push(default_preset_item());
@@ -64,10 +65,10 @@ pub async fn create_prompt_preset(
     state: web::Data<AppState>,
     req: web::Json<CreatePromptPresetRequest>,
 ) -> Result<HttpResponse> {
-    let Some(name) = normalize_name(&req.name) else {
+    let Some(name) = trim_nonempty_owned(&req.name) else {
         return Ok(bad_request("Prompt name cannot be empty"));
     };
-    let Some(content) = normalize_content(&req.content) else {
+    let Some(content) = trim_nonempty_owned(&req.content) else {
         return Ok(bad_request("Prompt content cannot be empty"));
     };
     let description = normalize_optional_description(req.description.as_deref());
@@ -75,11 +76,10 @@ pub async fn create_prompt_preset(
     let store_path = store_file_path(&state.app_data_dir);
     // Serialize read-modify-write with signed plugin preset migrations.
     let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
-    let mut store = load_store(&store_path).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to load prompt preset store: {error}"
-        ))
-    })?;
+    let mut store = load_store(&store_path).await.map_err_context(
+        "Failed to load prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     let custom_ids: HashSet<String> = store
         .prompts
@@ -120,11 +120,10 @@ pub async fn create_prompt_preset(
     };
     store.prompts.push(created.clone());
 
-    save_store(&store_path, &store).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to persist prompt preset store: {error}"
-        ))
-    })?;
+    save_store(&store_path, &store).await.map_err_context(
+        "Failed to persist prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     Ok(HttpResponse::Created().json(PromptPresetResponse {
         prompt: to_custom_item(&created),
@@ -145,11 +144,10 @@ pub async fn patch_prompt_preset(
     let store_path = store_file_path(&state.app_data_dir);
     // Serialize read-modify-write with signed plugin preset migrations.
     let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
-    let mut store = load_store(&store_path).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to load prompt preset store: {error}"
-        ))
-    })?;
+    let mut store = load_store(&store_path).await.map_err_context(
+        "Failed to load prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     let Some(preset) = store
         .prompts
@@ -160,14 +158,14 @@ pub async fn patch_prompt_preset(
     };
 
     if let Some(name) = req.name.as_deref() {
-        let Some(normalized) = normalize_name(name) else {
+        let Some(normalized) = trim_nonempty_owned(name) else {
             return Ok(bad_request("Prompt name cannot be empty"));
         };
         preset.name = normalized;
     }
 
     if let Some(content) = req.content.as_deref() {
-        let Some(normalized) = normalize_content(content) else {
+        let Some(normalized) = trim_nonempty_owned(content) else {
             return Ok(bad_request("Prompt content cannot be empty"));
         };
         preset.content = normalized;
@@ -179,11 +177,10 @@ pub async fn patch_prompt_preset(
 
     let updated = preset.clone();
 
-    save_store(&store_path, &store).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to persist prompt preset store: {error}"
-        ))
-    })?;
+    save_store(&store_path, &store).await.map_err_context(
+        "Failed to persist prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     Ok(HttpResponse::Ok().json(PromptPresetResponse {
         prompt: to_custom_item(&updated),
@@ -203,11 +200,10 @@ pub async fn delete_prompt_preset(
     let store_path = store_file_path(&state.app_data_dir);
     // Serialize read-modify-write with signed plugin preset migrations.
     let _guard = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
-    let mut store = load_store(&store_path).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to load prompt preset store: {error}"
-        ))
-    })?;
+    let mut store = load_store(&store_path).await.map_err_context(
+        "Failed to load prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     let initial_len = store.prompts.len();
     store.prompts.retain(|preset| preset.id != preset_id);
@@ -215,11 +211,10 @@ pub async fn delete_prompt_preset(
         return Ok(not_found(&preset_id));
     }
 
-    save_store(&store_path, &store).await.map_err(|error| {
-        crate::error::json_internal_server_error(format!(
-            "Failed to persist prompt preset store: {error}"
-        ))
-    })?;
+    save_store(&store_path, &store).await.map_err_context(
+        "Failed to persist prompt preset store",
+        crate::error::json_internal_server_error,
+    )?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "success": true,

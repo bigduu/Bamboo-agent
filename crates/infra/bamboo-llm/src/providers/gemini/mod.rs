@@ -112,10 +112,7 @@ impl GeminiProvider {
     pub(crate) const DEFAULT_BASE_URL: &'static str =
         "https://generativelanguage.googleapis.com/v1beta";
 
-    /// Create a new Gemini provider with an API key.
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
-    }
+    provider_builders!();
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
@@ -137,37 +134,6 @@ impl GeminiProvider {
     #[cfg(feature = "litellm-wire-types")]
     pub fn without_litellm_wire_types(mut self) -> Self {
         self.litellm_wire_types = false;
-        self
-    }
-
-    /// Configure keyword masking applied as a last-moment scan of every outbound
-    /// request body (see [`crate::masking`]).
-    pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.core.masking_config = masking_config.into();
-        self
-    }
-
-    /// Overrides the internal HTTP client (e.g., to enable a proxy).
-    pub fn with_client(mut self, client: Client) -> Self {
-        self.core.client = client;
-        self
-    }
-
-    /// Set a custom base URL (e.g., for proxies or alternative endpoints).
-    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.core.base_url = url.into();
-        self
-    }
-
-    /// Configure default reasoning effort for requests sent through this provider.
-    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.core.default_reasoning_effort = effort;
-        self
-    }
-
-    /// Configure request overrides for this provider.
-    pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.core.request_overrides = overrides;
         self
     }
 
@@ -459,14 +425,10 @@ impl GeminiProvider {
             "[session_hash={}] Gemini request protocol=streamGenerateContent model_hash={} reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} purpose_hash={}",
             log_identity(session_log_id),
             log_identity(model),
-            reasoning_effort
-                .map(ReasoningEffort::as_str)
-                .unwrap_or("none"),
+            reasoning_effort.map_or("none", ReasoningEffort::as_str),
             reasoning_source,
             reasoning_effort.is_some(),
-            max_output_tokens
-                .map(|tokens| tokens.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+            max_output_tokens.map_or_else(|| "none".to_string(), |tokens| tokens.to_string()),
             log_identity(request_purpose)
         );
         tracing::debug!(
@@ -531,9 +493,7 @@ impl GeminiProvider {
                     tracing::info!(
                         "Gemini reasoning summary: model_hash={} requested_effort={} observed_thinking_signal={} thinking_parts_count={} thinking_text_chars={}",
                         log_identity(&model_for_log),
-                        requested_reasoning_for_log
-                            .map(ReasoningEffort::as_str)
-                            .unwrap_or("none"),
+                        requested_reasoning_for_log.map_or("none", ReasoningEffort::as_str),
                         state.observed_thinking_signal,
                         state.thinking_parts_count,
                         state.thinking_text_chars

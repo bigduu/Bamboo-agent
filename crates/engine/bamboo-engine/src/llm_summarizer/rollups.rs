@@ -37,9 +37,7 @@ struct Group {
 
 impl Group {
     fn new(model: &LlmSummarizer, parts: &[SummaryPart]) -> Self {
-        let represented = parts
-            .iter()
-            .fold(0u32, |n, p| n.saturating_add(p.represented_source_tokens));
+        let represented = SummaryPart::represented(parts);
         let target = model.target_for_source(represented);
         let prompt = model.build_reduce_messages(parts, target, false);
         let mut hash = Sha256::new().chain_update(Retry::prompt_key(&prompt));

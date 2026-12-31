@@ -113,12 +113,19 @@ pub struct ExecuteInput {
     pub client_sync: Option<ExecuteClientSync>,
 }
 
-/// Client-side sync state sent with execute requests.
-#[derive(Debug, Clone)]
+/// Client waterline used to detect stale frontend state before execution starts.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ExecuteClientSync {
+    /// Number of messages the client last confirmed from the server.
     pub client_message_count: usize,
+    /// Last confirmed backend message id known by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_last_message_id: Option<String>,
+    /// Whether the client currently believes the session is waiting for a question response.
+    #[serde(default)]
     pub client_has_pending_question: bool,
+    /// Tool call id for the currently pending question, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_pending_question_tool_call_id: Option<String>,
 }
 

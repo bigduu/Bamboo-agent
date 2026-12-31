@@ -9,26 +9,20 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+use bamboo_domain::windows_path::{
+    check_disk_entry, literal_component, DiskEntryError, RelativeOpen, RelativeOpenError,
 };
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
 use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE, OBJ_DONT_REPARSE,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_NOT_A_DIRECTORY, STATUS_NO_SUCH_FILE,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED,
-    UNICODE_STRING,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_NOT_A_DIRECTORY, STATUS_REPARSE_POINT_ENCOUNTERED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx, GetFileType, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    OPEN_EXISTING, SYNCHRONIZE,
+    CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{Directory, Error, ReadBudget};
 
@@ -124,7 +118,7 @@ impl Directory {
                     .and_then(|start| start.checked_add(name_bytes))
                     .ok_or(Error::InconsistentAuthority)?;
                 if name_bytes == 0
-                    || name_bytes % 2 != 0
+                    || !name_bytes.is_multiple_of(2)
                     || end > capacity
                     || (next != 0 && offset.checked_add(next).is_none_or(|bound| end > bound))
                 {
@@ -189,103 +183,40 @@ pub(super) fn open_relative(
     name: &OsStr,
     directory: bool,
 ) -> Result<Option<File>, Error> {
-    let units: Vec<u16> = name.encode_wide().collect();
-    if units.is_empty()
-        || units == [b'.' as u16]
-        || units == [b'.' as u16, b'.' as u16]
-        || units.iter().any(|unit| {
-            *unit == 0 || *unit == b'\\' as u16 || *unit == b'/' as u16 || *unit == b':' as u16
-        })
-    {
-        return Err(Error::InconsistentAuthority);
-    }
-    let byte_len = units
-        .len()
-        .checked_mul(2)
-        .and_then(|length| u16::try_from(length).ok())
-        .ok_or(Error::InconsistentAuthority)?;
-    let name = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: units.as_ptr().cast_mut(),
+    let units = literal_component(name).ok_or(Error::InconsistentAuthority)?;
+    let options = RelativeOpen {
+        access: (if directory {
+            FILE_LIST_DIRECTORY
+        } else {
+            FILE_READ_DATA
+        }) | FILE_READ_ATTRIBUTES
+            | SYNCHRONIZE,
+        disposition: FILE_OPEN,
+        sharing: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        object_flags: OBJ_DONT_REPARSE,
+        file_attributes: 0,
+        backup_intent: true,
     };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle() as HANDLE,
-        ObjectName: &name,
-        Attributes: OBJ_DONT_REPARSE,
-        SecurityDescriptor: std::ptr::null(),
-        SecurityQualityOfService: std::ptr::null(),
+    let file = match options.open(parent, units, directory) {
+        Ok(file) => file,
+        Err(err) if err.is_missing() => return Ok(None),
+        Err(
+            RelativeOpenError::InvalidName
+            | RelativeOpenError::Status(
+                STATUS_REPARSE_POINT_ENCOUNTERED
+                | STATUS_NOT_A_DIRECTORY
+                | STATUS_FILE_IS_A_DIRECTORY,
+            ),
+        ) => return Err(Error::InconsistentAuthority),
+        Err(_) => return Err(Error::StorageUnavailable),
     };
-    let mut status_block = IO_STATUS_BLOCK::default();
-    let mut handle: HANDLE = std::ptr::null_mut();
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            if directory {
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-            } else {
-                FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
-            },
-            &attributes,
-            &mut status_block,
-            std::ptr::null(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_OPEN_FOR_BACKUP_INTENT
-                | if directory {
-                    FILE_DIRECTORY_FILE
-                } else {
-                    FILE_NON_DIRECTORY_FILE
-                },
-            std::ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        return match status {
-            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE => {
-                Ok(None)
-            }
-            STATUS_REPARSE_POINT_ENCOUNTERED
-            | STATUS_NOT_A_DIRECTORY
-            | STATUS_FILE_IS_A_DIRECTORY => Err(Error::InconsistentAuthority),
-            _ => Err(Error::StorageUnavailable),
-        };
-    }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(Error::StorageUnavailable);
-    }
-    let file = unsafe { File::from_raw_handle(handle.cast()) };
     validate_handle(&file, directory)?;
     Ok(Some(file))
 }
 
 fn validate_handle(file: &File, directory: bool) -> Result<(), Error> {
-    let handle = file.as_raw_handle() as HANDLE;
-    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
-        return Err(Error::InconsistentAuthority);
-    }
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileAttributeTagInfo,
-            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
-            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(Error::StorageUnavailable);
-    }
-    let attributes = info.FileAttributes;
-    if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0
-        || (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
-    {
-        return Err(Error::InconsistentAuthority);
-    }
-    Ok(())
+    check_disk_entry(file, directory).map_err(|err| match err {
+        DiskEntryError::Query(_) => Error::StorageUnavailable,
+        _ => Error::InconsistentAuthority,
+    })
 }

@@ -66,19 +66,16 @@ impl TaskLoopContext {
                     summary.push('…');
                 }
             }
-            Self::add_item_blocker(
-                item,
-                TaskBlocker {
-                    kind: TaskBlockerKind::ToolFailure,
-                    summary,
-                    waiting_on: None,
-                },
-            );
-            if Self::transition_item(
-                item,
+            TaskBlocker {
+                kind: TaskBlockerKind::ToolFailure,
+                summary,
+                waiting_on: None,
+            }
+            .insert_into(&mut item.blockers);
+            if item.transition_to(
                 TaskItemStatus::Blocked,
                 Some("Auto-updated after repeated tool failures"),
-                Some(self.current_round),
+                self.current_round,
             ) {
                 self.version += 1;
                 self.updated_at = Utc::now();

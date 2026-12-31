@@ -1,3 +1,45 @@
+// Keep these inherent methods on each public provider. Only the common
+// ProviderCore fields belong here. Wire options stay with their protocols.
+macro_rules! provider_builders {
+    () => {
+        /// Create a provider with its default endpoint and the supplied API key.
+        pub fn new(api_key: impl Into<String>) -> Self {
+            Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+        }
+
+        /// Overrides the internal HTTP client (e.g., to enable a proxy).
+        pub fn with_client(mut self, client: Client) -> Self {
+            self.core.client = client;
+            self
+        }
+
+        /// Sets a custom base URL (e.g., for proxies or alternative endpoints).
+        pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+            self.core.base_url = url.into();
+            self
+        }
+
+        /// Configure keyword masking applied as a last-moment scan of every outbound
+        /// request body (see [`crate::masking`]).
+        pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
+            self.core.masking_config = masking_config.into();
+            self
+        }
+
+        /// Configure default reasoning effort for requests sent through this provider.
+        pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+            self.core.default_reasoning_effort = effort;
+            self
+        }
+
+        /// Configure request overrides for this provider.
+        pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
+            self.core.request_overrides = overrides;
+            self
+        }
+    };
+}
+
 pub mod anthropic;
 pub mod bodhi;
 pub mod common;

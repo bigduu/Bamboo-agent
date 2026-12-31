@@ -51,6 +51,18 @@ pub struct RoleModel {
 }
 
 impl RoleModel {
+    /// Resolve name and provider independently. A partial override must
+    /// retain the other half of the globally selected role.
+    pub fn from_area(
+        name: Option<String>,
+        provider: Option<Arc<dyn LLMProvider>>,
+        area: Option<bamboo_llm::ResolvedModel>,
+    ) -> Option<Self> {
+        let (default_name, default_provider) =
+            area.map(|area| (area.model_name, area.provider)).unzip();
+        Self::from_parts(name.or(default_name), provider.or(default_provider))
+    }
+
     /// Build a role from the old loose pair, collapsing an all-`None` pair to
     /// `None` so it maps exactly onto the previous fallback behavior.
     pub fn from_parts(
@@ -117,18 +129,9 @@ impl ModelRoster {
             model,
             provider_name,
             provider_type,
-            fast: RoleModel::from_parts(
-                areas.fast.as_ref().map(|m| m.model_name.clone()),
-                areas.fast.map(|m| m.provider),
-            ),
-            background: RoleModel::from_parts(
-                areas.background.as_ref().map(|m| m.model_name.clone()),
-                areas.background.map(|m| m.provider),
-            ),
-            summarization: RoleModel::from_parts(
-                areas.summarization.as_ref().map(|m| m.model_name.clone()),
-                areas.summarization.map(|m| m.provider),
-            ),
+            fast: RoleModel::from_area(None, None, areas.fast),
+            background: RoleModel::from_area(None, None, areas.background),
+            summarization: RoleModel::from_area(None, None, areas.summarization),
         }
     }
 

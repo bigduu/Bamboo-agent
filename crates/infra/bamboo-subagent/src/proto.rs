@@ -4,9 +4,13 @@
 //! the real `AgentEvent` serializes into a sequenced [`ActorEventBatch`]. The legacy
 //! [`ChildFrame::Event`] remains decodable during rolling upgrades.
 
-use bamboo_domain::{ProjectId, SessionActivationPolicy, SessionMessageEnvelope, SessionMessageId};
+use bamboo_domain::{
+    json_size, ProjectId, SessionActivationPolicy, SessionMessageEnvelope, SessionMessageId,
+    SessionPermissionMode,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Tier-1 discovery record an actor publishes into the file fabric so others can find it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,7 +56,7 @@ pub struct RunSpec {
     /// from here — this is what makes send_message/update/rerun carry context
     /// across one-shot actor processes. Empty = first activation, no history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub messages: Vec<serde_json::Value>,
+    pub messages: Vec<Value>,
     /// Independently authoritative id of the host activation whose execution
     /// this RunSpec starts. Initial and mid-run typed deliveries must match it;
     /// a delivery's own run-id field is never accepted as self-authentication.
@@ -141,7 +145,7 @@ impl RemotePeerSendRequest {
         Ok(())
     }
 
-    pub fn tool_arguments(&self) -> serde_json::Value {
+    pub fn tool_arguments(&self) -> Value {
         serde_json::json!({
             "action":"send",
             "target_session_id":self.target_session_id,
@@ -209,15 +213,13 @@ impl WorkflowAgentUsage {
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ReadOnlyActorTranscript {
     #[serde(rename = "owned_readonly_transcript")]
-    Complete { messages: Vec<serde_json::Value> },
+    Complete { messages: Vec<Value> },
 }
 impl ReadOnlyActorTranscript {
     pub const MAX_BYTES: usize = 64 * 1024;
     pub fn validate(&self) -> Result<(), &'static str> {
         let Self::Complete { messages } = self;
-        if messages.len() != 3
-            || serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > Self::MAX_BYTES)
-        {
+        if messages.len() != 3 || !json_size::fits(self, Self::MAX_BYTES) {
             return Err("owned_readonly_transcript_unsupported");
         }
         Ok(())
@@ -229,10 +231,7 @@ impl ReadOnlyActorTranscript {
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum LocalToolMessages {
     #[serde(rename = "local_client_tool_messages_v1")]
-    Complete {
-        version: u32,
-        messages: Vec<serde_json::Value>,
-    },
+    Complete { version: u32, messages: Vec<Value> },
 }
 
 impl LocalToolMessages {
@@ -255,26 +254,11 @@ impl LocalToolMessages {
     }
 
     pub fn validate(&self) -> Result<Vec<bamboo_domain::Message>, &'static str> {
-        use std::io::Write;
-        struct Limit(usize);
-        impl Write for Limit {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .filter(|n| *n <= LocalToolMessages::MAX_BYTES)
-                    .ok_or_else(|| std::io::Error::other("local tool history limit"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let Self::Complete { version, messages } = self;
         if *version != 1
             || messages.is_empty()
             || messages.len() > Self::MAX_MESSAGES
-            || serde_json::to_writer(Limit(0), self).is_err()
+            || !json_size::fits(self, Self::MAX_BYTES)
         {
             return Err("local_tool_history_unsupported");
         }
@@ -392,7 +376,7 @@ impl NativeToolCeiling {
                 .iter()
                 .any(|name| !Self::NAMES.contains(&name.as_str()))
             || self.tools.windows(2).any(|pair| pair[0] >= pair[1])
-            || serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > Self::MAX_BYTES)
+            || !json_size::fits(self, Self::MAX_BYTES)
         {
             return Err("native_tool_ceiling_invalid");
         }
@@ -436,18 +420,15 @@ pub enum ActorEventQos {
 impl ActorEventQos {
     /// Classify opaque serialized `AgentEvent` JSON without making this leaf
     /// crate depend on `bamboo-agent-core`.
-    pub fn classify(event: &serde_json::Value) -> Self {
-        match event.get("type").and_then(serde_json::Value::as_str) {
+    pub fn classify(event: &Value) -> Self {
+        match event.get("type").and_then(Value::as_str) {
             Some("token" | "reasoning_token" | "tool_token" | "sub_agent_heartbeat") => {
                 Self::Ephemeral
             }
             // A raw child projection inherits the inner event's semantics. New
             // hosts no longer recursively project these to parents, but this is
             // needed for rolling-upgrade workers that still do.
-            Some("sub_agent_event") => event
-                .get("event")
-                .map(Self::classify)
-                .unwrap_or(Self::Durable),
+            Some("sub_agent_event") => event.get("event").map_or(Self::Durable, Self::classify),
             Some("runner_progress" | "token_budget_updated" | "context_pressure_notification") => {
                 Self::Snapshot
             }
@@ -484,7 +465,7 @@ pub struct ActorEventBatch {
     pub first_seq: u64,
     pub last_seq: u64,
     pub qos: ActorEventQos,
-    pub events: Vec<serde_json::Value>,
+    pub events: Vec<Value>,
 }
 
 impl ActorEventBatch {
@@ -556,7 +537,7 @@ impl ActorEventWatermark {
 struct PendingActorEventBatch {
     first_seq: u64,
     qos: ActorEventQos,
-    events: Vec<serde_json::Value>,
+    events: Vec<Value>,
 }
 
 /// Per-run event batch builder shared by direct and broker transports. Durable
@@ -601,7 +582,7 @@ impl ActorEventBatcher {
 
     /// Add one event and return every batch that became ready. At most two are
     /// returned: an older lossy batch followed by an immediate durable event.
-    pub fn push(&mut self, event: serde_json::Value) -> Vec<ActorEventBatch> {
+    pub fn push(&mut self, event: Value) -> Vec<ActorEventBatch> {
         let qos = ActorEventQos::classify(&event);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -664,12 +645,7 @@ impl ActorEventBatcher {
             })
     }
 
-    fn build(
-        &self,
-        first_seq: u64,
-        qos: ActorEventQos,
-        events: Vec<serde_json::Value>,
-    ) -> ActorEventBatch {
+    fn build(&self, first_seq: u64, qos: ActorEventQos, events: Vec<Value>) -> ActorEventBatch {
         let last_seq = first_seq + events.len() as u64 - 1;
         ActorEventBatch {
             logical_session: self.logical_session.clone(),
@@ -830,8 +806,8 @@ pub enum InitialInputControl {
     Release { release: InitialInputRelease },
 }
 impl InitialInputControl {
-    pub fn decode(body: serde_json::Value) -> Result<Self, String> {
-        if serde_json::to_vec(&body).map_or(true, |bytes| bytes.len() > 4096) {
+    pub fn decode(body: Value) -> Result<Self, String> {
+        if !json_size::fits(&body, 4096) {
             return Err("initial release control exceeds bound".into());
         }
         let control: Self =
@@ -906,7 +882,7 @@ pub struct PermissionPolicyContext {
     /// a future opt-in protocol can set this and carry explicit scoped grants.
     #[serde(default)]
     pub inherit_session_grants: bool,
-    pub policy: serde_json::Value,
+    pub policy: Value,
 }
 
 impl PermissionPolicyContext {
@@ -915,13 +891,7 @@ impl PermissionPolicyContext {
     /// borrows Bypass semantics.
     pub fn resolved_modes(
         &self,
-    ) -> Result<
-        (
-            bamboo_domain::SessionPermissionMode,
-            bamboo_domain::PermissionMode,
-        ),
-        String,
-    > {
+    ) -> Result<(SessionPermissionMode, bamboo_domain::PermissionMode), String> {
         if self.auto_approve_permissions && self.bypass_permissions {
             return Err(
                 "permission_policy auto_approve_permissions and bypass_permissions are mutually exclusive"
@@ -938,17 +908,17 @@ impl PermissionPolicyContext {
         }
         let requested = if self.requested_mode.is_empty() {
             if self.auto_approve_permissions {
-                bamboo_domain::SessionPermissionMode::Auto
+                SessionPermissionMode::Auto
             } else if self.bypass_permissions {
-                bamboo_domain::SessionPermissionMode::Bypass
+                SessionPermissionMode::Bypass
             } else {
-                bamboo_domain::SessionPermissionMode::Default
+                SessionPermissionMode::Default
             }
         } else {
             match self.requested_mode.as_str() {
-                "default" => bamboo_domain::SessionPermissionMode::Default,
-                "bypass" => bamboo_domain::SessionPermissionMode::Bypass,
-                "auto" => bamboo_domain::SessionPermissionMode::Auto,
+                "default" => SessionPermissionMode::Default,
+                "bypass" => SessionPermissionMode::Bypass,
+                "auto" => SessionPermissionMode::Auto,
                 other => return Err(format!("invalid requested permission mode '{other}'")),
             }
         };
@@ -1018,12 +988,12 @@ pub enum ParentFrame {
     OwnedTreeReply {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<serde_json::Value>,
+        page: Option<Value>,
     },
     /// Bounded logical peer listing for the currently fenced remote Run.
     PeerTargetsReply {
         id: String,
-        listing: Option<serde_json::Value>,
+        listing: Option<Value>,
     },
     /// Result of a bounded QueueOnly send from the correlated remote Run.
     PeerMessageReply {
@@ -1033,7 +1003,7 @@ pub enum ParentFrame {
     /// Canonical Host result for a logical SubAgent operation in this Run.
     SubAgentReply {
         id: String,
-        result: serde_json::Value,
+        result: Value,
     },
 }
 
@@ -1042,7 +1012,7 @@ pub enum ParentFrame {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChildFrame {
     /// One agent event, serialized verbatim (the real `AgentEvent` lands here as JSON).
-    Event { event: serde_json::Value },
+    Event { event: Value },
     /// Sequenced event batch used by current workers. Route metadata prevents a
     /// stale/replaced Cluster actor from updating the wrong logical activation.
     EventBatch { batch: ActorEventBatch },
@@ -1051,7 +1021,7 @@ pub enum ChildFrame {
     /// human via the parent session's pending-question / notification path. The
     /// host answers with [`ParentFrame::ApprovalReply`] carrying the same `id`.
     /// `body` carries `{tool_name, permission_type, resource, question}`.
-    ApprovalRequest { id: String, body: serde_json::Value },
+    ApprovalRequest { id: String, body: Value },
     /// The Worker supplies only a page cursor. The Host binds this frame to
     /// the currently fenced logical Child; it never accepts a caller ID here.
     OwnedTreeRequest {
@@ -1071,7 +1041,7 @@ pub enum ChildFrame {
     SubAgentRequest {
         id: String,
         tool_call_id: String,
-        args: serde_json::Value,
+        args: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assistant_message_id: Option<SessionMessageId>,
     },
@@ -1094,7 +1064,7 @@ pub enum ChildFrame {
         /// and never consume this field; canonical session checkpoints are the
         /// transcript authority. Retained for rolling wire compatibility.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        transcript: Vec<serde_json::Value>,
+        transcript: Vec<Value>,
     },
 }
 

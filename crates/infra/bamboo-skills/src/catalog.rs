@@ -1,5 +1,6 @@
 //! Metadata-only workflow catalog layered on the canonical SkillStore discovery.
 
+use bamboo_domain::JsonFields;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -450,21 +451,11 @@ pub(crate) fn legacy_migration_status(
     skill: &SkillDefinition,
 ) -> Option<LegacyWorkflowMigrationStatus> {
     skill.metadata.as_ref().and_then(|metadata| {
-        if metadata
-            .get("legacy_migration")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-            || metadata
-                .get("legacy_import")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
+        if metadata.bool_field("legacy_migration") == Some(true)
+            || metadata.bool_field("legacy_import") == Some(true)
         {
             Some(LegacyWorkflowMigrationStatus::Migrated)
-        } else if metadata
-            .get("legacy_adapter")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
+        } else if metadata.bool_field("legacy_adapter") == Some(true) {
             Some(LegacyWorkflowMigrationStatus::Available)
         } else {
             None
@@ -479,12 +470,11 @@ pub(crate) fn entry_from_skill(
     mut metadata: BundleMetadata,
 ) -> WorkflowCatalogEntry {
     let migration_status = legacy_migration_status(skill);
-    if skill.metadata.as_ref().is_some_and(|metadata| {
-        metadata
-            .get("legacy_manual_only")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-    }) {
+    if skill
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.bool_field("legacy_manual_only") == Some(true))
+    {
         metadata.invocation_policy["automatic"] = serde_json::Value::Bool(false);
     }
     WorkflowCatalogEntry {

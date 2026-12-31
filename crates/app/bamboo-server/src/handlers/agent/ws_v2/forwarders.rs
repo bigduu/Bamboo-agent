@@ -62,7 +62,7 @@ use crate::app_state::actor_events::{
 };
 use crate::app_state::AppState;
 use crate::handlers::agent::events::{
-    has_running_child, reconcile_abandoned_startup, startup_reconcile_delay,
+    has_running_child, is_terminal_event, reconcile_abandoned_startup, startup_reconcile_delay,
     terminal_event_with_locked_runners, Coalescer,
 };
 use crate::handlers::agent::stream::{account_event_visible, plan_replay, ReplayPlan};
@@ -1546,14 +1546,6 @@ async fn emit_agent_event(
         Err(_) => return true,
     };
     send_env(out, encoding, ServerEnvelope::event(ch, seq.next(), value)).await
-}
-
-/// Whether an agent event terminates the run (mirrors the v1 SSE predicate).
-fn is_terminal_event(event: &AgentEvent) -> bool {
-    matches!(
-        event,
-        AgentEvent::Complete { .. } | AgentEvent::Cancelled { .. } | AgentEvent::Error { .. }
-    )
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use super::RequestProjection;
 use super::{
     retrieval_window_preflight, AgentError, AgentLoopConfig, LLMProvider, ModelContextResetReason,
     Role, Session, TokenBudget, TokenCounter, ToolSchema,
@@ -7,7 +8,7 @@ use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::session::{
     ToolOutputPreview, MAX_TOOL_OUTPUT_PREVIEWS, MAX_TOOL_OUTPUT_PREVIEW_BYTES,
 };
-use bamboo_domain::{canonical_tool_name, sha256_hex, SessionKind};
+use bamboo_domain::{canonical_tool_name, sha256_hex};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -18,8 +19,7 @@ pub(in crate::runtime::runner::round_lifecycle) fn enabled(
     config.context_management.prune_old_tool_outputs
         && config.context_management.strategy == ContextManagementStrategy::Summary
         && config.persistence.is_some()
-        && session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+        && session.has_ordinary_root_authority()
         && session.supervisor_management.is_none()
         && !session.root_orchestration_only
         && session.provider_transcript.groups().is_empty()
@@ -75,9 +75,13 @@ pub(super) async fn try_apply(
         if applied == 0 {
             return Ok(false);
         }
-        let after =
-            retrieval_window_preflight(&staged, config, model, tool_schemas, llm, budget, counter)
-                .await?;
+        let after = retrieval_window_preflight(
+            &staged,
+            RequestProjection::new(config, model, tool_schemas, llm),
+            budget,
+            counter,
+        )
+        .await?;
         if !after.history_slice_callable
             || after.ledger_rendered_bytes > bamboo_domain::MAX_MODEL_CONTEXT_RENDERED_BYTES
         {
@@ -130,14 +134,8 @@ fn candidates(
         .model_context_state
         .as_ref()
         .map(|state| &state.tool_output_previews);
-    let segments = MessageSegmenter::new().segment(
-        session
-            .messages
-            .iter()
-            .filter(|message| !message.compressed)
-            .cloned()
-            .collect(),
-    );
+    let segments =
+        MessageSegmenter::new().segment(session.uncompressed_messages().cloned().collect());
     // Count complete batches before checking whether their tool type is
     // eligible. Recent reads or writes still protect their place in the tail.
     let older_batches = segments

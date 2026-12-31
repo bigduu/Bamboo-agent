@@ -49,10 +49,7 @@ impl ProviderModelRouter {
     /// consults registry metadata first and falls back to the raw provider key
     /// for backward compatibility.
     pub fn provider_type_for(&self, target: &ProviderModelRef) -> Option<String> {
-        let provider = target.provider.trim();
-        if provider.is_empty() {
-            return None;
-        }
+        let provider = bamboo_domain::trim_nonempty(&target.provider)?;
 
         self.registry
             .get_metadata(provider)

@@ -1,3 +1,8 @@
+use super::{check_observed_result, record_running_refusal};
+use crate::runtime::loop_control::suspension;
+use bamboo_agent_core::tools::observe_tool_suspension;
+use bamboo_agent_core::tools::result_handler::tool_start_name_for_display;
+use bamboo_domain::JsonFields;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -21,8 +26,8 @@ use bamboo_domain::{
 use bamboo_metrics::MetricsCollector;
 
 use super::execution_paths;
-use super::loop_state::RoundExecutionState;
 use super::policy;
+use super::RoundExecutionState;
 use crate::session_app::approval_replay::PermissionReplayOrigin;
 
 fn parse_warning_log_details<'a>(
@@ -34,19 +39,6 @@ fn parse_warning_log_details<'a>(
         ("[redacted]".to_string(), "[redacted]")
     } else {
         (format_log_preview(raw_arguments, 180), warning)
-    }
-}
-
-fn tool_start_name_for_display(tool_name: &str) -> String {
-    if tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
-    {
-        "browser".to_string()
-    } else {
-        tool_name.to_string()
     }
 }
 
@@ -191,19 +183,17 @@ pub(super) fn resolve_callable_for_session(
 }
 
 pub(super) fn portable_tool_for_admitted_call(
-    version: Option<u32>,
-    callable: &EffectiveCallableSet,
+    admitted: Option<&str>,
     call: &ToolCall,
 ) -> Option<PortableToolExecution> {
-    // Timeout synthesis uses the same immutable admission snapshot as dispatch,
-    // never a later catalog or a generic name normalizer.
-    resolve_callable_for_session(version, callable, &call.function.name).map(|name| {
-        PortableToolExecution {
-            name,
-            input: parse_tool_args_best_effort(&call.function.arguments).0,
-            test_shell_receipt: None,
-            validation: None,
-        }
+    // Use the name resolved at admission, including the version-specific
+    // handling of root spawns. Neither a timeout nor a suppressed poll
+    // should re-resolve the call against another catalog.
+    admitted.map(|name| PortableToolExecution {
+        name: name.to_owned(),
+        input: parse_tool_args_best_effort(&call.function.arguments).0,
+        test_shell_receipt: None,
+        validation: None,
     })
 }
 
@@ -439,8 +429,7 @@ pub async fn execute_approved_tool<'a>(
     if name == "exec_command" {
         let (args, _) = parse_tool_args_best_effort(&call.function.arguments);
         if let Some(command) = args
-            .get("cmd")
-            .and_then(|v| v.as_str())
+            .str_field("cmd")
             .and_then(bamboo_mcp::skill::Command::parse)
         {
             let command = command?;
@@ -533,16 +522,13 @@ async fn dispatch_mcp_skill(
                     _ => {}
                 }
             }
-            Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
+            Ok(ToolOutcome::text(true, text))
         }
         Action::Prompt(name, args) => {
             let result = owner
                 .local_mcp_prompts(&alias, Some((&name, &args)))
                 .await?;
-            Ok(ToolOutcome::Completed(ToolResult::text(
-                true,
-                result.to_string(),
-            )))
+            Ok(ToolOutcome::text(true, result.to_string()))
         }
         Action::Invoke(mut exact) => {
             // The approved command keeps its original identity. The nested
@@ -620,7 +606,7 @@ async fn execute_tool_call_only_with_execution_name(
     execution_name: &str,
     ctx: ToolExecutionOnlyContext<'_>,
 ) -> Result<ToolExecutionOutcome, AgentError> {
-    let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
+    let noninteractive = suspension::active(ctx.config);
     let control = ctx.config.loop_control.as_ref();
     let caller = ctx.executing_caller.cloned().map(Arc::new);
     // Inner dispatch carries the hook, permission, and outcome state across
@@ -633,18 +619,14 @@ async fn execute_tool_call_only_with_execution_name(
         )),
     );
     if let Some(control) = control {
-        let (outcome, observation) =
-            bamboo_agent_core::tools::observe_tool_suspension(noninteractive, dispatch).await;
+        let (outcome, observation) = observe_tool_suspension(noninteractive, dispatch).await;
         if observation.running_seen {
             control.record_running_observed();
         }
         let mut outcome = outcome?;
         if observation.forbidden_running_seen {
-            if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
-                resources
-                    .record_unconfirmed(crate::runtime::loop_control::suspension::RUNNING_REFUSAL);
-            }
-            outcome.result = Err(crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into());
+            record_running_refusal();
+            outcome.result = Err(suspension::RUNNING_REFUSAL.into());
             outcome.needs_human = None;
             outcome.post_tool_hook_eligible = false;
             outcome.managed_running_violation = true;
@@ -844,8 +826,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
     let selected_paced_wakeup = execution_name == bamboo_domain::PACED_LOOP_WAKEUP_TOOL_NAME
         && crate::runtime::paced_loop_wakeup::registered_paced_loop_wakeup_tool(ctx.tools.as_ref())
             .is_some();
-    let loop_status = selected_session_loop
-        && args.get("action").and_then(serde_json::Value::as_str) == Some("status");
+    let loop_status = selected_session_loop && args.str_field("action") == Some("status");
     let is_mutating = !loop_status
         && bamboo_tools::orchestrator::classify_tool(tool_name)
             == bamboo_tools::orchestrator::ToolMutability::Mutating;
@@ -882,15 +863,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
             let end_event = emitter.error(reason.clone()).clone();
             let _ = ctx.event_tx.send(end_event.into_agent_event()).await;
             return Ok(ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                result: Err(reason),
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
                 tool_duration: tool_timer.elapsed(),
+                ..ToolExecutionOutcome::without_post_hook(Err(reason))
             });
         };
         let payload = HookPayload::ToolExecution {
@@ -930,15 +904,10 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 let end_event = emitter.error(reason.clone()).clone();
                 let _ = ctx.event_tx.send(end_event.into_agent_event()).await;
                 return Ok(ToolExecutionOutcome {
-                    output_cap: None,
-                    permission_replay_origin: None,
-                    result: Err(format!("Tool execution denied by hook: {reason}")),
-                    needs_human: None,
-                    portable_tool: None,
-                    post_tool_hook_eligible: false,
-                    managed_running_violation: false,
-                    rejected_before_dispatch: false,
                     tool_duration: elapsed,
+                    ..ToolExecutionOutcome::without_post_hook(Err(format!(
+                        "Tool execution denied by hook: {reason}"
+                    )))
                 });
             }
             HookResult::Ask => {
@@ -962,15 +931,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                     let end_event = emitter.error(reason.clone()).clone();
                     let _ = ctx.event_tx.send(end_event.into_agent_event()).await;
                     return Ok(ToolExecutionOutcome {
-                        output_cap: None,
-                        permission_replay_origin: None,
-                        result: Err(reason),
-                        needs_human: None,
-                        portable_tool: None,
-                        post_tool_hook_eligible: false,
-                        managed_running_violation: false,
-                        rejected_before_dispatch: false,
                         tool_duration: tool_timer.elapsed(),
+                        ..ToolExecutionOutcome::without_post_hook(Err(reason))
                     });
                 } else if let Some(outcome) = hook_ask_outcome(
                     ctx.tool_call,
@@ -1387,8 +1349,7 @@ async fn hook_ask_outcome(
         bamboo_tools::permission::is_private_browser_file_input(execution_name, args);
     let private_browser_download = browser_execution
         && args
-            .get("action")
-            .and_then(serde_json::Value::as_str)
+            .str_field("action")
             .is_some_and(|action| action.eq_ignore_ascii_case("download"));
     let private_browser_approval = focused_browser_input
         || native_browser_select
@@ -1614,24 +1575,6 @@ fn append_post_tool_feedback(
     }
 }
 
-async fn apply_without_suspension<F>(apply: F) -> Result<bool, AgentError>
-where
-    F: std::future::Future<Output = Result<bool, AgentError>>,
-{
-    let (result, observation) =
-        bamboo_agent_core::tools::observe_tool_suspension(true, apply).await;
-    if observation.forbidden_running_seen {
-        if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
-            resources.record_unconfirmed(crate::runtime::loop_control::suspension::RUNNING_REFUSAL);
-        }
-        result?;
-        return Err(AgentError::Tool(
-            crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into(),
-        ));
-    }
-    result
-}
-
 pub(super) async fn apply_tool_execution_outcome(
     ctx: ToolExecutionApplyContext<'_>,
     outcome: ToolExecutionOutcome,
@@ -1644,29 +1587,17 @@ pub(super) async fn apply_tool_execution_outcome(
         ctx.admitted_execution_name,
         &mut outcome,
     );
-    let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
+    let noninteractive = suspension::active(ctx.config);
     let control = ctx.config.loop_control.as_ref();
     // Observation scopes must poll the same operation. Keep its state out of
     // both the scoped and direct poll frames in unoptimized builds.
     let apply =
         boxed_for_debug(|| apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint));
-    if let Some(control) = control {
-        let (result, observation) =
-            bamboo_agent_core::tools::observe_tool_suspension(noninteractive, apply).await;
-        if observation.running_seen {
-            control.record_running_observed();
-        }
-        if observation.forbidden_running_seen {
-            if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
-                resources
-                    .record_unconfirmed(crate::runtime::loop_control::suspension::RUNNING_REFUSAL);
-            }
-            result?;
-            return Err(AgentError::Tool(
-                crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into(),
-            ));
-        }
-        result
+    if control.is_some() {
+        check_observed_result(
+            control,
+            observe_tool_suspension(noninteractive, apply).await,
+        )
     } else {
         apply.await
     }
@@ -1706,7 +1637,7 @@ async fn apply_tool_execution_outcome_inner(
     }
     // Parallel tools can independently ask for a decision. Only the first
     // question owns the suspension and the replay target.
-    if ctx.state.awaiting_clarification
+    if ctx.state.result.awaiting_clarification
         && (outcome.needs_human.is_some()
             || outcome.result.as_ref().is_ok_and(|result| {
                 super::clarification::requires_suspension(ctx.tool_call, result)
@@ -1776,7 +1707,7 @@ async fn apply_tool_execution_outcome_inner(
     }
     // Start can install its generation during owner apply above. Re-enter
     // the restriction now, before even its own native AfterTool hook runs.
-    let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
+    let noninteractive = suspension::active(ctx.config);
     let apply = boxed_for_debug(|| {
         apply_completed_tool_execution_outcome(
             ctx,
@@ -1787,7 +1718,7 @@ async fn apply_tool_execution_outcome_inner(
         )
     });
     if noninteractive {
-        apply_without_suspension(apply).await
+        check_observed_result(None, observe_tool_suspension(true, apply).await)
     } else {
         apply.await
     }
@@ -1966,7 +1897,7 @@ async fn apply_completed_tool_execution_outcome(
                     == Some(bamboo_orchestration::managed_session::SUPERVISOR_WAIT_YIELD)
         })
     {
-        ctx.state.yield_supervisor_wait = true;
+        ctx.state.result.yield_supervisor_wait = true;
     }
     if ctx.admitted_execution_name == Some("SubAgent")
         && outcome.result.as_ref().is_ok_and(|r| {
@@ -2049,7 +1980,7 @@ async fn apply_completed_tool_execution_outcome(
                 )
                 .await
                 {
-                    Ok(None) => ctx.state.condition_wait = Some(plan),
+                    Ok(None) => ctx.state.result.condition_wait = Some(plan),
                     Ok(Some(existing)) => outcome.result = Ok(existing),
                     Err(reason) => outcome.result = Ok(ToolResult::text(false, reason)),
                 }
@@ -2133,7 +2064,7 @@ async fn apply_completed_tool_execution_outcome(
     let tool_duration_ms = outcome.tool_duration.as_millis() as u64;
     let dispatch_success = outcome.result.as_ref().is_ok_and(|result| result.success);
     let watch_child_clarification = ctx.session.kind == bamboo_domain::SessionKind::Child
-        && !ctx.state.awaiting_clarification
+        && !ctx.state.result.awaiting_clarification
         && outcome.needs_human.is_none();
 
     let checkpointed_failure = ctx
@@ -2183,7 +2114,7 @@ async fn apply_completed_tool_execution_outcome(
             ctx.config,
         )
         .await;
-        ctx.state.mark_awaiting_clarification();
+        ctx.state.result.awaiting_clarification = true;
         true
     } else {
         match outcome.result {
@@ -2209,27 +2140,15 @@ async fn apply_completed_tool_execution_outcome(
                 };
                 let apply_success = boxed_for_debug(|| {
                     execution_paths::handle_successful_tool_result(
-                        execution_paths::SuccessPathContext {
-                            empty_running_poll: ctx.empty_running_poll,
-                            tool_call: ctx.tool_call,
-                            permission_replay_origin: outcome.permission_replay_origin.as_ref(),
-                            result: &result,
-                            task_progress_result,
-                            result_checkpointed: loop_result_checkpointed
-                                || mcp_receipt_checkpointed,
-                            event_tx: ctx.event_tx,
-                            metrics_collector: ctx.metrics_collector,
-                            session_id: ctx.session_id,
-                            round_id: ctx.round_id,
-                            round: ctx.round,
-                            session: ctx.session,
-                            tools: ctx.tools,
-                            session_flags: ctx.session_flags,
-                            config: ctx.config,
-                            task_context: ctx.task_context,
-                            state: ctx.state,
-                            tool_duration: outcome.tool_duration,
-                        },
+                        &mut ctx,
+                        &result,
+                        outcome.permission_replay_origin.as_ref(),
+                        // Shell progress follows observed completion, even when
+                        // the model-visible transport result is successful.
+                        task_progress_result,
+                        // Only the exact owner may have paired this result.
+                        loop_result_checkpointed || mcp_receipt_checkpointed,
+                        outcome.tool_duration,
                     )
                 });
                 if let Some(cancel) = loop_cancel {
@@ -2260,7 +2179,7 @@ async fn apply_completed_tool_execution_outcome(
     // A single call may already be normalized to DirectParent here, while
     // a batch is still awaiting its first durable question checkpoint.
     let paired_child_question = watch_child_clarification
-        && ctx.state.awaiting_clarification
+        && ctx.state.result.awaiting_clarification
         && ctx
             .session
             .pending_question
@@ -2346,9 +2265,7 @@ async fn apply_completed_tool_execution_outcome(
     }
 
     if running_violation {
-        return Err(AgentError::Tool(
-            crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into(),
-        ));
+        return Err(AgentError::Tool(suspension::RUNNING_REFUSAL.into()));
     }
     ctx.policy_guard
         .observe_repeated_call(repeated_tool_name, raw_fingerprint);
@@ -3443,7 +3360,7 @@ mod hook_tests {
         )
         .await
         .unwrap();
-        assert!(control.should_break && state.awaiting_clarification);
+        assert!(control.should_break && state.result.awaiting_clarification);
         assert!(!path.exists());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert!(events.iter().any(|event| matches!(

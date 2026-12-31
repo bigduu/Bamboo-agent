@@ -4,6 +4,7 @@
 //! semantic-level security analysis. Detects eval-like builtins,
 //! dangerous node types, and command substitution patterns.
 
+use bamboo_domain::truncate_with_dots as truncate;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -1989,15 +1990,6 @@ fn shell_reads_stdin(args: &[String]) -> bool {
 
 fn node_text(node: &tree_sitter::Node, source: &str) -> String {
     source[node.byte_range()].to_string()
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max).collect();
-        format!("{}...", truncated)
-    }
 }
 
 // ---- Phase 2 Security Validators ----

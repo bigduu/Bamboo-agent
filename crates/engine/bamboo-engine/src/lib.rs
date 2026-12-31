@@ -4,6 +4,21 @@
 // future. Its nested task-local scopes exceed the default trait recursion depth.
 #![cfg_attr(test, recursion_limit = "256")]
 
+// Compile each constant pattern once on first use. Keep the declarations
+// next to their parsers and identify a broken pattern at initialization.
+macro_rules! regex_patterns {
+    ($($(#[$doc:meta])* $name:ident = $pattern:expr $(, $error:literal)?;)+) => {
+        $(
+            $(#[$doc])*
+            static $name: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new($pattern).expect(regex_patterns!(@error $name $(, $error)?))
+            });
+        )+
+    };
+    (@error $name:ident, $error:literal) => { $error };
+    (@error $name:ident) => { concat!(stringify!($name), " must compile") };
+}
+
 pub mod app_context;
 pub mod auto_dream;
 mod auto_dream_privacy;

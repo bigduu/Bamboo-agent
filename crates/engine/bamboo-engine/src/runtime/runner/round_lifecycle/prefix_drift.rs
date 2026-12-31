@@ -24,8 +24,6 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use bamboo_agent_core::Session;
 
 use crate::runtime::runner::session_setup::prompt_setup::StablePrefixSection;
@@ -58,7 +56,7 @@ fn capture_state(sections: &[StablePrefixSection]) -> Vec<SectionState> {
         .map(|section| SectionState {
             name: section.name.to_string(),
             len: section.content.len(),
-            sha: hex::encode(Sha256::digest(section.content.as_bytes())),
+            sha: bamboo_domain::sha256_hex(section.content.as_bytes()),
         })
         .collect()
 }
@@ -80,20 +78,15 @@ pub(super) fn record_prefix_drift(
     sections: &[StablePrefixSection],
 ) {
     let obs_round = metadata_usize(session, OBS_ROUND_KEY) + 1;
-    session
-        .metadata
-        .insert(OBS_ROUND_KEY.to_string(), obs_round.to_string());
+    session.set_raw_metadata(OBS_ROUND_KEY, obs_round.to_string());
 
     let current = capture_state(sections);
-    let previous: Option<Vec<SectionState>> = session
-        .metadata
-        .get(STATE_KEY)
-        .and_then(|raw| serde_json::from_str(raw).ok());
+    let previous: Option<Vec<SectionState>> = session.metadata_json(STATE_KEY);
 
     // Always advance the recorded state so the next round compares against this
     // round.
     if let Ok(raw) = serde_json::to_string(&current) {
-        session.metadata.insert(STATE_KEY.to_string(), raw);
+        session.set_raw_metadata(STATE_KEY, raw);
     }
 
     let session_id = &session.id;
@@ -153,9 +146,7 @@ pub(super) fn record_prefix_drift(
     write_drift_report(&dir, obs_round, &changes, sections, old_sections.as_deref());
     write_session_snapshot(&dir, obs_round, session);
     write_json(&dir.join(LAST_SECTIONS_FILE), sections);
-    session
-        .metadata
-        .insert(DUMP_COUNT_KEY.to_string(), (dumps + 1).to_string());
+    session.set_raw_metadata(DUMP_COUNT_KEY, (dumps + 1).to_string());
 }
 
 struct SectionChange<'a> {

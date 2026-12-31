@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use actix_web::{web, HttpResponse, Responder};
-use bamboo_metrics::{DailyMetrics, PeriodMetrics, TokenUsage};
+use bamboo_metrics::{DailyMetrics, ForwardMetricsFilter, PeriodMetrics};
 
 use super::{
     core_handlers::filters::{
@@ -17,12 +17,9 @@ use super::core_handlers::memory::build_memory_summary;
 
 fn build_unified_summary_filters(
     query: &MetricsSummaryQuery,
-) -> (
-    bamboo_metrics::ModelMetricsDateFilter,
-    bamboo_metrics::ForwardMetricsFilter,
-) {
+) -> (bamboo_metrics::ModelMetricsDateFilter, ForwardMetricsFilter) {
     let chat = build_summary_filter(query);
-    let forward = bamboo_metrics::ForwardMetricsFilter {
+    let forward = ForwardMetricsFilter {
         start_date: chat.start_date,
         end_date: chat.end_date,
         endpoint: None,
@@ -36,10 +33,10 @@ fn build_unified_timeline_filters(
     query: &MetricsDailyQuery,
 ) -> (
     super::core_handlers::filters::ChatTimelineFilter,
-    bamboo_metrics::ForwardMetricsFilter,
+    ForwardMetricsFilter,
 ) {
     let chat = build_chat_timeline_filter(query);
-    let forward = bamboo_metrics::ForwardMetricsFilter {
+    let forward = ForwardMetricsFilter {
         start_date: None,
         end_date: chat.end_date,
         endpoint: None,
@@ -67,13 +64,7 @@ pub async fn v2_unified_summary(
         state.project_store.as_ref(),
         &state.session_store,
         state.storage.as_ref(),
-        &MemoryMetricsQuery {
-            scope: None,
-            project_key: None,
-            days: None,
-            end_date: None,
-            granularity: None,
-        },
+        &MemoryMetricsQuery::default(),
     )
     .await;
 
@@ -199,10 +190,10 @@ fn align_daily_inputs(
             (
                 chat_by_date
                     .remove(&date)
-                    .unwrap_or_else(|| empty_daily_metrics(date)),
+                    .unwrap_or_else(|| DailyMetrics::empty(date)),
                 forward_by_date
                     .remove(&date)
-                    .unwrap_or_else(|| empty_daily_metrics(date)),
+                    .unwrap_or_else(|| DailyMetrics::empty(date)),
             )
         })
         .unzip()
@@ -269,21 +260,9 @@ fn period_as_daily(period: PeriodMetrics) -> DailyMetrics {
     }
 }
 
-fn empty_daily_metrics(date: chrono::NaiveDate) -> DailyMetrics {
-    DailyMetrics {
-        date,
-        total_sessions: 0,
-        total_rounds: 0,
-        total_token_usage: TokenUsage::default(),
-        total_tool_calls: 0,
-        prompt_cached_tool_outputs: 0,
-        model_breakdown: Default::default(),
-        tool_breakdown: Default::default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use bamboo_metrics::TokenUsage;
     use chrono::NaiveDate;
 
     use super::*;

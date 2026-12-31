@@ -1,6 +1,8 @@
 //! Scenario-specific compression strategies.
 
 mod bash;
+use super::{filters, CompressionResult};
+pub(super) use bash::apply_light_compression;
 pub(crate) mod bash_build;
 pub(crate) mod bash_generic;
 pub(crate) mod bash_git;
@@ -10,12 +12,40 @@ pub(crate) mod grep_results;
 pub(crate) mod read_code;
 pub(crate) mod web_fetch;
 
+// Any stage that shortened the input counts, even if a later stage
+// expands it again. A no-op keeps the original bytes, including CRLF.
+fn compress_text(
+    raw: &str,
+    min_bytes: usize,
+    max_lines: usize,
+    stages: &[fn(&str) -> String],
+) -> CompressionResult {
+    if raw.len() < min_bytes {
+        return CompressionResult::unchanged(raw);
+    }
+    let mut current = None;
+    let mut shortened = false;
+    for apply in stages {
+        let before = current.as_deref().unwrap_or(raw);
+        let after = apply(before);
+        shortened |= after.len() < before.len();
+        current = Some(after);
+    }
+    let (compressed, capped) = filters::cap_lines(current.as_deref().unwrap_or(raw), max_lines);
+    if shortened || capped {
+        CompressionResult {
+            compressed,
+            was_compressed: true,
+        }
+    } else {
+        CompressionResult::unchanged(raw)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::runner::tool_execution::output_compressor::{
-        CompressionResult, CompressionTier,
-    };
+    use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
 
     pub(super) fn make_bash_json(cmd: &str, stdout: &str, stderr: &str, exit_code: i64) -> String {
         serde_json::json!({
@@ -25,10 +55,10 @@ mod tests {
         .to_string()
     }
 
-    type Compress = fn(&str, CompressionTier) -> CompressionResult;
+    type Compress = fn(&str) -> CompressionResult;
 
     fn assert_unchanged(name: &str, compress: Compress, input: &str) {
-        let result = compress(input, CompressionTier::Standard);
+        let result = compress(input);
         assert!(!result.was_compressed, "{name} at {} bytes", input.len());
         assert_eq!(result.compressed, input, "{name}");
     }
@@ -48,7 +78,7 @@ mod tests {
             input.push_str(&" ".repeat(1499 - input.len()));
             assert_unchanged(cmd, compress, &input);
             input.push(' ');
-            assert!(compress(&input, CompressionTier::Standard).was_compressed, "{cmd}");
+            assert!(compress(&input).was_compressed, "{cmd}");
         }
     }
 
@@ -60,7 +90,7 @@ mod tests {
             "stderr": "\u{1b}[33m调试\u{1b}[0m", "extra": {"nested": [1, true]},
         });
         let input = value.to_string();
-        let expected = bash_generic::compress(&input, CompressionTier::Standard);
+        let expected = bash_generic::compress(&input);
         assert!(expected.was_compressed);
         let mut decoded: serde_json::Value = serde_json::from_str(&expected.compressed).unwrap();
         assert_eq!(decoded["stderr"], "调试\n");
@@ -70,7 +100,7 @@ mod tests {
         }
         assert_eq!(decoded, value);
         for compress in [bash_build::compress as Compress, bash_package::compress] {
-            let result = compress(&input, CompressionTier::Standard);
+            let result = compress(&input);
             assert!(result.was_compressed);
             assert_eq!(result.compressed, expected.compressed);
         }
@@ -80,7 +110,7 @@ mod tests {
     fn malformed_test_result_stays_raw_while_plain_build_text_can_be_capped() {
         let raw = "raw line\n".repeat(300);
         assert_unchanged("cargo test", bash_test::compress, &raw);
-        let build = bash_build::compress(&raw, CompressionTier::Standard);
+        let build = bash_build::compress(&raw);
         assert!(build.was_compressed);
         assert!(build.compressed.len() < raw.len());
     }
@@ -97,10 +127,7 @@ mod tests {
             input.push_str(&"\n".repeat(limit - input.len() - 1));
             assert_unchanged(name, compress, &input);
             input.push('\n');
-            assert!(
-                compress(&input, CompressionTier::Standard).was_compressed,
-                "{name}"
-            );
+            assert!(compress(&input).was_compressed, "{name}");
         }
     }
 
@@ -118,7 +145,7 @@ mod tests {
             (web_fetch::compress, 300),
             (read_code::compress, 400),
         ] {
-            let result = compress(&input, CompressionTier::Standard);
+            let result = compress(&input);
             assert!(result.was_compressed);
             let text = result.compressed;
             assert_eq!(text.matches("file_").count(), limit);

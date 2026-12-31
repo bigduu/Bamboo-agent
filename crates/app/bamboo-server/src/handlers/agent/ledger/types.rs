@@ -70,41 +70,25 @@ pub struct UpsertRecordRequest {
 /// `status` (+ optional `reason`) that is applied through the store's
 /// transition path so history and the audit log record it.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
 pub struct PatchRecordRequest {
-    #[serde(default)]
     pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
-    #[serde(default)]
     pub confirm: bool,
     /// Move only this occurrence, preserving the other alarms.
-    #[serde(default)]
     pub snooze_at: Option<chrono::DateTime<chrono::Utc>>,
-    #[serde(default)]
     pub clear_due_at: bool,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub priority: Option<String>,
-    #[serde(default)]
     pub body: Option<String>,
-    #[serde(default)]
     pub due_at: Option<String>,
-    #[serde(default)]
     pub starts_at: Option<String>,
-    #[serde(default)]
     pub ends_at: Option<String>,
-    #[serde(default)]
     pub remind_at: Option<Vec<String>>,
-    #[serde(default)]
     pub reminder_lead_minutes: Option<u32>,
-    #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
     pub parent_id: Option<String>,
     /// `open` | `in_progress` | `blocked` | `done` | `cancelled` | `expired`.
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub reason: Option<String>,
 }

@@ -13,27 +13,10 @@ pub(crate) fn build_gold_auto_answer_messages(
     state_evaluation: &GoldEvaluationResult,
     gold_config: &GoldConfig,
 ) -> Vec<Message> {
-    let mut messages = Vec::new();
-
-    let mut system_prompt = String::from(
-        "You are a cautious Gold auto-answer evaluator. Decide whether the server should automatically answer the pending clarification for the agent.\n\nRules:\n1. This is Phase 2 low-risk auto-answer only.\n2. Only auto-answer if the answer is clearly derivable from the current session and task context.\n3. Never auto-answer permissions, credentials, secrets, external auth, or ambiguous high-risk questions.\n4. If options are provided, choose one of the provided options verbatim.\n5. If you are unsure, return apply=false.\n6. Use confidence=high only when the answer is clearly low-risk.\n7. Call report_gold_auto_answer exactly once."
-    );
-
-    if let Some(extra) = gold_config
-        .evaluation_prompt
-        .as_deref()
-        .and_then(bamboo_domain::trim_nonempty)
-    {
-        system_prompt.push_str("\n\nAdditional instructions:\n");
-        system_prompt.push_str(extra);
-    }
-
-    messages.push(Message::system(system_prompt));
-
-    let task_summary = TaskLoopContext::from_session(session)
-        .map(|context| context.format_for_prompt())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "## Current Task List\nNo task list available.".to_string());
+    let system_prompt=gold_instructions(gold_config,
+"You are a cautious Gold auto-answer evaluator. Decide whether the server should automatically answer the pending clarification for the agent.\n\nRules:\n1. This is Phase 2 low-risk auto-answer only.\n2. Only auto-answer if the answer is clearly derivable from the current session and task context.\n3. Never auto-answer permissions, credentials, secrets, external auth, or ambiguous high-risk questions.\n4. If options are provided, choose one of the provided options verbatim.\n5. If you are unsure, return apply=false.\n6. Use confidence=high only when the answer is clearly low-risk.\n7. Call report_gold_auto_answer exactly once.",
+);
+    let task_summary = gold_task_summary(TaskLoopContext::from_session(session).as_ref());
 
     let options_summary = if pending.options.is_empty() {
         "none".to_string()
@@ -63,8 +46,25 @@ pub(crate) fn build_gold_auto_answer_messages(
         recent_messages,
     );
 
-    messages.push(Message::user(user_prompt));
-    messages
+    vec![Message::system(system_prompt), Message::user(user_prompt)]
+}
+
+pub(crate) fn gold_instructions(config: &GoldConfig, base: &str) -> String {
+    match config
+        .evaluation_prompt
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty)
+    {
+        Some(extra) => format!("{base}\n\nAdditional instructions:\n{extra}"),
+        None => base.to_owned(),
+    }
+}
+
+pub(crate) fn gold_task_summary(context: Option<&TaskLoopContext>) -> String {
+    context
+        .map(TaskLoopContext::format_for_prompt)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "## Current Task List\nNo task list available.".to_string())
 }
 
 pub(crate) fn format_recent_messages(session: &Session, limit: usize) -> String {

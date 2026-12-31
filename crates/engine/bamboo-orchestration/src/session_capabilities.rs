@@ -300,11 +300,7 @@ impl SessionCapabilities {
 // The Worker relationship is for this run only. A resume can carry the
 // original managed input through an approval or background wait.
 fn active_worker(session: &Session, run: Option<&str>) -> bool {
-    let Some(history) = session
-        .runtime_metadata
-        .as_ref()
-        .and_then(|m| m.supervised_root_outcomes.as_ref())
-    else {
+    let Some(history) = session.supervised_root_outcomes() else {
         return false;
     };
     history.root_session_id == session.id

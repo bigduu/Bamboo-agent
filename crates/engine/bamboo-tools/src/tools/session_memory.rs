@@ -76,7 +76,7 @@ pub async fn execute_session_memory_action(
     let session_guard = session_memory_lock(session_id);
     let _guard = session_guard.lock().await;
 
-    match action {
+    let payload = match action {
         SessionMemoryAction::Read => {
             let max_chars = max_chars
                 .unwrap_or(MAX_SESSION_NOTE_CHARS)
@@ -91,21 +91,16 @@ pub async fn execute_session_memory_action(
             let body = content.unwrap_or_default();
             let length_chars = count_chars(&body);
             let (snippet, truncated) = truncate_chars(&body, max_chars);
-            Ok(ToolResult::text(
-                true,
-                json!({
-                    "action": names.read,
-                    "session_id": session_id,
-                    "topic": topic,
-                    "exists": exists,
-                    "content": snippet,
-                    "length_chars": length_chars,
-                    "body_truncated": truncated,
-                    "max_chars": max_chars,
-                })
-                .to_string(),
-            )
-            .with_display_preference("json"))
+            json!({
+                "action": names.read,
+                "session_id": session_id,
+                "topic": topic,
+                "exists": exists,
+                "content": snippet,
+                "length_chars": length_chars,
+                "body_truncated": truncated,
+                "max_chars": max_chars,
+            })
         }
         SessionMemoryAction::Clear => {
             let deleted = memory.delete_session_topic(session_id, topic).await.map_err(|error| {
@@ -114,17 +109,12 @@ pub async fn execute_session_memory_action(
                     names.tool_name, names.clear, topic,
                 ))
             })?;
-            Ok(ToolResult::text(
-                true,
-                json!({
-                    "action": names.clear,
-                    "session_id": session_id,
-                    "topic": topic,
-                    "deleted": deleted,
-                })
-                .to_string(),
-            )
-            .with_display_preference("json"))
+            json!({
+                "action": names.clear,
+                "session_id": session_id,
+                "topic": topic,
+                "deleted": deleted,
+            })
         }
         SessionMemoryAction::ListTopics => {
             let topics = memory.list_session_topics(session_id).await.map_err(|error| {
@@ -133,17 +123,12 @@ pub async fn execute_session_memory_action(
                     names.tool_name, names.list_topics,
                 ))
             })?;
-            Ok(ToolResult::text(
-                true,
-                json!({
-                    "action": names.list_topics,
-                    "session_id": session_id,
-                    "topics": topics,
-                    "count": topics.len(),
-                })
-                .to_string(),
-            )
-            .with_display_preference("json"))
+            json!({
+                "action": names.list_topics,
+                "session_id": session_id,
+                "topics": topics,
+                "count": topics.len(),
+            })
         }
         SessionMemoryAction::Replace | SessionMemoryAction::Append => {
             let content = content.and_then(bamboo_domain::trim_nonempty)
@@ -154,39 +139,8 @@ pub async fn execute_session_memory_action(
                     ))
                 })?;
 
-            if action == SessionMemoryAction::Replace {
-                let length_chars = count_chars(content);
-                if length_chars > MAX_SESSION_NOTE_CHARS {
-                    return Err(ToolError::Execution(format!(
-                        "session note too long (>{} chars). Compress it (rewrite more concisely) and call {} with action={} again.",
-                        MAX_SESSION_NOTE_CHARS, names.tool_name, names.replace,
-                    )));
-                }
-
-                let path = memory
-                    .write_session_topic(session_id, topic, content)
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!(
-                            "Failed to write note: {error}. Rewrite and retry {} with valid JSON, e.g. {{\"action\":\"{}\",\"topic\":\"{}\",\"content\":\"...\"}}.",
-                            names.tool_name, names.replace, topic,
-                        ))
-                    })?;
-
-                Ok(ToolResult::text(
-                    true,
-                    json!({
-                        "action": names.replace,
-                        "session_id": session_id,
-                        "topic": topic,
-                        "path": path,
-                        "length_chars": length_chars,
-                        "max_chars": MAX_SESSION_NOTE_CHARS,
-                    })
-                    .to_string(),
-                )
-                .with_display_preference("json"))
-            } else {
+            let mut next;
+            let (action_name, body) = if action == SessionMemoryAction::Append {
                 let existing = memory.read_session_topic(session_id, topic).await.map_err(|error| {
                     ToolError::Execution(format!(
                         "Failed to read note: {error}. Rewrite and retry {} with valid JSON, e.g. {{\"action\":\"{}\",\"topic\":\"{}\",\"content\":\"...\"}}.",
@@ -194,17 +148,27 @@ pub async fn execute_session_memory_action(
                     ))
                 })?;
 
-                let mut next = existing.unwrap_or_default();
+                next = existing.unwrap_or_default();
                 if !next.is_empty() {
                     next.push_str("\n\n");
                 }
                 next.push_str(content);
 
-                let next_len = count_chars(&next);
-                if next_len > MAX_SESSION_NOTE_CHARS {
+                (names.append, next.as_str())
+            } else {
+                (names.replace, content)
+            };
+            let length_chars = count_chars(body);
+            if length_chars > MAX_SESSION_NOTE_CHARS {
+                if action == SessionMemoryAction::Replace {
                     return Err(ToolError::Execution(format!(
+                        "session note too long (>{} chars). Compress it (rewrite more concisely) and call {} with action={} again.",
+                        MAX_SESSION_NOTE_CHARS, names.tool_name, names.replace,
+                    )));
+                }
+                return Err(ToolError::Execution(format!(
                         "session note would exceed the limit ({}>{} chars). Compress the existing note (use {} action={} topic={}), then call {} action={} with a shorter version, then append again if needed.",
-                        next_len,
+                        length_chars,
                         MAX_SESSION_NOTE_CHARS,
                         names.tool_name,
                         names.read,
@@ -212,34 +176,28 @@ pub async fn execute_session_memory_action(
                         names.tool_name,
                         names.replace,
                     )));
-                }
-
-                let path = memory
-                    .write_session_topic(session_id, topic, &next)
+            }
+            let path = memory
+                    .write_session_topic(session_id, topic, body)
                     .await
                     .map_err(|error| {
                         ToolError::Execution(format!(
                             "Failed to write note: {error}. Rewrite and retry {} with valid JSON, e.g. {{\"action\":\"{}\",\"topic\":\"{}\",\"content\":\"...\"}}.",
-                            names.tool_name, names.append, topic,
+                            names.tool_name, action_name, topic,
                         ))
                     })?;
 
-                Ok(ToolResult::text(
-                    true,
-                    json!({
-                        "action": names.append,
-                        "session_id": session_id,
-                        "topic": topic,
-                        "path": path,
-                        "length_chars": next_len,
-                        "max_chars": MAX_SESSION_NOTE_CHARS,
-                    })
-                    .to_string(),
-                )
-                .with_display_preference("json"))
-            }
+            json!({
+                "action": action_name,
+                "session_id": session_id,
+                "topic": topic,
+                "path": path,
+                "length_chars": length_chars,
+                "max_chars": MAX_SESSION_NOTE_CHARS,
+            })
         }
-    }
+    };
+    Ok(ToolResult::json(payload))
 }
 
 #[cfg(test)]

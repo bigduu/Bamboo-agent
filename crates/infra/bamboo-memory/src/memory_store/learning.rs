@@ -42,9 +42,7 @@ impl MemoryStore {
         if generation.trim().is_empty() || id.trim().is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        if outcome != Feedback::Corrected
-            && self.pending_withdrawal(scope, id, Some(generation)).await?
-        {
+        if outcome != Feedback::Corrected && self.pending_withdrawal(scope, id, generation).await? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.store

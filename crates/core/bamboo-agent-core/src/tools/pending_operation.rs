@@ -8,6 +8,40 @@ use super::ToolCall;
 
 pub const PENDING_TOOL_OPERATION_METADATA_KEY: &str = "permission.operation.v1";
 
+/// The parked result must belong to the most recent occurrence of this call id.
+/// An ambiguous or non-assistant occurrence shadows any earlier matching call.
+pub(super) fn matches_tool_occurrence(session: &Session, index: usize, call: &ToolCall) -> bool {
+    let Some(result) = session.messages.get(index) else {
+        return false;
+    };
+    let id = Some(call.id.as_str());
+    if result.role != Role::Tool
+        || result.tool_call_id.as_deref() != id
+        || session.messages[index + 1..].iter().any(|message| {
+            message.tool_call_id.as_deref() == id
+                || message
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| calls.iter().any(|other| other.id == call.id))
+        })
+    {
+        return false;
+    }
+    session.messages[..index]
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let mut matching = message
+                .tool_calls
+                .as_ref()?
+                .iter()
+                .filter(|other| other.id == call.id);
+            let first = matching.next()?;
+            Some(message.role == Role::Assistant && first == call && matching.next().is_none())
+        })
+        .unwrap_or(false)
+}
+
 /// The original bytes and selected owner are retained together. This record
 /// cannot grant permissions or reconstruct a live cross-Session capability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,32 +166,6 @@ impl PendingToolOperation {
         };
         let record: Self = serde_json::from_value(value.clone())
             .map_err(|_| "pending operation binding is malformed")?;
-        let latest_result = session
-            .messages
-            .iter()
-            .rposition(|message| message.tool_call_id.as_deref() == Some(tool_call.id.as_str()));
-        let newer_call = session.messages[result_index + 1..].iter().any(|message| {
-            message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| calls.iter().any(|call| call.id == tool_call.id))
-        });
-        let preceding_call = session.messages[..result_index]
-            .iter()
-            .rev()
-            .find(|message| {
-                message
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| calls.iter().any(|call| call.id == tool_call.id))
-            });
-        let exact_call = preceding_call.is_some_and(|message| {
-            message.role == Role::Assistant
-                && message.tool_calls.as_ref().is_some_and(|calls| {
-                    let mut matching = calls.iter().filter(|call| call.id == tool_call.id);
-                    matching.next() == Some(tool_call) && matching.next().is_none()
-                })
-        });
         let contract_valid = match record.version {
             1 => record.execution_contract.is_none() && record.execution_contract_known.is_none(),
             2 => {
@@ -179,16 +187,13 @@ impl PendingToolOperation {
             || record.execution_name.trim().is_empty()
             || record.request_generation.trim().is_empty()
             || Some(record.request_generation.as_str()) != request_generation
-            || message.role != Role::Tool
-            || latest_result != Some(result_index)
+            || !matches_tool_occurrence(session, result_index, tool_call)
             || session
                 .messages
                 .iter()
                 .filter(|message| message.id == record.result_message_id)
                 .count()
                 != 1
-            || newer_call
-            || !exact_call
         {
             return Err("pending operation binding does not match the original caller/operation; resend explicitly");
         }

@@ -74,28 +74,20 @@ pub(super) fn prepare_schedule_turn(
             .agent_runtime_state
             .get_or_insert_default()
             .no_human_approver = true;
-        session.metadata.insert(
-            bamboo_skills::WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY.to_string(),
-            "true".to_string(),
+        session.set_raw_metadata(
+            bamboo_skills::WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY,
+            "true",
         );
     } else {
         apply_unattended_permission_posture(&mut session);
     }
-    session.metadata.insert(
-        bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY.to_string(),
-        "startup".to_string(),
+    session.set_raw_metadata(
+        bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY,
+        "startup",
     );
-    session.metadata.insert(
-        "created_by_schedule_id".to_string(),
-        job.schedule_id.clone(),
-    );
-    session
-        .metadata
-        .insert("schedule_run_id".to_string(), job.run_id.clone());
-    session.metadata.insert(
-        "base_system_prompt".to_string(),
-        base_system_prompt.to_string(),
-    );
+    session.set_raw_metadata("created_by_schedule_id", job.schedule_id.clone());
+    session.set_raw_metadata("schedule_run_id", job.run_id.clone());
+    session.set_raw_metadata("base_system_prompt", base_system_prompt.to_string());
     if let Some(project_id) = job.run_config.project_id.as_ref() {
         session.set_project_id_meta(project_id.to_string());
     }
@@ -138,8 +130,7 @@ pub(super) fn can_continue(
 ) -> bool {
     prior.id == binding.session_id
         && prior.created_at == binding.created_at
-        && prior.kind == bamboo_domain::SessionKind::Root
-        && prior.authority_identity.is_ordinary()
+        && prior.has_ordinary_root_authority()
         && prior.parent_session_id.is_none()
         && prior.metadata.get("created_by_schedule_id") == Some(&job.schedule_id)
         && prior.metadata.get("schedule_run_id") == Some(&binding.run_id)

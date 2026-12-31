@@ -849,6 +849,13 @@ impl SubagentTreeState {
     }
 }
 
+pub(crate) fn is_subagent_tool_name(name: &str) -> bool {
+    name.chars()
+        .filter(|character| !matches!(character, '_' | '-'))
+        .flat_map(char::to_lowercase)
+        .eq("subagent".chars())
+}
+
 pub(crate) fn short_session_id(id: &str) -> String {
     const MAX: usize = 8;
     let mut chars = id.chars();

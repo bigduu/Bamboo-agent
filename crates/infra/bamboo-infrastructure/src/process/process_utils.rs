@@ -6,12 +6,15 @@ use std::marker::PhantomData;
 #[cfg(target_os = "windows")]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(not(target_os = "windows"))]
-use std::process::Stdio;
 #[cfg(any(test, feature = "test-utils"))]
 use std::rc::Rc;
-use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+#[cfg(not(target_os = "windows"))]
+use std::{
+    process::Stdio,
+    sync::RwLock,
+    time::{Duration, Instant},
+};
 
 #[cfg(not(target_os = "windows"))]
 use tokio::sync::Mutex as AsyncMutex;
@@ -45,7 +48,7 @@ impl CommandEnvironmentSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PythonDiscoveryDiagnostics {
     pub configured: Option<String>,
     pub resolved: Option<String>,
@@ -56,22 +59,6 @@ pub struct PythonDiscoveryDiagnostics {
     pub tried_total: usize,
     pub tried_truncated: bool,
     pub hint: Option<String>,
-}
-
-impl PythonDiscoveryDiagnostics {
-    fn none() -> Self {
-        Self {
-            configured: None,
-            resolved: None,
-            invocation: None,
-            source: None,
-            tried: Vec::new(),
-            tried_preview: Vec::new(),
-            tried_total: 0,
-            tried_truncated: false,
-            hint: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +79,7 @@ impl CommandEnvironmentDiagnostics {
             import_error,
             path: None,
             path_entries: None,
-            python: PythonDiscoveryDiagnostics::none(),
+            python: PythonDiscoveryDiagnostics::default(),
         }
     }
 
@@ -112,6 +99,7 @@ impl CommandEnvironmentDiagnostics {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn unix_login_shell(import_shell: String) -> Self {
         Self {
             source: CommandEnvironmentSource::UnixLoginShell,
@@ -119,7 +107,7 @@ impl CommandEnvironmentDiagnostics {
             import_error: None,
             path: None,
             path_entries: None,
-            python: PythonDiscoveryDiagnostics::none(),
+            python: PythonDiscoveryDiagnostics::default(),
         }
     }
 
@@ -298,15 +286,6 @@ struct PythonCandidate {
 }
 
 impl PythonCandidate {
-    fn configured(program: String) -> Self {
-        Self {
-            source: "configured".to_string(),
-            program,
-            args: Vec::new(),
-            path_hint: None,
-        }
-    }
-
     fn command<S: Into<String>>(source: &str, program: S, args: &[&str]) -> Self {
         Self {
             source: source.to_string(),
@@ -372,179 +351,100 @@ fn windows_path_name_candidates(name: &str) -> Vec<String> {
 }
 
 fn resolve_executable_from_env_path(path_env: Option<&str>, name: &str) -> Option<PathBuf> {
-    let path_env = path_env?;
-    let path_dirs: Vec<PathBuf> = std::env::split_paths(path_env).collect();
-
-    #[cfg(target_os = "windows")]
-    {
-        for dir in &path_dirs {
-            for candidate_name in windows_path_name_candidates(name) {
-                let candidate = dir.join(candidate_name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+    for dir in std::env::split_paths(path_env?) {
+        #[cfg(target_os = "windows")]
+        let names = windows_path_name_candidates(name);
+        #[cfg(not(target_os = "windows"))]
+        let names = [name];
+        for filename in names {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
-        return None;
     }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        path_dirs
-            .into_iter()
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    }
+    None
 }
 
 #[cfg(target_os = "windows")]
 fn windows_common_python_paths(env: &HashMap<String, String>) -> Vec<PathBuf> {
-    let mut preferred = Vec::new();
-    let mut low_priority = Vec::new();
-
-    let local_app_data = env
-        .get("LocalAppData")
-        .cloned()
-        .or_else(|| std::env::var("LocalAppData").ok());
-    let app_data = env
-        .get("AppData")
-        .cloned()
-        .or_else(|| std::env::var("AppData").ok());
-    let user_profile = env
-        .get("USERPROFILE")
-        .cloned()
-        .or_else(|| std::env::var("USERPROFILE").ok());
-
-    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(base) = env.get(key).cloned().or_else(|| std::env::var(key).ok()) {
-            let base = PathBuf::from(base);
-            for version in [
+    fn interpreters(paths: &mut Vec<PathBuf>, base: &Path, dirs: &[&str]) {
+        paths.extend(dirs.iter().map(|dir| base.join(dir).join("python.exe")));
+    }
+    fn installation(paths: &mut Vec<PathBuf>, root: PathBuf) {
+        interpreters(
+            paths,
+            &root,
+            &[
                 "Python313",
                 "Python312",
                 "Python311",
                 "Python310",
                 "Python39",
-            ] {
-                preferred.push(base.join("Python").join(version).join("python.exe"));
-            }
-            preferred.push(base.join("Python").join("Launcher").join("py.exe"));
-            preferred.push(base.join("Python311").join("python.exe"));
-            preferred.push(base.join("Python312").join("python.exe"));
-            preferred.push(base.join("Python313").join("python.exe"));
-            preferred.push(base.join("Anaconda3").join("python.exe"));
-            preferred.push(base.join("Miniconda3").join("python.exe"));
-        }
+            ],
+        );
+        paths.push(root.join("Launcher").join("py.exe"));
+    }
+    fn aliases(paths: &mut Vec<PathBuf>, root: PathBuf) {
+        paths.push(root.join("python.exe"));
+        paths.push(root.join("python3.exe"));
     }
 
-    if let Some(local_app_data) = local_app_data {
-        let base = PathBuf::from(local_app_data);
-        for version in [
-            "Python313",
-            "Python312",
-            "Python311",
-            "Python310",
-            "Python39",
-        ] {
-            preferred.push(
-                base.join("Programs")
-                    .join("Python")
-                    .join(version)
-                    .join("python.exe"),
+    let directory = |key: &str| {
+        env.get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+            .map(PathBuf::from)
+    };
+    let local = directory("LocalAppData");
+    let roaming = directory("AppData");
+    let home = directory("USERPROFILE");
+    let mut paths = Vec::new();
+    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = directory(key) {
+            installation(&mut paths, base.join("Python"));
+            interpreters(
+                &mut paths,
+                &base,
+                &[
+                    "Python311",
+                    "Python312",
+                    "Python313",
+                    "Anaconda3",
+                    "Miniconda3",
+                ],
             );
         }
-        preferred.push(
-            base.join("Programs")
-                .join("Python")
-                .join("Launcher")
-                .join("py.exe"),
-        );
-        preferred.push(
-            base.join("Programs")
-                .join("Python")
-                .join("Python312")
-                .join("python.exe"),
-        );
-        preferred.push(
-            base.join("Programs")
-                .join("Python")
-                .join("Python311")
-                .join("python.exe"),
-        );
-        low_priority.push(
-            base.join("Microsoft")
-                .join("WindowsApps")
-                .join("python.exe"),
-        );
-        low_priority.push(
-            base.join("Microsoft")
-                .join("WindowsApps")
-                .join("python3.exe"),
-        );
+    }
+    if let Some(base) = &local {
+        installation(&mut paths, base.join("Programs").join("Python"));
     }
 
-    if let Some(app_data) = app_data {
-        let roaming = PathBuf::from(app_data);
-        preferred.push(roaming.join("Python").join("Python312").join("python.exe"));
-        preferred.push(roaming.join("Python").join("Python311").join("python.exe"));
-        preferred.push(
-            roaming
-                .join("pyenv")
-                .join("pyenv-win")
-                .join("shims")
-                .join("python.exe"),
-        );
-        preferred.push(
-            roaming
-                .join("pyenv")
-                .join("pyenv-win")
-                .join("shims")
-                .join("python3.exe"),
-        );
-        preferred.push(
-            roaming
-                .join("pyenv")
-                .join("pyenv-win")
-                .join("bin")
-                .join("pyenv.bat"),
+    let versions = ["Python312", "Python311"];
+    if let Some(base) = roaming {
+        interpreters(&mut paths, &base.join("Python"), &versions);
+        let pyenv = base.join("pyenv").join("pyenv-win");
+        aliases(&mut paths, pyenv.join("shims"));
+        paths.push(pyenv.join("bin").join("pyenv.bat"));
+    }
+    if let Some(home) = home {
+        let root = home
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("Python");
+        interpreters(&mut paths, &root, &versions);
+        interpreters(&mut paths, &home, &["miniconda3", "anaconda3"]);
+        aliases(
+            &mut paths,
+            home.join(".pyenv").join("pyenv-win").join("shims"),
         );
     }
-
-    if let Some(user_profile) = user_profile {
-        let home = PathBuf::from(user_profile);
-        preferred.push(
-            home.join("AppData")
-                .join("Local")
-                .join("Programs")
-                .join("Python")
-                .join("Python312")
-                .join("python.exe"),
-        );
-        preferred.push(
-            home.join("AppData")
-                .join("Local")
-                .join("Programs")
-                .join("Python")
-                .join("Python311")
-                .join("python.exe"),
-        );
-        preferred.push(home.join("miniconda3").join("python.exe"));
-        preferred.push(home.join("anaconda3").join("python.exe"));
-        preferred.push(
-            home.join(".pyenv")
-                .join("pyenv-win")
-                .join("shims")
-                .join("python.exe"),
-        );
-        preferred.push(
-            home.join(".pyenv")
-                .join("pyenv-win")
-                .join("shims")
-                .join("python3.exe"),
-        );
+    // Store aliases are lower priority than the interpreters above.
+    if let Some(base) = local {
+        aliases(&mut paths, base.join("Microsoft").join("WindowsApps"));
     }
-
-    preferred.extend(low_priority);
-    preferred
+    paths
 }
 
 #[cfg(target_os = "windows")]
@@ -559,32 +459,13 @@ fn windows_python_candidate_dedupe_key(candidate: &PythonCandidate) -> String {
     format!("{}|{}", program, args)
 }
 
-fn dedupe_python_candidates(candidates: Vec<PythonCandidate>) -> Vec<PythonCandidate> {
+fn dedupe_python_candidates(mut candidates: Vec<PythonCandidate>) -> Vec<PythonCandidate> {
+    let mut seen = std::collections::HashSet::new();
     #[cfg(target_os = "windows")]
-    {
-        let mut seen = std::collections::HashSet::new();
-        let mut deduped = Vec::new();
-        for candidate in candidates {
-            let key = windows_python_candidate_dedupe_key(&candidate);
-            if seen.insert(key) {
-                deduped.push(candidate);
-            }
-        }
-        return deduped;
-    }
-
+    candidates.retain(|candidate| seen.insert(windows_python_candidate_dedupe_key(candidate)));
     #[cfg(not(target_os = "windows"))]
-    {
-        let mut seen = std::collections::HashSet::new();
-        let mut deduped = Vec::new();
-        for candidate in candidates {
-            let key = candidate.display();
-            if seen.insert(key) {
-                deduped.push(candidate);
-            }
-        }
-        deduped
-    }
+    candidates.retain(|candidate| seen.insert(candidate.display()));
+    candidates
 }
 
 fn python_resolution_hint(diagnostics: &PythonDiscoveryDiagnostics) -> Option<String> {
@@ -592,19 +473,12 @@ fn python_resolution_hint(diagnostics: &PythonDiscoveryDiagnostics) -> Option<St
         return None;
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        return Some(
-            "Python was not resolved. Try `py -3`, `python`, set `BAMBOO_PYTHON`, or install Python 3 and restart Bamboo.".to_string(),
-        );
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Some(
-            "Python was not resolved. Try `python3`, set `BAMBOO_PYTHON`, or install Python 3 and restart Bamboo.".to_string(),
-        )
-    }
+    let hint = if cfg!(target_os = "windows") {
+        "Python was not resolved. Try `py -3`, `python`, set `BAMBOO_PYTHON`, or install Python 3 and restart Bamboo."
+    } else {
+        "Python was not resolved. Try `python3`, set `BAMBOO_PYTHON`, or install Python 3 and restart Bamboo."
+    };
+    Some(hint.to_string())
 }
 
 fn finalize_python_diagnostics(
@@ -630,31 +504,31 @@ fn python_candidate_sequence(
 
     let mut candidates = Vec::new();
     if let Some(configured_path) = configured.clone() {
-        candidates.push(PythonCandidate::configured(configured_path));
+        candidates.push(PythonCandidate::command("configured", configured_path, &[]));
+    }
+
+    for (key, source) in [
+        ("VIRTUAL_ENV", "virtual_env"),
+        ("CONDA_PREFIX", "conda_env"),
+    ] {
+        let Some(root) = env.get(key).filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let mut path = PathBuf::from(root);
+        #[cfg(target_os = "windows")]
+        {
+            if key == "VIRTUAL_ENV" {
+                path.push("Scripts");
+            }
+            path.push("python.exe");
+        }
+        #[cfg(not(target_os = "windows"))]
+        path.extend(["bin", "python"]);
+        candidates.push(PythonCandidate::hinted_path(source, path));
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(virtual_env) = env
-            .get("VIRTUAL_ENV")
-            .filter(|value| !value.trim().is_empty())
-        {
-            candidates.push(PythonCandidate::hinted_path(
-                "virtual_env",
-                PathBuf::from(virtual_env)
-                    .join("Scripts")
-                    .join("python.exe"),
-            ));
-        }
-        if let Some(conda_prefix) = env
-            .get("CONDA_PREFIX")
-            .filter(|value| !value.trim().is_empty())
-        {
-            candidates.push(PythonCandidate::hinted_path(
-                "conda_env",
-                PathBuf::from(conda_prefix).join("python.exe"),
-            ));
-        }
         candidates.push(PythonCandidate::command("launcher", "py", &["-3"]));
         candidates.push(PythonCandidate::command("path", "py", &[]));
         candidates.push(PythonCandidate::command("path", "python", &[]));
@@ -666,38 +540,12 @@ fn python_candidate_sequence(
 
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(virtual_env) = env
-            .get("VIRTUAL_ENV")
-            .filter(|value| !value.trim().is_empty())
-        {
-            candidates.push(PythonCandidate::hinted_path(
-                "virtual_env",
-                PathBuf::from(virtual_env).join("bin").join("python"),
-            ));
-        }
-        if let Some(conda_prefix) = env
-            .get("CONDA_PREFIX")
-            .filter(|value| !value.trim().is_empty())
-        {
-            candidates.push(PythonCandidate::hinted_path(
-                "conda_env",
-                PathBuf::from(conda_prefix).join("bin").join("python"),
-            ));
-        }
         candidates.push(PythonCandidate::command("path", "python3", &[]));
         candidates.push(PythonCandidate::command("path", "python", &[]));
     }
-
     #[cfg(target_os = "macos")]
-    {
-        candidates.push(PythonCandidate::hinted_path(
-            "common_path",
-            "/opt/homebrew/bin/python3",
-        ));
-        candidates.push(PythonCandidate::hinted_path(
-            "common_path",
-            "/usr/local/bin/python3",
-        ));
+    for path in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        candidates.push(PythonCandidate::hinted_path("common_path", path));
     }
 
     (dedupe_python_candidates(candidates), configured)
@@ -1155,7 +1003,7 @@ pub fn preferred_bash_shell() -> ShellCommand {
     #[cfg(target_os = "windows")]
     {
         static WINDOWS_SHELL: OnceLock<ShellCommand> = OnceLock::new();
-        return WINDOWS_SHELL
+        WINDOWS_SHELL
             .get_or_init(|| {
                 if let Some(bash) = find_git_bash() {
                     ShellCommand {
@@ -1169,7 +1017,7 @@ pub fn preferred_bash_shell() -> ShellCommand {
                     }
                 }
             })
-            .clone();
+            .clone()
     }
 
     #[cfg(not(target_os = "windows"))]

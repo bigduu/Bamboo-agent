@@ -44,17 +44,12 @@ impl Batch<'_> {
         let work_id = a.work_id.clone();
         snapshot.submissions.insert(id.clone(), submission);
         if !stale {
-            let work = snapshot.tickets.get_mut(&work_id).expect("work");
+            let (assignment, work) = snapshot.revise_attempt(assignment_id)?;
             work.state = WorkState::Submitted;
             work.current_submission = Some(id);
             work.active_assignment = None;
-            touch(work, seq);
-            let assignment = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
+            work.touch(seq);
             assignment.state = AssignmentState::Submitted;
-            assignment.touch(seq);
             invalidate_requests(snapshot, &work_id);
         }
         Ok(())
@@ -75,36 +70,32 @@ impl Batch<'_> {
         let submission = snapshot
             .submissions
             .get(submission_id)
-            .ok_or_else(|| Error::invalid("submission missing"))?;
-        if work.state != WorkState::Submitted
-            || work.current_submission.as_deref() != Some(submission_id)
-            || submission.work_id != work_id
-            || submission.stale
-            || submission.generation != work.generation
-            || submission.contract_revision != work.contract_revision
-            || evidence.is_empty()
-            || dependencies(snapshot, work)? != submission.dependency_inputs
-            || has_unresolved_effects(&submission.effects)
-        {
-            return Err(Error::invalid(
-                "acceptance requires current exact submission and evidence",
-            ));
-        }
+            .or_invalid("submission missing")?;
+        Error::invalid_if(
+            work.state != WorkState::Submitted
+                || work.current_submission.as_deref() != Some(submission_id)
+                || submission.work_id != work_id
+                || submission.stale
+                || !submission.matches_work_revision(work)
+                || evidence.is_empty()
+                || dependencies(snapshot, work)? != submission.dependency_inputs
+                || !submission.effects_settled(),
+            "acceptance requires current exact submission and evidence",
+        )?;
         let source_assignment =
             crate::controls::matching_submission_assignment(snapshot, work, submission)
                 .ok_or_else(|| {
                     Error::denied("acceptance Assignment differs from the exact Submission")
                 })?;
-        if !source_assignment.process_stopped {
-            return Err(Error::blocked(
-                "acceptance awaits host-confirmed process stop for the exact Assignment",
-            ));
-        }
+        Error::block_if(
+            !source_assignment.process_stopped,
+            "acceptance awaits host-confirmed process stop for the exact Assignment",
+        )?;
         crate::submission_verification::check_acceptance(work, submission)?;
         let work = snapshot.tickets.get_mut(work_id).expect("work");
         work.state = WorkState::Accepted;
         work.accepted_submission = Some(submission_id.to_owned());
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 
@@ -116,22 +107,20 @@ impl Batch<'_> {
             self.authority.user()?;
         }
         let completed = snapshot.completed_objectives();
-        if goal.kind != TicketKind::Goal
-            || evidence.is_empty()
-            || goal.state == WorkState::Cancelled
-            || snapshot
-                .tickets
-                .values()
-                .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id))
-        {
-            return Err(Error::invalid(
-                "Goal requires its own evidence and accepted children",
-            ));
-        }
+        Error::invalid_if(
+            goal.kind != TicketKind::Goal
+                || evidence.is_empty()
+                || goal.state == WorkState::Cancelled
+                || snapshot
+                    .tickets
+                    .values()
+                    .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id)),
+            "Goal requires its own evidence and accepted children",
+        )?;
         let goal = snapshot.tickets.get_mut(goal_id).expect("goal");
         goal.state = WorkState::Accepted;
         goal.blocked = None;
-        touch(goal, snapshot.seq);
+        goal.touch(snapshot.seq);
         Ok(())
     }
 
@@ -146,7 +135,7 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(work_id)
-            .ok_or_else(|| Error::invalid("work missing"))?;
+            .or_invalid("work missing")?;
         if work.state != WorkState::Submitted
             || work.current_submission.as_deref() != Some(submission_id)
             || reason.is_empty()
@@ -155,7 +144,7 @@ impl Batch<'_> {
         }
         work.state = WorkState::Ready;
         work.current_submission = None;
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 }

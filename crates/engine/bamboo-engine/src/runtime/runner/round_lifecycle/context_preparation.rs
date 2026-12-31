@@ -33,9 +33,10 @@ use bamboo_compression::{
 use bamboo_config::{
     ContextManagementConfig, ContextManagementFallbackStrategy, ContextManagementStrategy,
 };
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, ContextBlockType, HookPayload, ModelContextResetReason,
-    ResponseOccurrence, RetrievalWindowCheckpointOutcome, TokenUsageBreakdown,
+    ResponseOccurrence, ResultContext, RetrievalWindowCheckpointOutcome, TokenUsageBreakdown,
     MAX_MODEL_CONTEXT_EVENTS, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use bamboo_llm::provider::{queued_identity_for, queued_snapshot_for, QueuedRouteIdentity};
@@ -54,7 +55,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::prompt_context::{
     strip_existing_env_context, strip_existing_skill_context, strip_existing_tool_guide_context,
 };
-use super::stream_execution::ProjectionContextHashes;
+use super::stream_execution::{ProjectionContextHashes, RequestProjection};
 
 use crate::runtime::context_compaction::recovery::{
     Dispatch, Pressure, Reason, Recovery, RecoveryAction,
@@ -67,7 +68,7 @@ mod summary_recovery;
 pub(super) mod tool_output_pruning;
 mod transforms;
 
-use summary::maybe_apply_summary_context_compression_with_budget;
+use summary::apply_summary_compression;
 
 const FORCE_CONTEXT_COMPRESSION_PERCENT: f64 = 98.0;
 const MODEL_CONTEXT_RETENTION_PERCENT: u32 = 25;
@@ -94,9 +95,7 @@ struct ManualArchiveRejection {
 
 fn manual_archive_rejections(session: &Session) -> Vec<ManualArchiveRejection> {
     session
-        .metadata
-        .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
-        .and_then(|value| serde_json::from_str(value).ok())
+        .metadata_json(MANUAL_ARCHIVE_REJECTIONS_KEY)
         .unwrap_or_default()
 }
 
@@ -106,10 +105,8 @@ fn manual_archive_rejections(session: &Session) -> Vec<ManualArchiveRejection> {
 const LAST_PRESSURE_LEVEL_KEY: &str = "context_pressure_last_level";
 
 fn pending_manual_archive_request(session: &Session) -> Option<ResponseOccurrence> {
-    let last_consumed = session
-        .metadata
-        .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-        .and_then(|value| serde_json::from_str::<ResponseOccurrence>(value).ok());
+    let last_consumed =
+        session.metadata_json::<ResponseOccurrence>(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY);
     let mut current_batch = HashMap::new();
     let mut latest_completed = None;
 
@@ -118,9 +115,7 @@ fn pending_manual_archive_request(session: &Session) -> Option<ResponseOccurrenc
     // IDs may be reused in later rounds, including by a different tool, so a
     // result must never match an older assistant batch merely by ID.
     let tail_start = session
-        .messages
-        .iter()
-        .rposition(|message| message.role == Role::User)
+        .last_user_message_index()
         .map_or(0, |index| index + 1);
     for message in &session.messages[tail_start..] {
         match message.role {
@@ -167,15 +162,29 @@ fn mark_manual_archive_request_consumed(
     session: &mut Session,
     request: &ResponseOccurrence,
 ) -> Result<(), AgentError> {
-    let serialized = serde_json::to_string(request).map_err(|error| {
-        AgentError::Budget(format!(
-            "failed to serialize archive_context occurrence marker: {error}"
-        ))
-    })?;
-    session
-        .metadata
-        .insert(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY.to_string(), serialized);
+    let serialized = serde_json::to_string(request).map_err_context(
+        "failed to serialize archive_context occurrence marker",
+        AgentError::Budget,
+    )?;
+    session.set_raw_metadata(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY, serialized);
     Ok(())
+}
+
+fn apply_archive_rejection(
+    messages: &mut [Message],
+    request: &ResponseOccurrence,
+    reason: &str,
+) -> bool {
+    let Some(result) = messages.iter_mut().find(|message| {
+        message.id == request.tool_result_message_id
+            && message.tool_call_id.as_deref() == Some(request.tool_call_id.as_str())
+            && message.role == Role::Tool
+    }) else {
+        return false;
+    };
+    result.tool_success = Some(false);
+    result.content = format!("archive_context rejected: {reason}");
+    true
 }
 
 fn surface_manual_archive_rejection(
@@ -183,18 +192,12 @@ fn surface_manual_archive_rejection(
     request: &ResponseOccurrence,
     reason: &str,
 ) -> Result<(), AgentError> {
-    let Some(result) = session.messages.iter_mut().find(|message| {
-        message.id == request.tool_result_message_id
-            && message.tool_call_id.as_deref() == Some(request.tool_call_id.as_str())
-            && message.role == Role::Tool
-    }) else {
+    if !apply_archive_rejection(&mut session.messages, request, reason) {
         return Err(AgentError::Budget(format!(
             "archive_context result occurrence {} is missing; request remains retryable",
             request.tool_result_message_id
         )));
-    };
-    result.tool_success = Some(false);
-    result.content = format!("archive_context rejected: {reason}");
+    }
     let mut rejections = manual_archive_rejections(session);
     rejections.retain(|rejection| rejection.occurrence != *request);
     rejections.push(ManualArchiveRejection {
@@ -204,14 +207,11 @@ fn surface_manual_archive_rejection(
     if rejections.len() > MAX_MANUAL_ARCHIVE_REJECTIONS {
         rejections.drain(..rejections.len() - MAX_MANUAL_ARCHIVE_REJECTIONS);
     }
-    let serialized = serde_json::to_string(&rejections).map_err(|error| {
-        AgentError::Budget(format!(
-            "failed to serialize archive_context rejection ledger: {error}"
-        ))
-    })?;
-    session
-        .metadata
-        .insert(MANUAL_ARCHIVE_REJECTIONS_KEY.to_string(), serialized);
+    let serialized = serde_json::to_string(&rejections).map_err_context(
+        "failed to serialize archive_context rejection ledger",
+        AgentError::Budget,
+    )?;
+    session.set_raw_metadata(MANUAL_ARCHIVE_REJECTIONS_KEY, serialized);
     Ok(())
 }
 
@@ -220,16 +220,22 @@ fn apply_manual_archive_rejection_overlays(
     messages: &mut [Message],
 ) {
     for rejection in rejections {
-        if let Some(result) = messages.iter_mut().find(|message| {
-            message.id == rejection.occurrence.tool_result_message_id
-                && message.tool_call_id.as_deref()
-                    == Some(rejection.occurrence.tool_call_id.as_str())
-                && message.role == Role::Tool
-        }) {
-            result.tool_success = Some(false);
-            result.content = format!("archive_context rejected: {}", rejection.reason);
-        }
+        apply_archive_rejection(messages, &rejection.occurrence, &rejection.reason);
     }
+}
+
+fn stage_archive_rejection(
+    session: &mut Session,
+    request: &ResponseOccurrence,
+    reason: &str,
+) -> Result<(), AgentError> {
+    surface_manual_archive_rejection(session, request, reason)?;
+    mark_manual_archive_request_consumed(session, request)?;
+    session
+        .metadata
+        .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+    session.reset_model_context_epoch(ModelContextResetReason::ExplicitHistoryRewrite);
+    Ok(())
 }
 
 async fn emit_manual_archive_rejection_correction(
@@ -246,6 +252,35 @@ async fn emit_manual_archive_rejection_correction(
         .await;
 }
 
+// Hosts report why a checkpoint failed. Round preparation propagates the
+// original error. Both must consume the same occurrence before returning.
+async fn reject_unsupported_archive(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    request: Option<&ResponseOccurrence>,
+    event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    checkpoint_context: Option<&str>,
+) -> Result<(), AgentError> {
+    let Some(request) = request else {
+        return Ok(());
+    };
+    let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
+    if config.persistence.is_some() {
+        let result =
+            checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx)
+                .await;
+        if let Some(context) = checkpoint_context {
+            result.map_err_context(context, AgentError::Budget)?;
+        } else {
+            result?;
+        }
+    } else {
+        stage_archive_rejection(session, request, reason)?;
+        emit_manual_archive_rejection_correction(event_tx, request, reason).await;
+    }
+    Err(AgentError::Budget(format!("archive_context {reason}")))
+}
+
 fn checkpoint_manual_archive_outcome<'a>(
     session: &'a mut Session,
     config: &'a AgentLoopConfig,
@@ -253,9 +288,7 @@ fn checkpoint_manual_archive_outcome<'a>(
     rejection_reason: Option<&'a str>,
     event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
 ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
-    // This path carries multiple complete Session snapshots across persistence
-    // awaits. Keep that state on the heap so merely compiling the manual
-    // archive branch does not inflate every ordinary agent-run stack frame.
+    // Keep the staged snapshot off ordinary agent-run stack frames.
     Box::pin(async move {
         let Some(persistence) = config.persistence.as_ref() else {
             return Err(AgentError::Budget(
@@ -263,129 +296,71 @@ fn checkpoint_manual_archive_outcome<'a>(
                 .to_string(),
         ));
         };
-        let Some(reason) = rejection_reason else {
-            let mut candidate_base = session.clone();
-            for attempt in 0..=MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
-                if attempt > 0
-                    && pending_manual_archive_request(&candidate_base).as_ref() != Some(request)
-                {
-                    let already_committed = candidate_base
-                        .metadata
-                        .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-                        .and_then(|value| serde_json::from_str::<ResponseOccurrence>(value).ok())
-                        .as_ref()
-                        == Some(request);
-                    *session = candidate_base;
-                    if already_committed {
-                        return Ok(());
-                    }
-                    return Err(AgentError::Budget(
-                        "archive_context consumption checkpoint observed a newer durable outcome; the stale request was not overwritten"
-                            .to_string(),
-                    ));
-                }
-
-                let expected_base = candidate_base;
-                let mut staged = expected_base.clone();
-                mark_manual_archive_request_consumed(&mut staged, request)?;
-                match persistence
-                    .checkpoint_manual_archive_consumption(&expected_base, &mut staged)
-                    .await
-                    .map_err(|error| {
-                        AgentError::Budget(format!(
-                            "archive_context outcome checkpoint failed; request remains retryable: {error}"
-                        ))
-                    })? {
-                    RetrievalWindowCheckpointOutcome::Committed => {
-                        *session = staged;
-                        return Ok(());
-                    }
-                    RetrievalWindowCheckpointOutcome::Rebased
-                        if attempt < MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES =>
-                    {
-                        candidate_base = staged;
-                        *session = candidate_base.clone();
-                    }
-                    RetrievalWindowCheckpointOutcome::Rebased => {
-                        *session = staged;
-                        return Err(AgentError::Budget(format!(
-                            "archive_context consumption checkpoint could not stabilize after {} durable rebase retries",
-                            MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES
-                        )));
-                    }
-                }
-            }
-
-            unreachable!("bounded archive_context consumption checkpoint loop must return")
+        let action = if rejection_reason.is_some() {
+            "rejection"
+        } else {
+            "consumption"
         };
-
-        let mut candidate_base = session.clone();
         for attempt in 0..=MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
-            if attempt > 0
-                && pending_manual_archive_request(&candidate_base).as_ref() != Some(request)
-            {
-                let already_committed = candidate_base
-                    .metadata
-                    .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-                    .and_then(|value| serde_json::from_str::<ResponseOccurrence>(value).ok())
+            // A rebase supplies the next durable base. If someone already
+            // consumed this occurrence, only acknowledge the same outcome.
+            if attempt > 0 && pending_manual_archive_request(session).as_ref() != Some(request) {
+                let same = session
+                    .metadata_json::<ResponseOccurrence>(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
                     .as_ref()
                     == Some(request)
-                    && candidate_base.messages.iter().any(|message| {
-                        message.id == request.tool_result_message_id
-                            && message.tool_call_id.as_deref()
-                                == Some(request.tool_call_id.as_str())
-                            && message.tool_success == Some(false)
-                            && message.content == format!("archive_context rejected: {reason}")
+                    && rejection_reason.is_none_or(|reason| {
+                        session.messages.iter().any(|message| {
+                            message.id == request.tool_result_message_id
+                                && message.tool_call_id.as_deref()
+                                    == Some(request.tool_call_id.as_str())
+                                && message.tool_success == Some(false)
+                                && message.content == format!("archive_context rejected: {reason}")
+                        })
                     });
-                *session = candidate_base;
-                if already_committed {
-                    emit_manual_archive_rejection_correction(event_tx, request, reason).await;
-                    return Ok(());
+                if !same {
+                    return Err(AgentError::Budget(format!(
+                        "archive_context {action} checkpoint observed a newer durable outcome; the stale request was not overwritten"
+                    )));
                 }
-                return Err(AgentError::Budget(
-                "archive_context rejection checkpoint observed a newer durable outcome; the stale request was not overwritten"
-                    .to_string(),
-            ));
+                break;
             }
 
-            let expected_base = candidate_base;
-            let mut staged = expected_base.clone();
-            surface_manual_archive_rejection(&mut staged, request, reason)?;
-            mark_manual_archive_request_consumed(&mut staged, request)?;
-            staged
-                .metadata
-                .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-            staged.reset_model_context_epoch(ModelContextResetReason::ExplicitHistoryRewrite);
-            match persistence
-            .checkpoint_manual_archive_rejection(&expected_base, &mut staged)
-            .await
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "archive_context rejection checkpoint failed; request remains retryable: {error}"
-                ))
-            })? {
-            RetrievalWindowCheckpointOutcome::Committed => {
-                *session = staged;
-                emit_manual_archive_rejection_correction(event_tx, request, reason).await;
-                return Ok(());
+            let mut staged = session.clone();
+            let outcome = if let Some(reason) = rejection_reason {
+                stage_archive_rejection(&mut staged, request, reason)?;
+                persistence
+                    .checkpoint_manual_archive_rejection(session, &mut staged)
+                    .await
+                    .map_err_context(
+                        "archive_context rejection checkpoint failed; request remains retryable",
+                        AgentError::Budget,
+                    )?
+            } else {
+                mark_manual_archive_request_consumed(&mut staged, request)?;
+                persistence
+                    .checkpoint_manual_archive_consumption(session, &mut staged)
+                    .await
+                    .map_err_context(
+                        "archive_context outcome checkpoint failed; request remains retryable",
+                        AgentError::Budget,
+                    )?
+            };
+            *session = staged;
+            if matches!(outcome, RetrievalWindowCheckpointOutcome::Committed) {
+                break;
             }
-            RetrievalWindowCheckpointOutcome::Rebased
-                if attempt < MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES =>
-            {
-                candidate_base = staged;
-                *session = candidate_base.clone();
-            }
-            RetrievalWindowCheckpointOutcome::Rebased => {
-                *session = staged;
+            if attempt == MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
                 return Err(AgentError::Budget(format!(
-                    "archive_context rejection checkpoint could not stabilize after {} durable rebase retries",
+                    "archive_context {action} checkpoint could not stabilize after {} durable rebase retries",
                     MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES
                 )));
             }
         }
+        if let Some(reason) = rejection_reason {
+            emit_manual_archive_rejection_correction(event_tx, request, reason).await;
         }
-
-        unreachable!("bounded archive_context rejection checkpoint loop must return")
+        Ok(())
     })
 }
 
@@ -569,7 +544,7 @@ fn fit_context(
     } else {
         prepare_hybrid_context_with_fixed_tokens(session, budget, counter, fixed_tokens)
     };
-    result.map_err(|error| AgentError::Budget(error.to_string()))
+    result.map_err_text(AgentError::Budget)
 }
 
 fn observe_compaction(
@@ -726,7 +701,7 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
         .and_then(|i| serde_json::from_str::<serde_json::Value>(&lower[i..]).ok())
     {
         let error = reply.get("error").unwrap_or(&reply);
-        if let Some(param) = error.get("param").and_then(|v| v.as_str()) {
+        if let Some(param) = error.str_field("param") {
             if !matches!(
                 param,
                 "reasoning_effort"
@@ -742,17 +717,13 @@ fn summary_reasoning_rejected(error: &BudgetError) -> bool {
                 return false;
             }
             if matches!(
-                error.get("code").and_then(|v| v.as_str()),
+                error.str_field("code"),
                 Some("unsupported_value" | "invalid_value" | "unsupported_parameter")
             ) {
                 return true;
             }
         }
-        error
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
+        error.str_field("message").unwrap_or_default().to_owned()
     } else {
         lower
     };
@@ -922,17 +893,10 @@ fn emit_context_pressure_notification(
         ContextManagementStrategy::StateFirst => "state_first",
     };
     let dedup_key = format!("{strategy_label}:{level}");
-    if session
-        .metadata
-        .get(LAST_PRESSURE_LEVEL_KEY)
-        .map(String::as_str)
-        == Some(dedup_key.as_str())
-    {
+    if session.raw_metadata(LAST_PRESSURE_LEVEL_KEY) == Some(dedup_key.as_str()) {
         return;
     }
-    session
-        .metadata
-        .insert(LAST_PRESSURE_LEVEL_KEY.to_string(), dedup_key);
+    session.set_raw_metadata(LAST_PRESSURE_LEVEL_KEY, dedup_key);
 
     let _ = tx.try_send(AgentEvent::ContextPressureNotification {
         percent: pct,
@@ -1009,12 +973,7 @@ async fn checkpoint_retrieval_overflow_prompt_degradation(
         };
         match persistence
             .checkpoint_prompt_rewrite(&expected_base, &mut staged)
-            .await
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "retrieval-window prompt degradation checkpoint failed; overflow recovery remains retryable: {error}"
-                ))
-            })? {
+            .await.map_err_context("retrieval-window prompt degradation checkpoint failed; overflow recovery remains retryable", AgentError::Budget)? {
             RetrievalWindowCheckpointOutcome::Committed => {
                 *session = staged;
                 return Ok(observed_sections);
@@ -1041,25 +1000,13 @@ fn build_compression_context_blocks(
     app_data_dir: Option<&std::path::Path>,
 ) -> Vec<ContextBlock> {
     let mut blocks = Vec::new();
-    if let Some(block) = build_active_workflow_context_block(session) {
-        blocks.push(block);
-    }
-    if let Some(block) = build_task_list_context_block(session) {
-        blocks.push(block);
-    }
-    if let Some(block) = build_external_memory_context_block(session) {
-        blocks.push(block);
-    }
-    if let Some(block) = build_project_resources_context_block(session) {
-        blocks.push(block);
-    }
+    blocks.extend(build_active_workflow_context_block(session));
+    blocks.extend(build_task_list_context_block(session));
+    blocks.extend(build_external_memory_context_block(session));
+    blocks.extend(build_project_resources_context_block(session));
     // Plan blocks come straight from session state, not reparsed markers.
-    if let Some(block) = build_plan_runtime_context_block(session, app_data_dir) {
-        blocks.push(block);
-    }
-    if let Some(block) = build_plan_mode_context_block(session) {
-        blocks.push(block);
-    }
+    blocks.extend(build_plan_runtime_context_block(session, app_data_dir));
+    blocks.extend(build_plan_mode_context_block(session));
     blocks
 }
 
@@ -1069,8 +1016,7 @@ fn merge_compression_instructions(
 ) -> Option<String> {
     let hook_contexts = hook_contexts
         .into_iter()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
+        .filter_map(|text| bamboo_domain::trim_nonempty_owned(&text))
         .collect::<Vec<_>>();
     if hook_contexts.is_empty() {
         return base;
@@ -1236,10 +1182,7 @@ async fn summary_provider_input_costs<'a>(
     model_name: &str,
     counter: &dyn TokenCounter,
 ) -> (HashMap<&'a str, u32>, Vec<StoredOriginalImage<'a>>) {
-    let active = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed);
+    let active = session.uncompressed_messages();
     let native_images = active.clone().any(transforms::has_image_parts)
         && transforms::image_projection(config, llm, model_name)
             .await
@@ -1287,11 +1230,10 @@ pub(super) fn late_bound_tool_schema_reserve(
         return Ok(0);
     }
     let effective = super::stream_execution::effective_tool_schemas(session, tool_schemas);
-    let serialized = serde_json::to_string(effective.as_ref()).map_err(|error| {
-        AgentError::Budget(format!(
-            "retrieval-window could not serialize late-bound effective tool schemas: {error}"
-        ))
-    })?;
+    let serialized = serde_json::to_string(effective.as_ref()).map_err_context(
+        "retrieval-window could not serialize late-bound effective tool schemas",
+        AgentError::Budget,
+    )?;
     Ok(counter
         .count_text(&serialized)
         .saturating_add((effective.len() as u32).saturating_mul(4)))
@@ -1333,7 +1275,7 @@ impl RetrievalWindowAccountingFrame {
 
         // Only report aggregate provider costs. The originating request stays
         // protected even if a runtime continuation is the newest User row.
-        let active = session.messages.iter().filter(|m| !m.compressed);
+        let active = session.uncompressed_messages();
         let cost = |m: &Message| self.accounting.provider_message_tokens[&m.id];
         let system_tokens: u32 = active
             .clone()
@@ -1385,13 +1327,9 @@ fn retrieval_trigger_label(trigger_type: &CompressionTriggerType) -> &'static st
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn retrieval_window_preflight(
     session: &Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
+    projection: RequestProjection<'_>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
 ) -> Result<RetrievalWindowPreflight, AgentError> {
@@ -1399,17 +1337,9 @@ async fn retrieval_window_preflight(
     // Native images use the same coarse estimate as candidate accounting so
     // their presence alone does not force an archive below the trigger.
     let prepared = all_active_prepared_context(session, budget, counter);
-    let projected = super::stream_execution::project_request_usage(
-        session,
-        &prepared,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-    )
-    .await?;
+    let projected = projection.measure(session, &prepared, None).await?;
     let late_bound_tool_tokens =
-        late_bound_tool_schema_reserve(session, tool_schemas, &projected, counter)?;
+        late_bound_tool_schema_reserve(session, projection.tool_schemas, &projected, counter)?;
     Ok(RetrievalWindowPreflight {
         active_tokens: projected
             .input_tokens
@@ -1474,17 +1404,19 @@ fn source_snapshot_growth(
     snapshot_reservation(counter, &after).saturating_sub(existing)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn build_retrieval_window_accounting_frame(
     session: &Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
+    projection: RequestProjection<'_>,
     session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
 ) -> Result<RetrievalWindowAccountingFrame, AgentError> {
+    let RequestProjection {
+        config,
+        model_name,
+        tool_schemas,
+        llm,
+    } = projection;
     let active_messages = active_messages_for_budget(session);
     let mut active_ids = HashSet::new();
     for message in &active_messages {
@@ -1530,15 +1462,7 @@ async fn build_retrieval_window_accounting_frame(
         provider_message_tokens.insert(message.id.clone(), tokens);
     }
 
-    let current_projected = super::stream_execution::project_request_usage(
-        session,
-        &prepared,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-    )
-    .await?;
+    let current_projected = projection.measure(session, &prepared, None).await?;
 
     // A committed retrieval boundary resets both the model-context ledger and
     // provider-native replay lane. Plan against that exact post-reset request;
@@ -1553,15 +1477,9 @@ async fn build_retrieval_window_accounting_frame(
     post_boundary_session
         .metadata
         .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-    let post_boundary_projected = super::stream_execution::project_request_usage(
-        &post_boundary_session,
-        &prepared,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-    )
-    .await?;
+    let post_boundary_projected = projection
+        .measure(&post_boundary_session, &prepared, None)
+        .await?;
     // Isolated invocations cannot fall back to peer history or discovery.
     // Recheck the actual post-reset wire on every optimistic checkpoint retry.
     if bamboo_tools::tools::exec_command::evaluation::enabled()
@@ -1716,25 +1634,54 @@ fn ensure_compression_range(budget: &TokenBudget) -> Result<(), AgentError> {
     Ok(())
 }
 
+fn required_child_context(
+    session: &Session,
+) -> Result<Option<bamboo_domain::ChildContextBinding>, AgentError> {
+    bamboo_domain::ChildContextBinding::from_session(session).map_err_text(AgentError::Budget)
+}
+
+fn require_summary_fallback(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+) -> Result<(), AgentError> {
+    if retrieval_window_fallback_is_summary(config) {
+        return Ok(());
+    }
+    session.force_manual_compression = None;
+    Err(AgentError::Budget("compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback".to_string()))
+}
+
+fn require_applied_summary(applied: bool) -> Result<(), AgentError> {
+    if applied {
+        return Ok(());
+    }
+    Err(AgentError::Budget(
+        "explicit summary fallback could not satisfy the compact_context request".to_string(),
+    ))
+}
+
 fn retrieval_window_fallback_is_summary(config: &AgentLoopConfig) -> bool {
     config.context_management.retrieval_window.fallback_strategy
         == ContextManagementFallbackStrategy::Summary
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn maybe_prepare_retrieval_window_context(
+async fn prepare_retrieval_window(
     session: &mut Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
+    projection: RequestProjection<'_>,
     session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     trigger_type: CompressionTriggerType,
     manual_archive_request: Option<&ResponseOccurrence>,
     stage_only: bool,
 ) -> Result<RetrievalWindowPreparationOutcome, AgentError> {
+    let RequestProjection {
+        config,
+        model_name,
+        tool_schemas,
+        llm,
+    } = projection;
     let budget = config
         .context_management
         .apply_compression_policy(budget.clone());
@@ -1777,22 +1724,14 @@ async fn maybe_prepare_retrieval_window_context(
     let automatic = trigger_type == CompressionTriggerType::Auto;
     let best_effort = automatic || stage_only;
     let critical_overflow = matches!(&trigger_type, CompressionTriggerType::CriticalOverflow);
-    let preflight = retrieval_window_preflight(
-        session,
-        config,
-        model_name,
-        tool_schemas,
-        llm,
-        budget,
-        &counter,
-    )
-    .await?;
-    let below_boundary = if critical_overflow {
-        false
-    } else if !automatic {
-        preflight.active_tokens <= target_tokens
-    } else {
-        preflight.active_tokens < trigger_tokens
+    let preflight = retrieval_window_preflight(session, projection, budget, &counter).await?;
+    let below_boundary = |active_tokens: u32| {
+        !critical_overflow
+            && if automatic {
+                active_tokens < trigger_tokens
+            } else {
+                active_tokens <= target_tokens
+            }
     };
     let should_rebuild = |base: &Session| {
         // Re-evaluate after a checkpoint rebase. An incomplete summary stays
@@ -1805,7 +1744,7 @@ async fn maybe_prepare_retrieval_window_context(
                     .last()
                     .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary))
     };
-    if below_boundary && !should_rebuild(session) {
+    if below_boundary(preflight.active_tokens) && !should_rebuild(session) {
         return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
     }
     let policy = RetrievalWindowPolicy {
@@ -1856,24 +1795,10 @@ async fn maybe_prepare_retrieval_window_context(
             Box::new(candidate_base.clone())
         };
         let frame = build_retrieval_window_accounting_frame(
-            &staged,
-            config,
-            model_name,
-            session_id,
-            tool_schemas,
-            llm,
-            budget,
-            &counter,
+            &staged, projection, session_id, budget, &counter,
         )
         .await?;
-        let below_boundary = if critical_overflow {
-            false
-        } else if !automatic {
-            frame.active_tokens_without_boundary <= target_tokens
-        } else {
-            frame.active_tokens_without_boundary < trigger_tokens
-        };
-        if below_boundary && !rebuilding {
+        if below_boundary(frame.active_tokens_without_boundary) && !rebuilding {
             // A rebase is authoritative durable state. Publish the fully
             // prepared candidate too so OCR caching performed on the retry is
             // not lost when the new suffix removes the need for an archive.
@@ -2019,15 +1944,7 @@ async fn maybe_prepare_retrieval_window_context(
                     model_name,
                 )
                 .await?;
-                let projected = super::stream_execution::project_request_usage(
-                    &staged,
-                    &retained,
-                    config,
-                    tool_schemas,
-                    model_name,
-                    llm,
-                )
-                .await?;
+                let projected = projection.measure(&staged, &retained, None).await?;
                 let input = projected
                     .input_tokens
                     .saturating_add(late_bound_tool_schema_reserve(
@@ -2064,11 +1981,10 @@ async fn maybe_prepare_retrieval_window_context(
                         .expect("checked persistence")
                         .checkpoint_retrieval_window(&expected_base, &mut staged)
                         .await
-                        .map_err(|error| {
-                            AgentError::Budget(format!(
-                                "Restored history checkpoint failed: {error}"
-                            ))
-                        })?;
+                        .map_err_context(
+                            "Restored history checkpoint failed",
+                            AgentError::Budget,
+                        )?;
                     if outcome == RetrievalWindowCheckpointOutcome::Rebased {
                         *session = *staged;
                         if attempt == MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
@@ -2140,7 +2056,7 @@ async fn maybe_prepare_retrieval_window_context(
         }
         // An early archive is speculative until the complete replacement
         // request fits. Checkpoint failures below are always authoritative.
-        let projection = async {
+        let archive_result = async {
             let applied = apply_retrieval_window_plan_with_event_id(
                 &mut staged,
                 &plan,
@@ -2149,12 +2065,7 @@ async fn maybe_prepare_retrieval_window_context(
                 &frame.accounting,
                 trigger_type.clone(),
                 progress.as_ref().map(|attempt| attempt.id.as_str()),
-            )
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "retrieval-window staged application failed: {error}"
-                ))
-            })?;
+            ).map_err_context("retrieval-window staged application failed", AgentError::Budget)?;
             if applied.idempotent_replay {
                 return Err(AgentError::Budget(
                     "retrieval-window automatic route unexpectedly produced an idempotent replay"
@@ -2190,12 +2101,7 @@ async fn maybe_prepare_retrieval_window_context(
                 budget,
                 &counter,
                 plan.fixed_prompt_tokens.saturating_sub(summary_tokens),
-            )
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "retrieval-window retained context preparation failed: {error}"
-                ))
-            })?;
+            ).map_err_context("retrieval-window retained context preparation failed", AgentError::Budget)?;
             if retained.truncation_occurred || !retained.compressed_message_ids.is_empty() {
                 return Err(AgentError::Budget(format!(
                     "retrieval-window retained context required an additional transient hard-limit fit (removed_segments={}, removed_messages={})",
@@ -2205,15 +2111,7 @@ async fn maybe_prepare_retrieval_window_context(
             }
             transforms::apply_message_transforms(config, &mut retained, llm, session_id, model_name)
                 .await?;
-            let projected = super::stream_execution::project_request_usage(
-                &staged,
-                &retained,
-                config,
-                tool_schemas,
-                model_name,
-                llm,
-            )
-            .await?;
+            let projected = projection.measure(&staged, &retained, None).await?;
             let late_bound_tool_tokens =
                 late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, &counter)?;
             let projected_input_tokens = projected
@@ -2239,7 +2137,7 @@ async fn maybe_prepare_retrieval_window_context(
             ))
         }
         .await;
-        let (mut staged, retained, projected_input_tokens, archive_event_id) = projection?;
+        let (mut staged, retained, projected_input_tokens, archive_event_id) = archive_result?;
         if let Some(usage) = staged.token_usage.as_mut() {
             usage.context_pressure = budget.context_pressure(projected_input_tokens);
         }
@@ -2257,11 +2155,10 @@ async fn maybe_prepare_retrieval_window_context(
             .expect("durable retrieval requires persistence")
             .checkpoint_retrieval_window(&expected_base, &mut staged)
             .await
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "retrieval-window durable checkpoint failed before provider dispatch: {error}"
-                ))
-            })? {
+            .map_err_context(
+                "retrieval-window durable checkpoint failed before provider dispatch",
+                AgentError::Budget,
+            )? {
             RetrievalWindowCheckpointOutcome::Rebased => {
                 // `staged` is no longer the speculative archive candidate here:
                 // the persistence boundary replaced it with the latest durable
@@ -2281,20 +2178,18 @@ async fn maybe_prepare_retrieval_window_context(
             RetrievalWindowCheckpointOutcome::Committed => {}
         }
 
-        let (model_context_epoch, reset_reason) = staged
-            .model_context_state
-            .as_ref()
-            .map(|state| {
+        let (model_context_epoch, reset_reason) = staged.model_context_state.as_ref().map_or_else(
+            || (0, "unknown".to_string()),
+            |state| {
                 (
                     state.prefix_epoch,
                     state
                         .last_reset_reason
-                        .map(ModelContextResetReason::as_str)
-                        .unwrap_or("unknown")
+                        .map_or("unknown", ModelContextResetReason::as_str)
                         .to_string(),
                 )
-            })
-            .unwrap_or_else(|| (0, "unknown".to_string()));
+            },
+        );
 
         // Publish only the exact candidate that persistence committed. Every
         // fallible step above operated on an immutable base or staged clone.
@@ -2342,13 +2237,9 @@ async fn maybe_prepare_retrieval_window_context(
 /// Count provider-visible fixed cost after the same reset a summary commits.
 /// Keeping only System rows in this projection avoids charging archiveable history
 /// as fixed, while the provider seam still includes tools and runtime capsules.
-#[allow(clippy::too_many_arguments)]
 async fn summary_boundary_fixed_tokens(
     session: &Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
+    projection: RequestProjection<'_>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
     context_hashes: Option<&mut ProjectionContextHashes>,
@@ -2363,17 +2254,11 @@ async fn summary_boundary_fixed_tokens(
         .messages
         .retain(|message| message.role == Role::System && !message.compressed);
     let prepared = all_active_prepared_context(&staged, budget, counter);
-    let projected = super::stream_execution::project_request_usage_with_context_hash(
-        &staged,
-        &prepared,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-        context_hashes,
-    )
-    .await?;
-    let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
+    let projected = projection
+        .measure(&staged, &prepared, context_hashes)
+        .await?;
+    let late_bound =
+        late_bound_tool_schema_reserve(&staged, projection.tool_schemas, &projected, counter)?;
     let boundary_reserve =
         snapshot_reservation(counter, &build_history_boundary_reservation_context_block())
             .saturating_sub(projected.history_boundary_input_tokens);
@@ -2384,19 +2269,21 @@ async fn summary_boundary_fixed_tokens(
         .saturating_add(boundary_reserve))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn projected_summary_request_tokens(
     session: &Session,
     plan: &CompressionPlan,
-    config: &AgentLoopConfig,
-    model_name: &str,
+    projection: RequestProjection<'_>,
     session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
     context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> Result<(u32, PreparedContext), AgentError> {
+    let RequestProjection {
+        config,
+        model_name,
+        tool_schemas,
+        llm,
+    } = projection;
     let mut staged = Box::new(session.clone());
     apply_compression_plan(&mut staged, plan.clone());
     staged
@@ -2406,16 +2293,9 @@ async fn projected_summary_request_tokens(
     let mut prepared = fit_context(&staged, config, budget, counter, ledger.tokens)?;
     transforms::apply_message_transforms(config, &mut prepared, llm, session_id, model_name)
         .await?;
-    let projected = super::stream_execution::project_request_usage_with_context_hash(
-        &staged,
-        &prepared,
-        config,
-        tool_schemas,
-        model_name,
-        llm,
-        context_hashes,
-    )
-    .await?;
+    let projected = projection
+        .measure(&staged, &prepared, context_hashes)
+        .await?;
     let late_bound = late_bound_tool_schema_reserve(&staged, tool_schemas, &projected, counter)?;
     let native_delta = prepared.messages.iter().fold(0u32, |total, message| {
         total.saturating_add(provider_message_extra_tokens(message, counter, true))
@@ -2516,9 +2396,8 @@ fn summary_projection_attempt(
 }
 
 fn summary_prepared_provider_state(session: &Session) -> Result<serde_json::Value, AgentError> {
-    let mut state = serde_json::to_value(session).map_err(|error| {
-        AgentError::Budget(format!("cannot snapshot prepared summary state: {error}"))
-    })?;
+    let mut state = serde_json::to_value(session)
+        .map_err_context("cannot snapshot prepared summary state", AgentError::Budget)?;
     // These fields record UI/usage bookkeeping; all transcript, authority,
     // runtime-context and provider replay fields remain in the comparison.
     if let Some(object) = state.as_object_mut() {
@@ -2627,11 +2506,9 @@ pub(crate) async fn stage_user_context_compaction(
     tools: &[ToolSchema],
     provider: &Arc<dyn LLMProvider>,
 ) -> Result<bool, AgentError> {
+    let projection = RequestProjection::new(config, model, tools, provider);
     debug_assert!(config.persistence.is_none());
-    if bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
-        .is_some()
-    {
+    if required_child_context(session)?.is_some() {
         return Err(AgentError::Budget(
             "Lossy compaction is unavailable for required one-shot context".into(),
         ));
@@ -2642,35 +2519,28 @@ pub(crate) async fn stage_user_context_compaction(
         .metadata
         .remove(super::super::prompt_context::EXTERNAL_MEMORY_RENDERED_KEY);
     let id = session.id.clone();
-    let budget =
-        super::token_budget::resolve_token_budget(session, config, model, provider.as_ref()).await;
+    let budget = projection.resolve_budget(session).await;
     let staged = if config.context_management.strategy.archives_exact_history() {
         matches!(
-            Box::pin(maybe_prepare_retrieval_window_context(
+            Box::pin(prepare_retrieval_window(
                 session,
-                config,
-                model,
+                projection,
                 &id,
-                tools,
-                provider,
                 &budget,
                 None,
                 CompressionTriggerType::Manual,
                 None,
-                true,
+                true
             ))
             .await?,
             RetrievalWindowPreparationOutcome::Archived(_)
         )
     } else {
         let mut prepared = None;
-        let applied = Box::pin(maybe_apply_summary_context_compression_with_budget(
+        let applied = Box::pin(apply_summary_compression(
             session,
-            config,
-            model,
+            projection,
             &id,
-            tools,
-            provider,
             &budget,
             None,
             "user-command",
@@ -2755,11 +2625,10 @@ async fn commit_full_summary_plan(
         persistence
             .save_runtime_session(&mut staged)
             .await
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "summary checkpoint failed before publication: {error}"
-                ))
-            })?;
+            .map_err_context(
+                "summary checkpoint failed before publication",
+                AgentError::Budget,
+            )?;
     }
     *session = *staged;
     // A successful checkpoint is authoritative even when a concurrent write
@@ -2795,11 +2664,10 @@ async fn commit_message_summary_plan(
         let outcome = persistence
             .checkpoint_retrieval_window(session, &mut staged)
             .await
-            .map_err(|error| {
-                AgentError::Budget(format!(
-                    "message-summary checkpoint failed before publication: {error}"
-                ))
-            })?;
+            .map_err_context(
+                "message-summary checkpoint failed before publication",
+                AgentError::Budget,
+            )?;
         if outcome == RetrievalWindowCheckpointOutcome::Rebased {
             // A concurrent durable change invalidates both source selection and
             // the generated summary. Publish the uncompressed rebase and let the
@@ -2823,10 +2691,8 @@ pub(super) async fn maybe_apply_host_context_compression(
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
 ) -> Result<bool, AgentError> {
-    if bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
-        .is_some()
-    {
+    let projection = RequestProjection::new(config, model_name, tool_schemas, llm);
+    if required_child_context(session)?.is_some() {
         if session.force_manual_compression.is_some()
             || pending_manual_archive_request(session).is_some()
         {
@@ -2844,68 +2710,31 @@ pub(super) async fn maybe_apply_host_context_compression(
         return Ok(false);
     }
     let manual_archive_request = pending_manual_archive_request(session);
-    if !config.context_management.strategy.archives_exact_history() {
-        if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
-            if config.persistence.is_some() {
-                checkpoint_manual_archive_outcome(
-                    session,
-                    config,
-                    request,
-                    Some(reason),
-                    event_tx,
-                )
-                    .await
-                    .map_err(|error| {
-                        AgentError::Budget(format!(
-                            "archive_context requires context_management.strategy=retrieval_window or state_first. Failed to persist the rejected request marker: {error}"
-                        ))
-                    })?;
-            } else {
-                surface_manual_archive_rejection(session, request, reason)?;
-                mark_manual_archive_request_consumed(session, request)?;
-                session
-                    .metadata
-                    .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-                session.reset_model_context_epoch(ModelContextResetReason::ExplicitHistoryRewrite);
-                emit_manual_archive_rejection_correction(event_tx, request, reason).await;
-            }
-            return Err(AgentError::Budget(format!("archive_context {reason}")));
-        }
+    let exact_history = config.context_management.strategy.archives_exact_history();
+    if !exact_history {
+        let context = "archive_context requires context_management.strategy=retrieval_window or state_first. Failed to persist the rejected request marker";
+        reject_unsupported_archive(
+            session,
+            config,
+            manual_archive_request.as_ref(),
+            event_tx,
+            Some(context),
+        )
+        .await?;
     } else {
-        if let Some(request) = manual_archive_request.as_ref() {
-            let budget = super::token_budget::resolve_token_budget(
-                session,
-                config,
-                model_name,
-                llm.as_ref(),
-            )
-            .await;
-            return match Box::pin(maybe_prepare_retrieval_window_context(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                &budget,
-                event_tx,
-                CompressionTriggerType::Manual,
-                Some(request),
-                false,
-            ))
-            .await?
-            {
-                RetrievalWindowPreparationOutcome::Archived(_) => Ok(true),
-                RetrievalWindowPreparationOutcome::NotNeeded => {
-                    checkpoint_manual_archive_outcome(session, config, request, None, event_tx)
-                        .await?;
-                    Ok(false)
-                }
-                RetrievalWindowPreparationOutcome::Deferred => Ok(false),
-            };
+        if manual_archive_request.is_some() {
+            let budget = projection.resolve_budget(session).await;
+            return Ok(projection
+                .archive_for_turn(
+                    session,
+                    session_id,
+                    &budget,
+                    event_tx,
+                    manual_archive_request.as_ref(),
+                )
+                .await?
+                .is_some());
         }
-
         if session.force_manual_compression.is_none() {
             // Retrieval-window v1 commits only at the ordinary pre-turn
             // boundary. Explicit summary fallback is not an alternate
@@ -2913,51 +2742,13 @@ pub(super) async fn maybe_apply_host_context_compression(
             // actual retrieval failure or overflow recovery requests it.
             return Ok(false);
         }
-        if !retrieval_window_fallback_is_summary(config) {
-            session.force_manual_compression = None;
-            return Err(AgentError::Budget(
-                "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
-                    .to_string(),
-            ));
-        }
-
-        let budget =
-            super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref())
-                .await;
-        let applied = maybe_apply_summary_context_compression_with_budget(
-            session,
-            config,
-            model_name,
-            session_id,
-            tool_schemas,
-            llm,
-            &budget,
-            event_tx,
-            phase_label,
-            None,
-            None,
-            None,
-            &RoundSummaryDeadline::new(),
-        )
-        .await?;
-        if !applied {
-            return Err(AgentError::Budget(
-                "explicit summary fallback could not satisfy the compact_context request"
-                    .to_string(),
-            ));
-        }
-        return Ok(true);
+        require_summary_fallback(session, config)?;
     }
-
-    let budget =
-        super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref()).await;
-    maybe_apply_summary_context_compression_with_budget(
+    let budget = projection.resolve_budget(session).await;
+    let applied = apply_summary_compression(
         session,
-        config,
-        model_name,
+        projection,
         session_id,
-        tool_schemas,
-        llm,
         &budget,
         event_tx,
         phase_label,
@@ -2966,7 +2757,11 @@ pub(super) async fn maybe_apply_host_context_compression(
         None,
         &RoundSummaryDeadline::new(),
     )
-    .await
+    .await?;
+    if exact_history {
+        require_applied_summary(applied)?;
+    }
+    Ok(applied)
 }
 
 pub(crate) async fn force_overflow_context_recovery(
@@ -2978,10 +2773,8 @@ pub(crate) async fn force_overflow_context_recovery(
     llm: &Arc<dyn LLMProvider>,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
 ) -> Result<bool, AgentError> {
-    if bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
-        .is_some()
-    {
+    let projection = RequestProjection::new(config, model_name, tool_schemas, llm);
+    if required_child_context(session)?.is_some() {
         return Err(AgentError::Budget(
             bamboo_domain::ChildContextPacketError::Budget.to_string(),
         ));
@@ -3016,16 +2809,11 @@ pub(crate) async fn force_overflow_context_recovery(
     }
 
     if config.context_management.strategy.archives_exact_history() {
-        let budget =
-            super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref())
-                .await;
-        let retrieval_result = Box::pin(maybe_prepare_retrieval_window_context(
+        let budget = projection.resolve_budget(session).await;
+        let retrieval_result = Box::pin(prepare_retrieval_window(
             session,
-            config,
-            model_name,
+            projection,
             session_id,
-            tool_schemas,
-            llm,
             &budget,
             event_tx,
             CompressionTriggerType::CriticalOverflow,
@@ -3089,15 +2877,11 @@ pub(crate) async fn force_overflow_context_recovery(
         }
     }
 
-    let budget =
-        super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref()).await;
-    maybe_apply_summary_context_compression_with_budget(
+    let budget = projection.resolve_budget(session).await;
+    apply_summary_compression(
         session,
-        config,
-        model_name,
+        projection,
         session_id,
-        tool_schemas,
-        llm,
         &budget,
         event_tx,
         "overflow-recovery",
@@ -3109,51 +2893,59 @@ pub(crate) async fn force_overflow_context_recovery(
     .await
 }
 
-/// Preserve the current active transcript and let the final wire preflight
-/// enforce the window. A recovery request must not start an unreserved compaction.
-pub(super) async fn prepare_output_limit_recovery_context(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
-    session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
-) -> Result<PreparedRoundContext, AgentError> {
-    if bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
-        .is_some()
-    {
-        return prepare_round_context(
-            session,
-            config,
-            model_name,
-            session_id,
-            tool_schemas,
-            llm,
-            None,
-        )
-        .await;
+impl RequestProjection<'_> {
+    // Only a completed no-op consumes a pending manual request here.
+    // Deferred requests survive the setup boundary for the next turn.
+    async fn archive_for_turn(
+        self,
+        session: &mut Session,
+        session_id: &str,
+        budget: &TokenBudget,
+        event_tx: Option<&mpsc::Sender<AgentEvent>>,
+        request: Option<&ResponseOccurrence>,
+    ) -> Result<Option<PreparedContext>, AgentError> {
+        use RetrievalWindowPreparationOutcome::*;
+        let trigger = if request.is_some() {
+            CompressionTriggerType::Manual
+        } else {
+            CompressionTriggerType::Auto
+        };
+        // Keep shadow sessions and provider projections off ordinary agent stacks.
+        match Box::pin(prepare_retrieval_window(
+            session, self, session_id, budget, event_tx, trigger, request, false,
+        ))
+        .await?
+        {
+            Archived(prepared) => Ok(Some(prepared)),
+            Deferred => Ok(None),
+            NotNeeded => {
+                if let Some(request) = request {
+                    checkpoint_manual_archive_outcome(
+                        session,
+                        self.config,
+                        request,
+                        None,
+                        event_tx,
+                    )
+                    .await?;
+                }
+                Ok(None)
+            }
+        }
     }
-    let budget =
-        super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref()).await;
-    let counter = TiktokenTokenCounter::default();
-    let mut prepared_context = all_active_prepared_context(session, &budget, &counter);
-    transforms::apply_message_transforms_with_vision_budget(
-        config,
-        &mut prepared_context,
-        llm,
-        session_id,
-        model_name,
-        false,
-    )
-    .await?;
-    Ok(PreparedRoundContext {
-        evidence: None,
-        prepared_context,
-        budget,
-    })
+
+    pub(super) async fn resolve_budget(self, session: &mut Session) -> TokenBudget {
+        super::token_budget::resolve_token_budget(
+            session,
+            self.config,
+            self.model_name,
+            self.llm.as_ref(),
+        )
+        .await
+    }
 }
 
+#[cfg(test)]
 pub(super) async fn prepare_round_context(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -3163,15 +2955,12 @@ pub(super) async fn prepare_round_context(
     llm: &Arc<dyn LLMProvider>,
     active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
 ) -> Result<PreparedRoundContext, AgentError> {
-    prepare_round_context_with_summary_deadline(
+    prepare_dispatch_context(
         session,
-        config,
-        model_name,
+        RequestProjection::new(config, model_name, tool_schemas, llm),
         session_id,
-        tool_schemas,
-        llm,
         active_run,
-        &RoundPreparation::default(),
+        Some(&RoundPreparation::default()),
     )
     .await
 }
@@ -3292,25 +3081,28 @@ pub(super) fn refit_provider_request(
         })
 }
 
-pub(super) async fn prepare_round_context_with_summary_deadline(
+/// An absent round means output-limit recovery. Preserve the active
+/// transcript without reserving compaction or starting another summary.
+pub(super) async fn prepare_dispatch_context(
     session: &mut Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
+    projection: RequestProjection<'_>,
     session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
     active_run: Option<(&mpsc::Sender<AgentEvent>, &CancellationToken)>,
-    round: &RoundPreparation,
+    round: Option<&RoundPreparation>,
 ) -> Result<PreparedRoundContext, AgentError> {
-    let round_deadline = &round.deadline;
-    let (event_tx, cancel_token) =
-        active_run.map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
+    let RequestProjection {
+        config,
+        model_name,
+        llm,
+        ..
+    } = projection;
+    let (event_tx, cancel_token) = round
+        .and(active_run)
+        .map_or((None, None), |(events, stop)| (Some(events), Some(stop)));
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
     }
-    if let Some(binding) = bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
-    {
+    if let Some(binding) = required_child_context(session)? {
         // Required one-shot context has no lossy compression path. Project the
         // complete final IR, then omit optional background only as whole units.
         // Later rounds also fail closed when complete history no longer fits.
@@ -3353,21 +3145,13 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             prepared_context.segments_removed = omitted;
             binding
                 .validate_messages(&session.id, &prepared_context.messages)
-                .map_err(|error| AgentError::Budget(error.to_string()))?;
-            let projected = super::stream_execution::project_request_usage(
-                session,
-                &prepared_context,
-                config,
-                tool_schemas,
-                model_name,
-                llm,
-            )
-            .await?;
+                .map_err_text(AgentError::Budget)?;
+            let projected = projection.measure(session, &prepared_context, None).await?;
             if projected.input_tokens <= budget.max_request_input_tokens()
                 && projected.ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
             {
-                session.metadata.insert(
-                    "child.context_packet.provider_background_omitted.v1".into(),
+                session.set_raw_metadata(
+                    "child.context_packet.provider_background_omitted.v1",
                     omitted.to_string(),
                 );
                 return Ok(PreparedRoundContext {
@@ -3389,25 +3173,37 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
             omitted += 1;
         }
     }
+    let Some(round) = round else {
+        let budget = projection.resolve_budget(session).await;
+        let counter = TiktokenTokenCounter::default();
+        let mut prepared_context = all_active_prepared_context(session, &budget, &counter);
+        transforms::apply_message_transforms_with_vision_budget(
+            config,
+            &mut prepared_context,
+            llm,
+            session_id,
+            model_name,
+            false,
+        )
+        .await?;
+        return Ok(PreparedRoundContext {
+            evidence: None,
+            prepared_context,
+            budget,
+        });
+    };
+    let round_deadline = &round.deadline;
     let retrieval_window_enabled = config.context_management.strategy.archives_exact_history();
     let manual_archive_request = pending_manual_archive_request(session);
     if !retrieval_window_enabled {
-        if let Some(request) = manual_archive_request.as_ref() {
-            let reason = "requires context_management.strategy=retrieval_window or state_first. Use compact_context for a summary strategy";
-            if config.persistence.is_some() {
-                checkpoint_manual_archive_outcome(session, config, request, Some(reason), event_tx)
-                    .await?;
-            } else {
-                surface_manual_archive_rejection(session, request, reason)?;
-                mark_manual_archive_request_consumed(session, request)?;
-                session
-                    .metadata
-                    .remove(super::stream_execution::SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-                session.reset_model_context_epoch(ModelContextResetReason::ExplicitHistoryRewrite);
-                emit_manual_archive_rejection_correction(event_tx, request, reason).await;
-            }
-            return Err(AgentError::Budget(format!("archive_context {reason}")));
-        }
+        reject_unsupported_archive(
+            session,
+            config,
+            manual_archive_request.as_ref(),
+            event_tx,
+            None,
+        )
+        .await?;
     }
     // Let a pending manual call reach the dedicated rejection path so its
     // permanent precondition failure is durably consumed instead of replayed.
@@ -3427,182 +3223,111 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
     }
 
-    let budget =
-        super::token_budget::resolve_token_budget(session, config, model_name, llm.as_ref()).await;
+    let budget = projection.resolve_budget(session).await;
     ensure_compression_range(&budget)?;
 
     let counter = TiktokenTokenCounter::default();
     let mut boundary_prepared = None;
     let mut automatic_summary_failure = None;
 
+    let automatic = session.force_manual_compression.is_none();
+    let mut retrieval_failure = None;
     if retrieval_window_enabled {
         if let Some(jobs) = config.background_message_summaries.as_ref() {
             jobs.discard(session_id);
         }
-        if session.force_manual_compression.is_some() {
-            if !retrieval_window_fallback_is_summary(config) {
-                session.force_manual_compression = None;
-                return Err(AgentError::Budget(
-                    "compact_context requests summary compression, which is unsupported with exact history (state_first or retrieval_window). Configure fallback_strategy=summary to opt into summary fallback"
-                        .to_string(),
-                ));
-            }
-            ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
-            let fallback_applied = maybe_apply_summary_context_compression_with_budget(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                &budget,
-                event_tx,
-                "pre-turn",
-                None,
-                Some(&mut boundary_prepared),
-                cancel_token,
-                round_deadline,
-            )
-            .await?;
-            if !fallback_applied {
-                return Err(AgentError::Budget(
-                    "explicit summary fallback could not satisfy the compact_context request"
-                        .to_string(),
-                ));
-            }
-            tracing::debug!(
-                "[{}] Recomputing prepared context after explicit summary fallback",
-                session_id
-            );
-        } else if let Some(request) = manual_archive_request.as_ref() {
-            match Box::pin(maybe_prepare_retrieval_window_context(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                &budget,
-                event_tx,
-                CompressionTriggerType::Manual,
-                Some(request),
-                false,
-            ))
-            .await?
-            {
-                RetrievalWindowPreparationOutcome::Archived(prepared) => {
-                    boundary_prepared = Some(prepared)
-                }
-                RetrievalWindowPreparationOutcome::NotNeeded => {
-                    checkpoint_manual_archive_outcome(session, config, request, None, event_tx)
-                        .await?;
-                    ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
-                }
-                RetrievalWindowPreparationOutcome::Deferred => {
-                    ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
-                }
-            }
+        if !automatic {
+            require_summary_fallback(session, config)?;
         } else {
-            // Retrieval preparation carries shadow sessions and provider
-            // projections across awaits. Heap-box this opt-in branch so its
-            // future does not inflate every ordinary agent run's stack frame.
-            match Box::pin(maybe_prepare_retrieval_window_context(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                &budget,
-                event_tx,
-                CompressionTriggerType::Auto,
-                None,
-                false,
-            ))
-            .await
+            match projection
+                .archive_for_turn(
+                    session,
+                    session_id,
+                    &budget,
+                    event_tx,
+                    manual_archive_request.as_ref(),
+                )
+                .await
             {
-                Ok(RetrievalWindowPreparationOutcome::Archived(prepared)) => {
-                    boundary_prepared = Some(prepared)
-                }
-                Ok(
-                    RetrievalWindowPreparationOutcome::NotNeeded
-                    | RetrievalWindowPreparationOutcome::Deferred,
-                ) => {
-                    // OCR caching is an existing durable side effect. Delay it
-                    // until retrieval preflight has established there is no
-                    // archive transaction, so retrieval failures leave the live
-                    // Session byte-identical.
-                    ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
-                }
-                Err(error) if retrieval_window_fallback_is_summary(config) => {
+                Ok(prepared) => boundary_prepared = prepared,
+                Err(error)
+                    if manual_archive_request.is_none()
+                        && retrieval_window_fallback_is_summary(config) =>
+                {
                     tracing::warn!(
                         session_id = %session_id,
                         error = %error,
                         "retrieval-window pre-turn route failed; applying explicitly configured summary fallback"
                     );
-                    ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
-                    let fallback_applied = maybe_apply_summary_context_compression_with_budget(
-                        session,
-                        config,
-                        model_name,
-                        session_id,
-                        tool_schemas,
-                        llm,
-                        &budget,
-                        event_tx,
-                        "pre-turn-retrieval-fallback",
-                        Some(CompressionTriggerType::Auto),
-                        Some(&mut boundary_prepared),
-                        cancel_token,
-                        round_deadline,
-                    )
-                    .await?;
-                    if !fallback_applied {
-                        return Err(AgentError::Budget(format!(
-                            "retrieval-window pre-turn route failed ({error}); explicitly configured summary fallback did not apply"
-                        )));
-                    }
-                    tracing::debug!(
-                        "[{}] Recomputing prepared context after automatic summary fallback",
-                        session_id
-                    );
+                    retrieval_failure = Some(error);
                 }
                 Err(error) => return Err(error),
             }
         }
-    } else {
-        let automatic = session.force_manual_compression.is_none();
-        match maybe_apply_summary_context_compression_with_budget(
+        // OCR writes through to storage. Wait for preflight, and never
+        // overwrite an archive that already prepared its own context.
+        if boundary_prepared.is_none() {
+            ocr_cache::maybe_cache_ocr_results(session, config, session_id).await;
+        }
+    }
+
+    if !retrieval_window_enabled || !automatic || retrieval_failure.is_some() {
+        let (phase, trigger) = if retrieval_failure.is_some() {
+            (
+                "pre-turn-retrieval-fallback",
+                Some(CompressionTriggerType::Auto),
+            )
+        } else {
+            ("pre-turn", None)
+        };
+        // Only ordinary automatic summaries may fail softly.
+        let applied = match apply_summary_compression(
             session,
-            config,
-            model_name,
+            projection,
             session_id,
-            tool_schemas,
-            llm,
             &budget,
             event_tx,
-            "pre-turn",
-            None,
+            phase,
+            trigger,
             Some(&mut boundary_prepared),
             cancel_token,
             round_deadline,
         )
         .await
         {
-            Ok(true) => tracing::debug!(
-                "[{}] Recomputing prepared context after forced compression fallback",
-                session_id
-            ),
-            Ok(false) => {}
+            Ok(applied) => applied,
             Err(
                 error @ (AgentError::EmptyContextSummary
                 | AgentError::ContextSummaryGeneration(_)
                 | AgentError::ContextSummaryReasoningUnsupported
                 | AgentError::ContextSummaryOutputLimitMissing { .. }),
-            ) if automatic => {
+            ) if automatic && !retrieval_window_enabled => {
                 automatic_summary_failure = Some(error);
+                false
             }
             Err(error) => return Err(error),
+        };
+        if let Some(error) = retrieval_failure {
+            if !applied {
+                return Err(AgentError::Budget(format!(
+                    "retrieval-window pre-turn route failed ({error}); explicitly configured summary fallback did not apply"
+                )));
+            }
+            tracing::debug!(
+                "[{}] Recomputing prepared context after automatic summary fallback",
+                session_id
+            );
+        } else if retrieval_window_enabled {
+            require_applied_summary(applied)?;
+            tracing::debug!(
+                "[{}] Recomputing prepared context after explicit summary fallback",
+                session_id
+            );
+        } else if applied {
+            tracing::debug!(
+                "[{}] Recomputing prepared context after forced compression fallback",
+                session_id
+            );
         }
     }
 
@@ -3633,15 +3358,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 .is_some_and(|scope| scope.has_receipt_archive(session_id))
         {
             let mut full = all_active_prepared_context(session, &budget, &counter);
-            let usage = Box::pin(super::stream_execution::project_request_usage(
-                session,
-                &full,
-                config,
-                tool_schemas,
-                model_name,
-                llm,
-            ))
-            .await?;
+            let usage = Box::pin(projection.measure(session, &full, None)).await?;
             if usage.history_slice_callable
                 && usage.input_tokens <= request_input_limit
                 && usage.prepared_message_input_tokens < full.token_usage.total_tokens
@@ -3685,15 +3402,7 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         // hard-truncation starts a fresh epoch. Project the exact final IR on a
         // shadow session and feed any deficit back into message fitting before
         // the provider-bound reconciliation mutates or checkpoints live state.
-        let projected = super::stream_execution::project_request_usage(
-            session,
-            &prepared_context,
-            config,
-            tool_schemas,
-            model_name,
-            llm,
-        )
-        .await?;
+        let projected = projection.measure(session, &prepared_context, None).await?;
         if projected.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
             round_deadline.finish(Dispatch::CannotFit);
             return Err(AgentError::Budget(format!(

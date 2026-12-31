@@ -27,17 +27,17 @@ fn succeeded(result: &ExecSessionResult) -> bool {
 
 impl Prediction {
     pub(super) fn validate(&self, background: bool) -> Result<(), ToolError> {
-        if background
+        ToolError::invalid_if(
+            background
             || self.expected == self.alternative
             || [&self.expected, &self.alternative].iter().any(|s| {
                 s.is_empty()
                     || s.len() > 128
                     || s.trim() != s.as_str()
                     || s.chars().any(char::is_control)
-            })
-        {
-            return Err(ToolError::invalid_arguments("assumption requires a noninteractive foreground command and two distinct lines of 1..128 bytes without padding or controls"));
-        }
+            }),
+            "assumption requires a noninteractive foreground command and two distinct lines of 1..128 bytes without padding or controls",
+        )?;
         Ok(())
     }
 

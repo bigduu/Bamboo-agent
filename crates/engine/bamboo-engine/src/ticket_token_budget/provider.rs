@@ -1,11 +1,8 @@
 use super::*;
-use bamboo_domain::{CapabilityLoadingMode, Message, ToolSchema};
+use bamboo_domain::{Message, ToolSchema};
 use bamboo_llm::{
     prompt_ir::PromptIR,
-    provider::{
-        LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderModelInfo,
-        ProviderVisibleToolFootprint,
-    },
+    provider::{LLMError, LLMProvider, LLMRequestOptions, LLMStream, Result as ProviderResult},
     types::LLMChunk,
     work_usage::{WorkUsage, POST_DONE_USAGE_TIMEOUT},
 };
@@ -13,7 +10,7 @@ use bamboo_tickets::{
     ExecutionBudgetPurpose, ExecutionTokenOverCapUsage, ExecutionTokenUsage, WorkTokenAdmission,
     WorkTokenAttempt, WorkTokenRequest, WorkTokenReservation,
 };
-use futures::StreamExt;
+use futures::{future::BoxFuture, StreamExt};
 
 use crate::runtime::config::{AgentLoopConfig, AuxiliaryModelConfig};
 
@@ -40,7 +37,7 @@ struct Admission {
 }
 
 impl Admission {
-    fn over_cap(&self, report: ExecutionTokenOverCapUsage) -> bamboo_llm::provider::Result<()> {
+    fn over_cap(&self, report: ExecutionTokenOverCapUsage) -> ProviderResult<()> {
         self.budget
             .service
             .report_work_token_over_cap(
@@ -53,7 +50,7 @@ impl Admission {
             .map(|_| ())
             .map_err(denied)
     }
-    fn settle(&self, usage: ExecutionTokenUsage) -> bamboo_llm::provider::Result<()> {
+    fn settle(&self, usage: ExecutionTokenUsage) -> ProviderResult<()> {
         self.budget
             .service
             .settle_work_tokens(
@@ -184,8 +181,8 @@ impl BudgetedProvider {
         &self,
         model: &str,
         output: Option<u32>,
-        fingerprint: &str,
-    ) -> bamboo_llm::provider::Result<Option<Admission>> {
+        fingerprint: String,
+    ) -> ProviderResult<Option<Admission>> {
         if self
             .budget
             .service
@@ -275,10 +272,22 @@ impl BudgetedProvider {
         Err(denied("Ticket accounting changed during bounded admission"))
     }
 
-    fn meter(stream: LLMStream, admission: Option<Admission>) -> LLMStream {
-        let Some(admission) = admission else {
-            return stream;
+    async fn dispatch_metered<'a>(
+        &self,
+        model: &str,
+        output: Option<u32>,
+        fingerprint: String,
+        send: impl FnOnce(Option<u32>) -> BoxFuture<'a, ProviderResult<LLMStream>>,
+    ) -> ProviderResult<LLMStream> {
+        let Some(admission) = self.admit(model, output, fingerprint).await? else {
+            return send(output).await;
         };
+        let request = send(Some(admission.record.request.output_cap));
+        let stream = admission.transport.scope(request).await?;
+        Ok(Self::meter(stream, admission))
+    }
+
+    fn meter(stream: LLMStream, admission: Admission) -> LLMStream {
         let metered = futures::stream::unfold(
             (
                 stream,
@@ -400,6 +409,12 @@ impl BudgetedProvider {
 
 #[async_trait::async_trait]
 impl LLMProvider for BudgetedProvider {
+    fn inherited_metadata(&self) -> Option<bamboo_llm::provider::InheritedMetadata<'_>> {
+        Some(bamboo_llm::provider::InheritedMetadata::new(
+            self.inner.as_ref(),
+        ))
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.inner.holds_unchecked_media()
     }
@@ -418,9 +433,7 @@ impl LLMProvider for BudgetedProvider {
     fn queued_route_identity(&self) -> bamboo_llm::provider::QueuedRouteIdentity {
         bamboo_llm::provider::queued_identity_for(&self.inner)
     }
-    fn queued_provider_snapshot(
-        &self,
-    ) -> bamboo_llm::provider::Result<Option<Arc<dyn LLMProvider>>> {
+    fn queued_provider_snapshot(&self) -> ProviderResult<Option<Arc<dyn LLMProvider>>> {
         let Some(inner) = self.inner.queued_provider_snapshot()? else {
             return Ok(None);
         };
@@ -435,66 +448,19 @@ impl LLMProvider for BudgetedProvider {
     }
 
     fn resource_allocation_identity(&self) -> Option<usize> {
-        Some(
-            self.inner
-                .resource_allocation_identity()
-                .unwrap_or(Arc::as_ptr(&self.inner) as *const () as usize),
-        )
+        Some(bamboo_llm::provider::allocation_identity_for(&self.inner))
     }
     async fn supports_vision(&self, model: &str) -> bool {
         self.inner.supports_vision(model).await
     }
-    async fn vision_support_override(&self, model: &str) -> Option<bool> {
-        self.inner.vision_support_override(model).await
-    }
-    async fn uses_client_tool_search(&self) -> bool {
-        self.inner.uses_client_tool_search().await
-    }
 
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required: Option<&str>,
-    ) -> CapabilityLoadingMode {
-        self.inner.capability_loading_mode(model, required).await
-    }
-    async fn request_tool_selection(
-        &self,
-        model: &str,
-    ) -> bamboo_llm::provider::Result<bamboo_llm::provider::RequestToolSelection> {
-        self.inner.request_tool_selection(model).await
-    }
-
-    async fn provider_visible_tool_footprint(
-        &self,
-        ir: &PromptIR,
-        tools: &[ToolSchema],
-        model: &str,
-        required: Option<&str>,
-    ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
-        self.inner
-            .provider_visible_tool_footprint(ir, tools, model, required)
-            .await
-    }
-    async fn list_models(&self) -> bamboo_llm::provider::Result<Vec<String>> {
-        self.inner.list_models().await
-    }
-    async fn list_model_info(&self) -> bamboo_llm::provider::Result<Vec<ProviderModelInfo>> {
-        self.inner.list_model_info().await
-    }
-    async fn model_info_for_request(
-        &self,
-        model: &str,
-    ) -> bamboo_llm::provider::Result<Option<ProviderModelInfo>> {
-        self.inner.model_info_for_request(model).await
-    }
     async fn chat_stream(
         &self,
         messages: &[Message],
         tools: &[ToolSchema],
         output: Option<u32>,
         model: &str,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
+    ) -> ProviderResult<LLMStream> {
         self.chat_stream_with_options(messages, tools, output, model, None)
             .await
     }
@@ -505,27 +471,17 @@ impl LLMProvider for BudgetedProvider {
         output: Option<u32>,
         model: &str,
         options: Option<&LLMRequestOptions>,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
-        let admission = self
-            .admit(
-                model,
-                output,
-                &format!("messages:{messages:?};tools:{tools:?};options:{options:?}"),
-            )
-            .await?;
-        let bounded_output = admission
-            .as_ref()
-            .map(|a| a.record.request.output_cap)
-            .or(output);
-        let request =
-            self.inner
-                .chat_stream_with_options(messages, tools, bounded_output, model, options);
-        let stream = if let Some(receipt) = &admission {
-            receipt.transport.scope(request).await
-        } else {
-            request.await
-        }?;
-        Ok(Self::meter(stream, admission))
+    ) -> ProviderResult<LLMStream> {
+        self.dispatch_metered(
+            model,
+            output,
+            format!("messages:{messages:?};tools:{tools:?};options:{options:?}"),
+            |cap| {
+                self.inner
+                    .chat_stream_with_options(messages, tools, cap, model, options)
+            },
+        )
+        .await
     }
     async fn chat_stream_ir(
         &self,
@@ -534,28 +490,14 @@ impl LLMProvider for BudgetedProvider {
         output: Option<u32>,
         model: &str,
         options: Option<&LLMRequestOptions>,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
-        let admission = self
-            .admit(
-                model,
-                output,
-                &format!("ir:{ir:?};tools:{tools:?};options:{options:?}"),
-            )
-            .await?;
-        let bounded_output = admission
-            .as_ref()
-            .map(|a| a.record.request.output_cap)
-            .or(output);
-        // Preserve native IR and continuation/cache policy exactly.
-        let request = self
-            .inner
-            .chat_stream_ir(ir, tools, bounded_output, model, options);
-        let stream = if let Some(receipt) = &admission {
-            receipt.transport.scope(request).await
-        } else {
-            request.await
-        }?;
-        Ok(Self::meter(stream, admission))
+    ) -> ProviderResult<LLMStream> {
+        self.dispatch_metered(
+            model,
+            output,
+            format!("ir:{ir:?};tools:{tools:?};options:{options:?}"),
+            |cap| self.inner.chat_stream_ir(ir, tools, cap, model, options),
+        )
+        .await
     }
 }
 

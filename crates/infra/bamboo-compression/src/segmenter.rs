@@ -139,9 +139,7 @@ impl MessageSegmenter {
 
                                     // If all results collected, close the segment
                                     if pending_tool_calls.is_empty() {
-                                        if let Some(seg) = current_segment.take() {
-                                            segments.push(seg);
-                                        }
+                                        segments.extend(current_segment.take());
                                     }
                                     continue;
                                 }
@@ -150,9 +148,7 @@ impl MessageSegmenter {
 
                         // Not part of tool chain - close current segment and start new
                         pending_tool_calls.clear();
-                        if let Some(seg) = current_segment.take() {
-                            segments.push(seg);
-                        }
+                        segments.extend(current_segment.take());
                     }
 
                     // Preserve standalone messages, including orphan results.
@@ -185,9 +181,7 @@ impl MessageSegmenter {
         }
 
         // Close any remaining segment
-        if let Some(seg) = current_segment.take() {
-            segments.push(seg);
-        }
+        segments.extend(current_segment.take());
 
         segments
     }

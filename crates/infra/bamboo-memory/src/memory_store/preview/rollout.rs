@@ -124,7 +124,7 @@ impl MemoryStore {
         let state = SkillRollout::decode(self.store.call("skill_rollout", (scope, lane)).await?)?;
         for item in state.references() {
             if self
-                .pending_withdrawal(scope, &item.id, Some(&item.generation))
+                .pending_withdrawal(scope, &item.id, &item.generation)
                 .await?
             {
                 return Ok(SkillRollout {

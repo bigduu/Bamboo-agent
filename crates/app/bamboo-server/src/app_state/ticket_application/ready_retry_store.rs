@@ -5,6 +5,7 @@
 //! replacing and restoring the named lock cannot admit a competing publisher.
 //! Clones pin one file descriptor; observed inode/link loss fails closed. Trusted
 //! root repair and mixed-version access must drain live writers first.
+use bamboo_domain::io_error::optional_io;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -327,14 +328,10 @@ impl FileReadyRetryStore {
         } else if envelope.state.schema == 2 {
             // Format 2 has no independent proof that an absent key is new.
             // Do not scan surviving records and silently bless that absence.
-            match fs::symlink_metadata(self.directory.join(MEMBERSHIP)) {
-                Ok(_) => {
-                    return Err(unavailable(
-                        "schema-2 store has unexpected membership; explicit repair required",
-                    ))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            if optional_io(fs::symlink_metadata(self.directory.join(MEMBERSHIP)))?.is_some() {
+                return Err(unavailable(
+                    "schema-2 store has unexpected membership; explicit repair required",
+                ));
             }
         }
         lock.verify()?;
@@ -397,11 +394,7 @@ impl FileReadyRetryStore {
     }
 
     fn record_directory_exists(&self, hash: &str) -> Result<bool> {
-        match fs::symlink_metadata(self.record_directory(hash)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        Ok(optional_io(fs::symlink_metadata(self.record_directory(hash)))?.is_some())
     }
 
     fn value(

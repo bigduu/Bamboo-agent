@@ -42,9 +42,7 @@ impl RemoteWorkerPlan {
         let Some(raw) = packets.next() else {
             return Ok(None);
         };
-        if packets.next().is_some() {
-            return Err(Error::denied("multiple LocalPlan packets"));
-        }
+        Error::deny_if(packets.next().is_some(), "multiple LocalPlan packets")?;
         let packet: WorkContextPacket = serde_json::from_value(raw.clone())?;
         let identity = run
             .logical_session
@@ -96,16 +94,14 @@ impl RemoteWorkerPlan {
             }
         };
         let initial: PlanProjection = serde_json::from_value(data)?;
-        if initial.assignment_id != packet.assignment_id
-            || initial.generation != packet.generation
-            || initial.contract_revision != packet.contract_revision
-            || initial.binding != packet.binding
-            || initial.packet_hash != packet_fingerprint(&packet)?
-        {
-            return Err(Error::denied(
-                "LocalPlan packet differs from Host capability",
-            ));
-        }
+        Error::deny_if(
+            initial.assignment_id != packet.assignment_id
+                || initial.generation != packet.generation
+                || initial.contract_revision != packet.contract_revision
+                || initial.binding != packet.binding
+                || initial.packet_hash != packet_fingerprint(&packet)?,
+            "LocalPlan packet differs from Host capability",
+        )?;
         if initial
             .task_list
             .as_ref()
@@ -145,10 +141,7 @@ impl WorkerLocalPlan for RemoteWorkerPlan {
     }
     fn bind_session(&self, session: &mut Session) -> Result<()> {
         self.validate(session)?;
-        session.metadata.insert(
-            TICKET_LOCAL_PLAN_KEY.into(),
-            self.packet.assignment_id.clone(),
-        );
+        session.set_raw_metadata(TICKET_LOCAL_PLAN_KEY, self.packet.assignment_id.clone());
         session.task_list = self.initial.task_list.clone();
         session.set_task_list_version_meta(self.initial.plan_revision.to_string());
         Ok(())
@@ -204,9 +197,7 @@ impl WorkerLocalPlan for RemoteWorkerPlan {
             {
                 return Err(Error::denied("Host question binding changed"));
             }
-            session
-                .metadata
-                .insert(TICKET_QUESTION_YIELD_KEY.into(), serde_json::to_string(&q)?);
+            session.set_raw_metadata(TICKET_QUESTION_YIELD_KEY, serde_json::to_string(&q)?);
         }
         Ok(plan)
     }
@@ -283,15 +274,13 @@ pub fn apply_host_plan_request(
         let question_budget = prompt
             .as_ref()
             .map_or(0, |p| p.len().saturating_mul(2).saturating_add(2048));
-        if serde_json::to_vec(&serde_json::json!({"result":candidate}))?
-            .len()
-            .saturating_add(question_budget)
-            > 16 * 1024 - 256
-        {
-            return Err(Error::invalid(
-                "native LocalPlan exceeds HostBridge reply budget",
-            ));
-        }
+        Error::invalid_if(
+            serde_json::to_vec(&serde_json::json!({"result":candidate}))?
+                .len()
+                .saturating_add(question_budget)
+                > 16 * 1024 - 256,
+            "native LocalPlan exceeds HostBridge reply budget",
+        )?;
         plan.apply_task(&mut projection, call_id, task)?;
     } else {
         service.authorize_tool(&plan.authority, "Task")?;

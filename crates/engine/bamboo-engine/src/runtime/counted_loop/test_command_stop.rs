@@ -1,11 +1,11 @@
 pub(super) use bamboo_domain::is_lowercase_hex_64 as valid_digest;
+use bamboo_domain::poison::recover_silently;
 use std::{path::Path, sync::Mutex};
 
 use bamboo_agent_core::{tools::ToolExecutor, ToolResult};
 use bamboo_tools::tools::exec_command::ShellWorkspace;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const MAX_TEST_COMMAND_BYTES: usize = 4 * 1024;
 const MAX_SHELL_HANDLE_BYTES: usize = 128;
@@ -43,7 +43,7 @@ pub(super) fn command_sha256(command: &str) -> Option<String> {
     (!command.trim().is_empty()
         && command.len() <= MAX_TEST_COMMAND_BYTES
         && !command.contains('\0'))
-    .then(|| hex::encode(Sha256::digest(command.as_bytes())))
+    .then(|| bamboo_domain::sha256_hex(command.as_bytes()))
 }
 
 pub(super) fn workspace(path: &str) -> bool {
@@ -185,7 +185,7 @@ impl TestCommandTracker {
         workspace: Option<&str>,
         receipt: TestShellReceipt,
     ) {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut current = recover_silently(self.0.lock());
         let (outcome, pending_handle) = match receipt.invocation {
             Invocation::Start { directory } => {
                 if workspace.is_some() && directory.as_deref() == workspace {
@@ -221,7 +221,7 @@ impl TestCommandTracker {
         iteration: u32,
         workspace: Option<&str>,
     ) -> TestCommandStopOutcome {
-        let mut current = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut current = recover_silently(self.0.lock());
         match current
             .take()
             .filter(|attempt| attempt.iteration == iteration)

@@ -64,9 +64,7 @@ async fn prepare(
         .tickets
         .prepare_codex_handoff(principal, selector.into_inner())
         .await?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(prepared))
+    Ok(crate::handlers::no_store_json(prepared))
 }
 
 #[derive(Deserialize)]

@@ -78,9 +78,10 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
         .values()
         .filter(|r| {
             r.status == RequestStatus::Open
-                && board.tickets.get(&r.work_id).is_some_and(|t| {
-                    t.generation == r.generation && t.contract_revision == r.contract_revision
-                })
+                && board
+                    .tickets
+                    .get(&r.work_id)
+                    .is_some_and(|t| r.matches_work_revision(t))
         })
         .map(|r| r.work_id.as_str())
         .collect();

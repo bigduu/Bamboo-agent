@@ -9,6 +9,7 @@
 //! append-only audit log, and indexes that are always regenerable from the
 //! record documents.
 
+use bamboo_domain::io_error::{invalid_data, invalid_input};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -62,17 +63,13 @@ pub trait LedgerScheduleBridge: Send + Sync {
 pub fn validate_record_id(record_id: &str) -> io::Result<&str> {
     let trimmed = record_id.trim();
     if trimmed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "record id cannot be empty",
-        ));
+        return Err(invalid_input("record id cannot be empty"));
     }
     if !trimmed
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "record id must contain only alphanumeric, dash, or underscore characters",
         ));
     }
@@ -82,16 +79,13 @@ pub fn validate_record_id(record_id: &str) -> io::Result<&str> {
 pub fn validate_record_title(title: &str) -> io::Result<&str> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "record title cannot be empty",
-        ));
+        return Err(invalid_input("record title cannot be empty"));
     }
     if trimmed.chars().count() > MAX_RECORD_TITLE_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("record title too long (max {} chars)", MAX_RECORD_TITLE_LEN),
-        ));
+        return Err(invalid_input(format!(
+            "record title too long (max {} chars)",
+            MAX_RECORD_TITLE_LEN
+        )));
     }
     Ok(trimmed)
 }
@@ -99,34 +93,26 @@ pub fn validate_record_title(title: &str) -> io::Result<&str> {
 pub fn parse_record_document(content: &str) -> io::Result<(LedgerRecord, String)> {
     let trimmed = content.trim_start_matches('\u{feff}');
     let Some(rest) = trimmed.strip_prefix("---\n") else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing frontmatter start marker",
-        ));
+        return Err(invalid_data("missing frontmatter start marker"));
     };
     let Some(end_idx) = rest.find("\n---\n") else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing frontmatter end marker",
-        ));
+        return Err(invalid_data("missing frontmatter end marker"));
     };
     let yaml = &rest[..end_idx];
     let body = &rest[end_idx + "\n---\n".len()..];
     let record: LedgerRecord = serde_yaml::from_str(yaml).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to parse ledger record frontmatter: {error}"),
-        )
+        invalid_data(format!(
+            "failed to parse ledger record frontmatter: {error}"
+        ))
     })?;
     Ok((record, body.trim().to_string()))
 }
 
 pub fn render_record_document(record: &LedgerRecord, body: &str) -> io::Result<String> {
     let yaml = serde_yaml::to_string(record).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to serialize ledger record frontmatter: {error}"),
-        )
+        invalid_data(format!(
+            "failed to serialize ledger record frontmatter: {error}"
+        ))
     })?;
     Ok(format!("---\n{}---\n\n{}\n", yaml, body.trim()))
 }

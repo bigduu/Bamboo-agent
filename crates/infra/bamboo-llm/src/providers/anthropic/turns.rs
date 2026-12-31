@@ -1,5 +1,5 @@
+use super::api_types::AnthropicImageSource;
 use super::tool_input::ToolInputWarnings;
-use crate::protocol::parse_data_url_base64;
 use bamboo_domain::{Message, MessagePart, PromptBlock, Role};
 use serde_json::{json, Value};
 
@@ -255,15 +255,11 @@ fn prepare_anthropic_turn(
             let image_blocks: Vec<Value> = if keep_image {
                 message
                     .content_parts
-                    .as_ref()
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter(|p| matches!(p, MessagePart::ImageUrl { .. }))
-                            .filter_map(content_part_to_anthropic_block)
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                    .iter()
+                    .flatten()
+                    .filter(|p| matches!(p, MessagePart::ImageUrl { .. }))
+                    .filter_map(content_part_to_anthropic_block)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -341,62 +337,26 @@ pub(super) fn messages_to_anthropic_json(
 }
 
 fn user_content_to_anthropic_blocks(message: &Message) -> Vec<Value> {
-    if let Some(parts) = message.content_parts.as_ref() {
-        let mut blocks = Vec::new();
-        for part in parts {
-            if let Some(block) = content_part_to_anthropic_block(part) {
-                blocks.push(block);
-            }
-        }
-        if blocks.is_empty() {
-            blocks.push(json!({
-                "type": "text",
-                "text": message.content,
-            }));
-        }
-        return blocks;
+    let mut blocks: Vec<_> = message
+        .content_parts
+        .iter()
+        .flatten()
+        .filter_map(content_part_to_anthropic_block)
+        .collect();
+    if blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": message.content}));
     }
-
-    vec![json!({
-        "type": "text",
-        "text": message.content,
-    })]
+    blocks
 }
 
 fn content_part_to_anthropic_block(part: &MessagePart) -> Option<Value> {
     match part {
-        MessagePart::Text { text } => Some(json!({
-            "type": "text",
-            "text": text,
-        })),
-        MessagePart::ImageUrl { image_url } => image_url_to_anthropic_block(&image_url.url),
-    }
-}
-
-fn image_url_to_anthropic_block(url: &str) -> Option<Value> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if let Some((media_type, data)) = parse_data_url_base64(trimmed) {
-        return Some(json!({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": media_type,
-                "data": data,
-            }
-        }));
-    }
-
-    Some(json!({
-        "type": "image",
-        "source": {
-            "type": "url",
-            "url": trimmed,
+        MessagePart::Text { text } => Some(json!({"type": "text", "text": text})),
+        MessagePart::ImageUrl { image_url } => {
+            let source = AnthropicImageSource::from_url(&image_url.url)?;
+            Some(json!({"type": "image", "source": source}))
         }
-    }))
+    }
 }
 
 fn tool_call_to_tool_use_block(

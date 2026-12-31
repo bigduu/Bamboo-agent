@@ -1,7 +1,7 @@
 //! A Work owner's exact artifact requirement and its submission-bound verdict.
 use crate::controls::matching_submission_assignment;
-use crate::service::touch;
 use crate::store::{FileStore, MANAGED_ARTIFACT_PREFIX};
+use crate::TransitionInput;
 use crate::{
     Artifact, ArtifactVerificationStatus, Assignment, AssignmentState, Authority, BlockReason,
     EffectState, Error, FileOperation, Operation, Result, Snapshot, Submission,
@@ -24,32 +24,32 @@ pub(crate) fn configure(
     required_new_files: &BTreeSet<String>,
 ) -> Result<()> {
     authority.user()?;
-    if expected_sha256.is_some_and(|sha| !is_lowercase_hex_64(sha)) {
-        return Err(Error::invalid(
-            "expected artifact SHA-256 must be 64 lowercase hexadecimal digits",
-        ));
-    }
-    if !valid_new_files(required_new_files) {
-        return Err(Error::invalid("required new files must be bounded, distinct worktree-relative paths across case and Unicode spellings"));
-    }
+    Error::invalid_if(
+        expected_sha256.is_some_and(|sha| !is_lowercase_hex_64(sha)),
+        "expected artifact SHA-256 must be 64 lowercase hexadecimal digits",
+    )?;
+    Error::invalid_if(
+        !valid_new_files(required_new_files),
+        "required new files must be bounded, distinct worktree-relative paths across case and Unicode spellings",
+    )?;
     let work = snapshot
         .tickets
         .get_mut(work_id)
-        .ok_or_else(|| Error::invalid("Work not found"))?;
-    if work.kind != TicketKind::Work
+        .or_invalid("Work not found")?;
+    Error::invalid_if(
+        work.kind != TicketKind::Work
         || !matches!(work.state, WorkState::Draft | WorkState::Ready)
         || work.archived
         || work.active_assignment.is_some()
-        || work.current_submission.is_some()
-    {
-        return Err(Error::invalid("artifact verification requires a Draft or Ready Work without an active submission or assignment"));
-    }
+        || work.current_submission.is_some(),
+        "artifact verification requires a Draft or Ready Work without an active submission or assignment",
+    )?;
     if work.expected_artifact_sha256.as_deref() != expected_sha256
         || &work.required_new_files != required_new_files
     {
         work.expected_artifact_sha256 = expected_sha256.map(str::to_owned);
         work.required_new_files.clone_from(required_new_files);
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         snapshot.schema = snapshot.schema.max(rule_schema(required_new_files));
     }
     Ok(())
@@ -188,7 +188,7 @@ fn complete(snapshot: &mut Snapshot, work_id: &str, expected_assignment: Option<
         };
         work.blocked = blocked;
     }
-    touch(work, snapshot.seq);
+    work.touch(snapshot.seq);
 }
 
 pub(crate) fn append_worker_requirement(work: &Ticket, instruction: &mut String) {
@@ -415,7 +415,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                 .accepted_submission
                 .as_ref()
                 .and_then(|id| snapshot.submissions.get(id))
-                .ok_or_else(|| Error::invalid("accepted submission missing"))?;
+                .or_invalid("accepted submission missing")?;
             check_acceptance(work, submission)?;
         }
     }
@@ -442,11 +442,10 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             check.missing_new_files == missing
                 && (check.status == ArtifactVerificationStatus::Passed) == passed
         };
-        if !consistent {
-            return Err(Error::invalid(
-                "artifact verification differs from the submission's managed artifacts and writes",
-            ));
-        }
+        Error::invalid_if(
+            !consistent,
+            "artifact verification differs from the submission's managed artifacts and writes",
+        )?;
     }
     Ok(())
 }

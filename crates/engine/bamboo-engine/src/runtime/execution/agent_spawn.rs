@@ -4,6 +4,11 @@
 //! background agent run: spawn task → execute → persist session → finalize runner.
 
 use bamboo_domain::future::boxed_for_debug;
+use bamboo_domain::io_error::{invalid_input, unsupported, would_block};
+use bamboo_domain::{
+    ActorActivationFinish, ReasoningEffort, RuntimeSessionPersistence, SessionInboxReceipt,
+};
+use chrono::Utc;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
@@ -16,13 +21,12 @@ use tracing::Instrument;
 
 use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentError, AgentEvent, MessagePhase, Role, Session, TokenUsage};
-use bamboo_domain::ReasoningEffort;
 use bamboo_llm::LLMProvider;
 
 use crate::app_context::AgentSessionContext;
 use crate::runtime::config::{
-    AuxiliaryModelConfig, BashCompletionSink, BashResumeHook, DisabledFilterResolver, GoldConfig,
-    GuardianConfig, GuardianSpawner, ImageFallbackConfig, RunDeadline,
+    BashCompletionSink, BashResumeHook, DisabledFilterResolver, GoldConfig, GuardianConfig,
+    GuardianSpawner, ImageFallbackConfig, RunDeadline,
 };
 use crate::runtime::context::{
     EXTERNAL_MEMORY_START_MARKER, SKILL_CONTEXT_START_MARKER, TASK_LIST_START_MARKER,
@@ -39,13 +43,16 @@ use crate::runtime::model_roster::ModelRoster;
 use crate::runtime::Agent;
 use crate::runtime::{ExecuteRequest, ExecuteRequestBuilder};
 use crate::session_activation::{
-    SessionActivationRouter, SessionRunRegistration, SessionRunRegistrationError,
+    SessionActivationLaunch, SessionActivationRouter, SessionRunRegistration,
+    SessionRunRegistrationError,
 };
 
 pub use crate::session_cache::SessionCache;
 
+#[derive(Default)]
 enum SessionExecutionActivationOwnership {
     /// This runtime was built without a SessionInbox activation router.
+    #[default]
     Unrouted,
     /// The runtime spawner reserved an external runner, but the router has not
     /// yet committed the matching owner or invoked the launch closure.
@@ -74,7 +81,7 @@ pub struct SessionExecutionReservation {
     child_startup: Option<Box<ChildHostStartup>>,
     child_closure: Option<tokio::task::JoinHandle<()>>,
     physical_admission: Option<super::root_execution_lifetime::RootRunAdmission>,
-    execution_persistence: Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+    execution_persistence: Option<Arc<dyn RuntimeSessionPersistence>>,
     persistence_bound: bool,
     selected_input: bool,
     run_deadline: Option<RunDeadline>,
@@ -251,10 +258,7 @@ impl SessionExecutionReservation {
     ) -> std::io::Result<()> {
         if self.root_actor.is_none() {
             if self.session_id != session.id {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Root binding target mismatch",
-                ));
+                return Err(invalid_input("Root binding target mismatch"));
             }
             let persistence = agent.persistence();
             let binding = if let Some(predecessor) = predecessor {
@@ -320,9 +324,7 @@ impl SessionExecutionReservation {
         Ok(())
     }
 
-    pub fn execution_persistence(
-        &self,
-    ) -> Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>> {
+    pub fn execution_persistence(&self) -> Option<Arc<dyn RuntimeSessionPersistence>> {
         self.execution_persistence.clone()
     }
 
@@ -356,7 +358,7 @@ impl SessionExecutionReservation {
         actor
             .binding
             .directory
-            .checkpoint_activation(&actor.binding.owner.fence, chrono::Utc::now(), 0)
+            .checkpoint_activation(&actor.binding.owner.fence, Utc::now(), 0)
             .await
             .map_err(io::Error::other)?;
         session.set_last_run_status("cancelled");
@@ -394,7 +396,7 @@ impl SessionExecutionReservation {
         }
         let digest = crate::runtime::config::sdk_message_digest(&kickoff);
         candidate.add_message(kickoff);
-        candidate.mark_turn_pending_at(chrono::Utc::now());
+        candidate.mark_turn_pending_at(Utc::now());
         writer
             .save_bound_startup_session(candidate, expected)
             .await?;
@@ -428,10 +430,7 @@ impl SessionExecutionReservation {
 
     /// Retain one exact input selector in the same private persistence view
     /// moved through admission, Ready and spawn. This cannot mint a writer.
-    pub fn bind_root_inbox_receipt(
-        &mut self,
-        receipt: bamboo_domain::SessionInboxReceipt,
-    ) -> std::io::Result<()> {
+    pub fn bind_root_inbox_receipt(&mut self, receipt: SessionInboxReceipt) -> std::io::Result<()> {
         self.bind_selected_root_receipt(receipt, |persistence, receipt| {
             persistence.bind_root_inbox_receipt(receipt)
         })
@@ -439,7 +438,7 @@ impl SessionExecutionReservation {
 
     pub(crate) fn bind_paced_loop_inbox_receipt(
         &mut self,
-        receipt: bamboo_domain::SessionInboxReceipt,
+        receipt: SessionInboxReceipt,
     ) -> std::io::Result<()> {
         self.bind_selected_root_receipt(receipt, |persistence, receipt| {
             persistence.bind_paced_loop_inbox_receipt(receipt)
@@ -448,11 +447,11 @@ impl SessionExecutionReservation {
 
     fn bind_selected_root_receipt(
         &mut self,
-        receipt: bamboo_domain::SessionInboxReceipt,
+        receipt: SessionInboxReceipt,
         bind: impl FnOnce(
-            &dyn bamboo_domain::RuntimeSessionPersistence,
-            bamboo_domain::SessionInboxReceipt,
-        ) -> std::io::Result<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+            &dyn RuntimeSessionPersistence,
+            SessionInboxReceipt,
+        ) -> std::io::Result<Arc<dyn RuntimeSessionPersistence>>,
     ) -> std::io::Result<()> {
         if !self.selected_input || self.root_actor.is_none() || self.cancel_token.is_cancelled() {
             return Err(std::io::Error::other(
@@ -528,7 +527,7 @@ impl SessionExecutionReservation {
 
     /// Finish a valid adapter-owned pause only after its actual history
     /// publication barrier. Abandonment remains the rejected-startup fallback.
-    pub async fn finish_root_actor(&mut self, outcome: bamboo_domain::ActorActivationFinish) {
+    pub async fn finish_root_actor(&mut self, outcome: ActorActivationFinish) {
         self.finish_root_actor_with_stop(outcome).await;
     }
 
@@ -540,7 +539,7 @@ impl SessionExecutionReservation {
         }
         if let Some(owner) = self.root_actor.take() {
             if let Err(error) = owner
-                .finish_observed(bamboo_domain::ActorActivationFinish::Cancelled, true)
+                .finish_observed(ActorActivationFinish::Cancelled, true)
                 .await
             {
                 tracing::warn!(%error, "Rejected Root admission closure unconfirmed");
@@ -548,10 +547,7 @@ impl SessionExecutionReservation {
         }
     }
 
-    async fn finish_root_actor_with_stop(
-        &mut self,
-        outcome: bamboo_domain::ActorActivationFinish,
-    ) -> bool {
+    async fn finish_root_actor_with_stop(&mut self, outcome: ActorActivationFinish) -> bool {
         let Some(owner) = self.root_actor.take() else {
             return false;
         };
@@ -571,23 +567,13 @@ impl SessionExecutionReservation {
         router: Arc<SessionActivationRouter>,
         runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
     ) -> Self {
-        Self {
-            session_id: session_id.into(),
-            run_id: reservation.run_id,
-            cancel_token: reservation.cancel_token,
+        Self::from_runner(
+            session_id,
+            reservation,
             runners,
-            activation: SessionExecutionActivationOwnership::UnpublishedActivation(router),
-            root_actor: None,
-            physical_admission: reservation.physical_admission,
-            execution_persistence: None,
-            persistence_bound: false,
-            child_startup: None,
-            child_closure: None,
-            selected_input: false,
-            run_deadline: None,
-
-            armed: true,
-        }
+            SessionExecutionActivationOwnership::UnpublishedActivation(router),
+            false,
+        )
     }
 
     /// Build a manual/queued execution handoff immediately after reserving its
@@ -603,6 +589,16 @@ impl SessionExecutionReservation {
             Some(router) => SessionExecutionActivationOwnership::RegistrationPending(router),
             None => SessionExecutionActivationOwnership::Unrouted,
         };
+        Self::from_runner(session_id, reservation, runners, activation, false)
+    }
+
+    fn from_runner(
+        session_id: impl Into<String>,
+        reservation: RunnerReservation,
+        runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+        activation: SessionExecutionActivationOwnership,
+        selected_input: bool,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             run_id: reservation.run_id,
@@ -615,20 +611,32 @@ impl SessionExecutionReservation {
             persistence_bound: false,
             child_startup: None,
             child_closure: None,
-            selected_input: false,
+            selected_input,
             run_deadline: None,
-
             armed: true,
         }
+    }
+
+    /// Move this exact placeholder into either publication or cancellation.
+    pub(crate) fn into_activation_launch(
+        self,
+        launch: impl FnOnce(Self) + Send + 'static,
+    ) -> SessionActivationLaunch {
+        SessionActivationLaunch::with_reservation(
+            self.run_id.clone(),
+            self,
+            move |mut reservation| {
+                reservation.mark_activation_published();
+                launch(reservation);
+            },
+            Self::rollback_unpublished_activation,
+        )
     }
 
     /// Mark that the router has published this exact owner and invoked its
     /// launch closure.
     pub(crate) fn mark_activation_published(&mut self) {
-        let activation = std::mem::replace(
-            &mut self.activation,
-            SessionExecutionActivationOwnership::Unrouted,
-        );
+        let activation = std::mem::take(&mut self.activation);
         self.activation = match activation {
             SessionExecutionActivationOwnership::UnpublishedActivation(router) => {
                 SessionExecutionActivationOwnership::RegistrationPending(router)
@@ -645,12 +653,9 @@ impl SessionExecutionReservation {
         self.armed = false;
         self.cancel_token.cancel();
         let stopped = self
-            .finish_root_actor_with_stop(bamboo_domain::ActorActivationFinish::Cancelled)
+            .finish_root_actor_with_stop(ActorActivationFinish::Cancelled)
             .await;
-        let activation = std::mem::replace(
-            &mut self.activation,
-            SessionExecutionActivationOwnership::Unrouted,
-        );
+        let activation = std::mem::take(&mut self.activation);
         debug_assert!(matches!(
             activation,
             SessionExecutionActivationOwnership::UnpublishedActivation(_)
@@ -723,7 +728,7 @@ impl SessionExecutionReservation {
     ) -> Result<
         (
             Option<crate::session_activation::SessionRunOwnership>,
-            Arc<dyn bamboo_domain::RuntimeSessionPersistence>,
+            Arc<dyn RuntimeSessionPersistence>,
         ),
         String,
     > {
@@ -765,45 +770,38 @@ impl SessionExecutionReservation {
     pub async fn abandon(mut self) {
         self.armed = false;
         self.cancel_token.cancel();
-        self.finish_root_actor(bamboo_domain::ActorActivationFinish::Cancelled)
+        self.finish_root_actor(ActorActivationFinish::Cancelled)
             .await;
-        let activation = std::mem::replace(
-            &mut self.activation,
-            SessionExecutionActivationOwnership::Unrouted,
-        );
+        let cleanup = self.take_cleanup("startup reservation abandoned before execution");
+        if let Err(error) = tokio::spawn(cleanup).await {
+            tracing::error!(
+                session_id = %self.session_id,
+                run_id = %self.run_id,
+                %error,
+                "detached execution-reservation cleanup failed"
+            );
+        }
+    }
+
+    // Transfer ownership before spawning so dropping the waiting caller cannot
+    // interrupt child closure or release the same reservation a second time.
+    fn take_cleanup(&mut self, reason: &'static str) -> impl Future<Output = ()> + Send + 'static {
+        let activation = std::mem::take(&mut self.activation);
         let runners = self.runners.clone();
         let session_id = self.session_id.clone();
         let run_id = self.run_id.clone();
-        let cleanup_session_id = session_id.clone();
-        let cleanup_run_id = run_id.clone();
         let selected_input = self.selected_input;
         let child_startup = self.child_startup.take();
         let child_closure = self.child_closure.take();
-        let cleanup = tokio::spawn(async move {
+        async move {
             if let Some(closure) = child_closure {
                 let _ = closure.await;
             }
             if let Some(startup) = child_startup {
-                startup
-                    .close("startup reservation abandoned before execution")
-                    .await;
+                startup.close(reason).await;
             }
-            cleanup_execution_reservation(
-                activation,
-                runners,
-                cleanup_session_id,
-                cleanup_run_id,
-                selected_input,
-            )
-            .await;
-        });
-        if let Err(error) = cleanup.await {
-            tracing::error!(
-                %session_id,
-                %run_id,
-                %error,
-                "detached execution-reservation cleanup failed"
-            );
+            cleanup_execution_reservation(activation, runners, session_id, run_id, selected_input)
+                .await;
         }
     }
 
@@ -839,10 +837,7 @@ impl SessionExecutionReservation {
     ) -> (CancellationToken, Option<SessionRunRegistration>) {
         self.armed = false;
         self.child_startup = None;
-        let registration = match std::mem::replace(
-            &mut self.activation,
-            SessionExecutionActivationOwnership::Unrouted,
-        ) {
+        let registration = match std::mem::take(&mut self.activation) {
             SessionExecutionActivationOwnership::Registered(registration) => Some(*registration),
             SessionExecutionActivationOwnership::Unrouted => None,
             SessionExecutionActivationOwnership::UnpublishedActivation(_) => {
@@ -863,35 +858,9 @@ impl Drop for SessionExecutionReservation {
         }
         self.armed = false;
         self.cancel_token.cancel();
-        let activation = std::mem::replace(
-            &mut self.activation,
-            SessionExecutionActivationOwnership::Unrouted,
-        );
-        let runners = self.runners.clone();
-        let session_id = self.session_id.clone();
-        let run_id = self.run_id.clone();
-        let selected_input = self.selected_input;
-        let child_startup = self.child_startup.take();
-        let child_closure = self.child_closure.take();
+        let cleanup = self.take_cleanup("startup reservation dropped before execution");
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Some(closure) = child_closure {
-                    let _ = closure.await;
-                }
-                if let Some(startup) = child_startup {
-                    startup
-                        .close("startup reservation dropped before execution")
-                        .await;
-                }
-                cleanup_execution_reservation(
-                    activation,
-                    runners,
-                    session_id,
-                    run_id,
-                    selected_input,
-                )
-                .await;
-            });
+            runtime.spawn(cleanup);
         }
     }
 }
@@ -952,19 +921,18 @@ impl SessionPreparationReservation {
             .and_then(SessionExecutionReservation::root_actor_writer)
     }
 
-    pub async fn finish(mut self, outcome: bamboo_domain::ActorActivationFinish) {
+    pub async fn finish(mut self, outcome: ActorActivationFinish) {
         let reservation = self.reservation.take().expect("live preparation");
         let _ = Self::release(reservation, outcome).await;
     }
 
     pub async fn abandon(self) {
-        self.finish(bamboo_domain::ActorActivationFinish::Cancelled)
-            .await;
+        self.finish(ActorActivationFinish::Cancelled).await;
     }
 
     fn release(
         mut reservation: SessionExecutionReservation,
-        outcome: bamboo_domain::ActorActivationFinish,
+        outcome: ActorActivationFinish,
     ) -> tokio::task::JoinHandle<()> {
         // Cancellation of the HTTP waiter cannot release the router ahead of
         // its actual Root writer, or interrupt exact-fence cleanup midway.
@@ -979,10 +947,7 @@ impl Drop for SessionPreparationReservation {
     fn drop(&mut self) {
         if let Some(reservation) = self.reservation.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
-                drop(Self::release(
-                    reservation,
-                    bamboo_domain::ActorActivationFinish::Cancelled,
-                ));
+                drop(Self::release(reservation, ActorActivationFinish::Cancelled));
             }
         }
     }
@@ -995,18 +960,11 @@ pub async fn reserve_session_preparation(
     runners: &Arc<RwLock<HashMap<String, AgentRunner>>>,
     session_id: &str,
 ) -> std::io::Result<SessionPreparationReservation> {
-    let router = agent.activation_router().cloned().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Preparation requires its activation router",
-        )
-    })?;
-    let busy = || {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "Session has an active runner or logical owner",
-        )
-    };
+    let router = agent
+        .activation_router()
+        .cloned()
+        .ok_or_else(|| unsupported("Preparation requires its activation router"))?;
+    let busy = || would_block("Session has an active runner or logical owner");
     if runners.read().await.get(session_id).is_some_and(|runner| {
         runner.root_reset_admission_reserved()
             || matches!(
@@ -1045,23 +1003,17 @@ async fn reserve_logical_session(
     session_id: &str,
     selected_input: bool,
 ) -> Result<SessionExecutionReservation, SessionRunRegistrationError> {
-    let mut reservation = SessionExecutionReservation {
-        session_id: session_id.to_owned(),
+    let identity = RunnerReservation {
         run_id: uuid::Uuid::new_v4().to_string(),
         cancel_token: CancellationToken::new(),
-        runners: runners.clone(),
-        activation: SessionExecutionActivationOwnership::Unrouted,
-        root_actor: None,
         physical_admission: None,
-        execution_persistence: None,
-        persistence_bound: false,
-        child_startup: None,
-        child_closure: None,
-        selected_input: false,
-        run_deadline: None,
-
-        armed: true,
     };
+    let mut reservation = SessionExecutionReservation::from_pending_registration(
+        session_id,
+        identity,
+        None,
+        runners.clone(),
+    );
     let registration = register_reserved_activation(
         router,
         runners,
@@ -1269,23 +1221,13 @@ async fn reserve_session_execution_inner(
         ReserveOutcome::Reserved(reservation) => reservation,
     };
 
-    let execution_reservation = SessionExecutionReservation {
-        session_id: session_id.to_string(),
-        run_id: reservation.run_id,
-        cancel_token: reservation.cancel_token,
-        runners: runners.clone(),
-        activation: SessionExecutionActivationOwnership::Unrouted,
-        root_actor: None,
-        physical_admission: reservation.physical_admission,
-        execution_persistence: None,
-        persistence_bound: false,
-        child_startup: None,
-        child_closure: None,
+    let execution_reservation = SessionExecutionReservation::from_runner(
+        session_id,
+        reservation,
+        runners.clone(),
+        SessionExecutionActivationOwnership::Unrouted,
         selected_input,
-        run_deadline: None,
-
-        armed: true,
-    };
+    );
     SessionExecutionReserveOutcome::Reserved(execution_reservation)
 }
 
@@ -1459,118 +1401,6 @@ pub struct SessionExecutionArgs {
     /// non-terminal "suspended" status, which the coordinator's terminality
     /// guard ignores.
     pub child_completion_handler: Option<Arc<dyn super::ChildCompletionHandler>>,
-}
-
-/// The per-request parameter subset of [`SessionExecutionArgs`] — everything
-/// that maps onto an [`ExecuteRequest`], minus the three required positional
-/// fields (`initial_message`, `event_tx`, `cancel_token`) and the post-execution
-/// resources (runners, sessions cache, completion hook).
-///
-/// Grouping these here lets [`build_execute_request`] perform the
-/// `SessionExecutionArgs` → [`ExecuteRequest`] mapping through the canonical
-/// [`ExecuteRequestBuilder`] in one place, instead of a hand-written struct
-/// literal that must be kept field-aligned with [`ExecuteRequest`] by hand.
-struct ExecuteRequestParams {
-    tools: Option<Arc<dyn ToolExecutor>>,
-    provider_override: Option<Arc<dyn LLMProvider>>,
-    model_roster: ModelRoster,
-    reasoning_effort: Option<ReasoningEffort>,
-    auxiliary_model_resolver: Option<Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync>>,
-    disabled_filter_resolver: Option<DisabledFilterResolver>,
-    disabled_tools: Option<BTreeSet<String>>,
-    disabled_skill_ids: Option<BTreeSet<String>>,
-    selected_skill_ids: Option<Vec<String>>,
-    selected_skill_mode: Option<String>,
-    image_fallback: Option<ImageFallbackConfig>,
-    gold_config: Option<GoldConfig>,
-    guardian_config: Option<GuardianConfig>,
-    guardian_spawner: Option<Arc<dyn GuardianSpawner>>,
-    bash_resume_hook: Option<Arc<dyn BashResumeHook>>,
-    bash_completion_sink: Option<Arc<dyn BashCompletionSink>>,
-    app_data_dir: Option<std::path::PathBuf>,
-    run_budget: Option<bamboo_config::RunBudgetConfig>,
-}
-
-/// Assemble an [`ExecuteRequest`] from the resolved spawn parameters via the
-/// canonical [`ExecuteRequestBuilder`].
-///
-/// Centralizing this mapping keeps every optional field threaded with exactly
-/// the same value the old struct literal carried (the builder defaults each
-/// unset field to `None`), while removing the field-by-field duplication.
-fn build_execute_request(
-    initial_message: String,
-    event_tx: mpsc::Sender<AgentEvent>,
-    cancel_token: CancellationToken,
-    params: ExecuteRequestParams,
-) -> ExecuteRequest {
-    let ExecuteRequestParams {
-        tools,
-        provider_override,
-        model_roster,
-        reasoning_effort,
-        auxiliary_model_resolver,
-        disabled_filter_resolver,
-        disabled_tools,
-        disabled_skill_ids,
-        selected_skill_ids,
-        selected_skill_mode,
-        image_fallback,
-        gold_config,
-        guardian_config,
-        guardian_spawner,
-        bash_resume_hook,
-        bash_completion_sink,
-        app_data_dir,
-        run_budget,
-    } = params;
-
-    let mut builder = ExecuteRequestBuilder::new(initial_message, event_tx, cancel_token)
-        .model_roster(model_roster)
-        .gold_config(gold_config)
-        .guardian_config(guardian_config)
-        .guardian_spawner(guardian_spawner)
-        .bash_resume_hook(bash_resume_hook)
-        .bash_completion_sink(bash_completion_sink);
-
-    if let Some(run_budget) = run_budget {
-        builder = builder.run_budget(run_budget);
-    }
-
-    if let Some(tools) = tools {
-        builder = builder.tools(tools);
-    }
-    if let Some(provider_override) = provider_override {
-        builder = builder.provider_override(provider_override);
-    }
-    if let Some(reasoning_effort) = reasoning_effort {
-        builder = builder.reasoning_effort(reasoning_effort);
-    }
-    if let Some(disabled_filter_resolver) = disabled_filter_resolver {
-        builder = builder.disabled_filter_resolver(disabled_filter_resolver);
-    }
-    if let Some(auxiliary_model_resolver) = auxiliary_model_resolver {
-        builder = builder.auxiliary_model_resolver(auxiliary_model_resolver);
-    }
-    if let Some(disabled_tools) = disabled_tools {
-        builder = builder.disabled_tools(disabled_tools);
-    }
-    if let Some(disabled_skill_ids) = disabled_skill_ids {
-        builder = builder.disabled_skill_ids(disabled_skill_ids);
-    }
-    if let Some(selected_skill_ids) = selected_skill_ids {
-        builder = builder.selected_skill_ids(selected_skill_ids);
-    }
-    if let Some(selected_skill_mode) = selected_skill_mode {
-        builder = builder.selected_skill_mode(selected_skill_mode);
-    }
-    if let Some(image_fallback) = image_fallback {
-        builder = builder.image_fallback(image_fallback);
-    }
-    if let Some(app_data_dir) = app_data_dir {
-        builder = builder.app_data_dir(app_data_dir);
-    }
-
-    builder.build()
 }
 
 /// Spawn a background agent execution task.
@@ -1857,9 +1687,7 @@ pub fn spawn_session_execution_with_title_generation(
                 "[{}] Using resolved session model: {}, reasoning_effort={}, reasoning_source={}",
                 session_id,
                 model,
-                reasoning_effort
-                    .map(ReasoningEffort::as_str)
-                    .unwrap_or("none"),
+                reasoning_effort.map_or("none", ReasoningEffort::as_str),
                 reasoning_effort_source
             );
 
@@ -1884,32 +1712,30 @@ pub fn spawn_session_execution_with_title_generation(
             // newly armed safety-net wait, it must not resurrect a completed
             // child wait. Tagged tool waits are reconciled by the final writer.
             let inherited_child_wait = agent.persistence().inherited_child_wait();
-            let mut execute_request = build_execute_request(
-                initial_message,
-                mpsc_tx.clone(),
-                cancel_token,
-                ExecuteRequestParams {
-                    tools: tools_override,
-                    provider_override,
-                    model_roster,
-                    reasoning_effort,
-                    auxiliary_model_resolver,
-                    disabled_filter_resolver,
-                    disabled_tools,
-                    disabled_skill_ids,
-                    selected_skill_ids,
-                    selected_skill_mode,
-                    image_fallback,
-                    gold_config,
-                    guardian_config,
-                    guardian_spawner,
-                    bash_resume_hook,
-                    bash_completion_sink,
-                    app_data_dir,
-                    run_budget,
-                },
-            );
-
+            // Carry resolved overrides directly. The builder still owns the
+            // defaults and normalizes empty auxiliary model roles.
+            let mut execute_request = ExecuteRequest {
+                tools: tools_override,
+                provider_override,
+                reasoning_effort,
+                auxiliary_model_resolver,
+                disabled_filter_resolver,
+                disabled_tools,
+                disabled_skill_ids,
+                selected_skill_ids,
+                selected_skill_mode,
+                image_fallback,
+                gold_config,
+                guardian_config,
+                guardian_spawner,
+                bash_resume_hook,
+                bash_completion_sink,
+                app_data_dir,
+                run_budget,
+                ..ExecuteRequestBuilder::new(initial_message, mpsc_tx.clone(), cancel_token)
+                    .model_roster(model_roster)
+                    .build()
+            };
             if planned_update {
                 let actor = execution_reservation.root_actor.as_ref().expect(
                     "Planned update startup is bound to the current Root Actor",
@@ -1921,7 +1747,7 @@ pub fn spawn_session_execution_with_title_generation(
                 } else {
                     actor.binding.directory.checkpoint_activation(
                         &actor.binding.owner.fence,
-                        chrono::Utc::now(),
+                        Utc::now(),
                         0,
                     ).await
                 };
@@ -2114,7 +1940,7 @@ pub fn spawn_session_execution_with_title_generation(
                     &session,
                     history_committed,
                 );
-            let completed_at = chrono::Utc::now();
+            let completed_at = Utc::now();
             if let Err(error) = &saved {
                 if let Some(outer) = &task_outer {
                     outer.unconfirmed(format!(
@@ -2174,11 +2000,11 @@ pub fn spawn_session_execution_with_title_generation(
 
             if let Some(owner) = root_actor.take() {
                 let outcome = if result.as_ref().is_err_and(|error| error.is_cancelled()) {
-                    bamboo_domain::ActorActivationFinish::Cancelled
+                    ActorActivationFinish::Cancelled
                 } else if result.is_err() || !history_committed {
-                    bamboo_domain::ActorActivationFinish::Failed
+                    ActorActivationFinish::Failed
                 } else {
-                    bamboo_domain::ActorActivationFinish::Succeeded
+                    ActorActivationFinish::Succeeded
                 };
                 let finished = owner.finish_observed(outcome, false).await;
                 if let Err(error) = &finished {
@@ -2377,17 +2203,12 @@ pub(crate) async fn request_successor(
 }
 
 async fn save_finalized_runtime_with_inherited_child_wait(
-    persistence: &dyn bamboo_domain::RuntimeSessionPersistence,
+    persistence: &dyn RuntimeSessionPersistence,
     session: &mut Session,
     inherited_child_wait: Option<&bamboo_domain::session::runtime_state::WaitingForChildrenState>,
 ) -> std::io::Result<()> {
-    if let Some(inherited) = inherited_child_wait.filter(|wait| {
-        session
-            .agent_runtime_state
-            .as_ref()
-            .and_then(|runtime| runtime.waiting_for_children.as_ref())
-            == Some(*wait)
-    }) {
+    if let Some(inherited) = inherited_child_wait.filter(|wait| session.child_wait() == Some(*wait))
+    {
         persistence
             .save_finalized_runtime_with_inherited_child_wait(session, inherited)
             .await
@@ -2505,7 +2326,7 @@ struct RootHeartbeat {
     directory: Arc<dyn bamboo_domain::ActorDirectoryPort>,
     fence: bamboo_domain::ActorActivationFence,
     duration: chrono::Duration,
-    expires: tokio::sync::Mutex<chrono::DateTime<chrono::Utc>>,
+    expires: tokio::sync::Mutex<chrono::DateTime<Utc>>,
     stop: CancellationToken,
 }
 
@@ -2514,7 +2335,7 @@ impl RootHeartbeat {
     // deadline would otherwise stop the timer with InvalidTransition.
     async fn renew(&self, timer: bool) -> Result<(), bamboo_domain::ActorDirectoryError> {
         let mut expires = self.expires.lock().await;
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         if self.stop.is_cancelled()
             || *expires >= now + self.duration
             || (!timer && *expires > now + self.duration / 3)
@@ -2562,7 +2383,7 @@ impl RootActorExecution {
             expires: tokio::sync::Mutex::new(
                 binding
                     .initial_lease_expires_at
-                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC),
+                    .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC),
             ),
             stop: stop.clone(),
         });
@@ -2610,20 +2431,18 @@ impl RootActorExecution {
         }
     }
 
-    pub(super) fn persistence(
-        &self,
-    ) -> std::sync::Arc<dyn bamboo_domain::RuntimeSessionPersistence> {
+    pub(super) fn persistence(&self) -> std::sync::Arc<dyn RuntimeSessionPersistence> {
         self.binding.persistence.clone()
     }
 
     async fn finish(
         self,
-        outcome: bamboo_domain::ActorActivationFinish,
+        outcome: ActorActivationFinish,
         admission: Option<&super::root_execution_lifetime::RootRunAdmission>,
     ) -> bool {
         match self.finish_observed(outcome, false).await {
             Ok(()) => {
-                outcome == bamboo_domain::ActorActivationFinish::Cancelled
+                outcome == ActorActivationFinish::Cancelled
                     && admission.is_some_and(|admission| admission.record_prelaunch_stop())
             }
             Err(error) => {
@@ -2635,7 +2454,7 @@ impl RootActorExecution {
 
     async fn finish_observed(
         mut self,
-        outcome: bamboo_domain::ActorActivationFinish,
+        outcome: ActorActivationFinish,
         rejected_admission: bool,
     ) -> std::io::Result<()> {
         self.stop_renewal.cancel();
@@ -2647,7 +2466,7 @@ impl RootActorExecution {
         let owner = self.binding.owner.clone();
         let publish = self.binding.terminal_publisher.clone();
         let finish = tokio::spawn(async move {
-            let now = chrono::Utc::now();
+            let now = Utc::now();
             let finished = if rejected_admission {
                 directory
                     .finish_rejected_root_admission(&owner, now, publish)

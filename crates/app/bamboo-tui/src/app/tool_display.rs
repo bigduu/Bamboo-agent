@@ -1,13 +1,16 @@
 //! Redact sensitive browser output consistently for history, live tools and questions.
 
+fn display_name_matches(tool_name: &str, expected: &str) -> bool {
+    tool_name
+        .rsplit("::")
+        .next()
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case(expected))
+}
+
 /// Mirror the server's private browser resource boundary for presentation.
 /// TUI API types are intentionally independent of the server permission crate.
 pub(crate) fn is_browser_display_tool_name(tool_name: &str) -> bool {
-    tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser"))
+    display_name_matches(tool_name, "browser")
 }
 
 pub(crate) fn tool_name_for_display(tool_name: &str) -> String {
@@ -58,11 +61,7 @@ pub(super) fn is_private_browser_resource(tool_name: &str, resource: &str) -> bo
 /// Legacy provider tool calls may retain a namespace such as `default::` in
 /// live events and stored history. The executable name is the final segment.
 pub(crate) fn is_browser_eval_tool_name(tool_name: &str) -> bool {
-    tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser_eval"))
+    display_name_matches(tool_name, "browser_eval")
 }
 
 fn focused_browser_action<'a>(tool_name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
@@ -180,22 +179,11 @@ pub(crate) fn browser_download_result_for_display(raw: &str, success: bool) -> S
     .to_string()
 }
 
-fn has_download_result_key(raw: &str) -> bool {
-    if !raw.trim_start().starts_with('{') {
-        return false;
-    }
-    const KEY: &str = "\"data_base64\"";
-    raw.match_indices(KEY)
-        .any(|(start, _)| raw[start + KEY.len()..].trim_start().starts_with(':'))
-}
-
-fn has_select_result_key(raw: &str) -> bool {
-    if !raw.trim_start().starts_with('{') {
-        return false;
-    }
-    const KEY: &str = "\"selected_values\"";
-    raw.match_indices(KEY)
-        .any(|(start, _)| raw[start + KEY.len()..].trim_start().starts_with(':'))
+fn has_result_key(raw: &str, quoted_key: &str) -> bool {
+    raw.trim_start().starts_with('{')
+        && raw
+            .match_indices(quoted_key)
+            .any(|(start, key)| raw[start + key.len()..].trim_start().starts_with(':'))
 }
 
 pub(crate) fn tool_complete_result_for_display(
@@ -241,10 +229,10 @@ pub(crate) fn tool_complete_result_for_display(
         if raw.contains("awaiting_permission_approval") || raw.contains("permission_request") {
             return "Tool awaiting permission approval".to_string();
         }
-        if raw.contains("pending_dialog") || has_select_result_key(raw) {
+        if raw.contains("pending_dialog") || has_result_key(raw, r#""selected_values""#) {
             return "Browser result unavailable".to_string();
         }
-        if has_download_result_key(raw) {
+        if has_result_key(raw, r#""data_base64""#) {
             return "Browser download result hidden".to_string();
         }
         return "Tool result hidden".to_string();
@@ -255,9 +243,11 @@ pub(crate) fn tool_complete_result_for_display(
             && (raw.contains("awaiting_permission_approval") || raw.contains("permission_request"))
         {
             "Browser input awaiting permission approval".to_string()
-        } else if browser && (raw.contains("pending_dialog") || has_select_result_key(raw)) {
+        } else if browser
+            && (raw.contains("pending_dialog") || has_result_key(raw, r#""selected_values""#))
+        {
             "Browser result unavailable".to_string()
-        } else if browser && has_download_result_key(raw) {
+        } else if browser && has_result_key(raw, r#""data_base64""#) {
             "Browser download result hidden".to_string()
         } else if browser && raw.trim_start().starts_with('{') {
             // A truncated JSON result may end before data_base64 appears,

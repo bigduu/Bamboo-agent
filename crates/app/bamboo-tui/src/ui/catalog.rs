@@ -1,5 +1,6 @@
 //! Common list chrome. Each panel still owns its empty/error policy, detail
 //! area, and any special rows (such as the selected session's loop status).
+use crate::text::styled_line;
 use ratatui::{
     layout::Rect,
     text::{Line, Span},
@@ -51,10 +52,10 @@ pub(super) fn action_header(
 }
 
 pub(super) fn columns(area: Rect, text: &str) -> Line<'static> {
-    Line::from(Span::styled(
+    styled_line(
         truncate_cells(text, usize::from(area.width)),
         colors::subtle(),
-    ))
+    )
 }
 
 /// Select the contiguous list window that keeps `selected` visible.
@@ -97,7 +98,7 @@ pub(super) fn list<T>(
     }
     if items.is_empty() {
         if let Some(message) = empty {
-            lines.push(Line::from(Span::styled(message, colors::inactive())));
+            lines.push(styled_line(message, colors::inactive()));
         }
     }
     Paragraph::new(lines)

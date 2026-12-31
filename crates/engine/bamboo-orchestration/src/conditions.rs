@@ -162,11 +162,7 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
 }
 
 pub fn task(session: &Session, kind: Kind, target: &str) -> Observation {
-    let Some(plan) = session
-        .task_list
-        .as_ref()
-        .filter(|p| p.session_id == session.id)
-    else {
+    let Some(plan) = session.own_task_list() else {
         return Observation::Unavailable;
     };
     let graph = bamboo_domain::TaskGraph::new(&plan.items);

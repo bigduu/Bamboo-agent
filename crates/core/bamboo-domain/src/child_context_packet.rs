@@ -155,9 +155,7 @@ impl ChildContextPacket {
         {
             return Err(ChildContextPacketError::Invalid);
         }
-        if serde_json::to_vec(self)
-            .map_err(|_| ChildContextPacketError::Invalid)?
-            .len()
+        if crate::json_size::measure(self).map_err(|_| ChildContextPacketError::Invalid)?
             > MAX_CHILD_PACKET_INPUT_BYTES
         {
             return Err(ChildContextPacketError::Budget);
@@ -399,11 +397,9 @@ impl ChildContextBinding {
 
     pub fn install(&self, session: &mut Session) -> Result<()> {
         self.validate(&session.id)?;
-        session
-            .metadata
-            .insert(CHILD_PACKET_REQUIRED_KEY.into(), "v1".into());
-        session.metadata.insert(
-            CHILD_PACKET_BINDING_KEY.into(),
+        session.set_raw_metadata(CHILD_PACKET_REQUIRED_KEY, "v1");
+        session.set_raw_metadata(
+            CHILD_PACKET_BINDING_KEY,
             serde_json::to_string(self).map_err(|_| ChildContextPacketError::Invalid)?,
         );
         session.token_budget = self.payload.token_budget.clone();
@@ -432,12 +428,7 @@ impl ChildContextBinding {
         if !expected {
             return Ok(None);
         }
-        if session
-            .metadata
-            .get(CHILD_PACKET_REQUIRED_KEY)
-            .map(String::as_str)
-            != Some("v1")
-        {
+        if session.raw_metadata(CHILD_PACKET_REQUIRED_KEY) != Some("v1") {
             return Err(ChildContextPacketError::Invalid);
         }
         let raw = session

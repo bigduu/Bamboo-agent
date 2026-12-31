@@ -1,6 +1,7 @@
 //! Execution-private Child persistence, sharing the Host's existing write coordinator.
 use super::*;
 use crate::ChildOutcomeBudget;
+use bamboo_domain::io_error::unsupported;
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryPort, ChildActorRuntimeSave, ChildActorRuntimeWrite,
     RootActorRuntimePublisher, RootInboxAdmission, SessionInboxConsumerId,
@@ -37,10 +38,7 @@ impl LockedSessionStore {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<Self> {
         if !self.storage.supports_child_actor_runtime_write() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "storage does not support a Child Actor writer",
-            ));
+            return Err(unsupported("storage does not support a Child Actor writer"));
         }
         Ok(Self {
             storage: self.storage.clone(),

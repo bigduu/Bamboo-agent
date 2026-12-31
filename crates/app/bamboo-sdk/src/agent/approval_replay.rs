@@ -164,9 +164,9 @@ impl Agent {
                         || generation.is_some()
                         || pending.source != PendingQuestionSource::PauseTool
                         || pending.tool_name != target.tool_call().function.name
-                        || message.metadata.as_ref().is_some_and(|metadata| {
-                            metadata.get("permission_decision_receipt").is_some()
-                        })
+                        || message
+                            .metadata_value("permission_decision_receipt")
+                            .is_some()
                         || payload
                             .as_ref()
                             .is_some_and(|value| value.get("permission_decision_receipt").is_some())
@@ -424,9 +424,7 @@ impl Agent {
                 }
                 Ok(Some(_)) | Ok(None) | Err(_) => {
                     *session = before;
-                    session
-                        .metadata
-                        .insert(REPLAY_SAVE_RECOVERY_REQUIRED_KEY.into(), "true".into());
+                    session.set_raw_metadata(REPLAY_SAVE_RECOVERY_REQUIRED_KEY, "true");
                 }
             }
             return Err(error);

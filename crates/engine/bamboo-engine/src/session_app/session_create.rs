@@ -75,11 +75,10 @@ pub struct CreateSessionConfig {
 
 /// Build a new session from request input and config defaults.
 pub fn build_new_session(input: &CreateSessionInput, config: &CreateSessionConfig) -> Session {
-    let model = input
-        .model_ref
-        .as_ref()
-        .map(|model_ref| model_ref.model.clone())
-        .unwrap_or_else(|| resolve_model(input.model.as_deref(), config.default_model.as_deref()));
+    let model = input.model_ref.as_ref().map_or_else(
+        || resolve_model(input.model.as_deref(), config.default_model.as_deref()),
+        |model_ref| model_ref.model.clone(),
+    );
     let mut session = Session::new(input.id.clone(), model);
     if let Some(model_ref) = input.model_ref.as_ref() {
         persist_model_ref(&mut session, model_ref);
@@ -95,20 +94,18 @@ pub fn build_new_session(input: &CreateSessionInput, config: &CreateSessionConfi
             .or(config.default_reasoning_effort),
     );
     if let Some(gold_config_json) = trimmed_non_empty(input.gold_config_json.as_deref()) {
-        session
-            .metadata
-            .insert(GOLD_CONFIG_METADATA_KEY.to_string(), gold_config_json);
+        session.set_raw_metadata(GOLD_CONFIG_METADATA_KEY, gold_config_json);
     }
     if let Some(workspace_path) = trimmed_non_empty(input.workspace_path.as_deref()) {
         session.set_workspace_path_meta(workspace_path);
-        session.metadata.insert(
-            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
             crate::project_context::WorkspaceSource::Explicit
                 .as_str()
                 .to_string(),
         );
-        session.metadata.insert(
-            crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY,
             crate::project_context::WorkspaceBindingStatus::Unregistered
                 .as_str()
                 .to_string(),
@@ -118,9 +115,7 @@ pub fn build_new_session(input: &CreateSessionInput, config: &CreateSessionConfi
         session.set_project_id_meta(project_id.to_string());
     }
     if let Some(category) = input.category.as_ref() {
-        session
-            .metadata
-            .insert(SESSION_CATEGORY_METADATA_KEY.into(), category.clone());
+        session.set_raw_metadata(SESSION_CATEGORY_METADATA_KEY, category.clone());
     }
     // Stamp the resolved initial permission mode exactly once at creation.
     // `set_permission_mode` keeps the typed mode and legacy boolean mirror
@@ -149,9 +144,7 @@ pub fn build_new_session(input: &CreateSessionInput, config: &CreateSessionConfi
             trimmed.to_string()
         }
     });
-    session
-        .metadata
-        .insert("base_system_prompt".to_string(), base_prompt.clone());
+    session.set_raw_metadata("base_system_prompt", base_prompt.clone());
 
     if has_explicit_prompt {
         session.add_message(Message::system(base_prompt));

@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::{HashMap, HashSet};
 use std::io;
 
@@ -103,14 +104,8 @@ fn is_fork_anchor(message: &Message) -> bool {
         && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
         && !is_post_compaction_recovery(message)
         && !message.metadata.as_ref().is_some_and(|metadata| {
-            metadata
-                .get("hidden_from_ui")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-                || metadata
-                    .get("runtime_kind")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some()
+            metadata.bool_field("hidden_from_ui") == Some(true)
+                || metadata.str_field("runtime_kind").is_some()
         })
         && has_content(message)
 }

@@ -56,10 +56,7 @@ pub fn question_terminal_call_id(
         .ok_or_else(|| Error::denied("Host yield question missing"))?;
     let original: bamboo_tickets::PendingRequest = serde_json::from_str(raw)?;
     if original.id != q.id
-        || original.work_id != a.work_id
-        || original.assignment_id.as_deref() != Some(a.id.as_str())
-        || original.generation != a.generation
-        || original.contract_revision != a.contract_revision
+        || !original.matches_assignment(a)
         || original.prompt_revision != q.prompt_revision
         || original.prompt != q.prompt
         || original.worker_packet_hash != q.worker_packet_hash
@@ -148,12 +145,12 @@ pub async fn checkpoint_owned_task_stop(
     proof: &crate::external_agents::local_task::ConfirmedTaskStop,
     completed: bool,
 ) -> Result<()> {
-    if proof.session_id() != session.id
-        || proof.child_birth() != session.created_at
-        || proof.run_id() != run_id
-    {
-        return Err(Error::denied("task stop execution identity changed"));
-    }
+    Error::deny_if(
+        proof.session_id() != session.id
+            || proof.child_birth() != session.created_at
+            || proof.run_id() != run_id,
+        "task stop execution identity changed",
+    )?;
     checkpoint_owned_stop(
         service,
         runtime,
@@ -179,12 +176,12 @@ async fn checkpoint_owned_stop(
     let receipt = dispatch
         .receipt
         .ok_or_else(|| Error::denied("stop Runtime receipt missing"))?;
-    if receipt.session_id != session.id
-        || receipt.run_id != run_id
-        || dispatch.receipt_created_at != Some(session.created_at)
-    {
-        return Err(Error::denied("stop execution identity changed"));
-    }
+    Error::deny_if(
+        receipt.session_id != session.id
+            || receipt.run_id != run_id
+            || dispatch.receipt_created_at != Some(session.created_at),
+        "stop execution identity changed",
+    )?;
     let checkpoint = OwnedStopCheckpoint {
         receipt: receipt.clone(),
         child_birth: session.created_at,
@@ -219,9 +216,7 @@ async fn checkpoint_owned_stop(
                     return Err(Error::denied("stop checkpoint already differs"));
                 }
                 if !current.metadata.contains_key(TICKET_OWNED_STOP_KEY) {
-                    current
-                        .metadata
-                        .insert(TICKET_OWNED_STOP_KEY.into(), raw.clone());
+                    current.set_raw_metadata(TICKET_OWNED_STOP_KEY, raw.clone());
                     current.metadata_version = current
                         .metadata_version
                         .checked_add(1)
@@ -236,7 +231,7 @@ async fn checkpoint_owned_stop(
     if saved.metadata.get(TICKET_OWNED_STOP_KEY) != Some(&raw) {
         return Err(Error::denied("stop Child checkpoint rejected"));
     }
-    session.metadata.insert(TICKET_OWNED_STOP_KEY.into(), raw);
+    session.set_raw_metadata(TICKET_OWNED_STOP_KEY, raw);
     session.metadata_version = saved.metadata_version;
     checkpoint_stop_operation(
         service,
@@ -322,27 +317,23 @@ pub async fn checkpoint_ticket_result(
         .assignments
         .get(&dispatch.assignment_id)
         .ok_or_else(|| Error::denied("Assignment missing"))?;
-    if snapshot.binding != binding
-        || dispatch.binding != binding
-        || snapshot
-            .intents
-            .get(&dispatch.dispatch_key)
-            .is_none_or(|i| i.spec_hash != dispatch.spec_hash)
-        || assignment.runtime.as_ref() != Some(receipt)
-    {
-        return Err(Error::denied(
-            "completed Child differs from immutable Assignment",
-        ));
-    }
+    Error::deny_if(
+        snapshot.binding != binding
+            || dispatch.binding != binding
+            || snapshot
+                .intents
+                .get(&dispatch.dispatch_key)
+                .is_none_or(|i| i.spec_hash != dispatch.spec_hash)
+            || assignment.runtime.as_ref() != Some(receipt),
+        "completed Child differs from immutable Assignment",
+    )?;
     // Only Host-owned reaping writes this reserved canonical checkpoint. Its
     // recovery is required for failed/cancelled runs too, before any ACK.
     let checkpoint = canonical
         .metadata
         .get(TICKET_OWNED_STOP_KEY)
         .map(|raw| -> Result<OwnedStopCheckpoint> {
-            if raw.len() > 4096 {
-                return Err(Error::denied("stop checkpoint exceeds limit"));
-            }
+            Error::deny_if(raw.len() > 4096, "stop checkpoint exceeds limit")?;
             let checkpoint: OwnedStopCheckpoint = serde_json::from_str(raw)?;
             if checkpoint.receipt != *receipt
                 || checkpoint.child_birth != canonical.created_at
@@ -352,11 +343,7 @@ pub async fn checkpoint_ticket_result(
                 )
                 || checkpoint.task_instance.is_some_and(|instance| {
                     instance.is_nil()
-                        || canonical
-                            .metadata
-                            .get("runtime.local_task.state")
-                            .map(String::as_str)
-                            != Some("stopped")
+                        || canonical.raw_metadata("runtime.local_task.state") != Some("stopped")
                         || canonical.metadata.get("runtime.local_task.instance")
                             != Some(&instance.to_string())
                 })
@@ -370,11 +357,10 @@ pub async fn checkpoint_ticket_result(
             Ok(checkpoint)
         })
         .transpose()?;
-    if checkpoint.is_none() {
-        return Err(Error::unavailable(
-            "canonical owned-stop checkpoint missing; retain broker receipt",
-        ));
-    }
+    Error::unavailable_if(
+        checkpoint.is_none(),
+        "canonical owned-stop checkpoint missing; retain broker receipt",
+    )?;
     if terminal_status.as_deref() != Some("completed") {
         return Ok(None);
     }
@@ -383,11 +369,7 @@ pub async fn checkpoint_ticket_result(
             .requests
             .get(request_id)
             .ok_or_else(|| Error::denied("yield question missing"))?;
-        if question.assignment_id.as_deref() != Some(assignment.id.as_str())
-            || question.work_id != assignment.work_id
-            || question.generation != assignment.generation
-            || question.contract_revision != assignment.contract_revision
-        {
+        if !question.matches_assignment(assignment) {
             return Err(Error::denied("yield question binding changed"));
         }
         // Ending a one-shot question run is a capacity release, not a delivery.

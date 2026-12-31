@@ -1,6 +1,7 @@
 //! Anthropic-compatible gateways can return an opening rejection inside HTTP 200.
 use super::*;
 use crate::retry::{send_anthropic_with_retry, InitialRequestBudget, InitialResponse, RetryConfig};
+use bamboo_domain::JsonFields;
 use futures::{stream, StreamExt};
 use reqwest::{RequestBuilder, StatusCode};
 
@@ -16,7 +17,7 @@ pub(super) fn transient_status(envelope: &Value) -> Option<StatusCode> {
         return None;
     }
     let error = envelope.get("error")?.as_object()?;
-    let kind = error.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = error.str_field("type").unwrap_or("");
     if !matches!(kind, "" | "api_error" | "rate_limit_error" | "server_error") {
         return None;
     }
@@ -54,7 +55,7 @@ pub(super) fn transient_status(envelope: &Value) -> Option<StatusCode> {
     if reported.is_some() {
         return reported;
     }
-    let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+    let message = error.str_field("message").unwrap_or("");
     if let Some((_, tail)) = message.split_once("HTTP_STATUS/") {
         return transient(tail.split_whitespace().next()?.parse().ok()?);
     }
@@ -141,7 +142,7 @@ pub(super) async fn open(
             while let Some(item) = attempt.stream.next().await {
                 if let Some(context) = retry.as_deref() {
                     let (started, failure) = {
-                        let parser = attempt.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let parser = bamboo_domain::poison::recover_silently(attempt.state.lock());
                         (parser.response_started, parser.opening_error)
                     };
                     if let (Err(_), Some(status)) = (&item, failure) {

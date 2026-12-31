@@ -24,7 +24,6 @@ pub(super) fn messages_request(
     content: PreparedAnthropicContent,
     model: &str,
     max_tokens: u32,
-    stream: bool,
     effort: Option<ReasoningEffort>,
 ) -> Result<MessagesRequest> {
     let messages = content
@@ -58,7 +57,7 @@ pub(super) fn messages_request(
         messages,
         params: MessagesOptionalParams {
             max_tokens: Some(max_tokens.into()),
-            stream: Some(stream),
+            stream: Some(true),
             system,
             // Preserve Bamboo's custom tool declarations and any native fields.
             tools: Some(

@@ -13,6 +13,7 @@
 //! implementation, two call sites. Plaintext `ws://` (no `with_tls` call)
 //! stays the default — zero regression for loopback/trusted-link use.
 
+use bamboo_domain::ResultContext;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,7 +202,7 @@ impl BrokerServer {
             let (stream, peer) = listener
                 .accept()
                 .await
-                .map_err(|e| BrokerError::Transport(format!("accept: {e}")))?;
+                .map_err_context("accept", BrokerError::Transport)?;
             while connections.try_join_next().is_some() {}
             let server = Arc::clone(&self);
             match Arc::clone(&server.connection_slots).try_acquire_owned() {
@@ -253,7 +254,7 @@ impl BrokerServer {
     {
         let ws = accept_async(stream)
             .await
-            .map_err(|e| BrokerError::Transport(format!("ws accept: {e}")))?;
+            .map_err_context("ws accept", BrokerError::Transport)?;
         let (mut sink, mut source) = ws.split();
         // One token bucket per connection for durable `Deliver` frames (#53).
         // Snapshot/ephemeral actor batches use the separate bounded live lane.
@@ -557,7 +558,7 @@ impl BrokerServer {
                         None => control_rx = None, // subscription channel closed
                     }
                 }
-                pushed = next_event(&mut event_rx) => {
+                pushed = next_pushed(&mut event_rx) => {
                     match pushed {
                         Some(EventPush::Durable(message)) => {
                             if send_scoped(&mut sink, captured_peer.as_ref(), BrokerFrame::Message { message }).await.is_err() {
@@ -594,14 +595,7 @@ impl BrokerServer {
 
 /// Await the next pushed message, or never resolve when not subscribed (so the
 /// `select` arm is inert until a `Subscribe` arrives).
-async fn next_pushed(rx: &mut Option<mpsc::UnboundedReceiver<PushItem>>) -> Option<PushItem> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn next_event(rx: &mut Option<mpsc::UnboundedReceiver<EventPush>>) -> Option<EventPush> {
+async fn next_pushed<T>(rx: &mut Option<mpsc::UnboundedReceiver<T>>) -> Option<T> {
     match rx {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
@@ -623,7 +617,7 @@ where
             Some(Ok(Message::Text(t))) => {
                 return ClientFrame::from_text(&t)
                     .map(Some)
-                    .map_err(|e| BrokerError::Protocol(format!("bad client frame: {e}")));
+                    .map_err_context("bad client frame", BrokerError::Protocol);
             }
             Some(Ok(Message::Close(_))) | None => return Ok(None),
             Some(Ok(_)) => continue,
@@ -641,7 +635,7 @@ where
 {
     sink.send(Message::text(frame.to_text()))
         .await
-        .map_err(|e| BrokerError::Transport(format!("ws send: {e}")))
+        .map_err_context("ws send", BrokerError::Transport)
 }
 
 fn scoped_error() -> BrokerError {

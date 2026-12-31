@@ -1,5 +1,7 @@
 //! Typed permission-decision endpoint.
 
+use bamboo_domain::io_error::permission_denied;
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use crate::error::json_error;
@@ -32,20 +34,16 @@ fn selected_matcher(
     request: &bamboo_tools::permission::PermissionRequest,
     decision: &PermissionDecision,
 ) -> Result<PermissionMatcher, AppError> {
-    match decision.matcher_id.as_deref() {
-        Some(id) => request
-            .suggested_matchers
-            .iter()
-            .find(|matcher| matcher.id == id)
-            .cloned()
-            .ok_or_else(|| AppError::BadRequest(format!("unknown matcher id '{id}'"))),
-        None => request
-            .suggested_matchers
-            .iter()
-            .find(|matcher| matcher.id == "exact_resource")
-            .cloned()
-            .ok_or_else(|| AppError::bad_request("request has no exact matcher")),
-    }
+    let id = decision.matcher_id.as_deref();
+    request
+        .suggested_matchers
+        .iter()
+        .find(|matcher| matcher.id == id.unwrap_or("exact_resource"))
+        .cloned()
+        .ok_or_else(|| match id {
+            Some(id) => AppError::BadRequest(format!("unknown matcher id '{id}'")),
+            None => AppError::bad_request("request has no exact matcher"),
+        })
 }
 
 fn map_store_error(error: ConfigStoreError) -> AppError {
@@ -68,11 +66,10 @@ fn durable_rule_for_decision(
         PermissionDecisionKind::AllowGlobal => PermissionRuleScope::Global,
         _ => return Ok(None),
     };
-    if scope == PermissionRuleScope::Global && !decision.confirm_global {
-        return Err(AppError::bad_request(
-            "global allow requires explicit second confirmation",
-        ));
-    }
+    AppError::bad_request_if(
+        scope == PermissionRuleScope::Global && !decision.confirm_global,
+        "global allow requires explicit second confirmation",
+    )?;
     let matcher = selected_matcher(request, decision)?;
     matcher
         .validate(request.permission_type)
@@ -128,11 +125,10 @@ fn recovered_durable_decision(
     let Some(rule) = matching.next() else {
         return Ok(None);
     };
-    if matching.next().is_some() {
-        return Err(AppError::bad_request(
-            "permission request has conflicting durable receipt rules",
-        ));
-    }
+    AppError::bad_request_if(
+        matching.next().is_some(),
+        "permission request has conflicting durable receipt rules",
+    )?;
     let decision_kind = match rule.scope {
         PermissionRuleScope::Workspace if rule.id == workspace_id => {
             PermissionDecisionKind::AllowWorkspace
@@ -154,11 +150,10 @@ fn recovered_durable_decision(
     };
     let expected_rule =
         durable_rule_for_decision(request, &recovered)?.expect("recovered decision is durable");
-    if expected_rule != *rule {
-        return Err(AppError::bad_request(
-            "permission request has a conflicting durable receipt rule",
-        ));
-    }
+    AppError::bad_request_if(
+        expected_rule != *rule,
+        "permission request has a conflicting durable receipt rule",
+    )?;
     Ok(Some(recovered))
 }
 
@@ -177,31 +172,17 @@ fn same_durable_decision_semantics(
 }
 
 fn canonical_matcher_identity(decision: &PermissionDecision) -> Option<&str> {
-    decision.matcher_id.as_deref().or_else(|| {
-        matches!(
-            decision.decision,
-            PermissionDecisionKind::AllowSession
-                | PermissionDecisionKind::DenySession
-                | PermissionDecisionKind::AllowWorkspace
-                | PermissionDecisionKind::AllowGlobal
-        )
-        .then_some("exact_resource")
-    })
+    decision
+        .matcher_id
+        .as_deref()
+        .or_else(|| (!is_once(decision.decision)).then_some("exact_resource"))
 }
 
 fn canonicalize_remembered_matcher(
     request: &bamboo_tools::permission::PermissionRequest,
     decision: &mut PermissionDecision,
 ) -> Result<(), AppError> {
-    if decision.matcher_id.is_none()
-        && matches!(
-            decision.decision,
-            PermissionDecisionKind::AllowSession
-                | PermissionDecisionKind::DenySession
-                | PermissionDecisionKind::AllowWorkspace
-                | PermissionDecisionKind::AllowGlobal
-        )
-    {
+    if decision.matcher_id.is_none() && !is_once(decision.decision) {
         decision.matcher_id = Some(selected_matcher(request, decision)?.id);
     }
     Ok(())
@@ -212,10 +193,7 @@ fn reject_remembered_focused_browser_decision(
     request: &bamboo_tools::permission::PermissionRequest,
     decision: &PermissionDecision,
 ) -> Result<(), AppError> {
-    if matches!(
-        decision.decision,
-        PermissionDecisionKind::AllowOnce | PermissionDecisionKind::DenyOnce
-    ) {
+    if is_once(decision.decision) {
         return Ok(());
     }
     let focused_from_original_args =
@@ -582,8 +560,7 @@ fn committed_delegation(
                 .as_ref()
                     != Some(&receipt)
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
+                return Err(permission_denied(
                     "Delegated approval target or delivery changed",
                 ));
             }
@@ -612,11 +589,10 @@ pub(super) async fn apply_permission_decision(
     source: DecisionSource<'_>,
     response_guard: bamboo_engine::session_app::respond::PendingResponseGuard,
 ) -> Result<HttpResponse, AppError> {
-    if decision.request_generation.trim().is_empty() {
-        return Err(AppError::bad_request(
-            "permission decision generation must not be blank",
-        ));
-    }
+    AppError::bad_request_if(
+        decision.request_generation.trim().is_empty(),
+        "permission decision generation must not be blank",
+    )?;
     let expected_tool_call_id = decision.request_id.clone();
     let Some(config) = state.permission_checker.permission_config() else {
         return Err(AppError::InternalError(anyhow::anyhow!(
@@ -732,8 +708,7 @@ pub(super) async fn apply_permission_decision(
                         bamboo_domain::is_matching_session_message(message, &envelope)
                     });
                 if !received {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
+                    return Err(permission_denied(
                         "Supervisor handoff receipt no longer matches Main",
                     ));
                 }
@@ -753,10 +728,7 @@ pub(super) async fn apply_permission_decision(
                         )
                 });
                 if !eligible {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Parked approval changed",
-                    ));
+                    return Err(permission_denied("Parked approval changed"));
                 }
                 Ok(())
             }),
@@ -770,56 +742,59 @@ pub(super) async fn apply_permission_decision(
         &decision.request_id,
         &decision.request_generation,
     );
-    let replayed = if let Some(receipt) = existing.as_ref() {
+    let pending = session.pending_question.as_ref();
+    let mut replayed = existing.is_some();
+    if let Some(receipt) = &existing {
         if !same_durable_decision_semantics(&receipt.decision, &decision) {
             return Ok(resolved_decision_conflict(&receipt.decision, &decision));
         }
-        // A provider may legally reuse a tool-call id in a later round. Even
-        // an exact replay receipt for the old generation must not consume that
-        // newer parked operation.
-        if let Some(request) =
-            super::pending::persisted_permission_request(&session, &decision.request_id)
-        {
-            reject_remembered_focused_browser_decision(&session, &request, &decision)?;
+    }
+    // A cached response must still honor the focused-browser restriction on
+    // the persisted request, even when a new question is currently pending.
+    let persisted = if replayed || pending.is_none() {
+        let request = super::pending::persisted_permission_request(&session, &decision.request_id);
+        if let Some(request) = &request {
+            reject_remembered_focused_browser_decision(&session, request, &decision)?;
         }
-        if let Some(pending) = session.pending_question.as_ref() {
-            if pending.tool_call_id != decision.request_id {
-                return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": crate::error::error_value("Pending question changed"),
-                    "expected_tool_call_id": decision.request_id,
-                    "actual_tool_call_id": pending.tool_call_id,
-                })));
-            }
-            let in_memory = config.pending_request(&session_id, &decision.request_id);
-            let interaction =
-                super::pending::resolve_pending_interaction(&session, pending, in_memory);
-            let current_generation = interaction
-                .permission_request
-                .as_ref()
-                .map(|request| request.request_generation.as_str());
-            if current_generation != Some(decision.request_generation.as_str()) {
-                return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": crate::error::error_value("Pending permission generation changed"),
-                    "expected_request_generation": decision.request_generation,
-                    "actual_request_generation": current_generation,
-                })));
-            }
-        }
-        true
+        request
     } else {
-        // Validate the durable pending identity before any grant or policy
-        // mutation. The later response CAS repeats this check, closing normal
-        // races without ever trusting display text.
-        let Some(pending) = session.pending_question.as_ref() else {
+        None
+    };
+    let request = if let Some(pending) = pending {
+        if pending.tool_call_id != decision.request_id {
+            return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                "error": crate::error::error_value("Pending question changed"),
+                "expected_tool_call_id": decision.request_id,
+                "actual_tool_call_id": pending.tool_call_id,
+            })));
+        }
+        let in_memory = if timeout && !replayed {
+            None
+        } else {
+            config.pending_request(&session_id, &decision.request_id)
+        };
+        let interaction = super::pending::resolve_pending_interaction(&session, pending, in_memory);
+        if !replayed && interaction.permission_request.is_none() {
+            return Err(AppError::NotFound("pending permission request".into()));
+        }
+        let current_generation = interaction
+            .permission_request
+            .as_ref()
+            .map(|request| request.request_generation.as_str());
+        if current_generation != Some(decision.request_generation.as_str()) {
+            return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                "error": crate::error::error_value("Pending permission generation changed"),
+                "expected_request_generation": decision.request_generation,
+                "actual_request_generation": current_generation,
+            })));
+        }
+        interaction.permission_request
+    } else {
+        if !replayed {
             if let Some(receipt) = super::pending::persisted_permission_decision_receipt(
                 &session,
                 &decision.request_id,
             ) {
-                if let Some(request) =
-                    super::pending::persisted_permission_request(&session, &decision.request_id)
-                {
-                    reject_remembered_focused_browser_decision(&session, &request, &decision)?;
-                }
                 if !same_durable_decision_semantics(&receipt.decision, &decision) {
                     return Ok(resolved_decision_conflict(&receipt.decision, &decision));
                 }
@@ -833,88 +808,40 @@ pub(super) async fn apply_permission_decision(
             // process-local receipt. A crash before the response CAS also
             // lacks the atomic transcript receipt, so recover only from the
             // exact session-qualified deterministic remembered rule.
-            let request =
-                super::pending::persisted_permission_request(&session, &decision.request_id)
-                    .ok_or_else(|| AppError::NotFound("pending permission request".to_string()))?;
+        }
+        persisted
+    };
+    if !replayed {
+        let request =
+            request.ok_or_else(|| AppError::NotFound("pending permission request".into()))?;
+        if pending.is_some() {
             reject_remembered_focused_browser_decision(&session, &request, &decision)?;
-            canonicalize_remembered_matcher(&request, &mut decision)?;
-            let snapshot = state.permission_section.snapshot();
-            let recovered = recovered_durable_decision(&request, &snapshot.data.durable_rules)?
-                .ok_or_else(|| AppError::NotFound("permission decision receipt".to_string()))?;
-            if !same_durable_decision_semantics(&recovered, &decision) {
-                return Ok(resolved_decision_conflict(&recovered, &decision));
-            }
-            config.publish_persistent_policy(snapshot.revision, snapshot.data.as_ref());
-            config
-                .record_decision(&session_id, decision.clone())
-                .map_err(AppError::BadRequest)?;
-            let receipt = config
-                .decision_receipt(
-                    &session_id,
-                    &decision.request_id,
-                    &decision.request_generation,
-                )
-                .expect("recovered durable receipt was recorded");
-            return Ok(HttpResponse::Ok().json(PermissionDecisionResponse {
-                success: true,
-                replayed: true,
-                receipt,
-                resume: None,
-                auto_resume_status: None,
-            }));
-        };
-        if pending.tool_call_id != decision.request_id {
-            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("Pending question changed"),
-                "expected_tool_call_id": decision.request_id,
-                "actual_tool_call_id": pending.tool_call_id,
-            })));
         }
-        let in_memory = if timeout {
-            None
-        } else {
-            config.pending_request(&session_id, &decision.request_id)
-        };
-        let interaction = super::pending::resolve_pending_interaction(&session, pending, in_memory);
-        let request = interaction
-            .permission_request
-            .filter(|request| request.request_id == decision.request_id)
-            .ok_or_else(|| AppError::NotFound("pending permission request".to_string()))?;
-        if request.request_generation != decision.request_generation {
-            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("Pending permission generation changed"),
-                "expected_request_generation": decision.request_generation,
-                "actual_request_generation": request.request_generation,
-            })));
-        }
-        reject_remembered_focused_browser_decision(&session, &request, &decision)?;
         canonicalize_remembered_matcher(&request, &mut decision)?;
         let policy_snapshot = state.permission_section.snapshot();
         let recovered = recovered_durable_decision(&request, &policy_snapshot.data.durable_rules)?;
-        // A committed choice remains replayable after a crash. A new late
-        // choice cannot change any permission scope.
-        if overdue && recovered.is_none() {
-            return Ok(json_error(StatusCode::CONFLICT, "Tool approval expired"));
-        }
-        if !timeout {
-            config.register_pending_request(request.clone());
+        if pending.is_some() {
+            if overdue && recovered.is_none() {
+                return Ok(json_error(StatusCode::CONFLICT, "Tool approval expired"));
+            }
+            if !timeout {
+                config.register_pending_request(request.clone());
+            }
         }
         if let Some(recovered) = recovered {
-            if !request.allowed_decisions.contains(&recovered.decision) {
-                return Err(AppError::bad_request(
-                    "durable receipt records a decision that was not allowed",
-                ));
-            }
+            AppError::bad_request_if(
+                pending.is_some() && !request.allowed_decisions.contains(&recovered.decision),
+                "durable receipt records a decision that was not allowed",
+            )?;
             if !same_durable_decision_semantics(&recovered, &decision) {
                 return Ok(resolved_decision_conflict(&recovered, &decision));
             }
             config
                 .publish_persistent_policy(policy_snapshot.revision, policy_snapshot.data.as_ref());
-            config
-                .record_decision(&session_id, decision.clone())
-                .map_err(AppError::BadRequest)?;
-            true
+            replayed = true;
         } else {
+            let pending =
+                pending.ok_or_else(|| AppError::NotFound("permission decision receipt".into()))?;
             let actual_revision = policy_snapshot.revision;
             // A one-shot timeout grants nothing and cannot write a rule.
             // It must still finish when the owner edited policy while waiting.
@@ -957,25 +884,15 @@ pub(super) async fn apply_permission_decision(
                         },
                     });
                 }
-                PermissionDecisionKind::AllowSession => {
+                PermissionDecisionKind::AllowSession | PermissionDecisionKind::DenySession => {
                     let matcher = selected_matcher(&request, &decision)?;
-                    config
-                        .grant_typed_scoped_session_permission(
-                            &session_id,
-                            request.permission_type,
-                            matcher,
-                        )
-                        .map_err(AppError::BadRequest)?;
-                }
-                PermissionDecisionKind::DenySession => {
-                    let matcher = selected_matcher(&request, &decision)?;
-                    config
-                        .deny_typed_scoped_session_permission(
-                            &session_id,
-                            request.permission_type,
-                            matcher,
-                        )
-                        .map_err(AppError::BadRequest)?;
+                    let kind = request.permission_type;
+                    if decision.decision == PermissionDecisionKind::AllowSession {
+                        config.grant_typed_scoped_session_permission(&session_id, kind, matcher)
+                    } else {
+                        config.deny_typed_scoped_session_permission(&session_id, kind, matcher)
+                    }
+                    .map_err(AppError::BadRequest)?;
                 }
                 PermissionDecisionKind::AllowWorkspace | PermissionDecisionKind::AllowGlobal => {
                     let expected_revision = decision.expected_policy_revision.ok_or_else(|| {
@@ -1021,14 +938,13 @@ pub(super) async fn apply_permission_decision(
                     permission_guard = Some(returned_guard);
                 }
             }
-            if !is_once(decision.decision) {
-                config
-                    .record_decision(&session_id, decision.clone())
-                    .map_err(AppError::BadRequest)?;
-            }
-            false
         }
-    };
+        if replayed || !is_once(decision.decision) {
+            config
+                .record_decision(&session_id, decision.clone())
+                .map_err(AppError::BadRequest)?;
+        }
+    }
     let receipt = prepared_once.unwrap_or_else(|| {
         config
             .decision_receipt(
@@ -1040,6 +956,15 @@ pub(super) async fn apply_permission_decision(
     });
     // Keep the policy revision stable through the Once checkpoint. Remembered
     // decisions have already finished their own policy mutation.
+    if existing.is_none() && pending.is_none() {
+        return Ok(HttpResponse::Ok().json(PermissionDecisionResponse {
+            success: true,
+            replayed: true,
+            receipt,
+            resume: None,
+            auto_resume_status: None,
+        }));
+    }
     if !is_once(decision.decision) {
         drop(permission_guard.take());
     }
@@ -1138,8 +1063,7 @@ pub(super) async fn apply_permission_decision(
         anyhow::anyhow!("successful response submission returned invalid JSON: {error}")
     })?;
     let auto_resume_status = resume
-        .get("auto_resume_status")
-        .and_then(serde_json::Value::as_str)
+        .str_field("auto_resume_status")
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
             anyhow::anyhow!("successful response submission omitted auto_resume_status")

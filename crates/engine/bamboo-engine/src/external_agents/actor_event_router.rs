@@ -1,6 +1,7 @@
 //! Host-owned routing for Directory-fenced actor events. The wire batch is an
 //! untrusted transport frame; only an admitted envelope may reach a consumer.
 
+use bamboo_domain::json_size;
 use std::collections::VecDeque;
 
 use bamboo_agent_core::AgentEvent;
@@ -287,8 +288,7 @@ impl ActorEventRouter {
     }
 
     fn remember(&mut self, envelope: &ActorEventEnvelope) {
-        let bytes = serde_json::to_vec(&envelope.payload)
-            .map_or(MAX_REPLAY_EVENT_BYTES + 1, |value| value.len());
+        let bytes = json_size::measure(&envelope.payload).unwrap_or(MAX_REPLAY_EVENT_BYTES + 1);
         if bytes > MAX_REPLAY_EVENT_BYTES {
             self.forget_through(envelope.sequence);
             return;
@@ -297,8 +297,7 @@ impl ActorEventRouter {
         self.replay.push_back(envelope.clone());
         while self.replay.len() > MAX_REPLAY_EVENTS || self.replay_bytes > MAX_REPLAY_BYTES {
             if let Some(old) = self.replay.pop_front() {
-                self.replay_bytes -=
-                    serde_json::to_vec(&old.payload).map_or(0, |value| value.len());
+                self.replay_bytes -= json_size::measure(&old.payload).unwrap_or(0);
                 self.replay_floor = old.sequence;
             }
         }

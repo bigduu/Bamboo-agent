@@ -8,6 +8,7 @@
 //! skills store are the single source of truth; this module only resolves the
 //! data dir and pretty-prints.
 
+use crate::admin_cli::truncate;
 use std::path::PathBuf;
 
 use bamboo_skills::{SkillStore, SkillStoreConfig};
@@ -16,15 +17,6 @@ use colored::Colorize;
 /// Resolve the effective data dir (`--data-dir` or `~/.bamboo`).
 fn resolve_data_dir(data_dir: Option<PathBuf>) -> PathBuf {
     data_dir.unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir)
-}
-
-/// Truncate a cell to `max` chars with an ellipsis, so table columns line up.
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let head: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{head}…")
 }
 
 /// `bamboo skills list` — the skills the agent would discover under

@@ -245,14 +245,14 @@ impl Release {
         };
         let guard = match tokio::select! {
             _ = state.mcp_proxy_shutdown.cancelled() => {
-                prepared.discard().await;
+                prepared.discard();
                 return Ok(false);
             }
             guard = installer.begin_mutation() => guard,
         } {
             Ok(guard) => guard,
             Err(error) => {
-                prepared.discard().await;
+                prepared.discard();
                 return Err(error);
             }
         };
@@ -260,7 +260,7 @@ impl Release {
         if state.mcp_proxy_shutdown.is_cancelled()
             || !matches!(&live, Ok(Some(plan)) if plan.disposition == disposition && plan.trust == trust)
         {
-            prepared.discard().await;
+            prepared.discard();
             return live.map(|_| false);
         }
         // Only the second, locked verification of the installed signed
@@ -526,9 +526,9 @@ pub async fn official_release(
     };
     let trust = state.config.read().await.plugin_trust.clone();
     match official_npm::latest(base, &trust).await {
-        Ok(target) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(serde_json::json!({"id":target.id,"version":target.version})),
+        Ok(target) => crate::handlers::no_store_json(
+            serde_json::json!({"id":target.id,"version":target.version}),
+        ),
         Err(error) => super::errors::plugin_error_response(&error),
     }
 }

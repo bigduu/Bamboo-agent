@@ -11,7 +11,13 @@ mod recovery;
 #[cfg(test)]
 mod recovery_tests;
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::poison::recover_silently;
+#[cfg(windows)]
+use bamboo_domain::windows_path::replace_path;
 use std::collections::{BTreeSet, HashMap};
+#[cfg(not(windows))]
+use std::fs::rename as replace_path;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,7 +31,6 @@ use notify::Event;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -66,6 +71,32 @@ pub type ConfigStoreResult<T> = Result<T, ConfigStoreError>;
 /// Preserve validation diagnostics separately from I/O and JSON failures.
 pub(crate) fn invalid_config(reason: impl Into<String>) -> ConfigStoreError {
     ConfigStoreError::Validation(reason.into())
+}
+
+/// Use the same diagnostic for an absent required value and an invalid one.
+/// Optional sections keep their caller-defined fallback.
+pub(crate) trait RequiredConfig<T> {
+    fn required(self, reason: &'static str) -> ConfigStoreResult<T>;
+}
+
+impl<T> RequiredConfig<T> for Option<T> {
+    fn required(self, reason: &'static str) -> ConfigStoreResult<T> {
+        self.ok_or_else(|| invalid_config(reason))
+    }
+}
+
+pub(crate) fn invalid_if(condition: bool, reason: &'static str) -> ConfigStoreResult<()> {
+    if condition {
+        Err(invalid_config(reason))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn next_revision(revision: u64) -> ConfigStoreResult<u64> {
+    revision
+        .checked_add(1)
+        .required("configuration revision counter exhausted")
 }
 
 fn read_diagnostic(error: &ConfigStoreError) -> String {
@@ -160,12 +191,8 @@ impl AtomicFileStore {
         bytes: &[u8],
     ) -> ConfigStoreResult<bool> {
         let _lock = self.lock()?;
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if hex::encode(Sha256::digest(&current)) != expected_sha256 {
+        let current = optional_io(std::fs::read(&self.path))?.unwrap_or_default();
+        if bamboo_domain::sha256_hex(&current) != expected_sha256 {
             return Ok(false);
         }
         self.install_bytes(bytes)?;
@@ -193,14 +220,10 @@ impl AtomicFileStore {
         expected_sha256: Option<&str>,
         bytes: &[u8],
     ) -> ConfigStoreResult<bool> {
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
+        let current = optional_io(std::fs::read(&self.path))?;
         let matches = match (expected_sha256, current.as_deref()) {
             (None, None) => true,
-            (Some(expected), Some(current)) => hex::encode(Sha256::digest(current)) == expected,
+            (Some(expected), Some(current)) => bamboo_domain::sha256_hex(current) == expected,
             (None, Some(_)) | (Some(_), None) => false,
         };
         if !matches {
@@ -215,12 +238,10 @@ impl AtomicFileStore {
     /// deleted between validation and cleanup.
     pub(crate) fn remove_if_hash(&self, expected_sha256: &str) -> ConfigStoreResult<bool> {
         let _lock = self.lock()?;
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error.into()),
+        let Some(current) = optional_io(std::fs::read(&self.path))? else {
+            return Ok(true);
         };
-        if hex::encode(Sha256::digest(&current)) != expected_sha256 {
+        if bamboo_domain::sha256_hex(&current) != expected_sha256 {
             return Ok(false);
         }
         std::fs::remove_file(&self.path)?;
@@ -237,12 +258,8 @@ impl AtomicFileStore {
         bytes: &[u8],
     ) -> ConfigStoreResult<bool> {
         let _lock = self.lock()?;
-        let current = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if hex::encode(Sha256::digest(&current)) != expected_sha256 {
+        let current = optional_io(std::fs::read(&self.path))?.unwrap_or_default();
+        if bamboo_domain::sha256_hex(&current) != expected_sha256 {
             return Ok(false);
         }
         self.commit_bytes_locked(bytes, |previous| {
@@ -312,11 +329,7 @@ impl AtomicFileStore {
     }
 
     fn install_bytes(&self, bytes: &[u8]) -> ConfigStoreResult<()> {
-        self.install_at(&self.path, bytes)
-    }
-
-    fn install_at(&self, target: &Path, bytes: &[u8]) -> ConfigStoreResult<()> {
-        self.install_at_with_mode(target, bytes, None)
+        self.install_at_with_mode(&self.path, bytes, None)
     }
 
     fn install_at_with_mode(
@@ -559,27 +572,37 @@ pub struct AtomicJsonStore<T> {
     _marker: std::marker::PhantomData<T>,
 }
 
-enum CommitAuthority<'a, T> {
-    RevisionOnly,
-    LiveSnapshot(&'a T),
+/// The version and its authority travel together. In particular, accepting a
+/// legacy raw file is never combined with repair or snapshot comparison.
+pub(crate) enum CommitAuthority<'a, T> {
+    RevisionOnly(u64),
+    AllowUnversioned(u64),
+    /// CAS commit for a live section. In addition to the public revision token,
+    /// the durable primary must still contain the immutable data snapshot from
+    /// which the caller derived `candidate`. This closes the watcher race where
+    /// an external editor reuses a revision with different content.
+    LiveSnapshot(u64, &'a T),
+    /// Repair a missing or invalid primary from a caller-owned in-memory LKG.
+    /// The caller must hold its publication lock and prove that
+    /// `expected_revision` is still the currently published trusted snapshot.
+    /// A valid primary always remains authoritative; missing/invalid durable
+    /// state may be replaced only above both the live and observed floors.
     LiveLkg(u64),
-    RetainedLiveSnapshot { revision: u64, data: &'a T },
+    /// Repair a missing or invalid primary from a process-local immutable
+    /// snapshot that was previously loaded from a validated durable document.
+    /// The caller serializes publication and decides whether the snapshot still
+    /// carries explicit repair authority.
+    RetainedLiveSnapshot(u64, &'a T),
 }
 
 impl<T> CommitAuthority<'_, T> {
-    fn repair_revision(&self) -> Option<u64> {
+    fn revision(&self) -> u64 {
         match self {
-            Self::LiveLkg(revision) | Self::RetainedLiveSnapshot { revision, .. } => {
-                Some(*revision)
-            }
-            Self::RevisionOnly | Self::LiveSnapshot(_) => None,
-        }
-    }
-
-    fn retained_data(&self) -> Option<&T> {
-        match self {
-            Self::RetainedLiveSnapshot { data, .. } => Some(data),
-            _ => None,
+            Self::RevisionOnly(revision)
+            | Self::AllowUnversioned(revision)
+            | Self::LiveSnapshot(revision, _)
+            | Self::LiveLkg(revision)
+            | Self::RetainedLiveSnapshot(revision, _) => *revision,
         }
     }
 }
@@ -676,9 +699,7 @@ where
         // A legacy reader must never infer revision zero or authorize a
         // backup repair once the section belongs to the editable facade.
         let read_only = !self.editable && recovery::managed(self.path())?;
-        let Some(primary) =
-            crate::credential_migration::read_section_attestation_target(self.path())?
-        else {
+        let Some(primary) = crate::credential_migration::read_optional_target(self.path())? else {
             return Ok(None);
         };
         let decode = |bytes: &[u8]| {
@@ -820,7 +841,7 @@ where
         {
             let revision = current_revision
                 .checked_add(1)
-                .ok_or_else(|| invalid_config("revision counter exhausted"))?;
+                .required("revision counter exhausted")?;
             if self.editable {
                 tracing::warn!(file = ?self.path().file_name(), current_revision,
                     observed_revision = stored.revision, actor = std::process::id(),
@@ -850,11 +871,9 @@ where
         F: Fn(&T) -> Result<(), String>,
     {
         self.commit_validated(
-            expected_revision,
+            CommitAuthority::RevisionOnly(expected_revision),
             candidate,
             validate,
-            false,
-            CommitAuthority::RevisionOnly,
         )
     }
 
@@ -870,146 +889,66 @@ where
         F: Fn(&T) -> Result<(), String>,
     {
         self.commit_validated(
-            expected_revision,
+            CommitAuthority::AllowUnversioned(expected_revision),
             candidate,
             validate,
-            true,
-            CommitAuthority::RevisionOnly,
         )
     }
 
-    /// CAS commit for a live section. In addition to the public revision token,
-    /// the durable primary must still contain the immutable data snapshot from
-    /// which the caller derived `candidate`. This closes the watcher race where
-    /// an external editor reuses a revision with different content.
-    pub(crate) fn commit_from_live_snapshot<F>(
+    pub(crate) fn commit_validated<F>(
         &self,
-        expected_revision: u64,
-        expected_data: &T,
-        candidate: T,
-        validate: F,
-    ) -> ConfigStoreResult<u64>
-    where
-        F: Fn(&T) -> Result<(), String>,
-    {
-        self.commit_validated(
-            expected_revision,
-            candidate,
-            validate,
-            false,
-            CommitAuthority::LiveSnapshot(expected_data),
-        )
-    }
-
-    /// Repair a missing or invalid primary from a caller-owned in-memory LKG.
-    /// The caller must hold its publication lock and prove that
-    /// `expected_revision` is still the currently published trusted snapshot.
-    /// A valid primary always remains authoritative; missing/invalid durable
-    /// state may be replaced only above both the live and observed floors.
-    pub(crate) fn commit_from_live_lkg<F>(
-        &self,
-        expected_revision: u64,
-        candidate: T,
-        validate: F,
-    ) -> ConfigStoreResult<u64>
-    where
-        F: Fn(&T) -> Result<(), String>,
-    {
-        self.commit_validated(
-            expected_revision,
-            candidate,
-            validate,
-            false,
-            CommitAuthority::LiveLkg(expected_revision),
-        )
-    }
-
-    /// Repair a missing or invalid primary from a process-local immutable
-    /// snapshot that was previously loaded from a validated durable document.
-    /// The caller serializes publication and decides whether the snapshot still
-    /// carries explicit repair authority.
-    fn commit_from_retained_live_snapshot<F>(
-        &self,
-        expected_revision: u64,
-        expected_data: &T,
-        candidate: T,
-        validate: F,
-    ) -> ConfigStoreResult<u64>
-    where
-        F: Fn(&T) -> Result<(), String>,
-    {
-        self.commit_validated(
-            expected_revision,
-            candidate,
-            validate,
-            false,
-            CommitAuthority::RetainedLiveSnapshot {
-                revision: expected_revision,
-                data: expected_data,
-            },
-        )
-    }
-
-    fn commit_validated<F>(
-        &self,
-        expected_revision: u64,
-        candidate: T,
-        validate: F,
-        allow_unversioned: bool,
         authority: CommitAuthority<'_, T>,
+        candidate: impl std::borrow::Borrow<T>,
+        validate: F,
     ) -> ConfigStoreResult<u64>
     where
         F: Fn(&T) -> Result<(), String>,
     {
-        validate(&candidate).map_err(ConfigStoreError::Validation)?;
-        if let Some(retained_data) = authority.retained_data() {
-            // Force the immutable repair base through the same serializable
-            // representation used for content-authority comparisons. The
-            // private API is intentionally unavailable without this snapshot.
-            serde_json::to_value(retained_data)?;
+        validate(candidate.borrow()).map_err(ConfigStoreError::Validation)?;
+        if let CommitAuthority::RetainedLiveSnapshot(_, retained) = &authority {
+            // Check the immutable repair base is serializable before taking the lock.
+            serde_json::to_value(retained)?;
         }
         let _lock = self.file.lock()?;
-        self.commit_validated_locked(
-            expected_revision,
-            candidate,
-            validate,
-            allow_unversioned,
-            authority,
-            0,
-        )
+        self.commit_validated_locked(authority, candidate, validate, 0)
     }
 
     /// The caller owns this store's file lock and has validated the candidate.
     fn commit_validated_locked<F>(
         &self,
-        expected_revision: u64,
-        candidate: T,
-        validate: F,
-        allow_unversioned: bool,
         authority: CommitAuthority<'_, T>,
+        candidate: impl std::borrow::Borrow<T>,
+        validate: F,
         minimum_revision: u64,
     ) -> ConfigStoreResult<u64>
     where
         F: Fn(&T) -> Result<(), String>,
     {
-        let candidate_data = serde_json::to_value(&candidate)?;
+        let candidate = candidate.borrow();
+        let expected_revision = authority.revision();
+        let candidate_data = serde_json::to_value(candidate)?;
         self.validate_raw_data(&candidate_data)
             .map_err(ConfigStoreError::Validation)?;
         // Capture structurally issued revisions before the recovery loader may
         // quarantine an invalid primary. The result matters only when recovery
         // actually selects a backup; a healthy primary remains the sole CAS
         // authority and is not blocked by an unrelated unreadable backup.
-        let repair_revision = authority.repair_revision();
+        let repair_revision = matches!(
+            authority,
+            CommitAuthority::LiveLkg(_) | CommitAuthority::RetainedLiveSnapshot(..)
+        )
+        .then_some(expected_revision);
         let observed_revision_floor = if repair_revision.is_some() {
             Ok(self.observed_revision_floor_locked()?)
         } else {
             self.observed_revision_floor_locked()
         };
         let expected_bytes = if self.editable {
-            crate::credential_migration::read_section_attestation_target(self.path())?
+            crate::credential_migration::read_optional_target(self.path())?
         } else {
             None
         };
+        let allow_unversioned = matches!(authority, CommitAuthority::AllowUnversioned(_));
         let loaded = if allow_unversioned {
             self.load_validated_compatible_locked(&validate)
         } else {
@@ -1031,7 +970,7 @@ where
                 actual: durable_revision,
             });
         }
-        if let (CommitAuthority::LiveSnapshot(expected_data), Some(stored)) =
+        if let (CommitAuthority::LiveSnapshot(_, expected_data), Some(stored)) =
             (&authority, stored.as_ref())
         {
             if !stored.recovered_from_backup
@@ -1076,7 +1015,7 @@ where
         .max(minimum_revision);
         let revision = revision_floor
             .checked_add(1)
-            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
+            .required("revision counter exhausted")?;
         if self.editable {
             let mut output = candidate_data;
             if let (Some(old), Some(bytes)) = (
@@ -1088,11 +1027,11 @@ where
                 editable::keep_unmodeled(&mut output, &typed, &raw);
                 self.validate_raw_data(&output)
                     .map_err(ConfigStoreError::Validation)?;
-                if serde_json::to_value(serde_json::from_value::<T>(output.clone())?)?
-                    != serde_json::to_value(&candidate)?
-                {
-                    return Err(invalid_config("edit conflicts with a legacy field"));
-                }
+                invalid_if(
+                    serde_json::to_value(serde_json::from_value::<T>(output.clone())?)?
+                        != serde_json::to_value(candidate)?,
+                    "edit conflicts with a legacy field",
+                )?;
                 if self.file.backup_generations != 0 {
                     let backup = serde_json::to_vec_pretty(&RevisionedDocument {
                         schema_version: self.schema_version,
@@ -1115,8 +1054,9 @@ where
                 // The selected backup can be older than the retained live
                 // configuration. Compare against what the user last saw.
                 let live = match authority {
-                    CommitAuthority::LiveSnapshot(value) => Some(value),
-                    _ => authority.retained_data(),
+                    CommitAuthority::LiveSnapshot(_, value)
+                    | CommitAuthority::RetainedLiveSnapshot(_, value) => Some(value),
+                    _ => None,
                 };
                 live.or_else(|| stored.as_ref().map(|s| &s.data))
                     .map(serde_json::to_value)
@@ -1148,17 +1088,15 @@ where
         }
         let generation = (0..self.file.backup_generations)
             .find(|generation| self.file.backup_path(*generation) == stored.source_path)
-            .ok_or_else(|| {
-                invalid_config("recovered configuration source is not a managed backup")
-            })?;
+            .required("recovered configuration source is not a managed backup")?;
         let unusable_generations = u64::try_from(generation)
             .ok()
             .and_then(|generation| generation.checked_add(1))
-            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
+            .required("revision counter exhausted")?;
         stored
             .revision
             .checked_add(unusable_generations)
-            .ok_or_else(|| invalid_config("revision counter exhausted"))
+            .required("revision counter exhausted")
     }
 
     /// Return the greatest revision carried by a complete revision envelope in
@@ -1184,10 +1122,8 @@ where
         for path in std::iter::once(self.path().to_path_buf()).chain(
             (0..self.file.backup_generations).map(|generation| self.file.backup_path(generation)),
         ) {
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+            let Some(bytes) = optional_io(std::fs::read(path))? else {
+                continue;
             };
             floor = floor.max(structurally_observed_revision(&bytes));
         }
@@ -1382,6 +1318,26 @@ pub enum ConfigSectionEvent {
     Recovered { section: String, revision: u64 },
 }
 
+impl ConfigSectionEvent {
+    pub(crate) fn published(section: &str, revision: u64, recovered: bool) -> Self {
+        let section = section.to_owned();
+        if recovered {
+            Self::Recovered { section, revision }
+        } else {
+            Self::Changed { section, revision }
+        }
+    }
+
+    /// Revision attached to the transition, including invalid and recovered states.
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Changed { revision, .. }
+            | Self::Invalid { revision, .. }
+            | Self::Recovered { revision, .. } => *revision,
+        }
+    }
+}
+
 type Validator<T> = Arc<dyn Fn(&T) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1521,11 +1477,12 @@ where
         })
     }
 
+    fn lock_operation(&self) -> std::sync::MutexGuard<'_, ()> {
+        recover_silently(self.operation_lock.lock())
+    }
+
     pub fn snapshot(&self) -> Arc<SectionSnapshot<T>> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        recover_silently(self.snapshot.read()).clone()
     }
 
     /// Check a retained snapshot against the current primary, without
@@ -1538,8 +1495,7 @@ where
         if snapshot.source_kind != SectionSourceKind::File || snapshot.source_path != path {
             return Ok(false);
         }
-        let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)?
-        else {
+        let Some(bytes) = crate::credential_migration::read_optional_target(path)? else {
             return Ok(false);
         };
         let document = if self.store.editable {
@@ -1581,10 +1537,7 @@ where
         &self,
         candidate: T,
     ) -> ConfigStoreResult<Option<ConfigSectionEvent>> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _operation = self.lock_operation();
         (self.validate)(&candidate).map_err(ConfigStoreError::Validation)?;
         let candidate_value = serde_json::to_value(&candidate)?;
         self.store
@@ -1594,18 +1547,14 @@ where
         // Compatibility replacement cannot claim authority over a primary
         // written by a newer runtime, even if the recovery loader could find
         // an older valid backup or raw-data validation would fail first.
-        match std::fs::read(self.store.path()) {
-            Ok(bytes) => {
-                if serde_json::from_slice::<serde_json::Value>(&bytes)
+        if let Some(bytes) = optional_io(std::fs::read(self.store.path()))? {
+            invalid_if(
+                serde_json::from_slice::<serde_json::Value>(&bytes)
                     .ok()
                     .and_then(|value| value.get("schema_version").and_then(|v| v.as_u64()))
-                    .is_some_and(|version| version > u64::from(self.store.schema_version))
-                {
-                    return Err(invalid_config("document schema is newer than this runtime"));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+                    .is_some_and(|version| version > u64::from(self.store.schema_version)),
+                "document schema is newer than this runtime",
+            )?;
         }
         let current = self.snapshot();
         let current_value = serde_json::to_value(current.data.as_ref())?;
@@ -1635,42 +1584,22 @@ where
                 .expect("durable no-op has a primary")
                 .revision
         } else {
-            let (expected, authority) = match stored.as_ref() {
+            let authority = match stored.as_ref() {
                 Some(stored) if !stored.recovered_from_backup => {
-                    (stored.revision, CommitAuthority::LiveSnapshot(&stored.data))
+                    CommitAuthority::LiveSnapshot(stored.revision, &stored.data)
                 }
-                Some(stored) if stored.revision > current.revision => (
-                    stored.revision,
-                    CommitAuthority::RetainedLiveSnapshot {
-                        revision: stored.revision,
-                        data: &stored.data,
-                    },
-                ),
-                _ if trusted => (
-                    current.revision,
-                    CommitAuthority::RetainedLiveSnapshot {
-                        revision: current.revision,
-                        data: current.data.as_ref(),
-                    },
-                ),
-                Some(stored) => (
-                    stored.revision,
-                    CommitAuthority::RetainedLiveSnapshot {
-                        revision: stored.revision,
-                        data: &stored.data,
-                    },
-                ),
-                None => (
-                    current.revision,
-                    CommitAuthority::LiveSnapshot(current.data.as_ref()),
-                ),
+                Some(stored) if stored.revision > current.revision || !trusted => {
+                    CommitAuthority::RetainedLiveSnapshot(stored.revision, &stored.data)
+                }
+                _ if trusted => {
+                    CommitAuthority::RetainedLiveSnapshot(current.revision, current.data.as_ref())
+                }
+                _ => CommitAuthority::LiveSnapshot(current.revision, current.data.as_ref()),
             };
             self.store.commit_validated_locked(
-                expected,
-                candidate.clone(),
-                |value| (self.validate)(value),
-                false,
                 authority,
+                &candidate,
+                |value| (self.validate)(value),
                 current.revision,
             )?
         };
@@ -1682,19 +1611,11 @@ where
             self.committed_snapshot(candidate, revision),
             LiveRepairAuthority::None,
         );
-        Ok(Some(
-            if durable_noop && current.status != SectionStatus::Healthy {
-                ConfigSectionEvent::Recovered {
-                    section: self.name.clone(),
-                    revision,
-                }
-            } else {
-                ConfigSectionEvent::Changed {
-                    section: self.name.clone(),
-                    revision,
-                }
-            },
-        ))
+        Ok(Some(ConfigSectionEvent::published(
+            &self.name,
+            revision,
+            durable_noop && current.status != SectionStatus::Healthy,
+        )))
     }
 
     /// Commit against an exact healthy durable base while permitting this
@@ -1712,10 +1633,7 @@ where
         expected_data: &T,
         candidate: T,
     ) -> ConfigStoreResult<(ConfigSectionEvent, SectionEnvelope<T>)> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         if current.revision > expected_revision {
             return Err(invalid_config(format!(
@@ -1723,10 +1641,9 @@ where
                 self.name, current.revision
             )));
         }
-        let revision = self.store.commit_from_live_snapshot(
-            expected_revision,
-            expected_data,
-            candidate.clone(),
+        let revision = self.store.commit_validated(
+            CommitAuthority::LiveSnapshot(expected_revision, expected_data),
+            &candidate,
             |value| (self.validate)(value),
         )?;
         Ok(self.publish_with_envelope(candidate, revision))
@@ -1748,10 +1665,7 @@ where
         committed_revision: u64,
         candidate: T,
     ) -> ConfigStoreResult<ConfigSectionEvent> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         if current.revision != expected_revision {
             return Err(ConfigStoreError::Conflict {
@@ -1761,7 +1675,7 @@ where
         }
         let next_revision = expected_revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("section revision counter exhausted"))?;
+            .required("section revision counter exhausted")?;
         if committed_revision != next_revision {
             return Err(invalid_config(format!(
                 "committed section revision {committed_revision} does not follow expected revision {expected_revision}"
@@ -1784,14 +1698,11 @@ where
         committed_revision: u64,
         candidate: T,
     ) -> ConfigStoreResult<ConfigSectionEvent> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         let next_revision = expected_revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("section revision counter exhausted"))?;
+            .required("section revision counter exhausted")?;
         if committed_revision != next_revision {
             return Err(invalid_config(format!(
                 "committed section revision {committed_revision} does not follow expected revision {expected_revision}"
@@ -1828,42 +1739,29 @@ where
     where
         F: FnOnce(),
     {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         let repair_authority = self.repair_authority();
-        let revision = if repair_authority.can_repair() {
+        let authority = if repair_authority.can_repair() {
             if current.revision != expected_revision {
                 return Err(ConfigStoreError::Conflict {
                     expected: expected_revision,
                     actual: current.revision,
                 });
             }
-            self.store.commit_from_retained_live_snapshot(
-                expected_revision,
-                current.data.as_ref(),
-                candidate.clone(),
-                |value| (self.validate)(value),
-            )?
+            CommitAuthority::RetainedLiveSnapshot(expected_revision, current.data.as_ref())
         } else {
-            self.store.commit_from_live_snapshot(
-                expected_revision,
-                current.data.as_ref(),
-                candidate.clone(),
-                |value| (self.validate)(value),
-            )?
+            CommitAuthority::LiveSnapshot(expected_revision, current.data.as_ref())
         };
+        let revision = self
+            .store
+            .commit_validated(authority, &candidate, |value| (self.validate)(value))?;
         before_publish();
         Ok(self.publish_with_envelope(candidate, revision))
     }
 
     pub fn reload(&self) -> ConfigSectionEvent {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         let current_authority = self.repair_authority();
         let has_trusted_lkg =
@@ -1922,17 +1820,11 @@ where
                     },
                     LiveRepairAuthority::None,
                 );
-                if recovered && status == SectionStatus::Healthy {
-                    ConfigSectionEvent::Recovered {
-                        section: self.name.clone(),
-                        revision: stored.revision,
-                    }
-                } else {
-                    ConfigSectionEvent::Changed {
-                        section: self.name.clone(),
-                        revision: stored.revision,
-                    }
-                }
+                ConfigSectionEvent::published(
+                    &self.name,
+                    stored.revision,
+                    recovered && status == SectionStatus::Healthy,
+                )
             }
             Ok(None) => {
                 let repair_authority = if has_trusted_lkg {
@@ -1975,10 +1867,7 @@ where
     /// A later valid file revision is reported as `config.recovered` by
     /// [`Self::reload`].
     pub fn mark_runtime_degraded(&self, message: impl Into<String>) -> ConfigSectionEvent {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _operation = self.lock_operation();
         let current = self.snapshot();
         self.publish(
             SectionSnapshot {
@@ -1999,10 +1888,7 @@ where
     }
 
     fn repair_authority(&self) -> LiveRepairAuthority {
-        *self
-            .repair_authority
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        *recover_silently(self.repair_authority.read())
     }
 
     fn publish_error(
@@ -2072,14 +1958,8 @@ where
     }
 
     fn publish(&self, snapshot: SectionSnapshot<T>, repair_authority: LiveRepairAuthority) {
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(snapshot);
-        *self
-            .repair_authority
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = repair_authority;
+        *recover_silently(self.snapshot.write()) = Arc::new(snapshot);
+        *recover_silently(self.repair_authority.write()) = repair_authority;
     }
 }
 
@@ -2233,7 +2113,7 @@ impl ConfigDirectoryWatcher {
             if self.stop.stopped.load(Ordering::Acquire) {
                 return Err(mpsc::RecvTimeoutError::Disconnected);
             }
-            let mut markers = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut markers = recover_silently(self.self_writes.lock());
             markers.retain(|_, (marked, _)| marked.elapsed() < Duration::from_secs(2));
             paths.retain(|path| {
                 let Some((_, fingerprint)) = markers.get(path) else {
@@ -2259,7 +2139,7 @@ impl ConfigDirectoryWatcher {
 
 fn mark_self_write(markers: &SelfWriteMarkers, path: PathBuf) {
     let path = normalize_path(path);
-    let mut markers = markers.lock().unwrap_or_else(|e| e.into_inner());
+    let mut markers = recover_silently(markers.lock());
     if let Ok(fingerprint) = self_write_fingerprint(&path) {
         markers.insert(path, (Instant::now(), fingerprint));
     } else {
@@ -2424,50 +2304,6 @@ fn set_file_mode(path: &Path, sensitive: bool, preserved_mode: Option<u32>) -> s
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
     Ok(())
-}
-
-fn replace_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        // Same-filesystem rename atomically replaces the destination on Unix.
-        std::fs::rename(from, to)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let from = from
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let to = to
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        // SAFETY: both buffers are stable, NUL-terminated UTF-16 strings for
-        // the duration of the call. MoveFileExW does not retain their pointers.
-        let result = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        std::fs::rename(from, to)
-    }
 }
 
 fn sync_parent(parent: &Path) -> std::io::Result<()> {
@@ -2887,8 +2723,8 @@ mod tests {
         assert_eq!(recovered.data.value, "one");
         assert_eq!(
             store
-                .commit_from_live_lkg(
-                    2,
+                .commit_validated(
+                    CommitAuthority::LiveLkg(2),
                     Example {
                         value: "repaired".into(),
                     },
@@ -2992,8 +2828,7 @@ mod tests {
         std::fs::write(&path, &invalid).unwrap();
 
         assert!(matches!(
-            store.commit_from_live_lkg(
-                2,
+            store.commit_validated(CommitAuthority::LiveLkg(2),
                 Example {
                     value: "must-not-persist".into(),
                 },
@@ -3026,8 +2861,8 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             assert_eq!(
                 store
-                    .commit_from_live_lkg(
-                        2,
+                    .commit_validated(
+                        CommitAuthority::LiveLkg(2),
                         Example {
                             value: "repaired".into(),
                         },

@@ -269,10 +269,11 @@ impl HostConditions for TicketApplication {
                     {
                         continue;
                     }
-                    if !snapshot.tickets.get(&request.work_id).is_some_and(|t| {
-                        t.generation == request.generation
-                            && t.contract_revision == request.contract_revision
-                    }) {
+                    if !snapshot
+                        .tickets
+                        .get(&request.work_id)
+                        .is_some_and(|t| request.matches_work_revision(t))
+                    {
                         *v = Obs::RevisionChanged;
                         continue;
                     }
@@ -361,8 +362,7 @@ impl TicketApplication {
                         let request = snapshot.requests.get(target)?;
                         let ticket = snapshot.tickets.get(&request.work_id)?;
                         if request.status != RequestStatus::Open
-                            || request.generation != ticket.generation
-                            || request.contract_revision != ticket.contract_revision
+                            || !request.matches_work_revision(ticket)
                             || (kind == Kind::QuestionAnswered)
                                 != matches!(request.kind, RequestKind::Question)
                         {

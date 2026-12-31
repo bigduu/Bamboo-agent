@@ -10,6 +10,7 @@ use std::io::Write as StdWrite;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
+use super::saturating_increment;
 use bamboo_plugin::manifest::ServiceInputProtocol;
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -91,14 +92,6 @@ struct ServiceInputCounters {
     serialization_failures: AtomicU64,
     oversize_lines: AtomicU64,
     write_failures: AtomicU64,
-}
-
-fn increment(counter: &AtomicU64) {
-    // Diagnostics must remain monotonic even at the integer boundary rather
-    // than wrapping to zero and misrepresenting a heavily degraded service.
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_add(1))
-    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,15 +230,15 @@ impl ServiceInputSender {
         match self.meta.state() {
             GenerationState::Active => Ok(()),
             GenerationState::Stale => {
-                increment(&self.meta.counters.dropped_stale_generation);
+                saturating_increment(&self.meta.counters.dropped_stale_generation);
                 Err(ServiceInputSendError::StaleGeneration { generation })
             }
             GenerationState::Stopped => {
-                increment(&self.meta.counters.dropped_stopped);
+                saturating_increment(&self.meta.counters.dropped_stopped);
                 Err(ServiceInputSendError::Stopped { generation })
             }
             GenerationState::BrokenStdin => {
-                increment(&self.meta.counters.dropped_broken_stdin);
+                saturating_increment(&self.meta.counters.dropped_broken_stdin);
                 Err(ServiceInputSendError::BrokenStdin { generation })
             }
         }
@@ -262,12 +255,12 @@ impl ServiceInputSender {
         let mut writer = CappedJsonLineWriter::new();
         if serde_json::to_writer(&mut writer, value).is_err() {
             if writer.exceeded {
-                increment(&self.meta.counters.oversize_lines);
+                saturating_increment(&self.meta.counters.oversize_lines);
                 return Err(ServiceInputSendError::Oversize {
                     max_bytes: MAX_SERVICE_INPUT_LINE_BYTES,
                 });
             }
-            increment(&self.meta.counters.serialization_failures);
+            saturating_increment(&self.meta.counters.serialization_failures);
             return Err(ServiceInputSendError::Serialization);
         }
         let line = writer.finish();
@@ -278,11 +271,11 @@ impl ServiceInputSender {
         self.reject_for_state()?;
         match self.tx.try_send(line) {
             Ok(()) => {
-                increment(&self.meta.counters.accepted_lines);
+                saturating_increment(&self.meta.counters.accepted_lines);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                increment(&self.meta.counters.dropped_queue_full);
+                saturating_increment(&self.meta.counters.dropped_queue_full);
                 Err(ServiceInputSendError::QueueFull {
                     generation: self.generation(),
                 })
@@ -562,9 +555,9 @@ async fn run_writer<W>(
             } => result,
         };
         match result {
-            Ok(()) => increment(&meta.counters.written_lines),
+            Ok(()) => saturating_increment(&meta.counters.written_lines),
             Err(error) => {
-                increment(&meta.counters.write_failures);
+                saturating_increment(&meta.counters.write_failures);
                 meta.mark_broken_stdin();
                 // Only the coarse error kind is retained in logs; values and
                 // platform-specific error strings can contain sensitive paths.

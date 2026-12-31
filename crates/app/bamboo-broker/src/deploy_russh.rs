@@ -19,6 +19,7 @@
 //! forwarding drain, and disconnect (session-bound lifetime, like the system-ssh
 //! path — true survive-restart durability is a later phase). #489.
 
+use bamboo_domain::ResultContext;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl RusshDeployer {
             RusshAuth::Password(pw) => session
                 .authenticate_password(&self.username, pw)
                 .await
-                .map_err(|e| transport(format!("password auth error: {e}")))?
+                .map_err_context("password auth error", transport)?
                 .success(),
             RusshAuth::PrivateKey { pem, passphrase } => {
                 let key = parse_private_key(pem, passphrase.as_deref())?;
@@ -167,7 +168,7 @@ impl RusshDeployer {
                         PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                     )
                     .await
-                    .map_err(|e| transport(format!("publickey auth error: {e}")))?
+                    .map_err_context("publickey auth error", transport)?
                     .success()
             }
         };
@@ -347,8 +348,7 @@ impl RemoteDeployment for RusshHandle {
                     ),
                 )
                 .await
-                .map(|out| out.trim() == "1")
-                .unwrap_or(true)
+                .map_or(true, |out| out.trim() == "1")
             },
             timeout,
             POLL_INTERVAL,
@@ -516,11 +516,11 @@ impl Deployer for RusshDeployer {
         let channel = session
             .channel_open_session()
             .await
-            .map_err(|e| transport(format!("open launch channel failed: {e}")))?;
+            .map_err_context("open launch channel failed", transport)?;
         channel
             .exec(true, remote_cmd)
             .await
-            .map_err(|e| transport(format!("exec launch failed: {e}")))?;
+            .map_err_context("exec launch failed", transport)?;
         // Drain the launch channel in the background so the worker isn't blocked
         // on a full window; it ends when the session closes.
         tokio::spawn(async move {
@@ -600,7 +600,7 @@ fn build_launch_cmd(
 }
 
 /// SFTP-write `bytes` to `remote_path` (CREATE|TRUNCATE). Used to upload a
-/// parent-built ProvisionSpec so the remote worker reads it via `--spec-file`.
+/// ProvisionSpec or stage an artifact for atomic rename.
 async fn sftp_write_bytes(
     session: &Handle<FabricHandler>,
     remote_path: &str,
@@ -609,19 +609,20 @@ async fn sftp_write_bytes(
     let channel = session
         .channel_open_session()
         .await
-        .map_err(|e| transport(format!("open sftp channel failed: {e}")))?;
+        .map_err_context("open sftp channel failed", transport)?;
     channel
         .request_subsystem(true, "sftp")
         .await
-        .map_err(|e| transport(format!("request sftp subsystem failed: {e}")))?;
+        .map_err_context("request sftp subsystem failed", transport)?;
     let sftp = SftpSession::new(channel.into_stream())
         .await
-        .map_err(|e| transport(format!("sftp init failed: {e}")))?;
+        .map_err_context("sftp init failed", transport)?;
     if let Some((dir, _)) = remote_path.rsplit_once('/') {
         if !dir.is_empty() {
             let _ = sftp.create_dir(dir).await;
         }
     }
+    // SftpSession::write alone may omit CREATE for a new remote file.
     let mut file = sftp
         .open_with_flags(
             remote_path.to_string(),
@@ -681,44 +682,9 @@ async fn upload_if_needed(session: &Handle<FabricHandler>, spec: &UploadSpec) ->
         return Ok(()); // already present & identical — skip the upload.
     }
 
-    // Open an SFTP subsystem channel.
-    let channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| transport(format!("open sftp channel failed: {e}")))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| transport(format!("request sftp subsystem failed: {e}")))?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| transport(format!("sftp init failed: {e}")))?;
-
-    // Ensure the remote dir exists (ignore "already exists").
-    if let Some((dir, _)) = spec.remote_path.rsplit_once('/') {
-        if !dir.is_empty() {
-            let _ = sftp.create_dir(dir).await;
-        }
-    }
-
+    // Close the SFTP channel before running the control command.
     let tmp = format!("{}.upload", spec.remote_path);
-    // `SftpSession::write` opens WRITE-only (no CREATE) — fails for a new file.
-    // Open explicitly with CREATE|TRUNCATE and stream the bytes.
-    let mut file = sftp
-        .open_with_flags(
-            tmp.clone(),
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-        )
-        .await
-        .map_err(|e| transport(format!("sftp open '{tmp}' failed: {e}")))?;
-    file.write_all(&bytes)
-        .await
-        .map_err(|e| transport(format!("sftp write '{tmp}' failed: {e}")))?;
-    file.shutdown()
-        .await
-        .map_err(|e| transport(format!("sftp flush '{tmp}' failed: {e}")))?;
-    drop(file);
-    drop(sftp); // close the sftp channel before the control exec.
+    sftp_write_bytes(session, &tmp, &bytes).await?;
 
     // chmod +x + atomic rename into place.
     exec_capture(
@@ -738,7 +704,7 @@ async fn exec_capture(session: &Handle<FabricHandler>, cmd: &str) -> BrokerResul
     let channel = session
         .channel_open_session()
         .await
-        .map_err(|e| transport(format!("open exec channel failed: {e}")))?;
+        .map_err_context("open exec channel failed", transport)?;
     channel
         .exec(true, cmd)
         .await

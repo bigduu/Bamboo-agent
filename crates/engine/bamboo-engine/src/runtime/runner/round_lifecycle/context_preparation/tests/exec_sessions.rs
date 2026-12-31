@@ -1,7 +1,6 @@
-use super::super::super::stream_execution::{
-    execute_llm_stream, project_request_usage, LlmStreamFrame,
-};
-use super::super::maybe_apply_summary_context_compression_with_budget;
+use super::super::super::stream_execution::{execute_llm_stream, LlmStreamFrame};
+use super::super::apply_summary_compression;
+use super::super::RequestProjection;
 use super::*;
 use bamboo_agent_core::tools::{Tool, ToolCtx, ToolOutcome};
 use bamboo_agent_core::{BashCompletionInfo, BashCompletionSink};
@@ -201,16 +200,10 @@ async fn dispatch_and_pull_from_context(
         prepare_round_context(session, config, "test-model", &owner, schemas, &llm, None)
             .await
             .unwrap();
-    let projected = project_request_usage(
-        session,
-        &prepared.prepared_context,
-        config,
-        schemas,
-        "test-model",
-        &llm,
-    )
-    .await
-    .unwrap();
+    let projected = RequestProjection::new(config, "test-model", schemas, &llm)
+        .measure(session, &prepared.prepared_context, None)
+        .await
+        .unwrap();
     let (tx, _rx) = mpsc::channel(128);
     let block_tokens = TiktokenTokenCounter::default().count_message(
         &shell_snapshot(session, schemas, config)
@@ -302,16 +295,10 @@ async fn dispatch_and_pull_from_context(
     )
     .await
     .unwrap();
-    let projected = project_request_usage(
-        session,
-        &after.prepared_context,
-        config,
-        schemas,
-        "test-model",
-        &after_llm,
-    )
-    .await
-    .unwrap();
+    let projected = RequestProjection::new(config, "test-model", schemas, &after_llm)
+        .measure(session, &after.prepared_context, None)
+        .await
+        .unwrap();
     execute_llm_stream(
         session,
         config,
@@ -366,20 +353,17 @@ async fn exec_handles_survive_both_summary_strategies_and_reach_actual_provider(
             let mut config = bounded_compression_config(summary_llm);
             config.context_management.strategy = strategy;
             let budget = session.token_budget.clone().unwrap();
-            assert!(maybe_apply_summary_context_compression_with_budget(
+            assert!(apply_summary_compression(
                 &mut session,
-                &config,
-                "test-model",
+                RequestProjection::new(&config, "test-model", &schemas, &noop_llm()),
                 &owner,
-                &schemas,
-                &noop_llm(),
                 &budget,
                 None,
                 "continuity-test",
                 None,
                 None,
                 None,
-                &Default::default(),
+                &Default::default()
             )
             .await
             .unwrap());

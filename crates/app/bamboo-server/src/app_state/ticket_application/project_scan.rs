@@ -4,7 +4,7 @@ use super::*;
 use crate::handlers::agent::worktrees::dispatch_worktrees;
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
-    ProjectId, ProjectManagerBinding, ProjectManifest, ProviderModelRef, Role, Session,
+    ProjectId, ProjectManagerBinding, ProjectManifest, ProviderModelRef, Session,
     SessionActivationPolicy, SessionActivationPort, SessionInboxPort, SessionMessageContent,
     SessionMessageEnvelope, SessionMessageId, SessionMessageSource, SessionRuntimeInstruction,
     TokenUsage,
@@ -598,6 +598,72 @@ struct Report {
     retry_at: DateTime<Utc>,
 }
 
+impl Notice {
+    /// Keep the two durable ID encodings stable across retries. Activation
+    /// stays with the caller, after its scan checkpoint has been committed.
+    async fn prepare(
+        &self,
+        app: &TicketApplication,
+        project: &ProjectManifest,
+        messenger: &bamboo_engine::SessionMessenger,
+        report: Option<(&Dispatch, DateTime<Utc>)>,
+    ) -> Result<Option<bamboo_engine::SessionMessengerAdmission>> {
+        let manager = app.storage.load_root_authority(&self.manager_id).await?;
+        if !manager.as_ref().is_some_and(|manager| {
+            manager.created_at == self.manager_created_at
+                && project_manager::manager_matches(project, manager)
+        }) {
+            return Ok(None);
+        }
+        let (kind, key, content, data, created_at) = match report {
+            Some((dispatch, created_at)) => (
+                REPORT_INSTRUCTION,
+                json!([self.permit, self.manager_id, self.manager_created_at]),
+                format!(
+                    "Project scan dispatched Work {} to Worker Session {} (Assignment {}).",
+                    dispatch.work_id, dispatch.worker_session_id, dispatch.assignment_id,
+                ),
+                serde_json::to_value(dispatch)?,
+                created_at,
+            ),
+            None => (
+                INSTRUCTION,
+                json!({
+                    "permit": self.permit, "manager_id": self.manager_id,
+                    "manager_created_at": self.manager_created_at,
+                }),
+                format!(
+                    "Project scan selected Work {}. Ready with accepted dependencies, an allowed tool contract, and a prepared worktree. Inspect the Work, choose its Section by content, and call project_manager_work to start it.",
+                    self.permit.work_id,
+                ),
+                serde_json::to_value(&self.permit)?,
+                self.created_at,
+            ),
+        };
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(kind, &key),
+            SUBSYSTEM.into(),
+            self.manager_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                kind.into(),
+                SessionMessageContent::text(content),
+                Some(data),
+            ),
+            created_at,
+            None,
+        );
+        let admission = messenger
+            .admit_runtime_for_target(envelope, self.manager_created_at)
+            .await
+            .map_err(Error::unavailable)?;
+        messenger
+            .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
+            .await
+            .map_err(Error::unavailable)?;
+        Ok(Some(admission))
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
     mode: Mode,
@@ -621,6 +687,12 @@ struct Entry {
 }
 
 impl Entry {
+    fn clear_unconfirmed_notice(&mut self) {
+        self.handoff = None;
+        self.last_check = None;
+        self.outcome = Outcome::Unconfirmed;
+    }
+
     fn controls(&mut self, action: Action) -> Result<()> {
         let mode = match (self.mode, action) {
             (_, Action::Enable) | (Mode::Enabled | Mode::Paused, Action::Resume) => Mode::Enabled,
@@ -762,9 +834,7 @@ impl Saved {
             },
             Err(error) => return Err(error.into()),
         };
-        if saved.version != 1 {
-            return Err(Error::unavailable("Unknown Project scan state version"));
-        }
+        Error::unavailable_if(saved.version != 1, "Unknown Project scan state version")?;
         Ok(saved)
     }
 }
@@ -834,9 +904,9 @@ pub async fn status(
     project: web::Path<ProjectId>,
 ) -> std::result::Result<HttpResponse, crate::handlers::agent::tickets::TicketHttpError> {
     crate::handlers::agent::tickets::user(&state, &request).await?;
-    Ok(HttpResponse::Ok()
-        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-        .json(state.tickets.project_scan_control(&project, None).await?))
+    Ok(crate::handlers::no_store_json(
+        state.tickets.project_scan_control(&project, None).await?,
+    ))
 }
 
 pub async fn control(
@@ -1086,10 +1156,7 @@ pub(super) async fn verify_required_inputs(
 
 pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
     let Some(metadata) = session
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == Role::User)
+        .last_user_message()
         .and_then(|message| message.metadata.as_ref())
         .and_then(|metadata| metadata.get("session_message"))
     else {
@@ -1098,16 +1165,15 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
     let instruction = metadata
         .pointer("/body/instruction")
         .and_then(Value::as_str);
-    if instruction == Some(REPORT_INSTRUCTION) {
-        return Err(Error::denied(
-            "A Project dispatch report does not authorize another Start",
-        ));
-    }
+    Error::deny_if(
+        instruction == Some(REPORT_INSTRUCTION),
+        "A Project dispatch report does not authorize another Start",
+    )?;
     if instruction != Some(INSTRUCTION) {
         return Ok(None);
     }
     let source = serde_json::from_value::<SessionMessageSource>(metadata["source"].clone())?;
-    if !matches!(source, SessionMessageSource::Runtime { subsystem } if subsystem == SUBSYSTEM) {
+    if !source.is_runtime(SUBSYSTEM) {
         return Err(Error::denied("Project scan requires a Host notice"));
     }
     Ok(Some(serde_json::from_value(
@@ -1203,9 +1269,7 @@ impl TicketApplication {
         let enabled = feature_enabled(&config);
         drop(config);
         if action.is_some_and(|action| matches!(action, Action::Enable | Action::Resume)) {
-            if !enabled {
-                return Err(Error::blocked("Enable Work dispatch"));
-            }
+            Error::block_if(!enabled, "Enable Work dispatch")?;
             if Saved::load(&ScanFile::path(&self.root))?
                 .projects
                 .get(project_id)
@@ -1274,20 +1338,18 @@ impl TicketApplication {
     ) -> Result<(ScanFile, tokio::sync::MutexGuard<'_, ()>)> {
         let guard = self.project_scan_lock.lock().await;
         let file = ScanFile::open(&self.root)?;
-        if !file
-            .saved
-            .projects
-            .get(&start.permit().project_id)
-            .is_some_and(|entry| {
-                self.project_admission
-                    .scan_allowed(&start.permit().project_id, entry)
-                    && entry.allows_start(start, Utc::now())
-            })
-        {
-            return Err(Error::denied(
-                "Project scan is paused, off, expired, or superseded",
-            ));
-        }
+        Error::deny_if(
+            !file
+                .saved
+                .projects
+                .get(&start.permit().project_id)
+                .is_some_and(|entry| {
+                    self.project_admission
+                        .scan_allowed(&start.permit().project_id, entry)
+                        && entry.allows_start(start, Utc::now())
+                }),
+            "Project scan is paused, off, expired, or superseded",
+        )?;
         // The caller holds the tuple intact. Drop the file lock before
         // waking another local writer through the mutex.
         Ok((file, guard))
@@ -1895,44 +1957,19 @@ impl TicketApplication {
         let host = self.project_work_host()?;
         let project =
             project_manager::active_project(&host.creator.projects, &notice.permit.project_id)?;
-        let manager = self.storage.load_root_authority(&notice.manager_id).await?;
-        if !manager.as_ref().is_some_and(|manager| {
-            manager.created_at == notice.manager_created_at
-                && project_manager::manager_matches(&project, manager)
-        }) {
-            self.forget_dispatch_report(notice).await?;
-            return Ok(true);
-        }
-        let dispatch = report.dispatch;
-        let content = format!(
-            "Project scan dispatched Work {} to Worker Session {} (Assignment {}).",
-            dispatch.work_id, dispatch.worker_session_id, dispatch.assignment_id,
-        );
-        let envelope = SessionMessageEnvelope::runtime_instruction(
-            SessionMessageId::stable(
-                REPORT_INSTRUCTION,
-                &json!([notice.permit, notice.manager_id, notice.manager_created_at]),
-            ),
-            SUBSYSTEM.into(),
-            notice.manager_id.clone(),
-            SessionRuntimeInstruction::with_content(
-                REPORT_INSTRUCTION.into(),
-                SessionMessageContent::text(content),
-                Some(serde_json::to_value(dispatch)?),
-            ),
-            report.created_at,
-            None,
-        );
         let messenger = &host.creator.messenger;
-        let admission = messenger
-            .admit_runtime_for_target(envelope, notice.manager_created_at)
-            .await
-            .map_err(Error::unavailable)?;
-        messenger
-            .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
-            .await
-            .map_err(Error::unavailable)?;
+        let admission = notice
+            .prepare(
+                self,
+                &project,
+                messenger,
+                Some((&report.dispatch, report.created_at)),
+            )
+            .await?;
         self.forget_dispatch_report(notice).await?;
+        let Some(admission) = admission else {
+            return Ok(true);
+        };
         if let Err(error) = messenger.activate_prepared(&admission).await {
             tracing::warn!(%error, "Project dispatch report committed; activation will be reconciled");
         }
@@ -2000,9 +2037,7 @@ impl TicketApplication {
         let expired =
             matches!(handoff, Handoff::Notified { expires_at, .. } if *expires_at <= Utc::now());
         if !fresh || expired {
-            entry.handoff = None;
-            entry.last_check = None;
-            entry.outcome = Outcome::Unconfirmed;
+            entry.clear_unconfirmed_notice();
             file.save()?;
             return Ok(false);
         }
@@ -2015,51 +2050,14 @@ impl TicketApplication {
             file.save()?;
             return Ok(true);
         }
-        let notice = notice.clone();
-        let manager = self.storage.load_root_authority(&notice.manager_id).await?;
-        if !manager
-            .as_ref()
-            .is_some_and(|manager| project_manager::manager_matches(&project, manager))
-        {
-            entry.handoff = None;
-            entry.last_check = None;
-            entry.outcome = Outcome::Unconfirmed;
+        let messenger = &host.creator.messenger;
+        let Some(admission) = notice.prepare(self, &project, messenger, None).await? else {
+            entry.clear_unconfirmed_notice();
             file.save()?;
             return Ok(false);
-        }
-        let content = format!(
-            "Project scan selected Work {}. Ready with accepted dependencies, an allowed tool contract, and a prepared worktree. Inspect the Work, choose its Section by content, and call project_manager_work to start it.",
-            notice.permit.work_id,
-        );
-        let envelope = SessionMessageEnvelope::runtime_instruction(
-            SessionMessageId::stable(
-                INSTRUCTION,
-                &json!({
-                    "permit": notice.permit, "manager_id": notice.manager_id,
-                    "manager_created_at": notice.manager_created_at,
-                }),
-            ),
-            SUBSYSTEM.into(),
-            notice.manager_id.clone(),
-            SessionRuntimeInstruction::with_content(
-                INSTRUCTION.into(),
-                SessionMessageContent::text(content),
-                Some(serde_json::to_value(&notice.permit)?),
-            ),
-            notice.created_at,
-            None,
-        );
-        let messenger = &host.creator.messenger;
-        let admission = messenger
-            .admit_runtime_for_target(envelope, notice.manager_created_at)
-            .await
-            .map_err(Error::unavailable)?;
-        messenger
-            .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
-            .await
-            .map_err(Error::unavailable)?;
+        };
         entry.handoff = Some(Handoff::Notified {
-            notice,
+            notice: notice.clone(),
             expires_at: Utc::now() + START_WINDOW,
         });
         entry.outcome = Outcome::Notified;

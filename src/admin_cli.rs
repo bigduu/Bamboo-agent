@@ -8,6 +8,7 @@
 //! hand-writing `curl`. The server is the single source of truth; this module
 //! only resolves the base URL and pretty-prints responses.
 
+use bamboo_domain::JsonFields;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,13 +18,19 @@ use colored::Colorize;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connection options shared by every admin subcommand.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, clap::Args)]
 pub struct ConnArgs {
-    /// Full base URL override (e.g. `http://127.0.0.1:9562`). Wins over the rest.
+    /// Full base URL of the server, e.g. `http://127.0.0.1:9562`.
+    /// Overrides `--port` / `--data-dir`.
+    #[arg(long)]
     pub server_url: Option<String>,
-    /// Port override (else read from the resolved config).
+
+    /// Server port (defaults to the configured port, normally 9562).
+    #[arg(long)]
     pub port: Option<u16>,
-    /// Data dir holding `config.json` (else `~/.bamboo`).
+
+    /// Data dir holding config.json, to resolve the port/bind (defaults to ~/.bamboo).
+    #[arg(long)]
     pub data_dir: Option<PathBuf>,
 }
 
@@ -51,6 +58,25 @@ impl ConnArgs {
         };
         format!("http://{host}:{port}/api/v1")
     }
+}
+
+/// Print a requested JSON document or the empty state. Otherwise let the
+/// command render its own table using the original response order.
+pub(crate) fn table_rows<'a>(
+    body: &'a serde_json::Value,
+    field: &str,
+    json: bool,
+    empty: &str,
+) -> anyhow::Result<Option<&'a [serde_json::Value]>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(body)?);
+        return Ok(None);
+    }
+    let rows = body.array_field(field).filter(|rows| !rows.is_empty());
+    if rows.is_none() {
+        println!("{empty}");
+    }
+    Ok(rows.map(Vec::as_slice))
 }
 
 pub(crate) fn unreachable(base: &str, e: reqwest::Error) -> anyhow::Error {
@@ -180,7 +206,7 @@ pub async fn status(conn: ConnArgs) -> anyhow::Result<()> {
         .await
     {
         if let Ok(v) = r.json::<serde_json::Value>().await {
-            let sessions = v.get("sessions").and_then(|s| s.as_array());
+            let sessions = v.array_field("sessions");
             let total = sessions.map(|s| s.len()).unwrap_or(0);
             let running = sessions.map(|s| count_running(s)).unwrap_or(0);
             println!(
@@ -199,13 +225,8 @@ pub async fn sessions_list(conn: ConnArgs) -> anyhow::Result<()> {
     let url = format!("{base}/sessions");
 
     let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
-    let sessions = v.get("sessions").and_then(|s| s.as_array());
-    let sessions = match sessions {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            println!("(no sessions)");
-            return Ok(());
-        }
+    let Some(sessions) = table_rows(&v, "sessions", false, "(no sessions)")? else {
+        return Ok(());
     };
 
     // Plain (un-colored) cells so the column widths line up — ANSI escapes would
@@ -215,14 +236,11 @@ pub async fn sessions_list(conn: ConnArgs) -> anyhow::Result<()> {
         "SESSION ID", "RUN", "MODEL", "MSGS"
     );
     for s in sessions {
-        let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        let running = s
-            .get("is_running")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        let model = s.get("model").and_then(|x| x.as_str()).unwrap_or("");
-        let msgs = s.get("message_count").and_then(|x| x.as_u64()).unwrap_or(0);
-        let title = s.get("title").and_then(|x| x.as_str()).unwrap_or("");
+        let id = s.str_field("id").unwrap_or("?");
+        let running = s.bool_field("is_running").unwrap_or(false);
+        let model = s.str_field("model").unwrap_or("");
+        let msgs = s.u64_field("message_count").unwrap_or(0);
+        let title = s.str_field("title").unwrap_or("");
         println!(
             "{:<38} {:<5} {:<26} {:>5}  {}",
             id,
@@ -248,11 +266,7 @@ pub async fn stop(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
 
     let (status, body) =
         send_json(&base, reqwest::Client::new().post(&url), REQUEST_TIMEOUT).await?;
-    let message = body
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .to_string();
+    let message = body.str_field("message").unwrap_or("").to_string();
     if status.is_success() {
         let msg = if message.is_empty() {
             "stopped"
@@ -285,17 +299,12 @@ pub async fn history(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
     let url = format!("{base}/history/{session_id}");
 
     let v = read_session(&base, &url, session_id).await?;
-    let messages = v.get("messages").and_then(|m| m.as_array());
-    let messages = match messages {
-        Some(m) if !m.is_empty() => m,
-        _ => {
-            println!("(no messages)");
-            return Ok(());
-        }
+    let Some(messages) = table_rows(&v, "messages", false, "(no messages)")? else {
+        return Ok(());
     };
     for m in messages {
-        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("?");
-        let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        let role = m.str_field("role").unwrap_or("?");
+        let content = m.str_field("content").unwrap_or("");
         let label = match role {
             "user" => "user".cyan(),
             "assistant" => "assistant".green(),
@@ -309,13 +318,9 @@ pub async fn history(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
     // count in `total_message_count` (+ `truncated`), so report the TRUE total —
     // `messages.len()` would silently under-count a capped session (#423).
     let total = v
-        .get("total_message_count")
-        .and_then(|x| x.as_u64())
+        .u64_field("total_message_count")
         .unwrap_or(messages.len() as u64);
-    let truncated = v
-        .get("truncated")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
+    let truncated = v.bool_field("truncated").unwrap_or(false);
     println!(
         "\n{}",
         history_summary(session_id, messages.len(), total, truncated)
@@ -405,15 +410,12 @@ pub async fn respond_checked(
         .json(&serde_json::json!({ "response": answer, "expected_tool_call_id": call }));
     let (status, body) = send_json(&base, request, REQUEST_TIMEOUT).await?;
     if status.is_success() {
-        let auto_resume = body
-            .get("auto_resume_status")
-            .and_then(|s| s.as_str())
-            .unwrap_or("unknown");
+        let auto_resume = body.str_field("auto_resume_status").unwrap_or("unknown");
         println!(
             "{} response recorded; the run resumes server-side (auto-resume: {auto_resume}).",
             "✓".green()
         );
-        if let Some(run_id) = body.get("run_id").and_then(|r| r.as_str()) {
+        if let Some(run_id) = body.str_field("run_id") {
             println!("run id: {run_id}");
         }
         return Ok(());
@@ -428,7 +430,7 @@ pub async fn respond_checked(
              (check with: bamboo respond {session_id} --pending)"
         );
     }
-    let detail = body.get("message").and_then(|m| m.as_str()).unwrap_or("");
+    let detail = body.str_field("message").unwrap_or("");
     anyhow::bail!(
         "respond failed: HTTP {status}{}{}",
         if error.is_empty() {
@@ -466,14 +468,10 @@ pub async fn respond_pending(conn: ConnArgs, session_id: &str, json: bool) -> an
 /// Pretty-print the `GET /respond/{id}/pending` payload, or `None` when the
 /// session has no pending question.
 fn format_pending_question(session_id: &str, v: &serde_json::Value) -> Option<String> {
-    if !v
-        .get("has_pending_question")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false)
-    {
+    if !v.bool_field("has_pending_question").unwrap_or(false) {
         return None;
     }
-    let question = v.get("question").and_then(|q| q.as_str()).unwrap_or("");
+    let question = v.str_field("question").unwrap_or("");
     let mut out = format!("session:  {session_id}\nquestion: {question}\n");
     if v["interaction_kind"] == "permission" || !v["permission_request"].is_null() {
         if let Ok(Some(approval)) = Approval::pending(session_id, v) {
@@ -506,17 +504,10 @@ fn format_pending_question(session_id: &str, v: &serde_json::Value) -> Option<St
             }
         }
     }
-    if v.get("allow_custom")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false)
-    {
+    if v.bool_field("allow_custom").unwrap_or(false) {
         out.push_str("(custom free-text answers are allowed)\n");
     }
-    if let Some(tool) = v
-        .get("tool_name")
-        .and_then(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-    {
+    if let Some(tool) = v.str_field("tool_name").filter(|t| !t.is_empty()) {
         out.push_str(&format!("tool:     {tool}\n"));
     }
     out.push_str(&format!(
@@ -546,7 +537,7 @@ pub async fn session_show(conn: ConnArgs, session_id: &str, json: bool) -> anyho
 /// lines (same visual style as `bamboo status`). Optional fields are only
 /// printed when present so the output stays one screen.
 fn format_session_detail(s: &serde_json::Value) -> String {
-    let str_field = |key: &str| s.get(key).and_then(|x| x.as_str()).unwrap_or("");
+    let str_field = |key: &str| s.str_field(key).unwrap_or("");
     let mut lines: Vec<String> = Vec::new();
     let mut push = |label: &str, value: String| {
         // Pad BEFORE colorizing: ANSI escapes would otherwise count against the
@@ -559,15 +550,12 @@ fn format_session_detail(s: &serde_json::Value) -> String {
     push("title", str_field("title").to_string());
     push("kind", str_field("kind").to_string());
     let model = str_field("model").to_string();
-    let model = match s.get("provider").and_then(|p| p.as_str()) {
+    let model = match s.str_field("provider") {
         Some(provider) if !provider.is_empty() => format!("{provider}:{model}"),
         _ => model,
     };
     push("model", model);
-    let running = s
-        .get("is_running")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    let running = s.bool_field("is_running").unwrap_or(false);
     push(
         "running",
         if running {
@@ -576,17 +564,14 @@ fn format_session_detail(s: &serde_json::Value) -> String {
             "no".to_string()
         },
     );
-    if let Some(status) = s.get("last_run_status").and_then(|x| x.as_str()) {
+    if let Some(status) = s.str_field("last_run_status") {
         let mut line = status.to_string();
-        if let Some(err) = s.get("last_run_error").and_then(|x| x.as_str()) {
+        if let Some(err) = s.str_field("last_run_error") {
             line.push_str(&format!(" ({err})"));
         }
         push("last run", line);
     }
-    let pending = s
-        .get("has_pending_question")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    let pending = s.bool_field("has_pending_question").unwrap_or(false);
     push(
         "pending q",
         if pending {
@@ -599,29 +584,23 @@ fn format_session_detail(s: &serde_json::Value) -> String {
     );
     push(
         "messages",
-        s.get("message_count")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0)
-            .to_string(),
+        s.u64_field("message_count").unwrap_or(0).to_string(),
     );
-    if s.get("pinned").and_then(|b| b.as_bool()).unwrap_or(false) {
+    if s.bool_field("pinned").unwrap_or(false) {
         push("pinned", "yes".to_string());
     }
-    if let Some(parent) = s.get("parent_session_id").and_then(|x| x.as_str()) {
+    if let Some(parent) = s.str_field("parent_session_id") {
         push("parent", parent.to_string());
     }
-    let child_count = s
-        .get("running_child_count")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
+    let child_count = s.u64_field("running_child_count").unwrap_or(0);
     if child_count > 0 {
         push("children", format!("{child_count} running"));
     }
     push("created", str_field("created_at").to_string());
     push("last activity", str_field("last_activity_at").to_string());
     if let Some(placement) = s.get("placement") {
-        let kind = placement.get("kind").and_then(|x| x.as_str()).unwrap_or("");
-        let host = placement.get("host").and_then(|x| x.as_str()).unwrap_or("");
+        let kind = placement.str_field("kind").unwrap_or("");
+        let host = placement.str_field("host").unwrap_or("");
         if !kind.is_empty() || !host.is_empty() {
             push("placement", format!("{kind} @ {host}"));
         }
@@ -686,28 +665,56 @@ pub(crate) fn confirm(prompt: &str) -> anyhow::Result<bool> {
 /// Flag-based inputs for `bamboo schedules create` (the common case). The
 /// clap layer guarantees exactly one trigger source (`cron` / `every` /
 /// `daily` / `json`) and that `name` + `prompt` accompany the flag form.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, clap::Args)]
+#[group(skip)]
 pub struct ScheduleCreateArgs {
-    /// Schedule name (required unless `json`).
+    /// Schedule name.
+    #[arg(long, required_unless_present = "json")]
     pub name: Option<String>,
-    /// Cron trigger expression (seconds-first, as the trigger engine parses it).
+
+    /// Cron trigger: a seconds-first cron expression,
+    /// e.g. '0 30 9 * * *' = every day at 09:30:00.
+    #[arg(long, value_name = "EXPR")]
     pub cron: Option<String>,
+
     /// Interval trigger: fire every N seconds.
+    #[arg(long, value_name = "SECONDS")]
     pub every: Option<u64>,
-    /// Daily trigger at `HH:MM[:SS]`.
+
+    /// Daily trigger at a wall-clock time, e.g. '09:30' or '09:30:15'.
+    #[arg(long, value_name = "HH:MM[:SS]")]
     pub daily: Option<String>,
-    /// Task prompt: the fired session's user message, auto-executed.
+
+    /// Task prompt: each fire creates a fresh session with this user
+    /// message and auto-executes it.
+    #[arg(long, required_unless_present = "json")]
     pub prompt: Option<String>,
-    /// Model override `provider:model` for the fired session.
+
+    /// Model as 'provider:model' for the fired sessions (defaults to the
+    /// server's configured schedule model).
+    #[arg(long)]
     pub model: Option<String>,
-    /// Workspace directory for the fired session's file tools.
+
+    /// Working directory for the fired sessions' file tools.
+    #[arg(long)]
     pub workspace: Option<String>,
-    /// IANA timezone for wall-clock triggers (daily/cron).
+
+    /// IANA timezone for wall-clock triggers, e.g. 'Asia/Shanghai'
+    /// (defaults to the server's timezone handling).
+    #[arg(long)]
     pub timezone: Option<String>,
-    /// Create the schedule disabled (it will not fire until enabled).
+
+    /// Create the schedule disabled (it won't fire until enabled).
+    #[arg(long)]
     pub disabled: bool,
-    /// Raw `CreateScheduleRequest` JSON: a file path or `-` for stdin. Full
-    /// fidelity escape hatch — posted verbatim.
+
+    /// Raw CreateScheduleRequest JSON: a FILE path or '-' for stdin,
+    /// POSTed verbatim. Conflicts with the flag-based fields.
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        conflicts_with_all = ["name", "prompt", "model", "workspace", "timezone", "disabled"]
+    )]
     pub json: Option<String>,
 }
 
@@ -715,17 +722,8 @@ pub struct ScheduleCreateArgs {
 pub async fn schedules_list(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
     let base = conn.api_base();
     let body = get_json(&base, &format!("{base}/schedules")).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&body)?);
+    let Some(schedules) = table_rows(&body, "schedules", json, "(no schedules)")? else {
         return Ok(());
-    }
-    let schedules = body.get("schedules").and_then(|s| s.as_array());
-    let schedules = match schedules {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            println!("(no schedules)");
-            return Ok(());
-        }
     };
 
     // Plain (un-colored) cells so the column widths line up.
@@ -734,13 +732,13 @@ pub async fn schedules_list(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
         "SCHEDULE ID", "ON", "TRIGGER", "NEXT RUN", "LAST RUN"
     );
     for s in schedules {
-        let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        let enabled = s.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
+        let id = s.str_field("id").unwrap_or("?");
+        let enabled = s.bool_field("enabled").unwrap_or(false);
         let trigger = s.get("trigger").map(trigger_summary).unwrap_or_default();
         let state = s.get("state");
         let next = state.and_then(|st| st.get("next_fire_at"));
         let last = state.and_then(|st| st.get("last_started_at"));
-        let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let name = s.str_field("name").unwrap_or("");
         println!(
             "{:<38} {:<4} {:<24} {:<20} {:<20} {}",
             id,
@@ -772,10 +770,7 @@ pub async fn schedules_show(conn: ConnArgs, schedule_id: &str, json: bool) -> an
 
     let str_of = |v: &serde_json::Value| v.as_str().map(str::to_string);
     let field = |key: &str| schedule.get(key).and_then(str_of).unwrap_or_default();
-    let enabled = schedule
-        .get("enabled")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    let enabled = schedule.bool_field("enabled").unwrap_or(false);
     println!("{:<16}{}", "id:".bold(), field("id"));
     println!("{:<16}{}", "name:".bold(), field("name"));
     println!(
@@ -791,15 +786,14 @@ pub async fn schedules_show(conn: ConnArgs, schedule_id: &str, json: bool) -> an
         println!("{:<16}{}", "trigger:".bold(), trigger_summary(trigger));
     }
     for key in ["timezone", "start_at", "end_at"] {
-        if let Some(value) = schedule.get(key).and_then(|v| v.as_str()) {
+        if let Some(value) = schedule.str_field(key) {
             println!("{:<16}{value}", format!("{key}:").bold());
         }
     }
     for key in ["misfire_policy", "overlap_policy"] {
         if let Some(value) = schedule.get(key) {
             let rendered = value
-                .get("type")
-                .and_then(|t| t.as_str())
+                .str_field("type")
                 .map(str::to_string)
                 .or_else(|| str_of(value))
                 .unwrap_or_else(|| value.to_string());
@@ -822,7 +816,7 @@ pub async fn schedules_show(conn: ConnArgs, schedule_id: &str, json: bool) -> an
             "last success:".bold(),
             fmt_ts(state.get("last_success_at"))
         );
-        let count = |key: &str| state.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        let count = |key: &str| state.u64_field(key).unwrap_or(0);
         println!(
             "{:<16}{} total, {} ok, {} failed, {} missed ({} queued, {} running now)",
             "runs:".bold(),
@@ -835,7 +829,7 @@ pub async fn schedules_show(conn: ConnArgs, schedule_id: &str, json: bool) -> an
         );
     }
     if let Some(rc) = schedule.get("run_config") {
-        let rc_str = |key: &str| rc.get(key).and_then(|v| v.as_str());
+        let rc_str = |key: &str| rc.str_field(key);
         if let Some(task) = rc_str("task_message") {
             println!("{:<16}{}", "prompt:".bold(), truncate(task, 120));
         }
@@ -848,10 +842,7 @@ pub async fn schedules_show(conn: ConnArgs, schedule_id: &str, json: bool) -> an
                 println!("{:<16}{value}", label.bold());
             }
         }
-        let auto = rc
-            .get("auto_execute")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
+        let auto = rc.bool_field("auto_execute").unwrap_or(false);
         println!("{:<16}{auto}", "auto-execute:".bold());
     }
     println!(
@@ -888,12 +879,9 @@ pub async fn schedules_create(conn: ConnArgs, args: ScheduleCreateArgs) -> anyho
             server_error_message(&body)
         );
     }
-    let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-    let name = body.get("name").and_then(|x| x.as_str()).unwrap_or("");
-    let enabled = body
-        .get("enabled")
-        .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+    let id = body.str_field("id").unwrap_or("?");
+    let name = body.str_field("name").unwrap_or("");
+    let enabled = body.bool_field("enabled").unwrap_or(false);
     let trigger = body.get("trigger").map(trigger_summary).unwrap_or_default();
     println!(
         "{} created schedule {id} ('{name}', {trigger}, {})",
@@ -915,7 +903,7 @@ pub async fn schedules_delete(conn: ConnArgs, schedule_id: &str, yes: bool) -> a
         // Resolve the name first so the operator confirms the right thing
         // (this also fails fast on an unknown id before prompting).
         let schedule = find_schedule(&base, schedule_id).await?;
-        let name = schedule.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+        let name = schedule.str_field("name").unwrap_or("?");
         if !confirm(&format!("Delete schedule '{name}' ({schedule_id})?"))? {
             println!("aborted (nothing deleted).");
             return Ok(());
@@ -952,7 +940,7 @@ pub async fn schedules_run(conn: ConnArgs, schedule_id: &str) -> anyhow::Result<
     if !status.is_success() {
         anyhow::bail!("run failed: HTTP {status} {}", server_error_message(&body));
     }
-    let run_id = body.get("run_id").and_then(|x| x.as_str()).unwrap_or("?");
+    let run_id = body.str_field("run_id").unwrap_or("?");
     println!(
         "{} run {run_id} enqueued (watch it with: {})",
         "✓".green(),
@@ -966,31 +954,21 @@ pub async fn schedules_runs(conn: ConnArgs, schedule_id: &str, json: bool) -> an
     guard_id_segment("schedule id", schedule_id)?;
     let base = conn.api_base();
     let body = get_json(&base, &format!("{base}/schedules/{schedule_id}/runs")).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&body)?);
+    let Some(runs) = table_rows(&body, "runs", json, "(no runs)")? else {
         return Ok(());
-    }
-    let runs = body.get("runs").and_then(|r| r.as_array());
-    let runs = match runs {
-        Some(r) if !r.is_empty() => r,
-        _ => {
-            println!("(no runs)");
-            return Ok(());
-        }
     };
     println!(
         "{:<38} {:<9} {:<20} {:<20} {:>9}  SESSION",
         "RUN ID", "STATUS", "SCHEDULED FOR", "STARTED", "DURATION"
     );
     for r in runs {
-        let run_id = r.get("run_id").and_then(|x| x.as_str()).unwrap_or("?");
-        let run_status = r.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+        let run_id = r.str_field("run_id").unwrap_or("?");
+        let run_status = r.str_field("status").unwrap_or("?");
         let duration = r
-            .get("execution_duration_ms")
-            .and_then(|x| x.as_u64())
+            .u64_field("execution_duration_ms")
             .map(|ms| format!("{ms}ms"))
             .unwrap_or_else(|| "-".to_string());
-        let session = r.get("session_id").and_then(|x| x.as_str()).unwrap_or("-");
+        let session = r.str_field("session_id").unwrap_or("-");
         println!(
             "{:<38} {:<9} {:<20} {:<20} {:>9}  {}",
             run_id,
@@ -1018,12 +996,11 @@ async fn get_json(base: &str, url: &str) -> anyhow::Result<serde_json::Value> {
 /// single-schedule GET).
 async fn find_schedule(base: &str, schedule_id: &str) -> anyhow::Result<serde_json::Value> {
     let body = get_json(base, &format!("{base}/schedules")).await?;
-    body.get("schedules")
-        .and_then(|s| s.as_array())
+    body.array_field("schedules")
         .and_then(|schedules| {
             schedules
                 .iter()
-                .find(|s| s.get("id").and_then(|x| x.as_str()) == Some(schedule_id))
+                .find(|s| s.str_field("id") == Some(schedule_id))
         })
         .cloned()
         .ok_or_else(|| {
@@ -1119,12 +1096,7 @@ fn read_json_payload(source: &str) -> anyhow::Result<serde_json::Value> {
 /// older Bamboo servers during rolling upgrades.
 pub(crate) fn server_error_message(body: &serde_json::Value) -> String {
     body.get("error")
-        .and_then(|error| {
-            error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| error.as_str())
-        })
+        .and_then(|error| error.str_field("message").or_else(|| error.as_str()))
         .map(|e| format!("({e})"))
         .unwrap_or_default()
 }
@@ -1133,8 +1105,7 @@ pub(crate) fn server_error_message(body: &serde_json::Value) -> String {
 fn trigger_summary(trigger: &serde_json::Value) -> String {
     let joined = |key: &str| {
         trigger
-            .get(key)
-            .and_then(|v| v.as_array())
+            .array_field(key)
             .map(|items| {
                 items
                     .iter()
@@ -1150,29 +1121,20 @@ fn trigger_summary(trigger: &serde_json::Value) -> String {
     let hm = || {
         format!(
             "{:02}:{:02}",
-            trigger.get("hour").and_then(|v| v.as_u64()).unwrap_or(0),
-            trigger.get("minute").and_then(|v| v.as_u64()).unwrap_or(0)
+            trigger.u64_field("hour").unwrap_or(0),
+            trigger.u64_field("minute").unwrap_or(0)
         )
     };
-    match trigger.get("type").and_then(|t| t.as_str()) {
-        Some("interval") => format!(
-            "every {}s",
-            trigger
-                .get("every_seconds")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-        ),
+    match trigger.str_field("type") {
+        Some("interval") => format!("every {}s", trigger.u64_field("every_seconds").unwrap_or(0)),
         Some("daily") => format!(
             "daily {}:{:02}",
             hm(),
-            trigger.get("second").and_then(|v| v.as_u64()).unwrap_or(0)
+            trigger.u64_field("second").unwrap_or(0)
         ),
         Some("weekly") => format!("weekly {} {}", joined("weekdays"), hm()),
         Some("monthly") => format!("monthly {} {}", joined("days"), hm()),
-        Some("cron") => format!(
-            "cron '{}'",
-            trigger.get("expr").and_then(|v| v.as_str()).unwrap_or("?")
-        ),
+        Some("cron") => format!("cron '{}'", trigger.str_field("expr").unwrap_or("?")),
         _ => trigger.to_string(),
     }
 }
@@ -1209,18 +1171,8 @@ pub async fn mcp_status(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
     let url = format!("{base}/mcp/servers");
 
     let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+    let Some(servers) = table_rows(&v, "servers", json, "(no MCP servers configured)")? else {
         return Ok(());
-    }
-
-    let servers = v.get("servers").and_then(|s| s.as_array());
-    let servers = match servers {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            println!("(no MCP servers configured)");
-            return Ok(());
-        }
     };
 
     // Plain (un-colored) cells so the column widths line up.
@@ -1229,11 +1181,11 @@ pub async fn mcp_status(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
         "ID", "ENABLED", "STATUS", "TOOLS"
     );
     for s in servers {
-        let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        let enabled = s.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false);
-        let status = s.get("status").and_then(|x| x.as_str()).unwrap_or("?");
-        let tools = s.get("tool_count").and_then(|x| x.as_u64()).unwrap_or(0);
-        let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let id = s.str_field("id").unwrap_or("?");
+        let enabled = s.bool_field("enabled").unwrap_or(false);
+        let status = s.str_field("status").unwrap_or("?");
+        let tools = s.u64_field("tool_count").unwrap_or(0);
+        let name = s.str_field("name").unwrap_or("");
         println!(
             "{:<24} {:<8} {:<14} {:>5}  {}",
             truncate(id, 24),
@@ -1244,16 +1196,16 @@ pub async fn mcp_status(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
         );
     }
     for s in servers {
-        if let Some(err) = s.get("last_error").and_then(|e| e.as_str()) {
+        if let Some(err) = s.str_field("last_error") {
             if !err.trim().is_empty() {
-                let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                let id = s.str_field("id").unwrap_or("?");
                 println!("{} {id}: {}", "!".yellow(), truncate(err, 100));
             }
         }
     }
     let connected = servers
         .iter()
-        .filter(|s| s.get("status").and_then(|x| x.as_str()) == Some("connected"))
+        .filter(|s| s.str_field("status") == Some("connected"))
         .count();
     println!("\n{connected} connected of {}.", servers.len());
     Ok(())
@@ -1312,13 +1264,12 @@ pub async fn mcp_refresh(conn: ConnArgs, server_id: Option<&str>) -> anyhow::Res
 
             let v = read_json(&client, &base, &url, None).await?;
             let ids: Vec<String> = v
-                .get("servers")
-                .and_then(|s| s.as_array())
+                .array_field("servers")
                 .map(|servers| {
                     servers
                         .iter()
-                        .filter(|s| s.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false))
-                        .filter_map(|s| s.get("id").and_then(|x| x.as_str()))
+                        .filter(|s| s.bool_field("enabled").unwrap_or(false))
+                        .filter_map(|s| s.str_field("id"))
                         .map(String::from)
                         .collect()
                 })
@@ -1338,7 +1289,7 @@ pub async fn mcp_refresh(conn: ConnArgs, server_id: Option<&str>) -> anyhow::Res
         match result {
             Ok(resp) if resp.status().is_success() => {
                 let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-                let tools = body.get("tool_count").and_then(|t| t.as_u64()).unwrap_or(0);
+                let tools = body.u64_field("tool_count").unwrap_or(0);
                 println!("{} {id}: {tools} tool(s)", "✓".green());
             }
             Ok(resp) => {
@@ -1381,24 +1332,14 @@ pub async fn mcp_tools(conn: ConnArgs, server_id: Option<&str>, json: bool) -> a
         server_id.unwrap_or("?")
     );
     let v = read_json(&reqwest::Client::new(), &base, &url, Some(missing)).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+    let Some(tools) = table_rows(&v, "tools", json, "(no tools)")? else {
         return Ok(());
-    }
-
-    let tools = v.get("tools").and_then(|t| t.as_array());
-    let tools = match tools {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            println!("(no tools)");
-            return Ok(());
-        }
     };
     println!("{:<32} {:<20} DESCRIPTION", "ALIAS", "SERVER");
     for t in tools {
-        let alias = t.get("alias").and_then(|x| x.as_str()).unwrap_or("?");
-        let server = t.get("server_id").and_then(|x| x.as_str()).unwrap_or("");
-        let desc = t.get("description").and_then(|x| x.as_str()).unwrap_or("");
+        let alias = t.str_field("alias").unwrap_or("?");
+        let server = t.str_field("server_id").unwrap_or("");
+        let desc = t.str_field("description").unwrap_or("");
         println!(
             "{:<32} {:<20} {}",
             truncate(alias, 32),
@@ -1428,10 +1369,7 @@ pub async fn mcp_add(conn: ConnArgs, payload_source: &str) -> anyhow::Result<()>
     )
     .await?;
     if status.is_success() {
-        let id = body
-            .get("server_id")
-            .and_then(|s| s.as_str())
-            .unwrap_or("?");
+        let id = body.str_field("server_id").unwrap_or("?");
         println!("{} server '{id}' saved", "✓".green());
         Ok(())
     } else {
@@ -1477,11 +1415,7 @@ pub async fn mcp_remove(conn: ConnArgs, server_id: &str, yes: bool) -> anyhow::R
 fn count_running(sessions: &[serde_json::Value]) -> usize {
     sessions
         .iter()
-        .filter(|x| {
-            x.get("is_running")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false)
-        })
+        .filter(|x| x.bool_field("is_running").unwrap_or(false))
         .count()
 }
 

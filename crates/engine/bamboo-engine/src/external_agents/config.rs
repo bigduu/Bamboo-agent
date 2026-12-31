@@ -110,40 +110,28 @@ pub struct SubagentRouting {
     pub agent_id: Option<String>,
 }
 
-/// Parse external agent profiles from `Config.extra["externalAgents"]`.
-pub fn parse_external_agents(config: &Config) -> HashMap<String, ExternalAgentProfile> {
-    let Some(value) = config.extra.get("externalAgents") else {
+fn parse_config_map<T: serde::de::DeserializeOwned>(
+    config: &Config,
+    key: &str,
+    label: &str,
+) -> HashMap<String, T> {
+    let Some(value) = config.extra.get(key) else {
         return HashMap::new();
     };
+    serde_json::from_value(value.clone()).unwrap_or_else(|error| {
+        tracing::error!("Invalid {key} config; {label} routing disabled: {error}");
+        HashMap::new()
+    })
+}
 
-    match serde_json::from_value(value.clone()) {
-        Ok(agents) => agents,
-        Err(error) => {
-            tracing::error!(
-                "Invalid externalAgents config; external agent routing disabled: {}",
-                error
-            );
-            HashMap::new()
-        }
-    }
+/// Parse external agent profiles from `Config.extra["externalAgents"]`.
+pub fn parse_external_agents(config: &Config) -> HashMap<String, ExternalAgentProfile> {
+    parse_config_map(config, "externalAgents", "external agent")
 }
 
 /// Parse subagent routing table from `Config.extra["subagentRouting"]`.
 pub fn parse_subagent_routing(config: &Config) -> HashMap<String, SubagentRouting> {
-    let Some(value) = config.extra.get("subagentRouting") else {
-        return HashMap::new();
-    };
-
-    match serde_json::from_value(value.clone()) {
-        Ok(routing) => routing,
-        Err(error) => {
-            tracing::error!(
-                "Invalid subagentRouting config; external subagent routing disabled: {}",
-                error
-            );
-            HashMap::new()
-        }
-    }
+    parse_config_map(config, "subagentRouting", "external subagent")
 }
 
 /// Stable routing identity for built-in Children, including native Host tasks.

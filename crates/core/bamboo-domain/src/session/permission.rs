@@ -249,14 +249,17 @@ impl PermissionAuditSnapshot {
         };
         let effective =
             PermissionMode::from_audit_str(metadata.get(PERMISSION_EFFECTIVE_MODE_KEY)?.as_str())?;
-        let executor_mapping = metadata.get(PERMISSION_EXECUTOR_MAPPING_KEY)?.clone();
+        let executor_mapping = metadata.get(PERMISSION_EXECUTOR_MAPPING_KEY)?;
         if executor_mapping.is_empty()
-            || executor_mapping.chars().count() > MAX_PERMISSION_EXECUTOR_MAPPING_CHARS
+            || executor_mapping
+                .chars()
+                .nth(MAX_PERMISSION_EXECUTOR_MAPPING_CHARS)
+                .is_some()
         {
             return None;
         }
-        let transitioned_at = metadata.get(PERMISSION_TRANSITIONED_AT_KEY)?.clone();
-        if !valid_permission_transition_timestamp(&transitioned_at) {
+        let transitioned_at = metadata.get(PERMISSION_TRANSITIONED_AT_KEY)?;
+        if !valid_permission_transition_timestamp(transitioned_at) {
             return None;
         }
         let resolution = PermissionModeResolution {
@@ -270,36 +273,64 @@ impl PermissionAuditSnapshot {
             audit_revision,
             policy_revision,
             resolution,
-            executor_mapping,
+            executor_mapping: executor_mapping.clone(),
+            transitioned_at: transitioned_at.clone(),
+        })
+    }
+
+    fn next(
+        previous: Option<Self>,
+        seed: &PermissionAuditSeed,
+        transitioned_at: Option<&str>,
+    ) -> Result<Self, PermissionAuditRevisionExhausted> {
+        let floor = previous
+            .as_ref()
+            .map(|snapshot| snapshot.audit_revision)
+            .unwrap_or_default();
+        let audit_revision = next_permission_audit_revision_after(floor)?;
+        let transitioned_at = match transitioned_at {
+            Some(value) if valid_permission_transition_timestamp(value) => value.to_string(),
+            Some(_) => chrono::Utc::now().to_rfc3339(),
+            None => previous
+                .filter(|snapshot| snapshot.resolution == seed.resolution)
+                .map(|snapshot| snapshot.transitioned_at)
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        };
+        Ok(Self {
+            audit_revision,
+            policy_revision: seed.policy_revision,
+            resolution: seed.resolution,
+            executor_mapping: seed.executor_mapping.clone(),
             transitioned_at,
         })
     }
 
     pub fn write_to(&self, metadata: &mut HashMap<String, String>) {
-        metadata.insert(
-            PERMISSION_AUDIT_REVISION_KEY.to_string(),
-            self.audit_revision.to_string(),
-        );
-        metadata.insert(
-            PERMISSION_POLICY_REVISION_KEY.to_string(),
-            self.policy_revision.to_string(),
-        );
-        metadata.insert(
-            PERMISSION_REQUESTED_MODE_KEY.to_string(),
-            self.resolution.requested.as_str().to_string(),
-        );
-        metadata.insert(
-            PERMISSION_EFFECTIVE_MODE_KEY.to_string(),
-            self.resolution.effective.as_str().to_string(),
-        );
-        metadata.insert(
-            PERMISSION_EXECUTOR_MAPPING_KEY.to_string(),
-            self.executor_mapping.clone(),
-        );
-        metadata.insert(
-            PERMISSION_TRANSITIONED_AT_KEY.to_string(),
-            self.transitioned_at.clone(),
-        );
+        for (key, value) in [
+            (
+                PERMISSION_AUDIT_REVISION_KEY,
+                self.audit_revision.to_string(),
+            ),
+            (
+                PERMISSION_POLICY_REVISION_KEY,
+                self.policy_revision.to_string(),
+            ),
+            (
+                PERMISSION_REQUESTED_MODE_KEY,
+                self.resolution.requested.as_str().to_string(),
+            ),
+            (
+                PERMISSION_EFFECTIVE_MODE_KEY,
+                self.resolution.effective.as_str().to_string(),
+            ),
+            (
+                PERMISSION_EXECUTOR_MAPPING_KEY,
+                self.executor_mapping.clone(),
+            ),
+            (PERMISSION_TRANSITIONED_AT_KEY, self.transitioned_at.clone()),
+        ] {
+            metadata.insert(key.to_string(), value);
+        }
     }
 }
 
@@ -371,29 +402,13 @@ pub fn record_permission_audit(
     seed: &PermissionAuditSeed,
     transitioned_at: Option<&str>,
 ) -> Result<u64, PermissionAuditRevisionExhausted> {
-    let previous = PermissionAuditSnapshot::from_metadata(metadata);
-    let floor = previous
-        .as_ref()
-        .map(|snapshot| snapshot.audit_revision)
-        .unwrap_or_default();
-    let audit_revision = next_permission_audit_revision_after(floor)?;
-    let transitioned_at = match transitioned_at {
-        Some(value) if valid_permission_transition_timestamp(value) => value.to_string(),
-        Some(_) => chrono::Utc::now().to_rfc3339(),
-        None => previous
-            .filter(|snapshot| snapshot.resolution == seed.resolution)
-            .map(|snapshot| snapshot.transitioned_at)
-            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
-    };
-    PermissionAuditSnapshot {
-        audit_revision,
-        policy_revision: seed.policy_revision,
-        resolution: seed.resolution,
-        executor_mapping: seed.executor_mapping.clone(),
+    let snapshot = PermissionAuditSnapshot::next(
+        PermissionAuditSnapshot::from_metadata(metadata),
+        seed,
         transitioned_at,
-    }
-    .write_to(metadata);
-    Ok(audit_revision)
+    )?;
+    snapshot.write_to(metadata);
+    Ok(snapshot.audit_revision)
 }
 
 /// Rebase an already-complete incoming audit above the latest durable floor.
@@ -421,16 +436,10 @@ pub fn disk_permission_posture_is_fresher(
     disk_mode: SessionPermissionMode,
     disk_metadata: &HashMap<String, String>,
 ) -> bool {
-    if disk_mode != current_mode {
-        return true;
-    }
-    let Some(disk) = PermissionAuditSnapshot::from_metadata(disk_metadata)
-        .filter(|snapshot| snapshot.resolution.requested == disk_mode)
-    else {
-        return false;
-    };
-    PermissionAuditSnapshot::from_metadata(current_metadata)
-        .is_none_or(|current| disk.audit_revision > current.audit_revision)
+    // Do not allocate a revision just to answer this predicate.
+    disk_mode != current_mode
+        || fresher_disk_permission_audit(current_mode, current_metadata, disk_mode, disk_metadata)
+            .is_some()
 }
 
 /// Build the complete audit snapshot that must accompany a fresher durable
@@ -447,24 +456,24 @@ pub fn fresher_disk_permission_audit(
     disk_mode: SessionPermissionMode,
     disk_metadata: &HashMap<String, String>,
 ) -> Option<PermissionAuditSnapshot> {
-    if !disk_permission_posture_is_fresher(current_mode, current_metadata, disk_mode, disk_metadata)
-    {
-        return None;
+    let disk = PermissionAuditSnapshot::from_metadata(disk_metadata)
+        .filter(|snapshot| snapshot.resolution.requested == disk_mode);
+    if disk_mode == current_mode {
+        return disk.filter(|candidate| {
+            PermissionAuditSnapshot::from_metadata(current_metadata)
+                .is_none_or(|current| candidate.audit_revision > current.audit_revision)
+        });
     }
 
-    if let Some(mut disk_audit) = PermissionAuditSnapshot::from_metadata(disk_metadata)
-        .filter(|snapshot| snapshot.resolution.requested == disk_mode)
-    {
-        if disk_mode != current_mode {
-            let current_revision = PermissionAuditSnapshot::from_metadata(current_metadata)
-                .map(|snapshot| snapshot.audit_revision)
-                .unwrap_or_default();
-            if disk_audit.audit_revision <= current_revision {
-                disk_audit.audit_revision =
-                    next_permission_audit_revision_after(current_revision).ok()?;
-            }
+    let current = PermissionAuditSnapshot::from_metadata(current_metadata);
+    if let Some(mut disk) = disk {
+        let floor = current
+            .map(|snapshot| snapshot.audit_revision)
+            .unwrap_or_default();
+        if disk.audit_revision <= floor {
+            disk.audit_revision = next_permission_audit_revision_after(floor).ok()?;
         }
-        return Some(disk_audit);
+        return Some(disk);
     }
 
     let configured_hint = disk_metadata
@@ -481,19 +490,18 @@ pub fn fresher_disk_permission_audit(
         .filter(|value| !value.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("bamboo_runtime:{}", resolution.effective.as_str()));
+    // This is a transition even when the old metadata was inconsistent.
+    // A missing/invalid disk timestamp must not inherit the current one.
     let transitioned_at = disk_metadata
         .get(PERMISSION_TRANSITIONED_AT_KEY)
-        .filter(|value| valid_permission_transition_timestamp(value))
-        .cloned()
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let mut synthesized = current_metadata.clone();
-    record_permission_audit(
-        &mut synthesized,
+        .map(String::as_str)
+        .unwrap_or_default();
+    PermissionAuditSnapshot::next(
+        current,
         &PermissionAuditSeed::new(policy_revision, resolution, mapping),
-        Some(&transitioned_at),
+        Some(transitioned_at),
     )
-    .ok()?;
-    PermissionAuditSnapshot::from_metadata(&synthesized)
+    .ok()
 }
 
 #[cfg(test)]

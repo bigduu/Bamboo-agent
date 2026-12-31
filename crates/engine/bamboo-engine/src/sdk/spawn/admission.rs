@@ -129,8 +129,7 @@ impl Launch<'_> {
         let last_is_user = session
             .messages
             .last()
-            .map(|m| matches!(m.role, Role::User))
-            .unwrap_or(false);
+            .is_some_and(|m| matches!(m.role, Role::User));
         if !last_is_user && !reserved_activation {
             if session.last_run_status().as_deref() == Some("pending") {
                 session.cancel_child_launch_generation();
@@ -191,8 +190,8 @@ fn clear_prior_suspend(session: &mut Session) -> Result<(), String> {
                     state.status = AgentStatusState::Idle;
                 }
                 crate::runtime::runner::state_bridge::write_runtime_state(session, &state);
-                session.metadata.insert(
-                    "agent.runtime.state".into(),
+                session.set_raw_metadata(
+                    "agent.runtime.state",
                     serde_json::to_string(&state).map_err(|e| e.to_string())?,
                 );
             }

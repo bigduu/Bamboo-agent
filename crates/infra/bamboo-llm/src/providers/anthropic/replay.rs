@@ -1,5 +1,6 @@
 use super::tools::{anthropic_reference_names, eligible_tools_by_name};
 use super::turns::PreparedAnthropicTurn;
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptGroup,
     ProviderTranscriptItemKind, ProviderTranscriptOrigin, Role, ToolSchema,
@@ -97,7 +98,7 @@ pub(super) fn apply_anthropic_native_groups(
             .enumerate()
             .filter_map(|(index, item)| {
                 matches!(
-                    item.payload().get("type").and_then(Value::as_str),
+                    item.payload().str_field("type"),
                     Some("thinking" | "redacted_thinking")
                 )
                 .then_some(index)
@@ -109,7 +110,7 @@ pub(super) fn apply_anthropic_native_groups(
             .and_then(|message| message.content.get(start))
             .is_some_and(|block| {
                 matches!(
-                    block.get("type").and_then(Value::as_str),
+                    block.str_field("type"),
                     Some("thinking" | "redacted_thinking")
                 )
             });

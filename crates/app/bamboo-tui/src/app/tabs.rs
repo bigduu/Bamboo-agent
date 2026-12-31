@@ -12,6 +12,7 @@ pub(super) struct SessionLoopLookup {
     pub(super) status: SessionListLoopStatus,
 }
 
+#[derive(Default)]
 pub struct SessionsState {
     pub sessions: Vec<SessionSummary>,
     pub selected: usize,
@@ -39,22 +40,6 @@ pub struct SessionsState {
 }
 
 impl SessionsState {
-    pub fn new() -> Self {
-        Self {
-            sessions: Vec::new(),
-            selected: 0,
-            loading: false,
-            error: None,
-            total: 0,
-            offset: 0,
-            page_limit: 0,
-            next_offset: None,
-            summary_observation_epoch: 0,
-            loop_status_generation: 0,
-            loop_lookup: None,
-        }
-    }
-
     pub(super) fn selected_id(&self) -> Option<&str> {
         self.sessions.get(self.selected).map(|row| row.id.as_str())
     }
@@ -67,6 +52,7 @@ impl SessionsState {
     }
 }
 
+#[derive(Default)]
 pub struct McpState {
     pub servers: Vec<McpServer>,
     pub selected: usize,
@@ -75,18 +61,7 @@ pub struct McpState {
     pub error: Option<String>,
 }
 
-impl McpState {
-    pub fn new() -> Self {
-        Self {
-            servers: Vec::new(),
-            selected: 0,
-            tools: Vec::new(),
-            loading: false,
-            error: None,
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct SkillsState {
     pub skills: Vec<Skill>,
     pub selected: usize,
@@ -95,24 +70,14 @@ pub struct SkillsState {
     pub error: Option<String>,
 }
 
-impl SkillsState {
-    pub fn new() -> Self {
-        Self {
-            skills: Vec::new(),
-            selected: 0,
-            detail: None,
-            loading: false,
-            error: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConfigView {
+    #[default]
     Raw,
     Permissions,
 }
 
+#[derive(Default)]
 pub struct PermissionPolicyState {
     pub snapshot: Option<PermissionPolicyResponse>,
     pub selected: usize,
@@ -122,16 +87,6 @@ pub struct PermissionPolicyState {
 }
 
 impl PermissionPolicyState {
-    pub fn new() -> Self {
-        Self {
-            snapshot: None,
-            selected: 0,
-            loading: false,
-            error: None,
-            diagnosis: None,
-        }
-    }
-
     pub fn selected_rule(&self) -> Option<&DurablePermissionRule> {
         self.snapshot
             .as_ref()?
@@ -141,6 +96,7 @@ impl PermissionPolicyState {
     }
 }
 
+#[derive(Default)]
 pub struct ConfigState {
     pub config: Option<serde_json::Value>,
     pub view: ConfigView,
@@ -152,20 +108,6 @@ pub struct ConfigState {
     /// rendered; see `ChatState::max_scroll` for the `Cell`-through-`&App`
     /// rationale.
     pub max_scroll: Cell<u16>,
-}
-
-impl ConfigState {
-    pub fn new() -> Self {
-        Self {
-            config: None,
-            view: ConfigView::Raw,
-            permissions: PermissionPolicyState::new(),
-            loading: false,
-            error: None,
-            scroll_offset: 0,
-            max_scroll: Cell::new(0),
-        }
-    }
 }
 
 /// In-place editor for the raw config JSON (opened with `e` on the Config tab).
@@ -230,18 +172,14 @@ impl App {
                 };
                 self.deleting_session_id = Some(id.clone());
                 self.status_message = "Deleting session...".to_string();
-                let client = self.client.clone();
                 let session_picker_epoch = self.session_picker.as_ref().map(|picker| picker.epoch);
-                tokio::spawn(async move {
-                    let result = client
-                        .delete_session(&id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = tx.send(AppEvent::SessionDeleted {
+                self.spawn_request(tx, async move |client| {
+                    let result = loaded(client.delete_session(&id).await);
+                    AppEvent::SessionDeleted {
                         session_id: id,
                         result,
                         session_picker_epoch,
-                    });
+                    }
                 });
             }
             ActionId::Reject => {
@@ -261,7 +199,6 @@ impl App {
         let Some(tx) = self.event_tx.clone() else {
             return;
         };
-        let client = self.client.clone();
         match self.tab {
             Tab::Chat => {}
             Tab::Sessions => {
@@ -272,51 +209,35 @@ impl App {
                 // `0` means "no page size established yet" — let the server
                 // pick its own bounded default rather than guessing one here.
                 let limit = (self.sessions.page_limit > 0).then_some(self.sessions.page_limit);
-                tokio::spawn(async move {
-                    let r = client
-                        .list_sessions(limit, Some(offset))
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::SessionsLoaded {
+                self.spawn_request(tx, async move |client| {
+                    let r = loaded(client.list_sessions(limit, Some(offset)).await);
+                    AppEvent::SessionsLoaded {
                         observation_epoch,
                         result: r,
-                    });
+                    }
                 });
             }
             Tab::Mcp => {
                 self.mcp.loading = true;
-                tokio::spawn(async move {
-                    let r = client.list_mcp_servers().await.map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::McpServersLoaded(r));
+                self.spawn_request(tx, async move |client| {
+                    AppEvent::McpServersLoaded(loaded(client.list_mcp_servers().await))
                 });
             }
-            Tab::Schedules => self.load_schedule_catalog(client, tx),
+            Tab::Schedules => self.load_schedule_catalog(self.client.clone(), tx),
             Tab::Skills => {
                 self.skills.loading = true;
-                tokio::spawn(async move {
-                    let r = client.list_skills().await.map_err(|e| e.to_string());
-                    let _ = tx.send(AppEvent::SkillsLoaded(r));
+                self.spawn_request(tx, async move |client| {
+                    AppEvent::SkillsLoaded(loaded(client.list_skills().await))
                 });
             }
+            Tab::Config if self.config.view == ConfigView::Permissions => {
+                self.load_permission_policy()
+            }
             Tab::Config => {
-                if self.config.view == ConfigView::Permissions {
-                    self.permission_policy_epoch = self.permission_policy_epoch.wrapping_add(1);
-                    let epoch = self.permission_policy_epoch;
-                    self.config.permissions.loading = true;
-                    tokio::spawn(async move {
-                        let r = client
-                            .get_permission_policy()
-                            .await
-                            .map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::PermissionPolicyLoaded { epoch, result: r });
-                    });
-                } else {
-                    self.config.loading = true;
-                    tokio::spawn(async move {
-                        let r = client.get_config().await.map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::ConfigLoaded(r));
-                    });
-                }
+                self.config.loading = true;
+                self.spawn_request(tx, async move |client| {
+                    AppEvent::ConfigLoaded(loaded(client.get_config().await))
+                });
             }
         }
     }
@@ -330,10 +251,7 @@ impl App {
         self.schedules.catalog_generation = generation;
         self.schedules.loading = true;
         tokio::spawn(async move {
-            let result = client
-                .list_schedules()
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(client.list_schedules().await);
             let _ = tx.send(AppEvent::SchedulesLoaded { generation, result });
         });
     }
@@ -371,17 +289,16 @@ impl App {
             session_id: session_id.clone(),
             status: SessionListLoopStatus::Loading,
         });
-        let client = self.client.clone();
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let result = client
                 .selected_session_loop_status(&session_id)
                 .await
                 .map_err(|_| ());
-            let _ = tx.send(AppEvent::SelectedSessionLoopStatusLoaded {
+            AppEvent::SelectedSessionLoopStatusLoaded {
                 generation,
                 session_id,
                 result,
-            });
+            }
         });
     }
 
@@ -449,9 +366,8 @@ impl App {
                 ) {
                     let id = server.id.clone();
                     let connected = server.connected.unwrap_or(false);
-                    let client = self.client.clone();
                     self.mcp.loading = true;
-                    tokio::spawn(async move {
+                    self.spawn_request(tx, async move |client| {
                         let res = if connected {
                             client.disconnect_mcp(&id).await
                         } else {
@@ -465,11 +381,11 @@ impl App {
                             }),
                             Err(e) => Err(format!("MCP action failed: {e}")),
                         };
-                        let _ = tx.send(AppEvent::ActionDone {
+                        AppEvent::ActionDone {
                             outcome,
                             reload_tab: true,
                             session_picker_epoch: None,
-                        });
+                        }
                     });
                 }
             }
@@ -479,10 +395,8 @@ impl App {
                     self.event_tx.clone(),
                 ) {
                     let id = server.id.clone();
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
-                        let r = client.get_mcp_tools(&id).await.map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::McpToolsLoaded(r));
+                    self.spawn_request(tx, async move |client| {
+                        AppEvent::McpToolsLoaded(loaded(client.get_mcp_tools(&id).await))
                     });
                 }
             }
@@ -511,10 +425,8 @@ impl App {
                     self.event_tx.clone(),
                 ) {
                     let id = skill.id.clone();
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
-                        let r = client.get_skill(&id).await.map_err(|e| e.to_string());
-                        let _ = tx.send(AppEvent::SkillDetailLoaded(r));
+                    self.spawn_request(tx, async move |client| {
+                        AppEvent::SkillDetailLoaded(loaded(client.get_skill(&id).await))
                     });
                 }
             }
@@ -574,17 +486,16 @@ impl App {
                     self.config_editor = None;
                     self.status_message = "Saving config...".to_string();
                     if let Some(tx) = self.event_tx.clone() {
-                        let client = self.client.clone();
-                        tokio::spawn(async move {
+                        self.spawn_request(tx, async move |client| {
                             let outcome = match client.set_config(&val).await {
                                 Ok(()) => Ok("Config saved".to_string()),
                                 Err(e) => Err(format!("Save failed: {e}")),
                             };
-                            let _ = tx.send(AppEvent::ActionDone {
+                            AppEvent::ActionDone {
                                 outcome,
                                 reload_tab: true,
                                 session_picker_epoch: None,
-                            });
+                            }
                         });
                     }
                 }
