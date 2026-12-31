@@ -73,22 +73,7 @@ async fn acp_call(mode: &str, tool: &str, status: &str) {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
     let (server, mut command) = tool_fixture(&workspace, mode, tool, &["acp"]).await;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut client = Client {
-        input: child.stdin.take().unwrap(),
-        output: BufReader::new(child.stdout.take().unwrap()).lines(),
-    };
-    client
-        .request(
-            1,
-            "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
-        )
-        .await;
+    let (mut child, mut client) = connect(&mut command).await;
     let session = client
         .request(2, "session/new", json!({"cwd":workspace,"mcpServers":[]}))
         .await;

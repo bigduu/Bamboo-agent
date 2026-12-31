@@ -1,7 +1,7 @@
 //! ACP v1 stdio entrypoint for the same runtime as the headless CLI.
 
 use bamboo_domain::ResultContext;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,12 +10,14 @@ use std::task::{Context, Poll};
 use actix_web::web;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CancelRequestNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    AgentCapabilities, CancelNotification, CancelRequestNotification, CloseSessionRequest,
+    ContentBlock, ContentChunk, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    RequestId, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+    SessionListCapabilities, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
@@ -32,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod diagnostics;
+mod sessions;
+
+use sessions::Sessions;
 
 use diagnostics::{Diagnostics, Outcome, Stage};
 
@@ -113,31 +118,6 @@ pub struct AcpArgs {
     /// Dedicated output root for new-file recovery. Repeat to include private scratch space.
     #[arg(long, value_name = "DIR", requires = "recovery_dir")]
     recovery_root: Vec<PathBuf>,
-}
-
-#[derive(Default)]
-struct Sessions {
-    items: HashMap<SessionId, Session>,
-    active: Option<ActivePrompt>,
-}
-
-impl Sessions {
-    // Only correlate rejected requests with IDs that Bamboo actually issued.
-    fn known_id(&self, id: &SessionId) -> Option<SessionId> {
-        self.items.get_key_value(id).map(|(known, _)| known.clone())
-    }
-}
-
-struct ActivePrompt {
-    session: SessionId,
-    request_id: RequestId,
-    cancellation: CancellationToken,
-}
-
-struct Session {
-    workspace: PathBuf,
-    bamboo_session: Option<String>,
-    usage: Option<TokenUsage>,
 }
 
 struct Prompt {
@@ -257,6 +237,8 @@ pub async fn serve_with_data_binding(
     let for_init = diagnostics.clone();
     let for_new = endpoint.clone();
     let for_options = endpoint.clone();
+    let for_list = endpoint.clone();
+    let for_close = endpoint.clone();
     let for_cancel = endpoint.clone();
     let for_request_cancel = endpoint.clone();
     let on_disconnect = endpoint.clone();
@@ -268,7 +250,7 @@ pub async fn serve_with_data_binding(
             disconnected: disconnected.clone(),
         },
     );
-    let prompt_task = Arc::new(Mutex::new(None));
+    let prompt_task = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
     let active_task = prompt_task.clone();
 
     // The Actix execute handlers may hold local response bodies across awaits.
@@ -284,9 +266,18 @@ pub async fn serve_with_data_binding(
                 .on_receive_request(
                     async move |_: InitializeRequest, responder, _| {
                         let result = responder.respond(
-                            InitializeResponse::new(ProtocolVersion::V1).agent_info(
-                                Implementation::new("bamboo", env!("CARGO_PKG_VERSION")),
-                            ),
+                            InitializeResponse::new(ProtocolVersion::V1)
+                                .agent_capabilities(
+                                    AgentCapabilities::new().session_capabilities(
+                                        SessionCapabilities::new()
+                                            .list(SessionListCapabilities::new())
+                                            .close(SessionCloseCapabilities::new()),
+                                    ),
+                                )
+                                .agent_info(Implementation::new(
+                                    "bamboo",
+                                    env!("CARGO_PKG_VERSION"),
+                                )),
                         );
                         for_init.record(
                             Stage::Initialize,
@@ -312,6 +303,21 @@ pub async fn serve_with_data_binding(
                     on_receive_request!(),
                 )
                 .on_receive_request(
+                    async move |request: ListSessionsRequest, responder, _| {
+                        responder.respond_with_result(for_list.sessions.lock().list(request))
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: CloseSessionRequest, responder, _| {
+                        for_close
+                            .sessions
+                            .lock()
+                            .close(&request.session_id, responder)
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
                     async move |request: SetSessionConfigOptionRequest, responder, _| {
                         let session = for_options.sessions.lock().known_id(&request.session_id);
                         let result = for_options.set_option(request);
@@ -327,7 +333,10 @@ pub async fn serve_with_data_binding(
                 )
                 .on_receive_notification(
                     async move |request: CancelNotification, _| {
-                        for_cancel.cancel_prompt(|active| active.session == request.session_id);
+                        for_cancel
+                            .sessions
+                            .lock()
+                            .cancel(|id, _| *id == request.session_id);
                         Ok(())
                     },
                     on_receive_notification!(),
@@ -335,7 +344,9 @@ pub async fn serve_with_data_binding(
                 .on_receive_notification(
                     async move |request: CancelRequestNotification, _| {
                         for_request_cancel
-                            .cancel_prompt(|active| active.request_id == request.request_id);
+                            .sessions
+                            .lock()
+                            .cancel(|_, id| *id == request.request_id);
                         Ok(())
                     },
                     on_receive_notification!(),
@@ -365,21 +376,29 @@ pub async fn serve_with_data_binding(
                             Some(turn),
                         );
                         let endpoint = endpoint.clone();
-                        *active_task.lock() = Some(tokio::task::spawn_local(async move {
+                        let mut tasks = active_task.lock();
+                        while tasks.try_join_next().is_some() {}
+                        tasks.spawn_local(async move {
                             endpoint.diagnostics.record(
                                 Stage::PromptExecution,
                                 Outcome::Started,
                                 Some(&session),
                                 Some(turn),
                             );
-                            let response = endpoint
-                                .run_prompt(prompt, |update| {
+                            let mut clean = false;
+                            let response = std::panic::AssertUnwindSafe(endpoint.run_prompt(
+                                prompt,
+                                &mut clean,
+                                |update| {
                                     connection.send_notification(SessionNotification::new(
                                         session.clone(),
                                         update,
                                     ))
-                                })
-                                .await;
+                                },
+                            ))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| Err(Error::internal_error()));
                             let outcome = match &response {
                                 Ok(reply) if reply.stop_reason == StopReason::Cancelled => {
                                     Outcome::Cancelled
@@ -393,7 +412,8 @@ pub async fn serve_with_data_binding(
                                 Some(turn),
                             );
                             let _ = responder.respond_with_result(response);
-                        }));
+                            endpoint.sessions.lock().finish(&session, clean);
+                        });
                         Ok(())
                     },
                     on_receive_request!(),
@@ -405,16 +425,15 @@ pub async fn serve_with_data_binding(
         result = connection => result,
         _ = disconnected.cancelled() => Ok(()),
     };
-    on_disconnect.cancel_prompt(|_| true);
-    let task = prompt_task.lock().take();
-    if let Some(task) = task {
-        // Keep polling the local prompt through cleanup and artifact export.
-        if tokio::time::timeout(std::time::Duration::from_secs(25), local.run_until(task))
-            .await
-            .is_err()
-        {
-            tracing::warn!("timed out draining disconnected ACP prompt");
-        }
+    on_disconnect.sessions.lock().cancel(|_, _| true);
+    let mut tasks = std::mem::take(&mut *prompt_task.lock());
+    // Use one deadline for all outstanding cleanup and artifact exports.
+    let drain = async move { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_secs(25), local.run_until(drain))
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out draining disconnected ACP prompts");
     }
     diagnostics.record(Stage::Connection, Outcome::from_result(&result), None, None);
     state.shutdown().await;
@@ -436,13 +455,7 @@ impl Endpoint {
                 "Configure MCP, workspace scope and instructions in Bamboo",
             ));
         }
-        let id = SessionId::new(Uuid::new_v4().to_string());
-        let session = Session {
-            workspace: request.cwd,
-            bamboo_session: None,
-            usage: None,
-        };
-        self.sessions.lock().items.insert(id.clone(), session);
+        let id = self.sessions.lock().create(request.cwd)?;
         Ok(NewSessionResponse::new(id).config_options(self.config_options()))
     }
 
@@ -461,9 +474,7 @@ impl Endpoint {
         &self,
         request: SetSessionConfigOptionRequest,
     ) -> Result<SetSessionConfigOptionResponse, Error> {
-        if !self.sessions.lock().items.contains_key(&request.session_id) {
-            return Err(invalid("unknown ACP session"));
-        }
+        self.sessions.lock().require(&request.session_id)?;
         let SessionConfigOptionValue::ValueId { value } = request.value else {
             return Err(invalid("ACP model selection requires a model ID"));
         };
@@ -492,21 +503,22 @@ impl Endpoint {
         if text.trim().is_empty() {
             return Err(invalid("empty ACP prompt"));
         }
-        let mut sessions = self.sessions.lock();
-        let session = sessions
-            .items
-            .get(&request.session_id)
-            .ok_or_else(|| invalid("unknown ACP session"))?;
-        if sessions.active.is_some() {
-            return Err(invalid("a Bamboo ACP prompt is already running"));
-        }
+        // Recovery and original protection have process-wide roots. Confinement
+        // can also redirect disjoint directories to the same execution root.
+        let exclusive = self.args.protect_workspace_originals.is_some()
+            || self.args.recovery_dir.is_some()
+            || bamboo_config::paths::workspace_confinement_enforced();
+        let session = self
+            .sessions
+            .lock()
+            .admit(&request.session_id, request_id, exclusive)?;
         let turn_id = Uuid::new_v4();
         let args = HeadlessArgs {
             prompt: text,
-            session: session.bamboo_session.clone(),
+            session: session.bamboo_session,
             model: Some(format!("{}:{}", self.target.provider, self.target.model)),
             provider: None,
-            workspace: Some(session.workspace.clone()),
+            workspace: Some(session.workspace),
             project_id: None,
             data_dir: self.state.app_data_dir.clone(),
             stream_json: false,
@@ -523,30 +535,18 @@ impl Endpoint {
             recovery_dir: self.args.recovery_dir.clone(),
             recovery_roots: self.args.recovery_root.clone(),
         };
-        let cancellation = CancellationToken::new();
-        sessions.active = Some(ActivePrompt {
-            session: request.session_id.clone(),
-            request_id,
-            cancellation: cancellation.clone(),
-        });
         Ok(Prompt {
             session: request.session_id,
             turn_id,
             args,
-            cancellation,
+            cancellation: session.cancellation,
         })
-    }
-
-    fn cancel_prompt(&self, matches: impl FnOnce(&ActivePrompt) -> bool) {
-        let sessions = self.sessions.lock();
-        if let Some(active) = sessions.active.as_ref().filter(|active| matches(active)) {
-            active.cancellation.cancel();
-        }
     }
 
     async fn run_prompt(
         &self,
         prompt: Prompt,
+        clean: &mut bool,
         mut notify: impl FnMut(SessionUpdate) -> Result<(), Error>,
     ) -> Result<PromptResponse, Error> {
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -588,24 +588,11 @@ impl Endpoint {
             forward(event);
         }
 
-        let session_usage = {
-            let mut sessions = self.sessions.lock();
-            sessions.active = None;
-            let session = sessions
-                .items
-                .get_mut(&prompt.session)
-                .expect("admitted ACP session");
-            if terminal.session_id.is_some() {
-                session.bamboo_session = terminal.session_id;
-            }
-            if let Some(usage) = terminal.usage {
-                session
-                    .usage
-                    .get_or_insert_with(TokenUsage::default)
-                    .add_assign(usage);
-            }
-            session.usage
-        };
+        *clean = !terminal.cleanup_unconfirmed;
+        let session_usage =
+            self.sessions
+                .lock()
+                .record(&prompt.session, terminal.session_id, terminal.usage);
         if terminal.cleanup_unconfirmed {
             return Err(Error::internal_error()
                 .data(json!({"detail": "runner or command cleanup unconfirmed"})));
