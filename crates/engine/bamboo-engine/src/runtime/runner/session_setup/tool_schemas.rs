@@ -227,8 +227,16 @@ pub(crate) fn resolve_classified_tool_catalog_for_session(
 ) -> Vec<ClassifiedToolSchema> {
     let mut catalog = authorized_catalog(config, tools, session);
     let mut servers = std::collections::BTreeSet::new();
+    // Suppress new mutation requests in provider and discovery projections.
+    // Leave the exact Host executor available for retained receipt replay.
+    // Read-only Work access and independent Project sessions have separate gates.
+    let mutations_disabled = config.capability_settings.is_some()
+        && !config.capability_observations.ticket_mutation_enabled;
     catalog.retain(|entry| {
         let name = entry.execution_name();
+        if mutations_disabled && matches!(name, "work_update" | "work_dispatch") {
+            return false;
+        }
         if !name.starts_with("mcp__") {
             return true;
         }

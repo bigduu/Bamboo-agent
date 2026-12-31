@@ -1155,7 +1155,12 @@ impl AgentRuntime {
             features_dynamic_model_routing: config.features.dynamic_model_routing,
             features_final_evidence_check: config.features.final_evidence_check,
             capability_settings: Some(self.config.clone()),
-            capability_observations: Default::default(),
+            // Initial prompt preparation precedes the first live round refresh.
+            capability_observations: bamboo_orchestration::session_capabilities::HostObservations {
+                ticket_mutation_enabled: config.features.ticket_mutation,
+                ticket_dispatch_enabled: config.features.ticket_dispatch,
+                ..Default::default()
+            },
             team_observer: self.team_observer.get().cloned(),
             prior_team: Vec::new(),
             native_exec_guidance: false,

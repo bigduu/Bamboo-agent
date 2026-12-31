@@ -69,6 +69,13 @@ The capability describes routing. It grants no permissions and does not imply
 that a Ticket scope exists or allows writes. The Host still checks owner
 access, the published binding and the canonical Supervisor identity.
 
+When the Host sets `features.ticket_mutation` to `false`, the next model round
+omits `work_update` and `work_dispatch` from its tools and discovery results.
+Project chats stop suggesting the `ticket-creator` role. Existing Ticket
+reads, receipt recovery and independent Session collaboration retain their
+own admission checks. Disabling only `features.ticket_dispatch` still allows
+planning and updates. A new Start requires both flags.
+
 ### Personal follow-ups
 
 Require `supervisor.personal_followups.v1` and an existing default Supervisor.

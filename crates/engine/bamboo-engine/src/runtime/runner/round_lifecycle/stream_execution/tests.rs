@@ -4492,9 +4492,21 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
         None,
         Some(&refreshed.ir.cache),
     );
-    assert!(anthropic["messages"]
-        .to_string()
-        .contains("Prefer Tickets for authorized deliverables"));
+    for absent in [
+        "Prefer Tickets for authorized deliverables",
+        "work_dispatch",
+        "work_update",
+        "work_review",
+        "work_project_manager",
+    ] {
+        assert!(
+            !anthropic["messages"].to_string().contains(absent),
+            "{absent}"
+        );
+    }
+    assert!(policy.content.contains("Use session_control followup"));
+    assert!(policy.content.contains("delegate the memory lookup"));
+    assert!(policy.content.contains("Park Sessions pending approval"));
     assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
@@ -4519,6 +4531,34 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert_eq!(repeated.prefix_epoch, refreshed.prefix_epoch);
     assert_eq!(repeated.prefix_reset_reason, None);
     assert!(!repeated.ledger_changed);
+    let routes = ["work_update", "work_dispatch", "work_project_manager"]
+        .map(|name| provider_visible_schema(name, "Work", serde_json::json!({"type":"object"})));
+    let with_work = super::build_request_envelope_reconciled(
+        &mut restored,
+        &prepared,
+        &config,
+        &routes,
+        "test-model",
+    );
+    assert!(with_work.ir.flatten().iter().any(|message| {
+        message
+            .content
+            .contains("Prefer Tickets for authorized deliverables")
+            && message.content.contains("work_update")
+            && message.content.contains("work_dispatch")
+    }));
+    let after = super::build_request_envelope_reconciled(
+        &mut restored,
+        &prepared,
+        &config,
+        &[],
+        "test-model",
+    );
+    assert!(after
+        .ir
+        .flatten()
+        .iter()
+        .all(|message| !message.content.contains("work_dispatch")));
     assert_eq!(serde_json::to_value(&restored.messages).unwrap(), history);
 }
 
