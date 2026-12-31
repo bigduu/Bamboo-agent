@@ -10,6 +10,33 @@ fn parsed_code(text: &str) -> Code {
 }
 
 #[test]
+fn delegate_to_builtin_is_explicit_bounded_and_private() {
+    let source = document("coordinator", "Check one source.");
+    let parse = |text: &str| parser::parse(text.as_bytes(), NamedAgentLimits::default());
+    let original = parse(&source).unwrap();
+    assert_eq!(original.delegate_to_builtin(), None);
+    let with =
+        |role: &str| source.replace("tools:", &format!("delegate_to_builtin: {role}\ntools:"));
+    for role in [BuiltinDelegate::Explorer, BuiltinDelegate::Reviewer] {
+        let definition = parse(&with(role.name())).unwrap();
+        assert_eq!(definition.delegate_to_builtin(), Some(role));
+        assert_ne!(definition.revision(), original.revision());
+        assert_eq!(definition.tool_allow(), original.tool_allow());
+        assert!(!format!("{definition:?}").contains("delegate_to_builtin"));
+    }
+    for invalid in [
+        "null",
+        "true",
+        "worker",
+        "Explorer",
+        "[explorer]",
+        "explorer\ndelegate_to_builtin: reviewer",
+    ] {
+        assert_eq!(parsed_code(&with(invalid)), Code::MalformedFrontmatter);
+    }
+}
+
+#[test]
 fn v1_parser_keeps_exact_names_and_bounded_host_content() {
     let source = document("rust-reviewer", "HOST_ONLY_PROMPT");
     let definition = parser::parse(source.as_bytes(), NamedAgentLimits::default()).unwrap();
