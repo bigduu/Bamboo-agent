@@ -2961,7 +2961,10 @@ async fn handle_no_tool_calls_with_native(
     if private_delivery {
         // Keep the provider's pending answer available to existing hooks and
         // terminal gates. Only the run owner projects a visible delivery.
-        assistant.metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+        assistant.metadata = Some(serde_json::json!({
+            "hidden_from_ui": true,
+            "runtime_kind": bamboo_orchestration::managed_session::board::DELIVERY_DRAFT
+        }));
     }
     let mut deferred_assistant_message = Some(assistant);
     let buffered_candidate =
