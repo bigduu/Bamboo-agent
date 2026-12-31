@@ -16,8 +16,8 @@ pub fn parameters() -> Value {
                 "type": "string",
                 "description": concat!(
                     "New chat. Omit for worker (no builtin role is implicitly selected). ",
-                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail closed. ",
-                    "Unmatched labels lack profile limits. Profiles set model, prompt and tools. ",
+                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail. ",
+                    "Unmatched labels lack profile limits. Profiles set model/prompt/tools. ",
                     "Named local roles are leaves by default. explorer reads only, implementer edits. Use reviewer for independent review. ",
                     "Roles can use shell tools when permitted by the runtime. ",
                     "Use what the runtime exposes to the child.",
