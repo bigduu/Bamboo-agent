@@ -118,6 +118,13 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         return Some(ToolResult::text(false, error));
     }
     if status_update {
+        if !revision {
+            if let Err(error) =
+                goal_dispatch::validate_review(session, config, tool_call, &task_list).await
+            {
+                return Some(ToolResult::text(false, error));
+            }
+        }
         let outcome = apply_status_updates(
             config,
             session,
