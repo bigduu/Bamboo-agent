@@ -186,7 +186,11 @@ fn parallel_response(body: &str, file: &Path) -> actix_web::HttpResponse {
         anthropic_counted_body(
             12,
             1,
-            "end_turn",
+            if body.contains("resume-A") {
+                "max_tokens"
+            } else {
+                "end_turn"
+            },
             json!({"type":"text","text":""}),
             json!({"type":"text_delta","text":text}),
         )
@@ -210,7 +214,11 @@ fn parallel_response(body: &str, file: &Path) -> actix_web::HttpResponse {
             json!({"type":"input_json_delta","partial_json":json!({"file_path":file}).to_string()}),
         ));
     }
-    response.body(text("done-B"))
+    response.body(text(if body.contains("resume-A") {
+        "done-A"
+    } else {
+        "done-B"
+    }))
 }
 
 // Keep the first SSE response open after a visible delta. Run a tool and
@@ -226,22 +234,35 @@ async fn acp_close_drains_only_its_stream_and_preserves_other_history() {
         let b = home.join("b");
         std::fs::create_dir_all(a.join("nested")).unwrap();
         std::fs::create_dir(&b).unwrap();
-        let fixture = b.join("fixture.txt");
-        std::fs::write(&fixture, "only B can see this").unwrap();
+        std::fs::write(a.join("fixture.txt"), "only A can see this").unwrap();
+        std::fs::write(b.join("fixture.txt"), "only B can see this").unwrap();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let base = home.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
         let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let server = HttpServer::new(move || {
             let send = send.clone();
-            let fixture = fixture.clone();
+            let gate = gate.clone();
+            let base = base.clone();
             let models = web::get().to(|| async {
                 HttpResponse::Ok()
                     .json(json!({"data":[{"id":MODEL,"max_tokens":MESSAGES_OUTPUT_LIMIT}]}))
             });
             let messages = web::post().to(move |body: String| {
                 let _ = send.send(body.clone());
-                let file = fixture.clone();
-                async move { parallel_response(&body, &file) }
+                let resume = body.contains("resume-A");
+                let file = base
+                    .join(if resume { "a" } else { "b" })
+                    .join("fixture.txt");
+                let gate = gate.clone();
+                async move {
+                    if resume && !body.contains("toolu_parallel") {
+                        gate.notified().await;
+                    }
+                    parallel_response(&body, &file)
+                }
             });
             App::new()
                 .route("/v1/models", models)
@@ -310,6 +331,11 @@ async fn acp_close_drains_only_its_stream_and_preserves_other_history() {
             assert!(updates.is_empty());
         }
         client.unavailable(&first).await;
+        // B starts and completes between A's admission and its tool round.
+        // A must still own its runner and the final model stop reason.
+        let resumed = client.new_handle(&a).await;
+        client.prompt(json!(16), &resumed, "resume-A").await;
+        assert!(requests.recv().await.unwrap().contains("resume-A"));
         client.prompt(json!(15), &second, "again-B").await;
         let (reply, updates) = client.response(json!(15)).await;
         assert_eq!(reply["usage"]["totalTokens"], 48);
@@ -317,6 +343,14 @@ async fn acp_close_drains_only_its_stream_and_preserves_other_history() {
         let body = requests.recv().await.unwrap();
         assert!(body.contains("again-B") && body.contains("read-B"));
         assert!(!body.contains("hold-A"));
+        release.notify_one();
+        let (reply, updates) = client.response(json!(16)).await;
+        assert_eq!(reply["stopReason"], "max_tokens");
+        assert_eq!(reply["usage"]["totalTokens"], 35);
+        assert!(updates.iter().all(|u| u["sessionId"] == resumed));
+        let body = requests.recv().await.unwrap();
+        assert!(body.contains("only A can see this"));
+        assert!(!body.contains("again-B") && !body.contains("hold-A"));
         client.close(&second).await;
         drop(client.input);
         assert!(process.wait().await.unwrap().success());

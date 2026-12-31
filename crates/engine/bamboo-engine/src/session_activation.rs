@@ -612,7 +612,7 @@ impl ActivationSpawnerBinding {
 /// One router per owning runtime/AppState. All keys are logical Session ids.
 #[derive(Clone, Default)]
 pub struct SessionActivationRouter {
-    headless: Arc<parking_lot::Mutex<Weak<HeadlessRun>>>,
+    headless: Arc<parking_lot::Mutex<HashMap<String, Weak<HeadlessRun>>>>,
     runtime_instance: Arc<()>,
     states: Arc<Mutex<HashMap<String, TargetActivationState>>>,
     update_hold: watch::Sender<UpdateHold>,
