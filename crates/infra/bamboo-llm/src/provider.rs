@@ -719,6 +719,35 @@ mod tests {
     }
 
     #[test]
+    fn private_stream_retry_distinguishes_disconnect_evidence_from_answer_safety() {
+        use crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS;
+        use serde_json::json;
+
+        let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
+        d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+            .unwrap();
+        let stream_error = LLMError::Stream("formatted API failure".into());
+        d.observe_event(
+            "",
+            &json!({"choices":[{"delta":{"content":"private-answer"}}]}),
+        );
+        assert!(!stream_error.is_stream_disconnect(Some(&d)));
+        let message = "private-gateway: connection lost mid-reply (unexpected EOF)";
+        d.observe_event("", &json!({"error":{"message":message}}));
+        assert!(stream_error.is_stream_disconnect(Some(&d)));
+        assert_eq!(d.private_stream_retry_block(), Some("answer"));
+        assert!(!format!("{d:?}").contains("private-"));
+
+        // An unrelated later error cannot inherit an earlier observation.
+        d.observe_event(
+            "",
+            &json!({"error":{"message":message,"code":"authentication_error"}}),
+        );
+        assert!(!stream_error.is_stream_disconnect(Some(&d)));
+        assert_eq!(d.private_stream_retry_block(), Some("answer"));
+    }
+
+    #[test]
     fn private_stream_retry_retains_only_the_first_bounded_barrier() {
         use crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS;
         use serde_json::json;
