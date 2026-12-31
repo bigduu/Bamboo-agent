@@ -278,6 +278,7 @@ struct StreamResult {
     artifact_session: Option<Session>,
     termination: Option<RunStatus>,
     cleanup_unconfirmed: bool,
+    stdout_failed: bool,
 }
 
 impl Default for StreamResult {
@@ -292,6 +293,7 @@ impl Default for StreamResult {
             artifact_session: None,
             termination: None,
             cleanup_unconfirmed: false,
+            stdout_failed: false,
             recovery: None,
         }
     }
@@ -332,6 +334,16 @@ fn prompt_tools(session: &Session, prompt_id: &str) -> Option<PromptTools> {
     })
 }
 
+const STDOUT_FAILURE: &str = "stdout delivery failed";
+
+fn write_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(args)?;
+    stdout.flush()
+}
+
 impl StreamResult {
     fn enter(&mut self, stage: RunStage) {
         if let Some(artifacts) = self.artifacts.as_mut() {
@@ -339,7 +351,7 @@ impl StreamResult {
         }
     }
 
-    fn print(self, error: Option<&str>) {
+    fn print(self, error: Option<&str>) -> std::io::Result<()> {
         let reason = self
             .last_response
             .map(|(reason, _)| reason)
@@ -351,8 +363,8 @@ impl StreamResult {
                 "total_tokens": usage.total_tokens,
             })
         });
-        println!(
-            "{}",
+        write_stdout(format_args!(
+            "{}\n",
             serde_json::json!({
                 "type": "result",
                 "session_id": self.session_id,
@@ -366,13 +378,15 @@ impl StreamResult {
                 "error": error,
                 "usage": usage,
             })
-        );
+        ))
     }
 }
 
 /// Print the terminal JSON result when the CLI could not start an execution.
 pub fn print_stream_startup_error(error: &str) {
-    StreamResult::default().print(Some(error));
+    if StreamResult::default().print(Some(error)).is_err() {
+        eprintln!("{STDOUT_FAILURE}");
+    }
 }
 
 /// Validate `--timeout` at the CLI boundary: zero would fire (almost)
@@ -412,8 +426,15 @@ async fn run_with_state_and_output(
     output: OutputMode,
 ) -> Result<(), String> {
     let (terminal, exit) = execute(args, state, output, &RunControl::default()).await;
-    if output.is_machine() {
-        terminal.print(exit.as_ref().err().map(String::as_str));
+    // The run report is final. A delivery error must not rewrite its outcome
+    // or attempt another frame on a failed stream.
+    if terminal.stdout_failed
+        || (output.is_machine()
+            && terminal
+                .print(exit.as_ref().err().map(String::as_str))
+                .is_err())
+    {
+        return Err(STDOUT_FAILURE.into());
     }
     exit
 }
@@ -979,14 +1000,17 @@ async fn run_session(
     let mut events = sender.subscribe();
 
     match output {
-        OutputMode::StreamJson => println!(
-            "{}",
-            serde_json::json!({
+        OutputMode::StreamJson => {
+            let started = serde_json::json!({
                 "type": "session_started",
                 "session_id": session_id,
                 "resumed": args.session.is_some(),
-            })
-        ),
+            });
+            if write_stdout(format_args!("{started}\n")).is_err() {
+                terminal.stdout_failed = true;
+                return Err(STDOUT_FAILURE.into());
+            }
+        }
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
@@ -1175,11 +1199,6 @@ async fn run_session(
                                 let _ = events.send(event.clone());
                             }
                             if let Ok(value) = serde_json::to_value(&event) {
-                                match output {
-                                    OutputMode::StreamJson => println!("{value}"),
-                                    OutputMode::Text => print_server_event(&event, &mut streamed_tokens, &mut reasoning_progress, &mut tool_approvals),
-                                    OutputMode::Json | OutputMode::Protocol => {}
-                                }
                                 match value["type"].as_str().unwrap_or("") {
                                     // `need_clarification` also ends this segment: the
                                     // runner is now parked on a pending question.
@@ -1200,6 +1219,23 @@ async fn run_session(
                                             .to_string());
                                     }
                                     _ => {}
+                                }
+                                if !terminal.stdout_failed {
+                                    let sent = match output {
+                                        OutputMode::StreamJson => write_stdout(format_args!("{value}\n")),
+                                        OutputMode::Text => print_server_event(&event, &mut streamed_tokens, &mut reasoning_progress, &mut tool_approvals),
+                                        OutputMode::Json | OutputMode::Protocol => Ok(()),
+                                    };
+                                    if sent.is_err() {
+                                        terminal.stdout_failed = true;
+                                        // The writer may have blocked while the runner finished.
+                                        // Keep its outcome and drain any remaining events.
+                                        if !saw_terminal && stopping_since.is_none() && invocation.active() {
+                                            cancelled = true;
+                                            stopping_since = Some(Instant::now());
+                                            invocation.cancel();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1243,7 +1279,7 @@ async fn run_session(
                         && !invocation.active()
                         && tree_quiescent(&data, &session_id).await
                     {
-                        if builtin_team && !checked_stranded_review && events.is_empty() {
+                        if builtin_team && !terminal.stdout_failed && !checked_stranded_review && events.is_empty() {
                             checked_stranded_review = true;
                             if data.child_completion_coordinator.recover_headless_review(&session_id).await {
                                 last_event = Instant::now();
@@ -1261,7 +1297,7 @@ async fn run_session(
 
         // Segment quiescent. Stop on error or when using machine output.
         // Otherwise resume through a pending question if one is parked, else done.
-        if cancelled || exit.is_err() || output.is_machine() {
+        if cancelled || exit.is_err() || output.is_machine() || terminal.stdout_failed {
             break 'run;
         }
         let pending = data
@@ -1434,12 +1470,14 @@ async fn run_session(
     }
     if output.is_machine() {
         terminal.reply = final_reply;
-    } else {
-        println!();
-        if !streamed_tokens {
-            if let Some(reply) = &final_reply {
-                println!("{reply}");
-            }
+    } else if !terminal.stdout_failed {
+        let sent = match final_reply.as_deref() {
+            Some(reply) if !streamed_tokens => write_stdout(format_args!("\n{reply}\n")),
+            _ => write_stdout(format_args!("\n")),
+        };
+        if sent.is_err() {
+            terminal.stdout_failed = true;
+            return exit;
         }
         match &exit {
             Ok(()) => eprintln!("✔ finished"),
@@ -1741,9 +1779,7 @@ fn print_server_event(
     streamed_tokens: &mut bool,
     reasoning_progress: &mut ReasoningProgress,
     tools: &mut ToolApprovals,
-) {
-    use std::io::Write;
-
+) -> std::io::Result<()> {
     let completion = |success: bool, pending: bool| match (success, pending) {
         (false, _) => "✘ tool error",
         (true, true) => "⏸ waiting for approval",
@@ -1753,8 +1789,7 @@ fn print_server_event(
     match event {
         AgentEvent::Token { content } => {
             *streamed_tokens = true;
-            print!("{content}");
-            let _ = std::io::stdout().flush();
+            write_stdout(format_args!("{content}"))?;
         }
         AgentEvent::ReasoningToken { content } => reasoning_progress.observe(content),
         AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n⚙ {tool_name}"),
@@ -1774,8 +1809,7 @@ fn print_server_event(
             // Legacy child events do not share the root call-ID namespace.
             match event.as_ref() {
                 AgentEvent::Token { content } => {
-                    print!("{content}");
-                    let _ = std::io::stdout().flush();
+                    write_stdout(format_args!("{content}"))?;
                 }
                 AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n│ ⚙ {tool_name}"),
                 AgentEvent::ToolComplete { result, .. } => eprintln!(
@@ -1791,6 +1825,7 @@ fn print_server_event(
         AgentEvent::Error { message, .. } => eprintln!("\n✘ {message}"),
         _ => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]
