@@ -1107,3 +1107,189 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
     );
     state.shutdown().await;
 }
+
+// The model gate holds every Child until the Manager has durably released its
+// first Actor. No user nudge or status request starts the second turn.
+#[actix_web::test]
+async fn supervised_manager_parks_then_reports_once_after_the_child_wakes_it() {
+    Box::pin(supervised_wait(1)).await;
+}
+
+#[actix_web::test]
+async fn supervised_manager_parks_until_all_successful_siblings_have_reported() {
+    Box::pin(supervised_wait(3)).await;
+}
+
+async fn supervised_wait(count: usize) {
+    use bamboo_domain::SupervisedRootOutcomeResult::{Completed, Suspended};
+    use bamboo_orchestration::managed_session::notification_candidates;
+
+    let home = tempfile::tempdir().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let state = Box::pin(native_work::host_with_limits(
+        &home.path().canonicalize().unwrap(),
+        Arc::new(LocalProvider {
+            requests: send,
+            calls: AtomicUsize::new(0),
+            max_requests: 12,
+        }),
+        10,
+        count,
+    ))
+    .await;
+    let supervisor = state
+        .storage
+        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = project_tool(
+        &state,
+        &supervisor,
+        "session_control",
+        json!({"action":"scope"}),
+        true,
+    )
+    .await;
+    let operation = uuid::Uuid::new_v4();
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            &supervisor.id,
+            bamboo_tools::permission::PermissionType::ExecuteCommand,
+            &format!("session_control create [unassigned] {operation}"),
+        );
+    let admission = project_tool(
+        &state,
+        &supervisor,
+        "session_control",
+        json!({
+            "action":"create", "goal":{"scope":"standalone"},
+            "request":{
+                "operation_id":operation,
+                "expected_state_revision":scope["state_revision"],
+                "thinking_mode":"ultra",
+                "title":"Independent check",
+                "message":"Delegate the checks and report the evidence together."
+            }
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(admission["admitted"], true, "{admission}");
+    let id = admission["target_session_id"].as_str().unwrap();
+    // The new Root has separate authority. Allow only its Child launches.
+    state
+        .permission_checker
+        .permission_config()
+        .unwrap()
+        .grant_scoped_session_permission(
+            id,
+            bamboo_tools::permission::PermissionType::ExecuteCommand,
+            "SubAgent create",
+        );
+    let first = next_turn(&mut requests).await;
+    let mut manager = discover_project_tool(&mut requests, first, "SubAgent").await;
+    let mut workers = Vec::new();
+    for i in 0..count {
+        let call = format!("delegate-{i}");
+        model_tool(
+            manager,
+            &call,
+            "SubAgent",
+            json!({"message":format!("Check fixture {i}.")}),
+        );
+        let (receipt, worker) = parent_and_child_turns(&mut requests, &call).await;
+        let id = model_tool_result(&receipt, &call)["actor_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        workers.push((id, worker));
+        manager = receipt;
+    }
+    model_tool(manager, "await", "SubAgent", json!({"intent":"wait"}));
+    wait_for_suspension(&state, id).await;
+    let parked = state.storage.load_session(id).await.unwrap().unwrap();
+    let facts = &parked
+        .runtime_metadata
+        .as_ref()
+        .unwrap()
+        .supervised_root_outcomes
+        .as_ref()
+        .unwrap()
+        .facts;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].result, Some(Suspended));
+    assert!(facts[0].child_wait.is_some());
+    assert!(notification_candidates(&parked).unwrap().is_empty());
+    let mut expected = Vec::new();
+    for (i, (child, worker)) in workers.into_iter().enumerate() {
+        let evidence = format!("Fixture {i} matched line 12.");
+        worker
+            .reply
+            .send(LLMChunk::Token(evidence.clone()))
+            .unwrap();
+        wait_for_idle_child(&state, &child).await;
+        expected.push((child, evidence));
+    }
+    let resumed = next_turn(&mut requests).await;
+    for (child, evidence) in expected {
+        assert!(
+            resumed
+                .messages
+                .iter()
+                .any(|message| message.content.contains(&child)
+                    && message.content.contains(&evidence))
+        );
+    }
+    resumed
+        .reply
+        .send(LLMChunk::Token("Reviewed all fixtures at line 12.".into()))
+        .unwrap();
+    let finished = tokio::time::timeout(WAIT, async {
+        loop {
+            let current = state.storage.load_session(id).await.unwrap().unwrap();
+            if current.last_run_status().as_deref() == Some("completed")
+                && !state
+                    .session_activation_router
+                    .has_activation_owner_or_reservation(id)
+                    .await
+            {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Manager closed its Actor");
+    let ledger = finished
+        .runtime_metadata
+        .as_ref()
+        .unwrap()
+        .supervised_root_outcomes
+        .as_ref()
+        .unwrap();
+    assert_eq!(ledger.facts.len(), 2);
+    let terminal = &ledger.facts[1];
+    assert_eq!(terminal.result, Some(Completed));
+    assert_eq!(terminal.resumed_from, Some(facts[0].sequence));
+    assert!(terminal.verified_final_message(&finished).is_some());
+    let notifications = notification_candidates(&finished).unwrap();
+    assert_eq!(notifications.len(), 1);
+    assert_eq!(notifications[0].run_id, terminal.run_id);
+    assert_eq!(
+        notifications[0].input_receipt_id,
+        facts[0].inputs[0].receipt_id
+    );
+    let actor = state
+        .session_store
+        .inspect_actor(id)
+        .await
+        .unwrap()
+        .activation
+        .unwrap();
+    assert_eq!(actor.status, ActorActivationStatus::Succeeded);
+    state.shutdown().await;
+}

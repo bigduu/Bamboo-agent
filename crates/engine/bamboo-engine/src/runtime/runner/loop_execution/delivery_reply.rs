@@ -44,6 +44,27 @@ impl DeliveryReplies {
         }
     }
 
+    /// Reconcile at the normal final writer, including runs opened by a
+    /// different message. Leave the user's answer and privacy mode alone.
+    pub(super) fn recover_goals(&mut self, session: &Session) {
+        use bamboo_orchestration::managed_session::board::WorkerBoard;
+        if session.supervisor_incarnation_id().is_some()
+            && session.messages.iter().any(|row| {
+                row.role == Role::Assistant
+                    && row.tool_calls.iter().flatten().any(|c| {
+                        c.function.name == "session_control"
+                            && c.function.arguments.contains("\"goal\"")
+                    })
+            })
+        {
+            self.extend(
+                WorkerBoard::read(session, session.messages.len())
+                    .pending_goal_reports(session)
+                    .into_iter(),
+            );
+        }
+    }
+
     fn extend(&mut self, updates: impl IntoIterator<Item = CompletedDeliveryUpdate>) {
         for update in updates {
             if !self.reports.iter().any(|report| {
@@ -98,14 +119,13 @@ impl DeliveryReplies {
             {
                 continue;
             }
+            use bamboo_orchestration::managed_session::board::{
+                GIT_UNAVAILABLE, PATHS_MISSING, PATHS_VERIFIED,
+            };
             report.git_verification = match receipt["status"].as_str() {
-                Some("paths_verified") => {
-                    Some("The reported paths were verified in the claimed Git revision.")
-                }
-                Some("paths_missing") => {
-                    Some("Some reported paths are absent from the claimed Git revision.")
-                }
-                Some("unavailable") => Some("Git verification was unavailable for this delivery."),
+                Some("paths_verified") => Some(PATHS_VERIFIED),
+                Some("paths_missing") => Some(PATHS_MISSING),
+                Some("unavailable") => Some(GIT_UNAVAILABLE),
                 _ => report.git_verification,
             };
         }
@@ -117,15 +137,17 @@ impl DeliveryReplies {
         }
         // The display copy is durable. An authenticated source list allows
         // request projection to suppress exactly these duplicated reports.
-        let sources = self
+        use bamboo_orchestration::managed_session::board::{DELIVERY_CHECKS, DELIVERY_SOURCES};
+        let sources: Vec<_> = self
             .reports
             .iter()
-            .map(|r| {
-                r.git_verification
-                    .is_none()
-                    .then(|| r.update.source_id.clone())
-            })
-            .collect::<Option<Vec<_>>>();
+            .map(|r| r.update.source_id.clone())
+            .collect();
+        let mut metadata = serde_json::json!({(DELIVERY_SOURCES):sources});
+        if self.reports.iter().any(|r| r.git_verification.is_some()) {
+            let checks: Vec<_> = self.reports.iter().map(|r| r.git_verification).collect();
+            metadata[DELIVERY_CHECKS] = serde_json::json!(checks);
+        }
         let text = self
             .reports
             .into_iter()
@@ -136,10 +158,7 @@ impl DeliveryReplies {
             .collect::<Vec<_>>()
             .join("\n\n");
         let mut reply = Message::assistant(text, None);
-        if let Some(sources) = sources {
-            use bamboo_orchestration::managed_session::board::DELIVERY_SOURCES;
-            reply.metadata = Some(serde_json::json!({(DELIVERY_SOURCES): sources}));
-        }
+        reply.metadata = Some(metadata);
         Some(reply)
     }
 }

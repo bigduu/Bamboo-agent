@@ -60,15 +60,7 @@ impl Goal {
         }
         // Keep this input stable across retries. The Host fingerprints these
         // bytes and checks the original caller, workspace and subscription.
-        const INSTRUCTION:&str=concat!(
-            "Manage this single goal in this Session. Keep the user's constraints and acceptance criteria. ",
-            "Create a Task graph with one independently verifiable step per work item. Use dependsOn for prerequisites. ",
-            "For parallel work use one isolated SubAgent per ready step in bounded waves, with disjoint writes. ",
-            "Keep detailed evidence in its Worker. Advance independent work, then use SubAgent intent=wait for outstanding children. Avoid status polling. ",
-            "On timeout or failure check the affected child and any side effects. Continue the same child for safe corrections. Never repeat an uncertain write. ",
-            "Review actual evidence before marking criteriaMet. Resolve local blockers, escalate missing authority, decisions and unresolved risks. ",
-            "Deliver one summary with the result, evidence and remaining risks. Preserve any required user acceptance.\n\nGoal\n"
-        );
+        use bamboo_orchestration::managed_session::goal::INSTRUCTION;
         request.message.insert_str(0, INSTRUCTION);
         request.notify_on_material_event = true;
         request.validate()

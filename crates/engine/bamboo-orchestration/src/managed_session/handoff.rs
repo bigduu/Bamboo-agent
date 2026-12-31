@@ -123,6 +123,9 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
             start = SUMMARY_START,
             end = SUMMARY_END,
         );
+        if super::goal::active(session) {
+            body.push_str("\n\nSend all ready SubAgent assignments together. The Host waits for this batch automatically. Combine Task updates and launches in one turn. Review the actual receipts before accepting a step. Use one untargeted wait only if work remains outstanding.");
+        }
         if report_git {
             body.push_str("\n\n");
             body.push_str(git_guidance);
@@ -452,6 +455,7 @@ mod tests {
             inputs: Vec::new(),
             questions: Vec::new(),
             result: Some(SupervisedRootOutcomeResult::Completed),
+            child_wait: None,
             final_message: Some(reference),
         };
         let supervisor = SupervisorReference {

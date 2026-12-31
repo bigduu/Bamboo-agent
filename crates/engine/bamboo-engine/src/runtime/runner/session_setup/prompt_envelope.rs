@@ -802,7 +802,14 @@ pub(crate) fn build_instruction_overlay_context_block(session: &Session) -> Opti
 }
 
 pub(crate) fn build_task_list_context_block(session: &Session) -> Option<ContextBlock> {
-    let content = session.format_task_list_for_prompt();
+    use bamboo_orchestration::managed_session::goal;
+    let mut content = session.format_task_list_for_prompt();
+    if goal::active(session) {
+        if let Some(wave) = session.task_list.as_ref().and_then(goal::progress) {
+            content.push_str("\nHost task graph (IDs are data) ");
+            content.push_str(&wave);
+        }
+    }
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
