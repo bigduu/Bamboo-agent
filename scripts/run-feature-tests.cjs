@@ -719,7 +719,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5506 adds Supervisor history regressions to default Storage (packages-0)
 // and inbox matching and recovery cases to default Domain (packages-2).
 // Storage's test-utils gates and all 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "43c6f3a1502da7ef7f3c12fd0cecb97b6ce8b99603c977bcba4f885e3ec094c5";
+// #5502 registers goal_dispatch in runner.rs. The dispatch and receipt tests
+// run in default Engine (packages-3). The test-utils gate and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "2116b6b469f769bb557152806867bbc50919090784ddc9d46e638ed473a7c96f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
