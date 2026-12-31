@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bamboo_engine::session_app::child_session::shared_brief::Source as BriefSource;
 use dashmap::DashMap;
 use serde::Deserialize;
 use serde_json::json;
@@ -7,8 +8,9 @@ use uuid::Uuid;
 
 type SynchronousLaunchLocks = Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
-#[derive(Default)]
-struct LaunchGate(bamboo_domain::AdmissionGate);
+// Both the admission and the optional source belong to this one detached
+// launch. A different call cannot inherit this locator.
+struct LaunchGate(bamboo_domain::AdmissionGate, Option<Box<BriefSource>>);
 
 impl LaunchGate {
     fn cancel_if_pending(&self) {
@@ -788,7 +790,7 @@ impl Tool for SubAgentTool {
             schema["properties"]
                 .as_object_mut()
                 .expect("SubAgent parameters have named properties")
-                .retain(|name, _| name != "until");
+                .retain(|name, _| !matches!(name.as_str(), "until" | "shared_brief"));
         }
         schema
     }
@@ -800,6 +802,13 @@ impl Tool for SubAgentTool {
     ) -> Result<ToolOutcome, ToolError> {
         #[cfg(feature = "test-utils")]
         let diagnostic = test_diagnostics::capture(&ctx);
+        let mut args = args;
+        let brief = BriefSource::take(&mut args, &ctx)?;
+        if brief.is_some() && (self.child_catalog || self.owned_tree_host.is_some()) {
+            return Err(ToolError::invalid_arguments(
+                "shared_brief requires a local Root chat",
+            ));
+        }
         // Only a bridge needs the original wire input. Local chat can move
         // the complete message through validation and delivery without copying it.
         let forwarded = self
@@ -1024,7 +1033,7 @@ impl Tool for SubAgentTool {
         // Both chat destinations use the same cancellation and admission boundary.
         let owns_launch = normalized.owns_launch();
         if owns_launch || draft_assistant_message.is_some() {
-            let gate = Arc::new(LaunchGate::default());
+            let gate = Arc::new(LaunchGate(Default::default(), brief.map(Box::new)));
             let mut cancel_on_drop = CancelPendingLaunch {
                 gate: gate.clone(),
                 armed: true,
@@ -1896,6 +1905,7 @@ mod tests {
                 "reply_to",
                 "until",
                 "write_paths",
+                "shared_brief",
                 "max_total_secs",
             ])
         );

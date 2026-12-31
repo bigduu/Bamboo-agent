@@ -141,7 +141,10 @@ pub(super) fn resolve_pending_interaction(
 
 const MAX_PENDING_TOOL_ARGUMENT_BYTES: usize = 16 * 1024;
 
-fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> Option<&'a str> {
+fn pending_assistant_call<'a>(
+    session: &'a Session,
+    tool_call_id: &str,
+) -> Option<&'a bamboo_agent_core::ToolCall> {
     session.messages.iter().rev().find_map(|message| {
         if !matches!(&message.role, Role::Assistant) {
             return None;
@@ -151,8 +154,11 @@ fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> O
             .as_ref()?
             .iter()
             .find(|tool_call| tool_call.id == tool_call_id)
-            .map(|tool_call| tool_call.function.arguments.as_str())
     })
+}
+
+fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> Option<&'a str> {
+    pending_assistant_call(session, tool_call_id).map(|call| call.function.arguments.as_str())
 }
 
 pub(super) fn pending_tool_arguments_exact(
@@ -276,16 +282,40 @@ fn is_browser_eval_display_tool_name(tool_name: &str) -> bool {
 
 /// Return only a display copy. The original assistant arguments stay in the
 /// session for exact decision validation and approved replay, but private
-/// browser input and page script source must not reach permission previews.
+/// browser input, page script source and member briefs must not reach previews.
 fn pending_tool_arguments_for_display(
     session: &Session,
     pending: &PendingQuestion,
     request: Option<&PermissionRequest>,
 ) -> Option<(serde_json::Value, bool, bool)> {
+    // A refresh can outlive its typed request. Treat any retained member
+    // identity as private and omit inconsistent, malformed or oversized input.
+    let call = pending_assistant_call(session, &pending.tool_call_id)?;
+    let raw = call.function.arguments.as_str();
+    let name = bamboo_domain::canonical_tool_name(&call.function.name);
+    let parked = bamboo_domain::canonical_tool_name(&pending.tool_name);
+    let typed = request.map(|r| bamboo_domain::canonical_tool_name(&r.tool_name));
+    let member = |n: &str| n == "SubAgent" || n.eq_ignore_ascii_case("read_assignment_brief");
+    if member(&name) || member(&parked) || typed.as_deref().is_some_and(member) {
+        let omitted = (serde_json::json!({"arguments":"[omitted]"}), true, false);
+        if name != parked
+            || typed.is_some_and(|typed| typed != name)
+            || raw.len() > MAX_PENDING_TOOL_ARGUMENT_BYTES
+        {
+            return Some(omitted);
+        }
+        let Ok(args @ serde_json::Value::Object(_)) = serde_json::from_str(raw) else {
+            return Some(omitted);
+        };
+        return Some((
+            bamboo_agent_core::tools::tool_start_arguments_for_display(&name, &args),
+            false,
+            false,
+        ));
+    }
     if is_browser_eval_display_tool_name(&pending.tool_name)
         || request.is_some_and(|request| is_browser_eval_display_tool_name(&request.tool_name))
     {
-        let raw = pending_tool_argument_text(session, pending.tool_call_id.as_str())?;
         if raw.len() > MAX_PENDING_TOOL_ARGUMENT_BYTES {
             return Some((serde_json::json!({"arguments":"[omitted]"}), true, false));
         }
@@ -307,7 +337,6 @@ fn pending_tool_arguments_for_display(
         return pending_tool_arguments(session, pending.tool_call_id.as_str())
             .map(|(args, truncated)| (args, truncated, false));
     }
-    let raw = pending_tool_argument_text(session, pending.tool_call_id.as_str())?;
     if request.is_some_and(|request| {
         PermissionRequest::is_private_browser_file_resource(&request.tool_name, &request.resource)
     }) {
@@ -1656,6 +1685,116 @@ mod http_tests {
         request.resource = format!("browser:17:download:css:{}", "a".repeat(64));
         request.permission_type = PermissionType::WriteFile;
         assert!(!is_private_browser_download_request(&request));
+    }
+
+    #[actix_web::test]
+    async fn get_pending_question_hides_shared_brief_without_changing_replay() {
+        let temp = tempdir().unwrap();
+        let state = AppState::test_data(temp.path()).await;
+        let original = serde_json::json!({"message":"task","shared_brief":{"title":"private-title","text":"private-body"}});
+        let masked = serde_json::json!({"message":"task","shared_brief":"[redacted]"});
+        let omitted = serde_json::json!({"arguments":"[omitted]"});
+        let plain = serde_json::json!({"message":"task"});
+        for (index, (name, raw, expected)) in [
+            ("SubAgent", original.to_string(), masked.clone()),
+            ("default::teamAgent", original.to_string(), masked),
+            (
+                "SubAgent",
+                r#"{"shared_brief":{"text":"private-body"#.into(),
+                omitted.clone(),
+            ),
+            ("SubAgent", r#""private-string""#.into(), omitted.clone()),
+            (
+                "SubAgent",
+                format!("private-{}", "界".repeat(MAX_PENDING_TOOL_ARGUMENT_BYTES)),
+                omitted,
+            ),
+            (
+                "read_assignment_brief",
+                original.to_string(),
+                serde_json::json!({}),
+            ),
+            ("SubAgent", plain.to_string(), plain),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_id = format!("brief-preview-{index}");
+            let call_id = format!("pending-{index}");
+            let mut request = permission_request(&session_id, &call_id);
+            request.tool_name = bamboo_domain::canonical_tool_name(name);
+            let mut session = Session::new(&session_id, "test-model");
+            session
+                .messages
+                .push(assistant_named_tool_call(name, &call_id, &raw));
+            session.messages.push(permission_tool_result(
+                &call_id,
+                serde_json::to_value(request).unwrap(),
+            ));
+            session.set_pending_question_with_source(
+                call_id.clone(),
+                name.into(),
+                "Approve this task?".into(),
+                vec!["Approve".into(), "Deny".into()],
+                false,
+                PendingQuestionSource::PauseTool,
+            );
+            state.save_and_cache_session(&mut session).await;
+            let response = get_pending_question(state.clone(), web::Path::from(session_id))
+                .await
+                .unwrap();
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["interaction_kind"], "permission");
+            assert_eq!(body["tool_arguments"], expected);
+            assert_eq!(
+                body["tool_arguments_truncated"],
+                expected.get("arguments").is_some()
+            );
+            assert!(!body.to_string().contains("private-"));
+            assert_eq!(
+                pending_tool_argument_text(&session, &call_id),
+                Some(raw.as_str())
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn pending_shared_brief_omits_mismatched_tool_identities() {
+        for (assistant, parked, typed) in [
+            ("SubAgent", "Bash", "Bash"),
+            ("Bash", "default::SubSession", "Bash"),
+            ("Bash", "Bash", "SubAgent"),
+        ] {
+            let mut session = Session::new("mismatch", "test-model");
+            session.messages.push(assistant_named_tool_call(
+                assistant,
+                "c",
+                r#"{"shared_brief":"private"}"#,
+            ));
+            session.set_pending_question_with_source(
+                "c".into(),
+                parked.into(),
+                "Approve?".into(),
+                vec![],
+                false,
+                PendingQuestionSource::PauseTool,
+            );
+            let mut request = permission_request("mismatch", "c");
+            request.tool_name = typed.into();
+            let display = pending_tool_arguments_for_display(
+                &session,
+                session.pending_question.as_ref().unwrap(),
+                Some(&request),
+            )
+            .unwrap();
+            assert_eq!(
+                display,
+                (serde_json::json!({"arguments":"[omitted]"}), true, false)
+            );
+        }
     }
 
     #[actix_web::test]

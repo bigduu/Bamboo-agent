@@ -73,7 +73,15 @@ async fn create_unbound_child(
             "Ticket LocalPlan binding requires the trusted work-child entry point".into(),
         ));
     }
-    create_child_action_inner(port, input, None, None, shared_workspace, idle_draft).await
+    create_child_action_inner(port, input, None, None, shared_workspace, idle_draft, None).await
+}
+
+pub async fn create_briefed_child_action(
+    port: &dyn ChildSessionPort,
+    input: CreateChildInput,
+    brief: super::shared_brief::Source,
+) -> Result<CreateChildResult, ChildSessionError> {
+    create_child_action_inner(port, input, None, None, true, None, Some(brief)).await
 }
 
 /// Host-only fresh work assignment creation; no model tool deserializes this port.
@@ -134,7 +142,7 @@ pub async fn create_ticket_child_action(
         serde_json::to_string(&required_packet)
             .map_err(|e| ChildSessionError::Execution(e.to_string()))?,
     );
-    create_child_action_inner(port, input, Some(packet), None, false, None).await
+    create_child_action_inner(port, input, Some(packet), None, false, None, None).await
 }
 
 pub(super) async fn create_profile_child_action(
@@ -150,7 +158,7 @@ pub(super) async fn create_profile_child_action(
             "invalid Workflow child input".into(),
         ));
     }
-    create_child_action_inner(port, input, None, Some(profile), false, None).await
+    create_child_action_inner(port, input, None, Some(profile), false, None, None).await
 }
 
 async fn create_child_action_inner(
@@ -160,11 +168,18 @@ async fn create_child_action_inner(
     pinned_profile: Option<super::named_profile::ResolvedChildProfile>,
     shared_workspace: bool,
     idle_draft: Option<(&IdleChildDraftCall, &AdmissionGate)>,
+    brief: Option<super::shared_brief::Source>,
 ) -> Result<CreateChildResult, ChildSessionError> {
     use crate::runner::refresh_prompt_snapshot;
     use bamboo_agent_core::Message;
 
     let creation_started = std::time::Instant::now();
+    if input
+        .runtime_metadata
+        .contains_key(super::shared_brief::KEY)
+    {
+        return Err(super::shared_brief::unavailable());
+    }
     input.parent_session = super::validate_spawn_parent(port, &input.parent_session).await?;
     // A Host-scheduled computation can only narrow the parent's authority.
     input.read_only |= crate::runtime::runner::goal_dispatch::read_only_assignment(
@@ -620,6 +635,17 @@ async fn create_child_action_inner(
             other => other,
         })?;
 
+    if let Some(source) = &brief {
+        if !matches!(
+            opening,
+            super::opening::Opening::Worker | super::opening::Opening::Member
+        ) || !port.supports_assignment_brief(&child).await
+        {
+            return Err(super::shared_brief::unavailable());
+        }
+        source.validate(&input.parent_session, &child)?;
+    }
+
     // Publish the path that already passed the host's confinement and Project
     // ownership checks without applying process-global policy a second time.
     let stored_workspace = std::path::PathBuf::from(final_workspace);
@@ -739,6 +765,9 @@ async fn create_child_action_inner(
 
     if let Some(profile) = profile {
         profile.bind(&mut child, &input.parent_session)?;
+    }
+    if let Some(source) = brief {
+        source.install(&mut child)?;
     }
 
     let prepared = creation_started.elapsed();
@@ -1226,6 +1255,8 @@ pub fn apply_child_session_update(
             &effective_prompt,
             update.assignment_background.as_deref(),
         );
+        // An in-place reassignment can preserve the old input's message ID.
+        child.metadata.remove(super::shared_brief::KEY);
         super::opening::Opening::Framed.record(child);
         let user_index = replace_or_append_last_user_message(child, assignment);
         debug_assert!(child.messages[user_index]

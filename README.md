@@ -109,6 +109,16 @@ For the sample project above the answer was `python3 -m unittest discover -s tes
 
 To try the local transport before connecting a model, run `bamboo -p "ping" --echo`. This check makes no model call. [CLI guide](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [Custom model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
+### Give a teammate optional background
+
+Ask Bamboo to give a new local Worker or built-in Explorer a short task and attach a reference table as a shared brief. Keep required instructions in the task. For example, ask “Check the totals. Attach the discount table as optional background and consult it only for discounted items.”
+
+In an ordinary Root conversation, a new `SubAgent` chat can include `"shared_brief":{"title":"Discounts","text":"A 10%, B 20%"}`. The member sees the title and byte count. It can call `read_assignment_brief({})` for that text alone. The title and text limits are 80 and 4,096 UTF-8 bytes. Sharing a brief grants no history access or extra permissions.
+
+The original tool call stays in the owner's conversation. The member may read the brief more than once during the initial assignment. Each successful read adds the text to the member's normal tool history. A new user or inbox message, a changed assignment, or loss of the original call prevents further reads. Earlier results remain subject to normal history retention.
+
+After a permission pause, Bamboo checks the original message, caller, argument bytes and current approval before restoring that one assignment. If the checkpoint is missing, send a fresh task with the required instructions in the message. Tool start and approval parameter previews hide the brief. The original history, successful reads and explicitly enabled [raw Responses debug files](./docs/config-reference.md) can contain the text. Share only material the member may see.
+
 ### Work interactively
 
 Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamboo offers to start it. Press `Ctrl+P` to find a session, `Ctrl+O` to choose a model and reasoning effort, or `F1` for [keybindings](./docs/tui-keybindings.md).

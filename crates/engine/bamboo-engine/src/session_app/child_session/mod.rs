@@ -23,6 +23,7 @@ mod opening;
 pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
+pub mod shared_brief;
 mod shared_workspace;
 pub(crate) mod team_review;
 mod terminal_wait;
@@ -33,10 +34,10 @@ mod tests;
 
 pub use actions::{
     apply_child_draft_message, apply_child_session_update, assemble_session_tree,
-    build_session_tree_action, cancel_child_action, create_child_action,
-    create_idle_child_draft_action, create_shared_child_action, create_ticket_child_action,
-    delete_child_action, deliver_stopped_child_steering, get_child_action,
-    rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
+    build_session_tree_action, cancel_child_action, create_briefed_child_action,
+    create_child_action, create_idle_child_draft_action, create_shared_child_action,
+    create_ticket_child_action, delete_child_action, deliver_stopped_child_steering,
+    get_child_action, rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
     send_message_to_child_action, send_message_to_child_action_with_gate, update_child_action,
     update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
@@ -312,6 +313,12 @@ pub trait ChildSessionPort: Send + Sync {
         Err(ChildSessionError::Execution(
             "required_child_context_unsupported: no supported built-in worker route".into(),
         ))
+    }
+
+    /// Paired Workers may support required packets but cannot consult this
+    /// Host's assignment checkpoint. Only the in-process backend owns this port.
+    async fn supports_assignment_brief(&self, _child: &Session) -> bool {
+        false
     }
 
     /// Resolve a planner workspace from a freshly loaded durable parent, then

@@ -1477,6 +1477,19 @@ impl ChildSessionPort for ChildSessionAdapter {
             .map_err(ChildSessionError::Execution)
     }
 
+    async fn supports_assignment_brief(&self, child: &Session) -> bool {
+        let disabled = self.config.read().await.disabled_tool_references();
+        !disabled.iter().any(|name| {
+            bamboo_domain::resolve_disabled_tool_reference_name(name, |n| {
+                n == "read_assignment_brief"
+            })
+            .as_deref()
+                == Some("read_assignment_brief")
+        }) && self
+            .scheduler()
+            .is_ok_and(|scheduler| scheduler.supports_native_child_startup(child))
+    }
+
     fn publish_child_workspace(
         &self,
         session_id: &str,

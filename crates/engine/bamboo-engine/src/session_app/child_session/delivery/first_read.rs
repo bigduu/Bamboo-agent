@@ -316,7 +316,8 @@ fn operation<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 
 pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> {
     let (input, history) = child.messages.split_last()?;
-    if input.role != Role::User
+    if child.metadata.contains_key(super::super::shared_brief::KEY)
+        || input.role != Role::User
         || input.compressed
         || input.compression_level != 0
         || input.compressed_by_event_id.is_some()

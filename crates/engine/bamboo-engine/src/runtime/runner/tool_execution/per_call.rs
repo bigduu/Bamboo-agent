@@ -460,9 +460,13 @@ pub async fn execute_approved_tool<'a>(
             return Err(ToolError::Execution(format!("{name} no longer available")));
         }
     }
-    tools
-        .execute_exact_with_context_outcome(call, name, tool_ctx)
-        .await
+    let dispatch = tools.execute_exact_with_context_outcome(call, name, tool_ctx);
+    if name == "SubAgent" {
+        let batch = crate::session_app::approval_replay::brief::restore(session, call, tool_ctx);
+        return bamboo_agent_core::tools::context::AssistantToolCallBatch::scope(batch, dispatch)
+            .await;
+    }
+    dispatch.await
 }
 
 /// The CLI is a Host builtin. Never give a child process the Host credential,

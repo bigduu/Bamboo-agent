@@ -18,6 +18,35 @@ enum PermissionPass {
     PrivateRead,
 }
 
+tokio::task_local! {
+    static LOCAL_BRIEF_CHECK: ToolCall;
+}
+
+/// The native Child executor owns this pure read. Keep its outer permission
+/// chain, but mark only the exact preflight for the base Plan-mode check.
+pub async fn check_assignment_brief_permissions(
+    inner: &dyn ToolExecutor,
+    call: &ToolCall,
+    args: &serde_json::Value,
+    ctx: &ToolExecutionContext<'_>,
+) -> Result<Option<ToolOutcome>, ToolError> {
+    const NAME: &str = "read_assignment_brief";
+    if call.function.name != NAME
+        || inner.owns_exact_tool(NAME)
+        || !args.as_object().is_some_and(|v| v.is_empty())
+    {
+        return Err(ToolError::invalid_arguments(
+            "read_assignment_brief accepts only {}",
+        ));
+    }
+    LOCAL_BRIEF_CHECK
+        .scope(
+            call.clone(),
+            inner.check_permissions_for_resolved(call, NAME, args, ctx),
+        )
+        .await
+}
+
 use crate::guide::{context::GuideBuildContext, EnhancedPromptBuilder, ToolGuide};
 use crate::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use crate::permission::{check_permissions, PermissionChecker, PermissionError};
@@ -33,17 +62,16 @@ use bamboo_plugin_protocol::{
 };
 use tokio::sync::RwLock;
 
-/// Repaired JSON warnings contain the input twice, in the raw preview and
-/// in the repair detail. Keep both out of every executor's logs.
+/// Keep member material and other private input out of stream warnings,
+/// repair details, and diagnostic records. Resolve aliases before logging.
 pub fn private_tool_arguments(name: &str) -> bool {
-    // The legacy alias table maps spawn_session to SubAgent. Preserve the
-    // actual executor spelling even when it carries a provider namespace.
-    let name = name.rsplit("::").next().unwrap_or(name).trim();
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        canonical_tool_name(name).to_ascii_lowercase().as_str(),
         "browser"
             | "browser_eval"
             | "session_message"
+            | "subagent"
+            | "read_assignment_brief"
             | "session_coordination"
             | "session_loop"
             | "spawn_session"
@@ -117,8 +145,11 @@ fn approval_permission_description(
 }
 
 fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) -> serde_json::Value {
-    if canonical_tool_name(tool_name) == "personal_followup" {
-        return bamboo_agent_core::tools::tool_start_arguments_for_display(tool_name, args);
+    let canonical = canonical_tool_name(tool_name);
+    if matches!(canonical.as_str(), "personal_followup" | "SubAgent")
+        || canonical.eq_ignore_ascii_case("read_assignment_brief")
+    {
+        return bamboo_agent_core::tools::tool_start_arguments_for_display(&canonical, args);
     }
     if ["session_message", "session_coordination", "session_loop"]
         .iter()
@@ -754,8 +785,22 @@ impl BuiltinToolExecutor {
         if ctx.auto_approve_permissions && tool_name.eq_ignore_ascii_case("request_permissions") {
             return Err(ToolError::execution("Auto mode cannot request expanded permissions; operate within existing hard boundaries"));
         }
+        // The local Child owner checks its own assignment reader here before
+        // serving data itself. No registry tool with that name can inherit it.
+        let brief_check = tool_name == "read_assignment_brief"
+            && call.function.name == tool_name
+            && LOCAL_BRIEF_CHECK
+                .try_with(|selected| selected == call)
+                .unwrap_or(false)
+            && !self.registry.contains(&tool_name)
+            && args.as_object().is_some_and(|v| v.is_empty())
+            && ctx
+                .to_tool_ctx()
+                .executing_caller
+                .as_ref()
+                .is_some_and(|c| c.kind == bamboo_domain::SessionKind::Child);
         if ctx.plan_read_only
-            && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
+            && ((!brief_check && !crate::orchestrator::plan_mode_allows_tool(&tool_name))
                 || (tool_name == "session_message" && action != Some("list_targets"))
                 || (tool_name == "personal_ledger" && action != Some("agenda"))
                 || (tool_name == "personal_followup" && action != Some("list"))
@@ -1815,6 +1860,39 @@ mod tests {
     }
 
     #[test]
+    fn shared_brief_approval_does_not_copy_reference_material() {
+        let args = serde_json::json!({"message":"check only","shared_brief":{"title":"label","text":"body"}});
+        for name in ["SubAgent", "default::team_agent"] {
+            assert_eq!(
+                approval_parameters_for_display(name, &args),
+                serde_json::json!({"message":"check only","shared_brief":"[redacted]"})
+            );
+        }
+        assert_eq!(
+            approval_parameters_for_display("read_assignment_brief", &args),
+            serde_json::json!({})
+        );
+        assert_eq!(args["shared_brief"]["text"], "body");
+    }
+
+    #[test]
+    fn shared_brief_diagnostics_protect_every_accepted_member_alias() {
+        for &(alias, canonical) in &bamboo_domain::tool_names::LEGACY_TOOL_NAME_ALIASES {
+            if canonical == "SubAgent" {
+                assert!(
+                    super::private_tool_arguments(&format!("provider::{alias}")),
+                    "{alias}"
+                );
+            }
+        }
+        assert!(super::private_tool_arguments(
+            "default::read_assignment_brief"
+        ));
+        assert!(!super::private_tool_arguments("mcp__fixture__SubAgent"));
+        assert!(!super::private_tool_arguments("Task"));
+    }
+
+    #[test]
     fn malformed_private_arguments_redact_both_log_previews() {
         for (tool_name, raw) in [
             ("default::spawn_session", r#"{"message":"private dispatch"#),
@@ -1830,6 +1908,10 @@ mod tests {
             ),
             ("browser_eval", r#"{"code":"private page source"#),
             ("default::browser_eval", r#"{"code":"private page source"#),
+            (
+                "default::SubAgent",
+                r#"{"shared_brief":{"text":"private data"#,
+            ),
             (
                 "session_message",
                 r#"{"action":"send","message":"private peer text"#,

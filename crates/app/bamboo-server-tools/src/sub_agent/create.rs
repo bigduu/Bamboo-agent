@@ -270,11 +270,16 @@ impl SubAgentTool {
         let fresh_role = (call.compact && input.lifecycle.is_none() && draft_call.is_none())
             .then(|| input.subagent_type.clone());
         let result = if call.compact {
-            Box::pin(child_session::create_shared_child_action(
-                self.sessions.as_ref(),
-                input,
-            ))
-            .await
+            let sessions = self.sessions.as_ref();
+            match call.launch_gate.and_then(|gate| gate.1.as_deref()).cloned() {
+                Some(source) => {
+                    Box::pin(child_session::create_briefed_child_action(
+                        sessions, input, source,
+                    ))
+                    .await
+                }
+                None => Box::pin(child_session::create_shared_child_action(sessions, input)).await,
+            }
             .map_err(|error| match error {
                 ChildSessionError::ModelNotAdmitted(_) => {
                     ToolError::InvalidArguments(facade::MODEL_NOT_ADMITTED_ERROR.into())
