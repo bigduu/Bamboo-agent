@@ -716,7 +716,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5497 keeps all test-utils diagnostics in place. The default Server Tools
 // (packages-4) suite covers both chat destinations and the Engine (packages-3)
 // checks guidance. No feature gate or additive case changed.
-const FEATURE_SOURCE_SHA256 = "e550b540fda55a906d2c3dd26f5ec6063fe14f5e677b0423519d71492dd0e85c";
+const FEATURE_SOURCE_SHA256 = "115f41362101e644bc17126af65a31b694bf17756b784db78e78b000d8dc61f9";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

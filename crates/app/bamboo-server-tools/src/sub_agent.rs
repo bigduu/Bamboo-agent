@@ -1612,7 +1612,7 @@ impl SubAgentTool {
                     }
                     other => tool_error_from_child_session(other),
                 })?;
-                tool_result(receipt).map(ToolOutcome::Completed)
+                tool_result(receipt)
             }
             SubAgentArgs::SendMessage {
                 child_session_id,
