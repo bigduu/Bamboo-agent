@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::app_state::AppState;
 use crate::error::{json_error, json_error_with_code, json_internal_server_error};
 use crate::handlers::agent::events;
+use crate::handlers::owner_access::require_owner;
 use crate::tools::ToolSurface;
 
 mod history;
@@ -45,9 +46,7 @@ pub async fn get_session_compaction(
     let mut active = state.agent.context_compaction_progress(&id);
     if let Some(attempt) = active.as_mut() {
         if (attempt.can_watch_recovery || attempt.recovery.is_some())
-            && crate::handlers::agent::tickets::user(&state, &request)
-                .await
-                .is_err()
+            && require_owner(&state, &request).await.is_err()
         {
             attempt.can_watch_recovery = false;
             attempt.recovery = None;
@@ -94,11 +93,10 @@ pub async fn respond_to_compaction(
     path: web::Path<(String, String)>,
     body: web::Json<RecoveryRequest>,
 ) -> Result<HttpResponse> {
-    use crate::handlers::agent::tickets::{user, TicketHttpError};
     use actix_web::ResponseError;
     let (session, id) = path.into_inner();
-    if let Err(error) = user(&state, &request).await {
-        return Ok(TicketHttpError::from(error).error_response());
+    if let Err(error) = require_owner(&state, &request).await {
+        return Ok(error.error_response());
     }
     let Some(snapshot) = state
         .storage

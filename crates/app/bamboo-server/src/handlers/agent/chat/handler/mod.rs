@@ -254,14 +254,14 @@ async fn submit_actor(
         );
     }
     if let Some(session_id) = req.session_id.as_deref() {
-        if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
+        if let Err(error) = crate::handlers::owner_access::require_supervisor_owner(
             &state,
             &http_request,
             session_id,
         )
         .await
         {
-            return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+            return error.error_response();
         }
     }
     if let super::turn::Delivery::Start {

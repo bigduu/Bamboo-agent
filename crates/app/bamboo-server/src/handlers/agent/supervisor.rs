@@ -3,7 +3,7 @@
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
 
-use crate::{app_state::AppState, handlers::agent::tickets};
+use crate::{app_state::AppState, handlers::owner_access::require_owner};
 
 /// `POST /api/v1/supervisor/default` opens the same authority on every click.
 /// The Storage bootstrap port verifies existing identity and preserves history;
@@ -12,9 +12,7 @@ pub async fn open_default(
     state: web::Data<AppState>,
     request: HttpRequest,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let model = {
         let config = state.config.read().await;
         // Identity can be opened before provider setup. No model is invoked;

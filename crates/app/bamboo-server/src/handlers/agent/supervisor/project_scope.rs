@@ -14,7 +14,7 @@ use bamboo_projects::ProjectStoreError;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{app_state::AppState, handlers::agent::tickets};
+use crate::{app_state::AppState, handlers::owner_access::require_owner};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,9 +89,7 @@ pub async fn inspect_project_scope(
     state: web::Data<AppState>,
     request: HttpRequest,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let reference = or_respond!(canonical_reference(&state).await);
     let scope = match state.storage.inspect_supervisor_scope(&reference).await {
         Ok(scope) => scope,
@@ -128,9 +126,7 @@ pub async fn configure_project_scope(
     request: HttpRequest,
     body: web::Json<ProjectScopeUpdate>,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let body = body.into_inner();
     if body.allowed_projects.len() > MAX_SUPERVISOR_PROJECTS {
         return Ok(error(

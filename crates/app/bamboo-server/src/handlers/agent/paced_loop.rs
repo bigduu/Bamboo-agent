@@ -16,9 +16,9 @@ use crate::app_state::{
     AppState,
 };
 use crate::error::{json_error, ResponseResult};
+use crate::handlers::owner_access::require_supervisor_owner;
 
 use super::chat::ChatRequest;
-use super::tickets::{require_supervisor_owner, TicketHttpError};
 
 const CHAT_USAGE: &str = "Use /loop <task> for automatic intervals, /loop 5m <task> for fixed intervals, or /loop status, /loop stop, and /loop resume to manage a loop";
 static LEADING_INTERVAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -75,7 +75,7 @@ pub(crate) async fn status(
 ) -> HttpResponse {
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
     apply(&state, &session_id, PacedLoopCommand::Status).await
 }
@@ -88,7 +88,7 @@ pub(crate) async fn mutate(
 ) -> HttpResponse {
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
 
     let target = format!("POST /api/v1/sessions/{session_id}/loop");
