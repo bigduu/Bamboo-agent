@@ -1272,3 +1272,6 @@ mod respond;
 
 #[path = "headless_cli_config/submission.rs"]
 mod submission;
+
+#[path = "headless_cli_config/stop.rs"]
+mod stop;
