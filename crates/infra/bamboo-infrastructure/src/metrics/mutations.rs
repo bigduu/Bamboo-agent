@@ -1,7 +1,7 @@
 use super::storage::{MetricsResult, MetricsStorage, ToolCallCompletion};
 use super::types::{
     ForwardStatus, ForwardTokenDetails, ModelCallPrefixCacheUsage, RoundStatus, SessionStatus,
-    TokenUsage,
+    TokenUsage, ToolDecision,
 };
 use chrono::{DateTime, Utc};
 
@@ -43,6 +43,11 @@ pub enum MetricsMutation {
         error: Option<String>,
     },
     ModelCallPrefixCache(ModelCallPrefixCacheUsage),
+    ToolDecision {
+        round_id: String,
+        tool_call_id: String,
+        decision: ToolDecision,
+    },
     ToolStarted {
         tool_call_id: String,
         round_id: String,
@@ -191,6 +196,15 @@ impl MetricsMutation {
             }
             Self::ModelCallPrefixCache(usage) => {
                 storage.record_model_call_prefix_cache(usage).await
+            }
+            Self::ToolDecision {
+                round_id,
+                tool_call_id,
+                decision,
+            } => {
+                storage
+                    .record_tool_decision(&round_id, &tool_call_id, decision)
+                    .await
             }
             Self::ToolStarted {
                 tool_call_id,

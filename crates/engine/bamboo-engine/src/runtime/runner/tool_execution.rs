@@ -19,6 +19,7 @@ use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, EffectiveCallableSet,
 };
 use bamboo_llm::LLMProvider;
+use bamboo_metrics::types::ToolDecision;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
 pub(super) use learning::relevance::LessonQuery;
@@ -123,6 +124,26 @@ const MAX_RUNNING_COMMANDS: usize = 4;
 
 fn noninteractive_admission(flags: bamboo_agent_core::tools::ToolExecutionSessionFlags) -> bool {
     !flags.plan_read_only && (flags.auto_approve_permissions || flags.bypass_permissions)
+}
+
+// Only a start from this dispatch can own a completion, even if a provider
+// reuses a call ID. A proposal that never reached a decision has no outcome.
+fn completion_metrics<'a>(
+    collector: Option<&'a MetricsCollector>,
+    round_id: &str,
+    call_id: &str,
+    started: bool,
+    outcome: &per_call::ToolExecutionOutcome,
+) -> Option<&'a MetricsCollector> {
+    if started {
+        return collector;
+    }
+    if outcome.rejected_before_dispatch {
+        if let Some(metrics) = collector {
+            metrics.record_tool_decision(round_id, call_id, ToolDecision::RefusedBeforeDispatch);
+        }
+    }
+    None
 }
 
 fn canonical_cli_request(call: &ToolCall) -> bool {
@@ -316,7 +337,13 @@ async fn execute_and_apply_single_tool_call(
                     empty_running_poll: None,
                     tool_call,
                     event_tx,
-                    metrics_collector: None,
+                    metrics_collector: completion_metrics(
+                        metrics_collector,
+                        round_id,
+                        &tool_call.id,
+                        false,
+                        &outcome,
+                    ),
                     session_id,
                     round_id,
                     round,
@@ -375,21 +402,26 @@ async fn execute_and_apply_single_tool_call(
         Ok(()) if checkpointed_failure.is_some() => {
             checkpointed_failure.expect("checked argument failure")
         }
-        Ok(()) if suppressed.is_some() => per_call::ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            needs_human: None,
-            portable_tool: per_call::portable_tool_for_admitted_call(
-                session_behavior_version,
-                effective_callable_set,
-                tool_call,
-            ),
-            post_tool_hook_eligible: false,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            result: Ok(suppressed.expect("checked suppression")),
-            tool_duration: std::time::Duration::ZERO,
-        },
+        Ok(()) if suppressed.is_some() => {
+            if let Some(metrics) = metrics_collector {
+                metrics.record_tool_decision(round_id, &tool_call.id, ToolDecision::Skipped);
+            }
+            per_call::ToolExecutionOutcome {
+                output_cap: None,
+                permission_replay_origin: None,
+                needs_human: None,
+                portable_tool: per_call::portable_tool_for_admitted_call(
+                    session_behavior_version,
+                    effective_callable_set,
+                    tool_call,
+                ),
+                post_tool_hook_eligible: false,
+                managed_running_violation: false,
+                rejected_before_dispatch: false,
+                result: Ok(suppressed.expect("checked suppression")),
+                tool_duration: std::time::Duration::ZERO,
+            }
+        }
         Ok(()) => {
             if admitted_execution_name.as_deref() == Some("exec_command")
                 && !session_flags.plan_read_only
@@ -578,8 +610,13 @@ async fn execute_and_apply_single_tool_call(
             empty_running_poll,
             tool_call,
             event_tx,
-            metrics_collector: metrics_collector
-                .filter(|_| tool_start_emitted.load(Ordering::Relaxed)),
+            metrics_collector: completion_metrics(
+                metrics_collector,
+                round_id,
+                &tool_call.id,
+                tool_start_emitted.load(Ordering::Relaxed),
+                &outcome,
+            ),
             session_id,
             round_id,
             round,
@@ -1186,7 +1223,13 @@ async fn execute_round_tool_calls_inner(
                                     empty_running_poll,
                                     tool_call: completed_call,
                                     event_tx,
-                                    metrics_collector: metrics_collector.filter(|_| started),
+                                    metrics_collector: completion_metrics(
+                                        metrics_collector,
+                                        round_id,
+                                        &completed_call.id,
+                                        started,
+                                        &outcome,
+                                    ),
                                     session_id,
                                     round_id,
                                     round,
@@ -1291,6 +1334,9 @@ async fn execute_round_tool_calls_inner(
         session.add_message(bamboo_agent_core::Message::tool_result_with_status(
             &call.id, &error, false,
         ));
+        if let Some(metrics) = metrics_collector {
+            metrics.record_tool_decision(round_id, &call.id, ToolDecision::Skipped);
+        }
         let _ = event_tx
             .send(AgentEvent::ToolError {
                 tool_call_id: call.id.clone(),
@@ -1484,6 +1530,13 @@ mod tests {
     }
 
     async fn run_shell_policy_cases(cases: &[(&str, &str)]) -> (Session, Vec<String>) {
+        run_shell_cases_with_metrics(cases, None).await
+    }
+
+    async fn run_shell_cases_with_metrics(
+        cases: &[(&str, &str)],
+        metrics: Option<&bamboo_metrics::MetricsCollector>,
+    ) -> (Session, Vec<String>) {
         let mut session = Session::new("shell-policy", "model");
         let executor = Arc::new(ShellPolicyExecutor::default());
         let tools: Arc<dyn ToolExecutor> = executor.clone();
@@ -1501,7 +1554,7 @@ mod tests {
                 true,
                 &call,
                 &event_tx,
-                None,
+                metrics,
                 "shell-policy",
                 "round",
                 0,
@@ -1520,6 +1573,53 @@ mod tests {
         }
         let entered = executor.0.lock().unwrap().clone();
         (session, entered)
+    }
+
+    #[tokio::test]
+    async fn metrics_count_only_explicit_circuit_refusals_outside_started_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = bamboo_metrics::MetricsService::new(directory.path().join("test.db"))
+            .await
+            .unwrap();
+        let collector = service.collector();
+        let now = chrono::Utc::now();
+        collector.session_started("shell-policy", "model", now);
+        collector.round_started("round", "shell-policy", "model", now);
+        let (session, entered) = run_shell_cases_with_metrics(
+            &[
+                ("exec_command", "ok"),
+                ("exec_command", "failed"),
+                ("exec_command", "failed"),
+                ("exec_command", "failed"),
+                ("exec_command", "ok"),
+            ],
+            Some(&collector),
+        )
+        .await;
+        assert_eq!(entered.len(), 4);
+        assert!(session
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("circuit limit (3)"));
+        service.shutdown().await.unwrap();
+        let summary = service.summary(None, None).await.unwrap();
+        let detail = service
+            .session_detail("shell-policy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.total_tool_calls, 4);
+        assert_eq!(detail.rounds[0].tool_calls.len(), 4);
+        assert!(detail.rounds[0]
+            .tool_calls
+            .iter()
+            .all(|call| call.completed_at.is_some()));
+        assert_eq!(
+            serde_json::to_value(summary).unwrap()["tool_decisions"]["refused_before_dispatch"],
+            1
+        );
     }
 
     #[tokio::test]
@@ -2026,9 +2126,34 @@ mod tests {
             "unused",
             BoundaryTransition::Mode(SessionPermissionMode::Auto, 2),
         ));
-        let (result, session, _, events) =
-            run_permission_boundary_calls(storage, executor.clone(), session, calls).await;
+        let service = bamboo_metrics::MetricsService::new(home.path().join("test-metrics.db"))
+            .await
+            .unwrap();
+        let collector = service.collector();
+        let now = chrono::Utc::now();
+        collector.session_started(&session.id, "test-model", now);
+        collector.round_started("permission-boundary-round", &session.id, "test-model", now);
+        let schemas = executor.list_tools();
+        let callable = legacy_effective_callable_set(&schemas);
+        let (result, session, _, events) = run_permission_boundary_calls_with_set(
+            storage,
+            executor.clone(),
+            session,
+            calls,
+            schemas,
+            callable,
+            Some(&collector),
+        )
+        .await;
         assert!(result.unwrap().awaiting_clarification);
+        service.shutdown().await.unwrap();
+        let summary = service.summary(None, None).await.unwrap();
+        let counts = summary.tool_decisions.unwrap().counts;
+        assert_eq!(counts.refused_before_dispatch, 0);
+        assert_eq!(
+            counts.skipped,
+            calls.len() as u64 - summary.total_tool_calls
+        );
         assert_eq!(
             session.pending_question.as_ref().unwrap().tool_call_id,
             "ask"
@@ -2555,6 +2680,10 @@ mod tests {
         );
         assert_eq!(current.tool_calls.len(), 1);
         assert_eq!(current.tool_calls[0].tool_call_id, "parallel-a");
+        assert_eq!(
+            serde_json::to_value(current).unwrap()["tool_decisions"]["refused_before_dispatch"],
+            1
+        );
         assert_eq!(current.tool_calls[0].success, Some(true));
     }
 
