@@ -663,7 +663,7 @@ fn resumed_task_retires_only_tool_failures_in_both_status_projections() {
             context.update_item_status("task-1", target.clone());
             let stored = &mut session.task_list.as_mut().unwrap().items[0];
             stored.transition_to(target.clone(), None, None);
-            assert_eq!(stored.blockers, [external.clone()]);
+            assert_eq!(stored.blockers.as_slice(), std::slice::from_ref(&external));
             assert_eq!(rewritten.items[0].blockers, stored.blockers);
             assert_eq!(context.items[0].blockers, stored.blockers);
             assert_eq!(stored.transitions.len(), usize::from(initial != target));

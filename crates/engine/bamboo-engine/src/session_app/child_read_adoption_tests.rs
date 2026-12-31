@@ -653,7 +653,9 @@ pub(super) mod read_adoption {
     fn linked_reads_replay_keeps_the_same_reply_unverified() {
         let task = "Trace `/src/entry.rs`";
         let (parent, mut child) = assigned_series(task);
-        for (pair, (path, body)) in child.messages[1..9].chunks_exact_mut(2).zip([
+        let (pairs, remainder) = child.messages[1..9].as_chunks_mut::<2>();
+        assert!(remainder.is_empty());
+        for (pair, (path, body)) in pairs.iter_mut().zip([
             ("/src/entry.rs", "mod policy; // cache T123 T456"),
             ("/src/policy.rs", "mod limits;"),
             ("/src/limits.rs", "include!(\"defaults.rs\");"),
