@@ -5,6 +5,7 @@ use super::*;
 struct Delegation {
     workspace: PathBuf,
     shadow: PathBuf,
+    profile: PathBuf,
     coordinator: Mutex<Option<String>>,
     reviewer: Mutex<Option<String>>,
     root_turn: AtomicUsize,
@@ -79,9 +80,20 @@ async fn reply(body: web::Json<Value>, state: web::Data<Delegation>) -> HttpResp
                 let id = result["actor_id"].clone();
                 assert!(id.is_string(), "missing reviewer in {result}");
                 *state.reviewer.lock().unwrap() = id.as_str().map(str::to_owned);
+                // A revoked profile must not strand an existing Child. The
+                // wait uses ownership, a fresh launch rechecks the catalog.
+                std::fs::remove_file(&state.profile).unwrap();
                 wait("wait-review", &id)
             }
-            _ if text.contains("review-complete-841") => finish("coordinator-confirmed-841"),
+            3 if text.contains("review-complete-841") => create("revoked"),
+            4 => {
+                let denied = handoff_tool(&body, "revoked");
+                assert!(
+                    denied.contains("named_delegation_unavailable"),
+                    "a revoked coordinator must not launch more work: {denied}"
+                );
+                finish("coordinator-confirmed-841")
+            }
             _ => finish("Missing nested result"),
         }
     } else if body["model"] == "inspection" {
@@ -153,6 +165,7 @@ async fn project_opt_in_reaches_a_real_local_reviewer_and_waits() {
     let state = web::Data::new(Delegation {
         workspace: workspace.clone(),
         shadow,
+        profile: local.join("coordinator.md"),
         coordinator: Mutex::default(),
         reviewer: Mutex::default(),
         root_turn: AtomicUsize::new(0),
@@ -234,6 +247,16 @@ async fn project_opt_in_reaches_a_real_local_reviewer_and_waits() {
     let reviewer = store.expect_session(&id).await;
     assert_eq!(reviewer.last_run_status().as_deref(), Some("completed"));
     assert_eq!(reviewer.spawn_depth, 2);
+    assert_eq!(
+        store
+            .list_index_entries()
+            .await
+            .iter()
+            .filter(|e| e.parent_session_id.as_deref() == Some(coordinator.id.as_str()))
+            .count(),
+        1,
+        "a shadowed or revoked inspection must not create an extra Child"
+    );
     assert_eq!(reviewer.parent_session_id.as_ref(), Some(&coordinator.id));
     assert_eq!(reviewer.workspace, coordinator.workspace);
     let binding: Value =
