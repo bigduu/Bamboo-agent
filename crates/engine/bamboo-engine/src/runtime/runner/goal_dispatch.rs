@@ -576,7 +576,7 @@ pub(super) async fn next(
         State::Ready(wave) => wave,
         State::Provisional(wave, check) if native_task(session, executor, schemas) => {
             wave.verify_latest(config, session).await?;
-            return Some(Next::Verified(check.report));
+            return Some(Next::Verified(check.publish(session, config).await?));
         }
         _ => return None,
     };
@@ -858,7 +858,7 @@ mod tests {
         );
         receipt.metadata = Some(json!({"tool_name":"Task"}));
         assert!(replay.confirmed(&current, &verified.update, &receipt));
-        let restored = replay.reopen(&saved).unwrap();
+        let restored = verification::reopen(&replay.update, &saved).unwrap();
         assert!(restored
             .items
             .iter()
@@ -962,17 +962,35 @@ mod tests {
         .unwrap();
         root.set_task_list(saved.clone());
         root.set_task_list_version_meta("7");
+        let mut intent = Message::assistant("", Some(vec![check.update.clone()]));
+        intent.metadata = Some(json!({"tool_origin":ORIGIN}));
+        root.add_message(intent);
+        let mut receipt =
+            Message::tool_result(&check.update.id, status_receipt(&root, &check.update, 3));
+        receipt.metadata = Some(json!({"tool_name":"Task"}));
+        root.add_message(receipt);
         store.save_session(&root).await.unwrap();
         wave.plan = &saved;
-        let replay = verification::check(&root, &wave, true).unwrap();
+        let verified = || verification::check(&root, &wave, true).unwrap();
+        let replay = verified();
+        assert_eq!(
+            verified().publish(&root, &config).await.unwrap(),
+            replay.report
+        );
         // Interleave a second committed result with the two Host checks.
         finish(&mut workers[0], "new-result", "4");
         store.save_session(&workers[0]).await.unwrap();
         assert!(wave.verify_latest(&config, &root).await.is_none());
         let (events, _rx) = mpsc::channel(16);
+        root.add_message(Message::user("Please confirm again."));
         let mut stale = root.clone();
-        replay
-            .retract(&mut root, &config, &mut None, &events)
+        let mut published = root.clone();
+        published.add_message(Message::assistant("Already reported", None));
+        verification::retract_unreported(&mut published, &config, &mut None, &events)
+            .await
+            .unwrap();
+        assert_eq!(published.task_list_version_meta().as_deref(), Some("7"));
+        verification::retract_unreported(&mut root, &config, &mut None, &events)
             .await
             .unwrap();
         let durable = store.load_session(&root.id).await.unwrap().unwrap();
@@ -991,10 +1009,12 @@ mod tests {
         owner.task_list.as_mut().unwrap().items[0].notes = "Manager decision".into();
         let second_store = bamboo_storage::SessionStoreV2::for_test(dir.path().to_path_buf()).await;
         second_store.save_runtime_state(&owner).await.unwrap();
-        assert!(replay
-            .retract(&mut stale, &config, &mut None, &events)
-            .await
-            .is_err());
+        assert!(replay.publish(&stale, &config).await.is_none());
+        assert!(
+            verification::retract_unreported(&mut stale, &config, &mut None, &events)
+                .await
+                .is_err()
+        );
         let latest = second_store.load_session(&root.id).await.unwrap().unwrap();
         assert_eq!(latest.task_list_version_meta().as_deref(), Some("9"));
         assert_eq!(latest.task_list.unwrap().items[0].notes, "Manager decision");
