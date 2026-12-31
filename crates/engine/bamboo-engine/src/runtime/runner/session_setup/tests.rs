@@ -1834,9 +1834,13 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
             &effective_guide_activation(&config, &supervisor),
         );
         assert!(!guide.contains("**SubAgent**"));
-        let role =
-            super::prompt_envelope::build_root_orchestration_context_block(&supervisor, false)
-                .expect("Supervisor role context");
+        let role = super::prompt_envelope::build_root_orchestration_context_block(
+            &supervisor,
+            false,
+            &schemas,
+            &config,
+        )
+        .expect("Supervisor role context");
         assert!(role
             .content
             .contains("Delegate execution, including simple implementation tasks"));
@@ -3576,9 +3580,13 @@ fn supervisor_task_routing_appears_once_in_role_context() {
         );
         assert!(!guide.contains("session_history list"));
         assert!(!guide.contains("auxiliary planning"));
-        let role =
-            super::prompt_envelope::build_root_orchestration_context_block(&supervisor, false)
-                .unwrap();
+        let role = super::prompt_envelope::build_root_orchestration_context_block(
+            &supervisor,
+            false,
+            &schemas,
+            &config,
+        )
+        .unwrap();
         assert_eq!(
             role.content
                 .matches(SUPERVISOR_SESSION_ROUTING_GUIDANCE)
@@ -3588,7 +3596,13 @@ fn supervisor_task_routing_appears_once_in_role_context() {
     }
     let ordinary = Session::new("ordinary-policy", "model");
     assert!(
-        super::prompt_envelope::build_root_orchestration_context_block(&ordinary, true).is_none()
+        super::prompt_envelope::build_root_orchestration_context_block(
+            &ordinary,
+            true,
+            &[],
+            &config
+        )
+        .is_none()
     );
     let ordinary_schemas =
         resolve_available_tool_schemas_for_session(&config, tools.as_ref(), &ordinary);

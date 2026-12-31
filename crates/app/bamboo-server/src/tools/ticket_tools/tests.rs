@@ -822,6 +822,14 @@ async fn ticket_tools_hot_after_scope_initialization_preserve_ordinary_root_deni
         "work_review".to_string(),
     ]);
     assert_eq!(names(), expected_names);
+    // Project coordination remains available on hosts that hide mutations.
+    let contact = tools
+        .list_tools()
+        .into_iter()
+        .find(|schema| schema.function.name == "work_project_manager")
+        .unwrap();
+    assert!(contact.function.description.contains("prepare_worktree"));
+    assert!(!contact.function.description.contains("work_dispatch"));
     assert!(app.service().is_err());
     assert_eq!(app.status().await["can_initialize"], true);
     let scope_root = root

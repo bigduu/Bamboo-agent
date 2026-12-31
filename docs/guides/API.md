@@ -71,7 +71,7 @@ access, the published binding and the canonical Supervisor identity.
 
 When the Host sets `features.ticket_mutation` to `false`, the next model round
 omits `work_update` and `work_dispatch` from its tools and discovery results.
-Project chats stop suggesting the `ticket-creator` role. Existing Ticket
+Ordinary Project chats stop suggesting the `ticket-creator` role. Existing Ticket
 reads, receipt recovery and independent Session collaboration retain their
 own admission checks. Disabling only `features.ticket_dispatch` still allows
 planning and updates. A new Start requires both flags.
