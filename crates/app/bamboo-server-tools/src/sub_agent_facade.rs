@@ -1227,6 +1227,16 @@ pub(super) fn finish(
         Ok(_) => Err(ToolError::execution(
             "Unexpected SubAgent operation disposition",
         )),
+        // A coordinator with a bounded role cannot inspect arbitrary children.
+        // Only the exact refusal is safe to expose. Other errors stay opaque.
+        Err(ToolError::Execution(message))
+            if projection == Projection::RoleChat
+                && message == child_session::named_profile::DELEGATION_UNAVAILABLE =>
+        {
+            Err(ToolError::execution(format!(
+                "{message}. Use your own permitted tools or report the blocker. Do not retry unchanged."
+            )))
+        }
         // These bounded, caller-actionable errors contain no internal state.
         Err(ToolError::Execution(message))
             if projection.is_chat() && message == bamboo_orchestration::write_scope::BUSY =>
@@ -1731,7 +1741,7 @@ mod tests {
         let role = schema["properties"]["role"]["description"]
             .as_str()
             .unwrap();
-        assert!(role.contains("Named local roles are leaves"));
+        assert!(role.contains("Named local roles are leaves by default"));
         assert!(role.contains("Roles can use shell tools when permitted by the runtime"));
         assert!(description().contains("subprojects needing a team"));
         assert!(normalize(json!({"role":"explorer","target":"existing","message":"new"})).is_err());
@@ -2296,6 +2306,30 @@ mod tests {
             )))
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_role_chat_exposes_the_exact_delegation_refusal() {
+        let code = child_session::named_profile::DELEGATION_UNAVAILABLE;
+        for (projection, input, known) in [
+            (Projection::RoleChat, code, true),
+            (Projection::Chat, code, false),
+            (Projection::Wait, code, false),
+            (
+                Projection::RoleChat,
+                "named_delegation_unavailable private-value",
+                false,
+            ),
+        ] {
+            let Err(ToolError::Execution(detail)) =
+                finish(Some(projection), Err(ToolError::execution(input)))
+            else {
+                panic!("a failed operation must stay failed")
+            };
+            assert!(!detail.contains("private-value"));
+            assert_eq!(detail.contains(code), known);
+            assert_eq!(detail.contains("Do not retry unchanged"), known);
+        }
     }
 
     #[test]

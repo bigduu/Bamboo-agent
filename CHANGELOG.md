@@ -18,6 +18,10 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Let owners opt a project goal into time-limited, read-only monitoring
   after a standalone server restarts. A paired device can check the latest
   result or revoke consent. Dispatch still requires manual resume (#5373).
+- Let a new local member with an explicit project or global profile assign
+  an inspection to a built-in explorer or reviewer and wait for its result.
+  The inspector gets a subset of the member's file tools. Both keep their
+  existing peer messaging rules (#5494).
 - Let owners opt a coding Ticket into one correction for an existing GitHub
   pull request. Project Managers report the checked commit, CI, review and
   next action. Approval and merge decisions stay with the owner (#5372).

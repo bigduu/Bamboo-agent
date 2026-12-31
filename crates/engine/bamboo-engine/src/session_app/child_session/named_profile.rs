@@ -4,12 +4,18 @@ use bamboo_domain::{
     session::tool_authority::TICKET_CREATOR_ROLE, ProviderModelRef, Role, Session,
 };
 use bamboo_skills::named_agents::{
-    NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
+    BuiltinDelegate, NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::ChildSessionError;
+
+pub(crate) mod delegation;
+
+/// Fixed refusal for an unavailable inspection grant. Never append catalog,
+/// workspace or capability details to this model-facing identifier.
+pub const DELEGATION_UNAVAILABLE: &str = "named_delegation_unavailable";
 
 pub const NAMED_PROFILE_BINDING_KEY: &str = "child.named_profile.v1";
 /// Display-only label on the Worker replica with a Host-installed native tool
@@ -46,6 +52,7 @@ pub struct ResolvedChildProfile {
     prompt: String,
     model: Option<ProviderModelRef>,
     tools: Vec<String>,
+    delegate_to_builtin: Option<BuiltinDelegate>,
     inspection_role: bool,
     parent_id: String,
     parent_created_at: chrono::DateTime<chrono::Utc>,
@@ -160,6 +167,7 @@ impl ResolvedChildProfile {
             prompt: definition.system_prompt().to_owned(),
             model,
             tools,
+            delegate_to_builtin: definition.delegate_to_builtin(),
             inspection_role,
             parent_id: parent.id.clone(),
             parent_created_at: parent.created_at,
@@ -230,9 +238,20 @@ impl ResolvedChildProfile {
         let mut tools = self.tools;
         if let Some(binding) = read_binding(parent)? {
             tools.retain(|tool| binding.tools.contains(tool));
+            if binding.delegate_to_builtin.is_some() {
+                // Native inspection only. Preserve the independent peer port.
+                tools.retain(|tool| INSPECTION_TOOLS.contains(&tool.as_str()));
+            }
         }
+        let delegate_to_builtin = self.delegate_to_builtin.filter(|_| {
+            child
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|r| !r.read_only)
+        });
         let binding = Binding {
-            version: 1,
+            version: if delegate_to_builtin.is_some() { 2 } else { 1 },
+            delegate_to_builtin,
             name: self.identity.name,
             source: serde_json::to_value(self.identity.source).map_err(|_| rejected())?,
             project_id: self.identity.project_id.map(|id| id.to_string()),
@@ -274,6 +293,8 @@ impl ResolvedChildProfile {
 #[serde(deny_unknown_fields)]
 struct Binding {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegate_to_builtin: Option<BuiltinDelegate>,
     name: String,
     source: serde_json::Value,
     project_id: Option<String>,
@@ -306,7 +327,13 @@ fn read_binding(session: &Session) -> Result<Option<Binding>, ChildSessionError>
     };
     let source_valid =
         binding.source == "builtin" || binding.source == "global" || binding.source == "project";
-    if binding.version != 1
+    if !matches!(
+        (binding.version, binding.delegate_to_builtin),
+        (1, None) | (2, Some(_))
+    ) || (binding.delegate_to_builtin.is_some()
+        && (binding.source == "builtin"
+            || binding.read_only
+            || session.subagent_type().as_deref() != Some(binding.name.as_str())))
         || !source_valid
         || binding.child_id != session.id
         || binding.child_created_at != session.created_at
@@ -484,7 +511,7 @@ pub(crate) fn is_ticket_creator(session: &Session) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use tests::test_explorer;
+pub(crate) use tests::{test_coordinator, test_explorer};
 
 #[cfg(test)]
 mod tests {
@@ -599,6 +626,72 @@ mod tests {
 
     pub(crate) fn test_explorer(parent: &Session, task: &str) -> Session {
         install_context(parent, builtin(parent, "explorer", task), default_context())
+    }
+
+    pub(crate) fn test_coordinator(parent: &Session) -> Session {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::write(
+            home.join("agents/coordinator.md"),
+            definition(
+                "coordinator",
+                "delegate_to_builtin: explorer\ntools:\n  allow: [Read]\n  deny: [Bash]",
+            ),
+        )
+        .unwrap();
+        let mut child = bound(selected(&home, "coordinator", parent), parent);
+        child.set_subagent_type("coordinator");
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        child.metadata.insert(
+            "external.agent_id".into(),
+            crate::external_agents::config::LOCAL_ACTOR_AGENT_ID.into(),
+        );
+        child
+            .metadata
+            .insert("assignment_prompt".into(), "Check one input".into());
+        install_context(parent, child, default_context())
+    }
+
+    #[test]
+    fn bounded_delegation_requires_a_complete_local_opt_in() {
+        let root = Session::new("root", "model");
+        let member = test_coordinator(&root);
+        assert_eq!(delegation::target(&member), Some(BuiltinDelegate::Explorer));
+        assert!(delegation::target(&test_explorer(&root, "Check")).is_none());
+        let mut old = member.clone();
+        let mut binding = read_binding(&old).unwrap().unwrap();
+        binding.version = 1;
+        old.metadata.insert(
+            NAMED_PROFILE_BINDING_KEY.into(),
+            serde_json::to_string(&binding).unwrap(),
+        );
+        assert!(validate_named_profile(&old).is_err());
+        binding.delegate_to_builtin = None;
+        old.metadata.insert(
+            NAMED_PROFILE_BINDING_KEY.into(),
+            serde_json::to_string(&binding).unwrap(),
+        );
+        validate_named_profile(&old).unwrap();
+        assert_eq!(delegation::target(&old), None);
+        for key in [
+            NATIVE_LEAF_ROLE_HINT,
+            "external.agent_id",
+            bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
+            bamboo_domain::TICKET_DISPATCH_KEY,
+            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
+            "lifecycle",
+            bamboo_domain::CHILD_PACKET_BINDING_KEY,
+        ] {
+            let mut changed = member.clone();
+            changed.metadata.insert(key.into(), "other".into());
+            assert!(delegation::target(&changed).is_none(), "{key}");
+        }
+        let mut swapped = member;
+        swapped.set_subagent_type("other");
+        assert!(validate_named_profile(&swapped).is_err());
     }
 
     #[test]

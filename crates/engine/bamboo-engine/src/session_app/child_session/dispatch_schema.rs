@@ -18,9 +18,9 @@ pub fn parameters() -> Value {
                     "New chat. Omit for worker (no builtin role is implicitly selected). ",
                     "Exact Project/Global/builtin name. Invalid or duplicate profiles fail closed. ",
                     "Unmatched labels lack profile limits. Profiles set model, prompt and tools. ",
-                    "Named local roles are leaves. explorer reads only, implementer edits. Use reviewer for independent review. ",
+                    "Named local roles are leaves by default. explorer reads only, implementer edits. Use reviewer for independent review. ",
                     "Roles can use shell tools when permitted by the runtime. ",
-                    "Use what the runtime exposes to the child.",
+                    "Check child capabilities.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
