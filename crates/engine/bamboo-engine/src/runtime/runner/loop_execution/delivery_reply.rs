@@ -58,9 +58,7 @@ impl DeliveryReplies {
             })
         {
             self.extend(
-                WorkerBoard::read(session, session.messages.len())
-                    .pending_goal_reports(session)
-                    .into_iter(),
+                WorkerBoard::read(session, session.messages.len()).pending_goal_reports(session),
             );
         }
     }
