@@ -8,11 +8,114 @@ pub(super) struct Check {
     pub(super) report: String,
 }
 
+const VERIFY_ID: &str = "goal_verify_";
+
+fn provisional_receipt(session: &Session) -> Option<String> {
+    let version = session.task_list_version_meta()?;
+    Some(format!("Task status updates saved. Host review is provisional at Task revision {version} until the Worker results are rechecked."))
+}
+
+pub(in crate::runtime::runner) fn status_receipt(
+    session: &Session,
+    call: &ToolCall,
+    total: usize,
+) -> String {
+    if call.id.starts_with(VERIFY_ID) {
+        if let Some(receipt) = provisional_receipt(session) {
+            return receipt;
+        }
+    }
+    format!("Task status updates saved. The plan contains {total} steps.")
+}
+
 impl Check {
-    pub(super) fn confirmed(&self, call: &ToolCall, receipt: &Message) -> bool {
+    pub(super) fn confirmed(&self, session: &Session, call: &ToolCall, receipt: &Message) -> bool {
         call == &self.update
             && paired(std::slice::from_ref(receipt), call)
-                .is_some_and(|reply| reply.content.starts_with("Task status updates saved."))
+                .is_some_and(|reply| Some(&reply.content) == provisional_receipt(session).as_ref())
+    }
+
+    // The entire review is one write. Undo only the transitions and evidence
+    // it added. Keep previous observations and the history of the attempt.
+    pub(super) fn reopen(&self, original: &TaskList) -> Option<TaskList> {
+        let args: Value = serde_json::from_str(&self.update.function.arguments).ok()?;
+        let updates = args["updates"].as_array()?;
+        if updates.len() != original.items.len() {
+            return None;
+        }
+        let mut plan = original.clone();
+        for (item, update) in plan.items.iter_mut().zip(updates) {
+            let prior = item.transitions.last()?;
+            if item.id != update["id"].as_str()?
+                || item.status != TaskItemStatus::Completed
+                || prior.to_status != TaskItemStatus::Completed
+                || !matches!(
+                    prior.from_status,
+                    TaskItemStatus::Pending | TaskItemStatus::InProgress
+                )
+                || item.evidence.last()?.summary != update["evidence"].as_str()?
+            {
+                return None;
+            }
+            item.evidence.pop();
+            item.transition_to(
+                prior.from_status.clone(),
+                Some("Host could not confirm current Worker results. Review the latest receipts."),
+                None,
+            );
+        }
+        plan.updated_at = chrono::Utc::now();
+        Some(plan)
+    }
+}
+
+// Called only when the direct Host route declined to publish the report.
+// No new Worker receipt is required to wake a failed second read. Replay
+// binds the exact Host request, receipt, Task version and original proofs.
+// The ordinary status CAS protects a concurrent Manager edit after replay.
+pub(in crate::runtime::runner) async fn retract_unreported(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    tasks: &mut Option<crate::runtime::task_context::TaskLoopContext>,
+    events: &tokio::sync::mpsc::Sender<bamboo_agent_core::AgentEvent>,
+) -> Result<(), bamboo_agent_core::AgentError> {
+    if !session
+        .messages
+        .last()
+        .and_then(|m| m.tool_call_id.as_deref())
+        .is_some_and(|id| id.starts_with(VERIFY_ID))
+    {
+        return Ok(());
+    }
+    let Some(State::Provisional(_, check)) = fold(session) else {
+        return Ok(());
+    };
+    check.retract(session, config, tasks, events).await
+}
+
+impl Check {
+    pub(super) async fn retract(
+        &self,
+        session: &mut Session,
+        config: &AgentLoopConfig,
+        tasks: &mut Option<crate::runtime::task_context::TaskLoopContext>,
+        events: &tokio::sync::mpsc::Sender<bamboo_agent_core::AgentEvent>,
+    ) -> Result<(), bamboo_agent_core::AgentError> {
+        use bamboo_agent_core::AgentError;
+        let plan = session
+            .task_list
+            .as_ref()
+            .and_then(|plan| self.reopen(plan))
+            .filter(|_| config.persistence.is_some())
+            .ok_or_else(|| {
+                AgentError::Tool("Cannot safely retract provisional Goal review.".into())
+            })?;
+        super::super::tool_execution::apply_status_updates(
+            config, session, plan, events, tasks, true,
+        )
+        .await
+        .map_err(AgentError::Tool)?;
+        Ok(())
     }
 }
 
@@ -84,10 +187,12 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
             {
                 return None;
             }
-        } else if !matches!(
-            task.status,
-            TaskItemStatus::Pending | TaskItemStatus::InProgress
-        ) {
+        } else if task.evidence.iter().any(|e| e.summary == proof)
+            || !matches!(
+                task.status,
+                TaskItemStatus::Pending | TaskItemStatus::InProgress
+            )
+        {
             return None;
         }
         updates
@@ -104,7 +209,7 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
     let digest = Sha256::digest(arguments.as_bytes());
     Some(Check {
         update: ToolCall {
-            id: format!("goal_verify_{}_{}", wave.key, hex::encode(&digest[..8])),
+            id: format!("{VERIFY_ID}{}_{}", wave.key, hex::encode(&digest[..8])),
             tool_type: "function".into(),
             function: FunctionCall {
                 name: "Task".into(),

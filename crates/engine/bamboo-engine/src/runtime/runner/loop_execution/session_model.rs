@@ -191,6 +191,13 @@ pub(super) async fn execute(
                 return Ok(output);
             }
         }
+        super::super::goal_dispatch::retract_unreported(
+            session,
+            config,
+            &mut state.task_context,
+            event_tx,
+        )
+        .await?;
         if super::super::goal_dispatch::awaiting_snapshot(session) {
             return Err(AgentError::Tool("Host cannot safely initialize the saved Task graph. Check the first input, native Task and SubAgent availability and dispatch policy before retrying.".into()));
         }

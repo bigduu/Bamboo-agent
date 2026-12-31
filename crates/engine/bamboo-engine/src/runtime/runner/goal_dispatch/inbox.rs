@@ -6,7 +6,7 @@ use bamboo_domain::{SessionMessageId, SessionMessageKind, SupervisedRootOutcomes
 
 pub(super) enum State<'a> {
     Ready(Wave<'a>),
-    Verified(Wave<'a>, String),
+    Provisional(Wave<'a>, verification::Check),
     Pending(Vec<String>),
     Repairing(String),
 }
@@ -303,8 +303,8 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
             if call.function.name == "Task" {
                 let check = verification::check(session, &wave, true)?;
                 return check
-                    .confirmed(call, receipt)
-                    .then_some(State::Verified(wave, check.report));
+                    .confirmed(session, call, receipt)
+                    .then_some(State::Provisional(wave, check));
             }
         }
         let expected = wave.ready()?;

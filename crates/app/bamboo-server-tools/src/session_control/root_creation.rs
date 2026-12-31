@@ -286,8 +286,24 @@ mod tests {
             serde_json::to_value(&ready).unwrap()["ready_from"],
             selector
         );
+        let mut checked = snapshot.clone();
+        checked["ready_from"]["verify_results"] = json!(true);
+        let enabled = prepare(checked.clone(), request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&enabled).unwrap()["ready_from"],
+            checked["ready_from"]
+        );
+        assert_eq!(ready.message, enabled.message);
+        checked["ready_from"]["verify_results"] = json!(false);
+        let disabled = prepare(checked, request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["ready_from"],
+            selector
+        );
         for bad in [
             json!(null),
+            json!({"task_version":3,"targets":["G"],"verify_results":"true"}),
+            json!({"task_version":3,"targets":["G"],"verify_results":null}),
             json!({"task_version":0,"targets":["G"]}),
             json!({"task_version":3,"targets":[]}),
             json!({"task_version":3,"targets":["G","G"]}),

@@ -20,6 +20,7 @@ mod verification;
 use inbox::{fold, State};
 pub(super) use revisions::reopen_changed_results;
 use revisions::Revision;
+pub(super) use verification::{retract_unreported, status_receipt};
 
 pub(crate) const VERIFICATION_ORIGIN: &str = "host_goal_verification";
 pub(crate) const ORIGIN: &str = "host_goal_dispatch";
@@ -573,9 +574,9 @@ pub(super) async fn next(
     }
     let wave = match fold(session)? {
         State::Ready(wave) => wave,
-        State::Verified(wave, report) if native_task(session, executor, schemas) => {
+        State::Provisional(wave, check) if native_task(session, executor, schemas) => {
             wave.verify_latest(config, session).await?;
-            return Some(Next::Verified(report));
+            return Some(Next::Verified(check.report));
         }
         _ => return None,
     };
@@ -849,14 +850,24 @@ mod tests {
         };
         assert!(verification::check(&root, &after, false).is_none());
         let replay = verification::check(&root, &after, true).unwrap();
+        let mut current = root.clone();
+        current.set_task_list_version_meta("7");
         let mut receipt = Message::tool_result(
             &verified.update.id,
-            "Task status updates saved. The plan contains 3 steps.",
+            status_receipt(&current, &verified.update, 3),
         );
         receipt.metadata = Some(json!({"tool_name":"Task"}));
-        assert!(replay.confirmed(&verified.update, &receipt));
+        assert!(replay.confirmed(&current, &verified.update, &receipt));
+        let restored = replay.reopen(&saved).unwrap();
+        assert!(restored
+            .items
+            .iter()
+            .all(|task| task.status == TaskItemStatus::Pending && task.evidence.is_empty()));
+        current.set_task_list_version_meta("8");
+        assert!(!replay.confirmed(&current, &verified.update, &receipt));
+        current.set_task_list_version_meta("7");
         receipt.tool_success = Some(false);
-        assert!(!replay.confirmed(&verified.update, &receipt));
+        assert!(!replay.confirmed(&current, &verified.update, &receipt));
         wave.results = std::mem::take(&mut after.results);
         saved.items[0].evidence.clear();
         wave.plan = &saved;
@@ -875,6 +886,118 @@ mod tests {
         wave.results.get_mut(&2).unwrap().text = "5".into();
         wave.amend(0, result("child-a", "2", true)).unwrap();
         assert!(verification::check(&root, &wave, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_worker_after_status_write_retracts_only_the_same_review_version() {
+        use bamboo_agent_core::storage::Storage;
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        fn finish(child: &mut Session, run: &str, text: &str) -> ChildCompletionSource {
+            child.add_message(Message::user("Compute"));
+            child.add_message(Message::assistant(text, None));
+            child.set_host_run_id(run);
+            child.set_last_run_status("completed");
+            child.synchronize_terminal_runtime_status();
+            ChildCompletionSource::prepare(child, run, &Default::default());
+            ChildCompletionSource::from_committed_session(child).unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path().to_path_buf()).await;
+        let config = AgentLoopConfig {
+            storage: Some(store.clone()),
+            persistence: Some(Arc::new(crate::SessionRepository::new(
+                Default::default(),
+                store.clone(),
+                Arc::new(bamboo_storage::LockedSessionStore::new(store.clone())),
+            ))),
+            ..Default::default()
+        };
+        let mut root = assigned_with_verification(true);
+        let args = serde_json::from_str(&snapshot_call(&root).unwrap().function.arguments).unwrap();
+        let mut plan = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
+        plan.items[0].evidence.push(bamboo_domain::TaskEvidence {
+            summary: "Prior review".into(),
+            ..Default::default()
+        });
+        let mut wave = Wave {
+            plan: &plan,
+            dispatch: Dispatch {
+                mode: "ready".into(),
+                rework: vec![],
+            },
+            key: "job".into(),
+            results: BTreeMap::new(),
+        };
+        let mut workers = Vec::new();
+        for (i, text) in ["2", "3", "5"].into_iter().enumerate() {
+            let id = format!("worker-{i}");
+            let mut child = Session::new_child(&id, &root.id, "model", "Worker");
+            let source = finish(&mut child, &format!("run-{i}"), text);
+            store.save_session(&child).await.unwrap();
+            wave.accept(
+                i,
+                ResultRow {
+                    actor: id,
+                    source,
+                    text: text.into(),
+                    revision: Revision::default(),
+                    repair: None,
+                },
+            )
+            .unwrap();
+            workers.push(child);
+        }
+        wave.verify_latest(&config, &root).await.unwrap();
+        let check = verification::check(&root, &wave, false).unwrap();
+        let updates = serde_json::from_str(&check.update.function.arguments).unwrap();
+        let saved = bamboo_tools::TaskTool::task_list_from_args_with_existing(
+            &updates,
+            &root.id,
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        root.set_task_list(saved.clone());
+        root.set_task_list_version_meta("7");
+        store.save_session(&root).await.unwrap();
+        wave.plan = &saved;
+        let replay = verification::check(&root, &wave, true).unwrap();
+        // Interleave a second committed result with the two Host checks.
+        finish(&mut workers[0], "new-result", "4");
+        store.save_session(&workers[0]).await.unwrap();
+        assert!(wave.verify_latest(&config, &root).await.is_none());
+        let (events, _rx) = mpsc::channel(16);
+        let mut stale = root.clone();
+        replay
+            .retract(&mut root, &config, &mut None, &events)
+            .await
+            .unwrap();
+        let durable = store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(durable.task_list_version_meta().as_deref(), Some("8"));
+        let reopened = durable.task_list.unwrap();
+        assert!(reopened
+            .items
+            .iter()
+            .all(|item| item.status == TaskItemStatus::Pending));
+        assert_eq!(reopened.items[0].evidence.len(), 1);
+        assert_eq!(reopened.items[0].evidence[0].summary, "Prior review");
+
+        // A stale caller must lose the CAS even if its receipts still match.
+        let mut owner = root.clone();
+        owner.set_task_list_version_meta("9");
+        owner.task_list.as_mut().unwrap().items[0].notes = "Manager decision".into();
+        let second_store = bamboo_storage::SessionStoreV2::for_test(dir.path().to_path_buf()).await;
+        second_store.save_runtime_state(&owner).await.unwrap();
+        assert!(replay
+            .retract(&mut stale, &config, &mut None, &events)
+            .await
+            .is_err());
+        let latest = second_store.load_session(&root.id).await.unwrap().unwrap();
+        assert_eq!(latest.task_list_version_meta().as_deref(), Some("9"));
+        assert_eq!(latest.task_list.unwrap().items[0].notes, "Manager decision");
     }
 
     #[test]
