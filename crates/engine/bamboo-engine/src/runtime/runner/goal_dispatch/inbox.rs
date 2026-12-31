@@ -16,6 +16,31 @@ pub(super) struct Repair {
 }
 
 impl Repair {
+    // A targeted SubAgent chat is backed by the same Inbox. The Host
+    // supplies its exact admitted message ID in the paired tool receipt.
+    fn queued(call: &ToolCall, reply: &Message, actor: &str) -> Option<Self> {
+        if call.function.name != "SubAgent" || call.id.is_empty() {
+            return None;
+        }
+        let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+        let receipt: Value =
+            serde_json::from_str(&paired(std::slice::from_ref(reply), call)?.content).ok()?;
+        let text = args["message"].as_str()?;
+        if !(args["intent"].is_null() || args["intent"] == "chat")
+            || args["target"] != actor
+            || receipt["actor_id"] != actor
+            || receipt["observed_status"] != "queued"
+            || text.trim().is_empty()
+            || text.len() > 24 * 1024
+        {
+            return None;
+        }
+        Some(Self {
+            id: SessionMessageId::parse(receipt["delivery_message_id"].as_str()?).ok()?,
+            text: text.to_owned(),
+        })
+    }
+
     // Bind the operation to both immutable Session lifetimes. Only a
     // freshly reserved turn on this failed child permits an automatic join.
     fn sent(
@@ -27,6 +52,9 @@ impl Repair {
         let [call] = request.tool_calls.as_deref()? else {
             return None;
         };
+        if request.role == Role::Assistant && call.function.name == "SubAgent" {
+            return Self::queued(call, reply, &failed.child_session_id);
+        }
         if request.role != Role::Assistant
             || call.function.name != "session_message"
             || call.id.is_empty()
@@ -239,9 +267,20 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
             {
                 return None;
             }
-            let reply: Value = serde_json::from_str(&paired(tools, c)?.content).ok()?;
+            let receipt = paired(tools, c)?;
+            let reply: Value = serde_json::from_str(&receipt.content).ok()?;
             let actor = reply["actor_id"].as_str()?;
-            pending.insert(actor.to_owned(), index);
+            let followup = if wave.results.contains_key(&index) {
+                Some(Repair::queued(c, receipt, actor)?)
+            } else {
+                None
+            };
+            if pending
+                .insert(actor.to_owned(), (index, followup))
+                .is_some()
+            {
+                return None;
+            }
         }
         if pending.keys().ne(actors.iter()) {
             return None;
@@ -256,10 +295,12 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
                     .then(|| State::Pending(pending.into_keys().collect()));
             };
             let actor = row.metadata.as_ref()?["child_session_id"].as_str()?;
-            let index = pending.remove(actor)?;
-            let revised = wave.results.contains_key(&index);
-            match admitted.read(row, actor, revised)? {
-                Event::Completed(result) => wave.accept(index, result)?,
+            let (index, followup) = pending.remove(actor)?;
+            match admitted.read(row, actor, followup.is_some())? {
+                Event::Completed(mut result) => {
+                    result.repair = followup;
+                    wave.accept(index, result)?
+                }
                 Event::Failed(source) if failure.is_none() => failure = Some((index, source)),
                 Event::Failed(_) => return None,
             }
@@ -382,6 +423,43 @@ mod tests {
         assert!(Repair::sent(&parent, &failed, &request, &unpaired).is_none());
         let history = vec![Message::user("change the goal"), request, reply];
         assert!(repair(&history, &parent, &failed).is_none());
+    }
+
+    #[test]
+    fn successful_followup_must_be_queued_to_its_original_actor_and_consumed() {
+        let parent = Session::new("manager", "m");
+        let mut child = Session::new_child_of("worker", &parent, "m", "Child");
+        let (mut source, mut request, mut reply, peer) = send(&parent, &child);
+        source.status = "completed".into();
+        source.result_message_id = Some("first".into());
+        source.error_sha256 = None;
+        let call = &mut request.tool_calls.as_mut().unwrap()[0];
+        call.function.name = "SubAgent".into();
+        call.function.arguments =
+            json!({"intent":"chat","target":"worker","message":"recount"}).to_string();
+        reply.metadata = Some(json!({"tool_name":"SubAgent"}));
+        reply.content = json!({
+            "actor_id":"worker", "observed_status":"queued", "delivery_message_id":peer.id
+        })
+        .to_string();
+        let sent = Repair::sent(&parent, &source, &request, &reply).unwrap();
+        assert!(!sent.consumed(&child, &parent));
+        child.add_message(peer.to_provider_message().unwrap());
+        assert!(sent.consumed(&child, &parent));
+        for (from, to) in [
+            ("queued", "running_in_background"),
+            ("worker", "other"),
+            ("delivery_message_id", "old_id"),
+        ] {
+            let mut invalid = reply.clone();
+            invalid.content = invalid.content.replace(from, to);
+            assert!(Repair::sent(&parent, &source, &request, &invalid).is_none());
+        }
+        let mut changed = request.clone();
+        let args = &mut changed.tool_calls.as_mut().unwrap()[0].function.arguments;
+        *args = args.replace("recount", "different");
+        let altered = Repair::sent(&parent, &source, &changed, &reply).unwrap();
+        assert!(!altered.consumed(&child, &parent));
     }
 
     #[test]
