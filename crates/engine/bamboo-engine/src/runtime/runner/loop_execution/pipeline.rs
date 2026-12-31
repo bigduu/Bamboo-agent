@@ -5951,8 +5951,13 @@ async fn run_pipeline_inner(
                 if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
-                if buffer_acceptance {
-                    // Completed review, or the draft itself entered the delivery reserve.
+                let verified = llm_output.tool_dispatch.host_tool_origin
+                    == Some(super::super::goal_dispatch::VERIFICATION_ORIGIN);
+                if verified {
+                    assistant.metadata = Some(serde_json::json!({"tool_origin": super::super::goal_dispatch::VERIFICATION_ORIGIN}));
+                }
+                if buffer_acceptance || (verified && !config.features_final_evidence_check && !delivery.private_reply) {
+                    // The Host has no provider stream to publish its verified report.
                     publish_buffered_message(event_tx, &assistant).await;
                 }
                 match boxed_for_debug(|| handle_no_tool_calls_with_native(

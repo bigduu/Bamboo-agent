@@ -6,6 +6,7 @@ use bamboo_domain::{SessionMessageId, SessionMessageKind, SupervisedRootOutcomes
 
 pub(super) enum State<'a> {
     Ready(Wave<'a>),
+    Provisional(Wave<'a>, verification::Check),
     Pending(Vec<String>),
     Repairing(String),
 }
@@ -296,6 +297,16 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
             continue;
         }
         let calls = intent.tool_calls.as_deref()?;
+        // Only a single successful, replayable Host status write can end
+        // the review. Any additional input gives control back to the Manager.
+        if let ([call], [receipt]) = (calls, tail) {
+            if call.function.name == "Task" {
+                let check = verification::check(session, &wave, true)?;
+                return check
+                    .confirmed(session, call, receipt)
+                    .then_some(State::Provisional(wave, check));
+            }
+        }
         let expected = wave.ready()?;
         let count = calls.len();
         if count == 0 || count > expected.len() || tail.len() < count {
