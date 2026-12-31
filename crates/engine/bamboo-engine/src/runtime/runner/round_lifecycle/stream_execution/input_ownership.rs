@@ -7,22 +7,20 @@ use super::{
 use crate::runtime::runner::session_setup::capabilities;
 use crate::session_app::child_session::result_projection::unique_json;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-// A path list is a clue for planning, never permission to read or delegate.
-// The model still decides independence, necessity and the final answer.
-const READ_ALLOCATION: &str = concat!(
-    "[Work split] Follow user limits and assignments. Keep one-batch Reads local. ",
-    "For independent multi-step checks, give one whole chain to an authorized SubAgent within budget before reading it. ",
-    "Read a different entry in parallel. Reuse a suitable member. Send the goal, entry and exact reply fields.",
+// Entry points describe the work. They say nothing about independence,
+// handoff cost, or permission to act.
+const COST_ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. Batch independent Reads locally. ",
+    "Use authorized delegation within budget when requested or when savings exceed handoff and recheck costs. ",
+    "Give the owner the scope and exact reply fields.",
 );
 const SERIAL_ALLOCATION: &str = concat!(
-    "[Work split] The previous task took several local Read batches. Follow user limits and assignments. ",
-    "If these chains are independent and costly, delegate one now via authorized SubAgent chat within budget. ",
-    "Reuse a suitable member. Give its entry and exact reply fields. Work on the other chain, then check gaps or conflicts.",
-);
-const LOCAL_ALLOCATION: &str = concat!(
-    "Follow user limits and assignments. If you need every entry again, batch parallel Reads locally. ",
-    "Only split work that saves more than handoff and rechecking cost.",
+    "[Work split] The previous checks used serial Reads. Follow user limits and assignments. ",
+    "If independent work justifies the cost, use authorized SubAgent chat within budget. ",
+    "Reuse a suitable member. Pass scope, entry and exact reply fields. Request only those fields or a blocker. ",
+    "Work on a separate chain. Check gaps or conflicts.",
 );
 
 pub(super) fn advisory(
@@ -124,14 +122,14 @@ pub(super) fn advisory(
         // independent file chains. Keep the conditional, generic advice.
         return Some(generic);
     };
-    let prior = (!initial && !archived)
-        .then(|| recent_work(session, before, paths.len()))
-        .flatten();
+    let serial = !initial
+        && !archived
+        && matches!(serial_followups(session, context, paths.len()), Some(2..));
     Some(
-        match prior {
-            Some(RecentWork::OneBatch) => LOCAL_ALLOCATION,
-            Some(RecentWork::RepeatedBatches) => SERIAL_ALLOCATION,
-            None => READ_ALLOCATION,
+        if serial {
+            SERIAL_ALLOCATION
+        } else {
+            COST_ALLOCATION
         }
         .into(),
     )
@@ -181,52 +179,58 @@ fn separate_items(text: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecentWork {
-    OneBatch,
-    RepeatedBatches,
-}
-
-// Look only at the preceding comparable, completed human turn. Count distinct
-// paths in successful Read batches rather than assuming that covering the
-// entry points meant all work could be finished in one batch. Retries,
-// partial tool transcripts and delegated work cannot prove a local estimate.
-pub(super) fn recent_work(
+// A run of individual lookups after the entry points is evidence of
+// serial effort. Interleaving the entries and their dependencies or batching
+// the follow-ups makes that estimate ambiguous. Never read an older turn
+// to replace missing evidence in the most recent one.
+pub(super) fn serial_followups(
     session: &Session,
-    before: &[super::Message],
+    context: &PreparedContext,
     width: usize,
-) -> Option<RecentWork> {
+) -> Option<usize> {
+    let (current, before) = session.messages.split_last()?;
     let tail = &before[before.len().saturating_sub(96)..];
     let start = tail.iter().rposition(bamboo_domain::is_new_user_request)?;
-    let (input, rows) = tail[start..].split_first()?;
+    let turn = &tail[start..];
+    let (input, rows) = turn.split_first()?;
     let mut needed = separate_entries(&input.content)?;
     let (answer, mut rows) = rows.split_last()?;
+    let cursor = session.session_inbox_admission()?;
+    let receipt = cursor.receipt_for(&input.id)?;
     if needed.len() != width
+        || !cursor
+            .admissions_since(&receipt.id)
+            .map(|r| r.id.as_str())
+            .eq([input.id.as_str(), current.id.as_str()])
         || answer.role != Role::Assistant
         || answer.content.trim().is_empty()
         || answer.phase == Some(MessagePhase::Commentary)
-        || answer
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
-        || tail[start..].iter().any(|m| {
+        || answer.has_tool_calls()
+        || turn.iter().any(|m| {
             !super::team_timing::bounded(m)
                 || m.compressed
                 || m.compression_level != 0
                 || m.compressed_by_event_id.is_some()
         })
+        || !context.messages.split_last()?.1.ends_with(turn)
         || !super::super::continuity::admitted_user(session, input)
     {
         return None;
     }
-    session.session_inbox_admission()?.receipt_for(&input.id)?;
     let mut ids = HashSet::new();
     let mut paths = HashSet::new();
-    let mut batches = 0;
+    let mut followups = 0;
     while let Some((request, rest)) = rows.split_first() {
         let calls = request.tool_calls.as_deref()?;
         if request.role != Role::Assistant || calls.is_empty() || calls.len() > rest.len() {
             return None;
+        }
+        let after_entries = needed.is_empty();
+        if after_entries {
+            if calls.len() != 1 {
+                return None;
+            }
+            followups += 1;
         }
         let (receipts, next) = rest.split_at(calls.len());
         rows = next;
@@ -239,31 +243,44 @@ pub(super) fn recent_work(
                 || receipt.role != Role::Tool
                 || receipt.tool_call_id.as_deref() != Some(&call.id)
                 || receipt.tool_success != Some(true)
-                || receipt.content.trim().is_empty()
                 || meta["tool_name"] != "Read"
                 || meta["success"] != true
             {
                 return None;
             }
-            let args = unique_json(&call.function.arguments).ok()?;
-            let path = args["file_path"].as_str()?;
-            if path.trim().is_empty() || !paths.insert(path.to_owned()) {
+            let path = full_read_target(&call.function.arguments, receipt)?;
+            if (!after_entries && !needed.remove(path.as_str()))
+                || !paths.insert(PathBuf::from(path))
+            {
                 return None;
             }
-            needed.remove(path);
         }
-        batches += 1;
     }
-    if !needed.is_empty() {
-        return None;
-    }
-    match batches {
-        1 => Some(RecentWork::OneBatch),
-        // At least two further batches and two additional inputs. This is
-        // evidence of effort only, not of dependencies or independence.
-        3.. if paths.len() >= width + 2 => Some(RecentWork::RepeatedBatches),
-        _ => None,
-    }
+    needed.is_empty().then_some(followups)
+}
+
+// A successful Read can also be a range, a listing or an omitted result.
+// Restrict this scheduling clue to complete-looking text on file-like paths.
+// PathBuf compares components (including redundant separators and interior
+// dots) without touching the filesystem. This never proves file identity.
+fn full_read_target(arguments: &str, receipt: &super::Message) -> Option<String> {
+    let args = unique_json(arguments).ok()?;
+    let path = args["file_path"].as_str()?;
+    (args
+        .as_object()?
+        .keys()
+        .all(|k| matches!(k.as_str(), "file_path" | "offset" | "limit"))
+        && args["limit"].is_null()
+        && (args["offset"].is_null() || args["offset"] == 0)
+        && path.trim() == path
+        && file_reference(path) == Some(path)
+        && !receipt.content.trim().is_empty()
+        && receipt.content != "[Binary file omitted]"
+        && receipt.content_parts.as_ref().is_none_or(Vec::is_empty)
+        && !receipt.content.lines().any(|line| {
+            line.starts_with("[TRUNCATED]") || line.starts_with("[... tool output truncated:")
+        }))
+    .then(|| path.to_owned())
 }
 
 // Separate lines with a single file reference each are candidate entry
