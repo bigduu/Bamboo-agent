@@ -110,6 +110,16 @@ pub(crate) fn peer_reply_advisory(
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
     let params = unique_parameters(eligible, TOOL)?;
     let (route, delivery) = reply_fields(params)?;
+    let fields = &params["properties"]["message_fields"];
+    let format = if params["properties"].get("scope").is_some()
+        && fields["type"] == "integer"
+        && fields["minimum"] == 1
+        && fields["maximum"] == 16
+    {
+        " For current_user use message_fields only for 1–16 ASCII IDs [A-Za-z0-9_-]+ separated by single spaces. Preserve the requested format."
+    } else {
+        ""
+    };
     let projected = unique_parameters(wire, TOOL) == Some(params);
     let discovery = match routes.route(TOOL, Some("reply")) {
         Callable if projected => "",
@@ -120,7 +130,7 @@ pub(crate) fn peer_reply_advisory(
         _ => return None,
     };
     Some(format!(
-        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{discovery} Avoid acknowledgment loops."
+        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{format}{discovery} Avoid acknowledgment loops."
     ))
 }
 

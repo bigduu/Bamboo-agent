@@ -76,6 +76,51 @@ enum CurrentUserMessage {
     },
 }
 
+const MAX_MESSAGE_FIELDS: u64 = 16;
+
+/// An optional sender-side format check, never a routing field or a new
+/// delivery mode. Leave the exact message and durable operation unchanged.
+fn check_message_fields(args: &mut Value) -> Result<(), ToolError> {
+    if !matches!(args["action"].as_str(), Some("send" | "reply")) {
+        // Other actions still reject this key via deny_unknown_fields.
+        return Ok(());
+    }
+    let Some(count) = args
+        .as_object_mut()
+        .and_then(|o| o.remove("message_fields"))
+    else {
+        return Ok(());
+    };
+    let Some(n) = count
+        .as_u64()
+        .filter(|n| (1..=MAX_MESSAGE_FIELDS).contains(n))
+    else {
+        return Err(ToolError::invalid_arguments(
+            "message_fields must be an integer from 1 to 16. Omit it for free text.",
+        ));
+    };
+    let valid = args["message"].as_str().is_some_and(|message| {
+        if message.len() > bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES {
+            return false;
+        }
+        let mut fields = message.split(' ');
+        (0..n).all(|_| {
+            fields.next().is_some_and(|field| {
+                !field.is_empty()
+                    && field
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        }) && fields.next().is_none()
+    });
+    if !valid {
+        return Err(ToolError::invalid_arguments(format!(
+            "This attempt sent nothing. For message_fields={n}, retry with exactly {n} ASCII identifiers ([A-Za-z0-9_-]+), one space between them, no labels or extra text. Maximum 16 KiB. For other required formats omit message_fields and preserve the requested text."
+        )));
+    }
+    Ok(())
+}
+
 // Missing means legacy compatibility; an explicit null is invalid.
 fn delivery_intent<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -109,15 +154,22 @@ impl SessionMessageTool {
 
     async fn current_user_message(
         &self,
-        args: Value,
+        mut args: Value,
         ctx: &ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let adapter = self
             .current_user_messaging()
             .ok_or_else(|| scoped_send_error(ScopedSessionSendError::AuthorityUnavailable))?;
-        let args: CurrentUserMessage = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("invalid current_user session_message arguments".into())
-        })?;
+        check_message_fields(&mut args)?;
+        let malformed = match args["action"].as_str() {
+            // Explain the original route before the model retries. A malformed
+            // reply has no delivery to recover by switching to a new thread.
+            Some("reply") => "No delivery. Retry reply with scope=current_user, reply_to=message_id, target_session_id=source.session_id, operation_id, message and delivery_intent. Use trigger_turn for a needed answer now when allowed, queue_only if required or for later (no idle wake). Omit peer_ref.",
+            Some("send") => "No delivery. For scope=current_user send, include target_session_id and peer_ref from list_targets, operation_id, message and delivery_intent. Use trigger_turn for immediate work when allowed, queue_only if required or for later (no idle wake).",
+            _ => "invalid current_user session_message arguments",
+        };
+        let args: CurrentUserMessage = serde_json::from_value(args)
+            .map_err(|_| ToolError::InvalidArguments(malformed.into()))?;
         let (recipient, operation, message, intent) = match &args {
             CurrentUserMessage::ListTargets {
                 query,
@@ -372,9 +424,11 @@ impl Tool for SessionMessageTool {
                 json!({"type":"string","description":"Copy next_cursor from the previous page."});
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":20});
             props["peer_ref"] = json!({"type":"string","description":"Required for current_user send. Copy from list_targets with scope=current_user."});
+            props["message_fields"] = json!({"type":"integer","minimum":1,"maximum":MAX_MESSAGE_FIELDS,
+                "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for other formats."});
             props["target_session_id"]["description"] = json!("Logical recipient for send or steer. For current_user reply, must equal the received peer sender.");
             props["target_ref"]["description"] = json!("Legacy Supervisor followup only, without scope. Copy current_user_target from session_history.");
-            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. queue_only never starts an idle receiver, trigger_turn permits activation. Both respect waits. Keep unchanged on retry.");
+            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. Use trigger_turn when needed now and allowed, queue_only if required or later (no idle wake). Respect waits. Keep unchanged on retry.");
         }
         schema
     }
@@ -646,6 +700,24 @@ mod tests {
         ConfigPermissionChecker, PermissionConfig, PermissionRule, PermissionType,
     };
     use tokio::sync::Mutex;
+
+    #[test]
+    fn message_fields_are_local_optional_and_exact() {
+        for action in ["send", "reply"] {
+            let mut free = json!({"action":action,"message":" 中文 / free text\n"});
+            let original = free.clone();
+            check_message_fields(&mut free).unwrap();
+            assert_eq!(free, original);
+            for text in ["A  B", "A\tB", "A\nB", "A\u{a0}B", "A B C", "A"] {
+                let mut args = json!({"action":action,"message_fields":2,"message":text});
+                assert!(check_message_fields(&mut args).is_err());
+            }
+            let text = ["unit_X-2"; 16].join(" ");
+            let mut args = json!({"action":action,"message_fields":16,"message":text});
+            check_message_fields(&mut args).unwrap();
+            assert_eq!(args, json!({"action":action,"message":text}));
+        }
+    }
 
     #[derive(Default)]
     struct Activation {
