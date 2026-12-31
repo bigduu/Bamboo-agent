@@ -551,6 +551,7 @@ mod tests {
             phase: "transport_idle".into(),
             deadline_ms: 30000,
             last_transport_ms_ago: 30001,
+            last_activity: None,
             last_semantic_ms_ago: None,
             semantic_output_started: false,
             retry_safe: true,
