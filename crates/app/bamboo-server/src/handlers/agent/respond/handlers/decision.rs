@@ -284,7 +284,9 @@ pub async fn submit_permission_decision(
     if is_once(decision.decision) {
         // Once submitted, the same transaction owns the checkpoint, receipt
         // publication and resume handoff even if the HTTP client disconnects.
-        let (status, body) = tokio::spawn(async move {
+        let router = state.session_activation_router.clone();
+        let root = session_id.clone();
+        let transaction = async move {
             let guard =
                 bamboo_engine::session_app::respond::acquire_pending_response_guard(&session_id)
                     .await;
@@ -302,9 +304,13 @@ pub async fn submit_permission_decision(
                 AppError::InternalError(anyhow::anyhow!("Expected a JSON decision response"))
             })?;
             Ok::<_, AppError>((status, body))
-        })
-        .await
-        .map_err(|error| AppError::InternalError(error.into()))??;
+        };
+        // Retain a stopped invocation through the durable handoff even if
+        // the CLI times out while this transaction is still being published.
+        let (status, body) =
+            tokio::spawn(router.scope_headless_approval(&root, &Default::default(), transaction))
+                .await
+                .map_err(|error| AppError::InternalError(error.into()))??;
         return Ok(HttpResponse::build(status)
             .content_type("application/json")
             .body(body));

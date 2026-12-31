@@ -445,7 +445,10 @@ impl AppStateResumeRef {
                 return;
             }
         };
-        tokio::spawn(async move {
+        let router = state.session_activation_router.clone();
+        let root = next.session_id.clone();
+        let cancel = next.execution_reservation.cancel_token().clone();
+        let replay = async move {
             let origin = Origin::Server {
                 state: &state,
                 approval: approval.as_deref(),
@@ -454,7 +457,8 @@ impl AppStateResumeRef {
             if let Some(next) = next.replay(origin, call_id, generation).await {
                 start(&state, next);
             }
-        });
+        };
+        tokio::spawn(router.scope_headless_approval(&root, &cancel, replay));
     }
 }
 
