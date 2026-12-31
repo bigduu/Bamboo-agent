@@ -73,6 +73,9 @@ pub(crate) struct SessionCreateOperationRecord {
     /// Freeze the permission mode when a Supervisor dispatch reserves its ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_execution_permission_mode: Option<SessionPermissionMode>,
+    /// Retry a reserved first input verbatim even if the source Tasks change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_tasks: Option<Box<bamboo_domain::GoalTaskSnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised_delivery: Option<SupervisedRootDelivery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +108,7 @@ impl SessionCreateOperationRecord {
             session_id,
             status: StoredOperationStatus::Pending,
             supervisor_execution_permission_mode: None,
+            goal_tasks: None,
             supervised_delivery: None,
             first_chat: None,
             error: None,

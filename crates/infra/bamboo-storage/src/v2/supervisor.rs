@@ -210,6 +210,26 @@ impl SessionStoreV2 {
         F: FnOnce(bamboo_domain::SessionPermissionMode) -> Fut,
         Fut: std::future::Future<Output = io::Result<T>>,
     {
+        self.with_supervisor_dispatch_reservation(caller, None, |mode, _| reserve(mode))
+            .await
+    }
+
+    /// Freeze the selected Task version under the same physical lock as
+    /// Supervisor authority and the operation reservation. The callback
+    /// writes the operation record only and must not reenter Session storage.
+    pub async fn with_supervisor_dispatch_reservation<T, F, Fut>(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        selector: Option<&bamboo_domain::GoalTaskSource>,
+        reserve: F,
+    ) -> io::Result<T>
+    where
+        F: FnOnce(
+            bamboo_domain::SessionPermissionMode,
+            Option<Box<bamboo_domain::GoalTaskSnapshot>>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = io::Result<T>>,
+    {
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
         let _task = self.lock_runtime_task_sidecar_shared().await?;
         let _session = self
@@ -226,7 +246,19 @@ impl SessionStoreV2 {
             .check_execution_compatibility()
             .map_err(|error| invalid(&error.to_string()))?;
         let mode = current.runtime_permission_mode();
-        reserve(mode).await
+        let snapshot = if let Some(selector) = selector {
+            let source = self
+                .load_scoped_task_session_locked(&caller.session_id)
+                .await?
+                .filter(|s| caller.matches_session(s))
+                .ok_or_else(|| invalid("Supervisor Task source changed"))?;
+            Some(Box::new(selector.snapshot(&source).map_err(|why| {
+                io::Error::new(io::ErrorKind::InvalidInput, why)
+            })?))
+        } else {
+            None
+        };
+        reserve(mode, snapshot).await
     }
 
     /// Apply a Host profile edit to the current Supervisor under the physical

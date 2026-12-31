@@ -13,6 +13,13 @@ pub const INSTRUCTION: &str = concat!(
             "Deliver one summary with the result, evidence and remaining risks. Preserve any required user acceptance.\n\nGoal\n"
         );
 
+/// Stable create prefix for a graph that has already been planned.
+pub const READY_INSTRUCTION: &str = concat!(
+    "Host owns the saved read-only Task graph and dispatches Workers from Inbox receipts. ",
+    "Do not recreate the graph, duplicate launches or poll. If Host dispatch is unavailable, report the blocker. ",
+    "Check evidence against each criterion, keep required user approval and summarize the outcome and remaining risks.\n\nGoal\n"
+);
+
 /// This is a scheduling hint only. It cannot grant supervision, authorize a
 /// tool or select a Project. A user pasting the template has no subscription.
 pub fn active(session: &Session) -> bool {
@@ -53,7 +60,8 @@ pub fn active(session: &Session) -> bool {
             }) && session.messages.iter().any(|m| {
                 m.role == Role::User
                     && m.id == root.receipt_id.as_str()
-                    && m.content.starts_with(INSTRUCTION)
+                    && (m.content.starts_with(INSTRUCTION)
+                        || m.content.starts_with(READY_INSTRUCTION))
             })
         })
 }

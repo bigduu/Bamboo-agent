@@ -191,6 +191,9 @@ pub(super) async fn execute(
                 return Ok(output);
             }
         }
+        if super::super::goal_dispatch::awaiting_snapshot(session) {
+            return Err(AgentError::Tool("Host cannot safely initialize the saved Task graph. Check the first input, native Task and SubAgent availability and dispatch policy before retrying.".into()));
+        }
         let launch = desktop
             .as_mut()
             .zip(memory)

@@ -5072,8 +5072,7 @@ async fn run_pipeline_inner(
                     && report_retry.is_none() && !cancel_token.is_cancelled()
                     && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
                             && !buffer_acceptance && !delivery.pending()
-                            && session.task_list.is_some()
-                            && bamboo_orchestration::managed_session::goal::active(session))
+                            && super::super::goal_dispatch::host_candidate(session))
                         || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
                         || (direct_dispatch && pending_review.is_some() && !fresh_human_input
                             && !resumed_progress_question)))

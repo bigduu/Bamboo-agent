@@ -231,6 +231,7 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
     };
     if request.role != Role::Assistant
         || call.function.name != "Task"
+        || !matches_assignment(session, request, call)
         || call.id.is_empty()
         || !paired(std::slice::from_ref(receipt), call)?
             .content
