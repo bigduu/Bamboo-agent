@@ -8,7 +8,7 @@ use std::{
 };
 
 use bamboo_config::Config;
-use bamboo_domain::{Storage, DEFAULT_SUPERVISOR_SESSION_ID};
+use bamboo_domain::{SessionAuthorityIdentity, Storage, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_engine::ticket_worker_plan::tickets::*;
 use bamboo_engine::{session_app::child_session::ChildSessionPort, ticket_runtime};
 use serde_json::{json, Value};
@@ -351,9 +351,10 @@ impl TicketApplication {
             }
             None => return Err(Error::unavailable("Ticket mutation feature is disabled")),
         };
-        let incarnation_id = supervisor
-            .supervisor_incarnation_id()
-            .ok_or_else(|| Error::denied("canonical Supervisor identity required"))?;
+        let SessionAuthorityIdentity::Supervisor { incarnation_id } = supervisor.authority_identity
+        else {
+            return Err(Error::denied("canonical Supervisor identity required"));
+        };
         let scope_root = root.join("tickets").join(incarnation_id.to_string());
         // Existing Supervisors are never silently attached, even with the flag
         // enabled. A new empty bootstrap has no legacy history to take over.
@@ -429,19 +430,6 @@ impl TicketApplication {
             }),
         );
         Ok(())
-    }
-
-    /// Routing only, never an authority grant. Ordinary chat skips both the
-    /// Work config and the ledger, even on a Host with an initialized scope.
-    /// Keep this boundary in sync with tickets.default_supervisor_ingress.v1.
-    pub(crate) async fn is_chat_ingress_target(&self, session_id: &str) -> bool {
-        session_id == DEFAULT_SUPERVISOR_SESSION_ID
-            && self.config.read().await.features.ticket_mutation
-            && self.service.get().is_some_and(|service| {
-                service
-                    .published_binding()
-                    .is_ok_and(|binding| binding.supervisor_session_id == session_id)
-            })
     }
 
     pub fn service(&self) -> Result<Arc<TicketService>> {
