@@ -138,6 +138,10 @@ fn init_logging(cli: &Cli) {
 // Call at the original startup point, before handing work to the command.
 pub(super) fn bind_data_dir(home: &std::path::Path) {
     bamboo_config::paths::init_bamboo_dir(home.to_path_buf());
+    bind_data_env(home);
+}
+
+pub(super) fn bind_data_env(home: &std::path::Path) {
     // SAFETY: the binary serializes its startup environment overrides before
     // dispatching the chosen server, ACP or headless action.
     unsafe {

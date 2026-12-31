@@ -2,7 +2,12 @@ use bamboo_domain::ResultContext;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-static BAMBOO_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+struct BambooPaths {
+    data: PathBuf,
+    settings: Option<PathBuf>,
+}
+
+static BAMBOO_DATA_DIR: OnceLock<BambooPaths> = OnceLock::new();
 
 /// Convert a filesystem path to a user-facing string.
 ///
@@ -50,7 +55,29 @@ pub fn resolve_bamboo_dir() -> PathBuf {
 /// read a consistent data dir even if the environment changes later.
 pub fn init_bamboo_dir(dir: PathBuf) {
     // First call wins; subsequent calls are ignored to keep the value stable.
-    let _ = BAMBOO_DATA_DIR.set(dir);
+    let _ = BAMBOO_DATA_DIR.set(BambooPaths {
+        data: dir,
+        settings: None,
+    });
+}
+
+/// Bind both roots together before an isolated process starts its first Host.
+/// Refuse an existing binding so no session helpers use a previous Host's data.
+pub fn init_isolated_dirs(data: PathBuf, settings: PathBuf) -> std::io::Result<()> {
+    BAMBOO_DATA_DIR
+        .set(BambooPaths {
+            data,
+            settings: Some(settings),
+        })
+        .map_err(|_| std::io::Error::other("Bamboo paths already bound"))
+}
+
+/// Settings and their credential key stay in the original configured home.
+pub fn settings_dir() -> PathBuf {
+    BAMBOO_DATA_DIR
+        .get()
+        .and_then(|paths| paths.settings.clone())
+        .unwrap_or_else(bamboo_dir)
 }
 
 /// Get Bamboo data directory (stabilized for the lifetime of the process).
@@ -59,7 +86,7 @@ pub fn bamboo_dir() -> PathBuf {
     // Otherwise, fall back to resolving from the current environment/home.
     BAMBOO_DATA_DIR
         .get()
-        .cloned()
+        .map(|paths| paths.data.clone())
         .unwrap_or_else(resolve_bamboo_dir)
 }
 
@@ -90,7 +117,7 @@ pub fn config_json_path() -> PathBuf {
 
 /// Get keyword_masking.json path
 pub fn keyword_masking_json_path() -> PathBuf {
-    bamboo_dir().join("keyword_masking.json")
+    settings_dir().join("keyword_masking.json")
 }
 
 /// Get workflows directory
@@ -194,12 +221,12 @@ pub fn is_safe_workflow_name(name: &str) -> bool {
 
 /// Get anthropic-model-mapping.json path
 pub fn anthropic_model_mapping_path() -> PathBuf {
-    bamboo_dir().join("anthropic-model-mapping.json")
+    settings_dir().join("anthropic-model-mapping.json")
 }
 
 /// Get gemini-model-mapping.json path
 pub fn gemini_model_mapping_path() -> PathBuf {
-    bamboo_dir().join("gemini-model-mapping.json")
+    settings_dir().join("gemini-model-mapping.json")
 }
 
 /// Ensure bamboo directory exists
@@ -308,7 +335,7 @@ pub fn save_config_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(
 
 /// Get the user-level settings file path: `~/.bamboo/settings.json`
 pub fn user_settings_path() -> PathBuf {
-    bamboo_dir().join("settings.json")
+    settings_dir().join("settings.json")
 }
 
 /// Ensure project runtime directories exist and incrementally maintain the

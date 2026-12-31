@@ -317,6 +317,8 @@ impl OutputMode {
 #[derive(Default)]
 struct RunControl {
     artifact_root: Option<PathBuf>,
+    // Isolated ACP keeps settings and session data in different private roots.
+    settings_root: Option<PathBuf>,
     events: Option<mpsc::UnboundedSender<AgentEvent>>,
     cancellation: CancellationToken,
 }
@@ -973,6 +975,7 @@ async fn run_session(
     if let Some(directory) = args.recovery_dir.clone() {
         let roots = args.recovery_roots.clone();
         let data = args.data_dir.clone();
+        let settings = control.settings_root.clone();
         let artifacts = control
             .artifact_root
             .clone()
@@ -982,6 +985,9 @@ async fn run_session(
         // Inventory the operator's roots before any tool runs, off the ACP event loop.
         let prepared = tokio::task::spawn_blocking(move || {
             let mut excluded = vec![data.as_path()];
+            if let Some(root) = settings.as_deref() {
+                excluded.push(root);
+            }
             if let Some(root) = artifacts.as_deref() {
                 excluded.push(root);
             }

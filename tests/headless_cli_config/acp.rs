@@ -2,6 +2,8 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
+#[path = "acp_isolation.rs"]
+mod isolation;
 #[path = "tool_status.rs"]
 mod tool_status;
 
@@ -64,16 +66,23 @@ async fn start_client(
 ) -> (tokio::process::Child, Client) {
     let mut command = bamboo(workspace);
     gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
+    connect(
+        command
+            .args([
+                "acp",
+                "--provider",
+                "anthropic",
+                "--model",
+                MODEL,
+                "--artifacts-dir",
+            ])
+            .arg(artifacts),
+    )
+    .await
+}
+
+async fn connect(command: &mut Command) -> (tokio::process::Child, Client) {
     let mut process = command
-        .args([
-            "acp",
-            "--provider",
-            "anthropic",
-            "--model",
-            MODEL,
-            "--artifacts-dir",
-        ])
-        .arg(artifacts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -155,6 +164,7 @@ async fn prompt_results() {
     drop(client.input);
     assert!(process.wait().await.unwrap().success());
     assert!(client.output.next_line().await.unwrap().is_none());
+    assert!(workspace.join("bamboo/sessions-index.sqlite3").is_file());
     assert_eq!(replies[0]["stopReason"], "max_tokens");
     for reply in &replies[1..] {
         assert_eq!(reply["stopReason"], "end_turn");
