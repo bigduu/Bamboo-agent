@@ -215,11 +215,39 @@ async fn current_user_message_fields_reject_before_delivery_and_allow_correction
 
     let first = result(tool.invoke(args.clone(), sender()).await.unwrap());
     assert_eq!(first["admitted"], true);
+    let mut uncounted = args.clone();
+    uncounted.as_object_mut().unwrap().remove("message_fields");
+    let replay = result(tool.invoke(uncounted, sender()).await.unwrap());
+    assert_eq!(replay["message_id"], first["message_id"]);
+    assert_eq!(replay["inbox_generation"], first["inbox_generation"]);
     args["message"] = json!("Build_43");
     assert!(tool.invoke(args, sender()).await.is_err());
     assert_eq!(
         f.inbox.inspect(&f.recipient.id).await.unwrap().generation,
         1
+    );
+}
+
+#[tokio::test]
+async fn current_user_unstructured_message_keeps_the_requested_separators() {
+    let f = Fixture::new().await;
+    let mut args = address(&f, &f.sender, &f.recipient).await;
+    args["delivery_intent"] = json!("queue_only");
+    args["message"] = json!("v1.2, #42");
+    let first = result(
+        f.tool()
+            .invoke(args, Fixture::ctx(&f.sender))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first["admitted"], true);
+    let claims = f.inbox.claim(&f.recipient.id, 4).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].envelope.body,
+        bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+            "v1.2, #42"
+        ))
     );
 }
 

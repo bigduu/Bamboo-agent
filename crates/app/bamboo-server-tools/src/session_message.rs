@@ -115,7 +115,7 @@ fn check_message_fields(args: &mut Value) -> Result<(), ToolError> {
     });
     if !valid {
         return Err(ToolError::invalid_arguments(format!(
-            "This attempt sent nothing. For message_fields={n}, retry with exactly {n} ASCII identifiers ([A-Za-z0-9_-]+), one space between them, no labels or extra text. Maximum 16 KiB."
+            "This attempt sent nothing. For message_fields={n}, retry with exactly {n} ASCII identifiers ([A-Za-z0-9_-]+), one space between them, no labels or extra text. Maximum 16 KiB. For other required formats omit message_fields and preserve the requested text."
         )));
     }
     Ok(())
@@ -419,7 +419,7 @@ impl Tool for SessionMessageTool {
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":20});
             props["peer_ref"] = json!({"type":"string","description":"Required for current_user send. Copy from list_targets with scope=current_user."});
             props["message_fields"] = json!({"type":"integer","minimum":1,"maximum":MAX_MESSAGE_FIELDS,
-                "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for prose."});
+                "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for other formats."});
             props["target_session_id"]["description"] = json!("Logical recipient for send or steer. For current_user reply, must equal the received peer sender.");
             props["target_ref"]["description"] = json!("Legacy Supervisor followup only, without scope. Copy current_user_target from session_history.");
             props["delivery_intent"]["description"] = json!("Required for current_user send/reply. queue_only never starts an idle receiver, trigger_turn permits activation. Both respect waits. Keep unchanged on retry.");

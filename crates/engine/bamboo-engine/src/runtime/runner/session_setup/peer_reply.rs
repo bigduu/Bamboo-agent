@@ -116,7 +116,7 @@ pub(crate) fn peer_reply_advisory(
         && fields["minimum"] == 1
         && fields["maximum"] == 16
     {
-        " For current_user ASCII ID-only replies, set message_fields to the count and omit labels."
+        " For current_user use message_fields only for 1–16 ASCII IDs [A-Za-z0-9_-]+ separated by single spaces. Preserve the requested format."
     } else {
         ""
     };
