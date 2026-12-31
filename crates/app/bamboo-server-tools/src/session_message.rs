@@ -50,6 +50,51 @@ enum SessionMessageArgs {
     },
 }
 
+/// Classify only public top-level fields after strict decoding fails. Serde
+/// errors can contain arbitrary keys, values and nested reference details.
+fn invalid_message_arguments(input: &Value) -> ToolError {
+    let generic = || ToolError::invalid_arguments("invalid session_message arguments");
+    let Some(action @ ("list_targets" | "send" | "reply" | "steer")) =
+        input.get("action").and_then(Value::as_str)
+    else {
+        return generic();
+    };
+    for (field, allowed) in [
+        ("target_ref", action == "send"),
+        ("expected_run_id", action == "steer"),
+        ("delivery_intent", matches!(action, "send" | "reply")),
+        ("reply_to", action == "reply"),
+        ("target_session_id", matches!(action, "send" | "steer")),
+        ("operation_id", action != "list_targets"),
+        ("message", action != "list_targets"),
+        // These fields require the separate scope=current_user route.
+        ("peer_ref", false),
+        ("message_fields", false),
+        ("query", false),
+        ("cursor", false),
+        ("limit", false),
+    ] {
+        if !allowed && input.get(field).is_some() {
+            let advice = match (action, field) {
+                ("steer", "target_ref") => " Steer is same-tree only. For an authorized independent Root continuation use session_control.followup.",
+                ("steer", _) => " Steer is same-tree only. Use target_session_id, expected_run_id, operation_id and message.",
+                (_, "target_ref") => " Only Supervisor send uses target_ref.",
+                ("send", "peer_ref") | ("reply", "target_session_id") | ("send" | "reply", "message_fields") | ("list_targets", "query" | "cursor" | "limit") => " This field is only available with scope=current_user.",
+                _ => "",
+            };
+            return ToolError::invalid_arguments(format!(
+                "{action} does not accept {field}.{advice}"
+            ));
+        }
+    }
+    if action == "steer" && !input["expected_run_id"].is_string() {
+        return ToolError::invalid_arguments(
+            "steer requires expected_run_id for the exact active same-tree run.",
+        );
+    }
+    generic()
+}
+
 /// Explicitly separate the current-user namespace from legacy send, reply,
 /// steer and Supervisor followups. Missing intent or mixed selectors fail.
 #[derive(Deserialize)]
@@ -166,6 +211,7 @@ impl SessionMessageTool {
             // reply has no delivery to recover by switching to a new thread.
             Some("reply") => "No delivery. Retry reply with scope=current_user, reply_to=message_id, target_session_id=source.session_id, operation_id, message and delivery_intent. Use trigger_turn for a needed answer now when allowed, queue_only if required or for later (no idle wake). Omit peer_ref.",
             Some("send") => "No delivery. For scope=current_user send, include target_session_id and peer_ref from list_targets, operation_id, message and delivery_intent. Use trigger_turn for immediate work when allowed, queue_only if required or for later (no idle wake).",
+            Some("steer") => "steer does not accept scope. Steer is same-tree only. Use target_session_id, expected_run_id, operation_id and message.",
             _ => "invalid current_user session_message arguments",
         };
         let args: CurrentUserMessage = serde_json::from_value(args)
@@ -399,12 +445,13 @@ impl Tool for SessionMessageTool {
         let mut schema = json!({
             "type": "object", "additionalProperties": false,
             "properties": {
-                "action": {"type": "string", "enum": ["list_targets", "send", "reply", "steer"]},
+                "action": {"type": "string", "enum": ["list_targets", "send", "reply", "steer"],
+                    "description": "For same-tree steer, include all and only these fields alongside action: target_session_id, expected_run_id, operation_id and message. Omit scope, target_ref and delivery_intent."},
                 "target_session_id": {"type": "string", "minLength": 1, "maxLength": 256,
                     "description": "Send/steer only: logical target Session ID. Send may use an explicitly installed scoped Host sender; steer remains same-tree and expected-run fenced. Knowing an ID or Project never grants delivery authority."},
                 "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "Required for steer only. Exact current registered run; stale/finalizing targets conflict without delivery. An accepted retry reuses its original receipt."},
-                "target_ref": {"type":"object", "description":"send by the canonical Supervisor requires the unchanged current_user_target from session_history list/inspect. It selects the target lifetime/generation; it is not a Project grant. Ordinary callers use their existing Host/same-tree rights."},
+                "target_ref": {"type":"object", "description":"Supervisor send only, never steer. Copy the unchanged current_user_target from session_history list/inspect. It selects the target lifetime/generation; it is not a Project grant. Ordinary callers use their existing Host/same-tree rights."},
                 "reply_to": {"type": "string", "minLength": 1, "maxLength": 256,
                     "description": "Reply only: exact message_id of a peer message received by this Session."},
                 "delivery_intent": {"type": "string", "enum": ["queue_only", "trigger_turn"],
@@ -427,7 +474,7 @@ impl Tool for SessionMessageTool {
             props["message_fields"] = json!({"type":"integer","minimum":1,"maximum":MAX_MESSAGE_FIELDS,
                 "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for other formats."});
             props["target_session_id"]["description"] = json!("Logical recipient for send or steer. For current_user reply, must equal the received peer sender.");
-            props["target_ref"]["description"] = json!("Legacy Supervisor followup only, without scope. Copy current_user_target from session_history.");
+            props["target_ref"]["description"] = json!("Supervisor send only, without scope, never steer. Copy current_user_target from session_history.");
             props["delivery_intent"]["description"] = json!("Required for current_user send/reply. Use trigger_turn when needed now and allowed, queue_only if required or later (no idle wake). Respect waits. Keep unchanged on retry.");
         }
         schema
@@ -456,8 +503,8 @@ impl Tool for SessionMessageTool {
             }
             return self.current_user_message(args, &ctx).await;
         }
-        let args: SessionMessageArgs = serde_json::from_value(args)
-            .map_err(|_| ToolError::invalid_arguments("invalid session_message arguments"))?;
+        let args =
+            SessionMessageArgs::deserialize(&args).map_err(|_| invalid_message_arguments(&args))?;
         if matches!(args, SessionMessageArgs::ListTargets {}) {
             let listing = self
                 .messenger
