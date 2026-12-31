@@ -2,7 +2,7 @@
 //!
 //! Standalone HTTP server for Bamboo
 
-use bamboo_agent::admin_cli::{ConnArgs, ScheduleCreateArgs};
+use bamboo_agent::admin_cli::ScheduleCreateArgs;
 use bamboo_llm::Config;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -975,6 +975,35 @@ enum SchedulesCommands {
     },
 }
 
+/// Connection options shared by the admin subcommands (`health` / `status` /
+/// `sessions` / `session` / `stop` / `respond` / `history`). Resolves which
+/// running server to talk to.
+#[derive(clap::Args, Clone)]
+struct ConnArgs {
+    /// Full base URL of the server, e.g. `http://127.0.0.1:9562`.
+    /// Overrides `--port` / `--data-dir`.
+    #[arg(long)]
+    server_url: Option<String>,
+
+    /// Server port (defaults to the configured port, normally 9562).
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Data dir holding config.json, to resolve the port/bind (defaults to ~/.bamboo).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+impl From<ConnArgs> for bamboo_agent::admin_cli::ConnArgs {
+    fn from(c: ConnArgs) -> Self {
+        bamboo_agent::admin_cli::ConnArgs {
+            server_url: c.server_url,
+            port: c.port,
+            data_dir: c.data_dir,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Set a single config value by dotted key.
@@ -1595,11 +1624,11 @@ async fn run(telemetry: &mut TelemetryGuard) {
             }
         }
 
-        Commands::Health(conn) => report(telemetry, admin_cli::health(conn).await),
-        Commands::Status(conn) => report(telemetry, admin_cli::status(conn).await),
-        Commands::Sessions(conn) => report(telemetry, admin_cli::sessions_list(conn).await),
+        Commands::Health(conn) => report(telemetry, admin_cli::health(conn.into()).await),
+        Commands::Status(conn) => report(telemetry, admin_cli::status(conn.into()).await),
+        Commands::Sessions(conn) => report(telemetry, admin_cli::sessions_list(conn.into()).await),
         Commands::Stop { session_id, conn } => {
-            report(telemetry, admin_cli::stop(conn, &session_id).await)
+            report(telemetry, admin_cli::stop(conn.into(), &session_id).await)
         }
         Commands::Respond {
             session_id,
@@ -1609,7 +1638,7 @@ async fn run(telemetry: &mut TelemetryGuard) {
             conn,
         } => {
             let result = if pending {
-                admin_cli::respond_pending(conn, &session_id, json).await
+                admin_cli::respond_pending(conn.into(), &session_id, json).await
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
@@ -1619,9 +1648,10 @@ async fn run(telemetry: &mut TelemetryGuard) {
             report(telemetry, result);
         }
         Commands::Session { command } => report(telemetry, command.run().await),
-        Commands::History { session_id, conn } => {
-            report(telemetry, admin_cli::history(conn, &session_id).await)
-        }
+        Commands::History { session_id, conn } => report(
+            telemetry,
+            admin_cli::history(conn.into(), &session_id).await,
+        ),
         Commands::Schedules { command } => report(telemetry, command.run().await),
         Commands::Skills {
             command: SkillsCommands::List { data_dir },

@@ -17,19 +17,13 @@ use colored::Colorize;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connection options shared by every admin subcommand.
-#[derive(Debug, Clone, Default, clap::Args)]
+#[derive(Debug, Clone, Default)]
 pub struct ConnArgs {
-    /// Full base URL of the server, e.g. `http://127.0.0.1:9562`.
-    /// Overrides `--port` / `--data-dir`.
-    #[arg(long)]
+    /// Full base URL override (e.g. `http://127.0.0.1:9562`). Wins over the rest.
     pub server_url: Option<String>,
-
-    /// Server port (defaults to the configured port, normally 9562).
-    #[arg(long)]
+    /// Port override (else read from the resolved config).
     pub port: Option<u16>,
-
-    /// Data dir holding config.json, to resolve the port/bind (defaults to ~/.bamboo).
-    #[arg(long)]
+    /// Data dir holding `config.json` (else `~/.bamboo`).
     pub data_dir: Option<PathBuf>,
 }
 
