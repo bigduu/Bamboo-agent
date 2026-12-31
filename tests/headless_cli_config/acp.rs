@@ -4,10 +4,13 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 #[path = "acp_isolation.rs"]
 mod isolation;
+#[path = "acp_sessions.rs"]
+mod sessions;
 #[path = "tool_status.rs"]
 mod tool_status;
 
 struct Client {
+    capabilities: Value,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
 }
@@ -88,6 +91,7 @@ async fn connect(command: &mut Command) -> (tokio::process::Child, Client) {
         .spawn()
         .unwrap();
     let mut client = Client {
+        capabilities: Value::Null,
         input: process.stdin.take().unwrap(),
         output: BufReader::new(process.stdout.take().unwrap()).lines(),
     };
@@ -99,6 +103,7 @@ async fn connect(command: &mut Command) -> (tokio::process::Child, Client) {
         )
         .await;
     assert_eq!(init["protocolVersion"], 1);
+    client.capabilities = init["agentCapabilities"].clone();
     (process, client)
 }
 

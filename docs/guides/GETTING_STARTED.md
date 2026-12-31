@@ -716,11 +716,23 @@ termination. Match `session_id` and `turn_id` to the prompt directory when
 present. Execution markers describe Bamboo's outcome before the client
 receives a reply. A missing final marker alone does not establish a cause.
 
-`bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
-process. It streams assistant text, reasoning and tool calls, and supports
-cancellation and consecutive prompts within an ACP session. The process exposes
-its configured model to the client. Use Bamboo settings for permissions, skills
-and MCP.
+`bamboo acp` serves ACP v1 over stdio. It streams assistant text, reasoning
+and tool calls and exposes the configured model. Use Bamboo settings for
+permissions, skills and MCP.
+
+- `session/list` returns up to 32 live handles and their working directories
+  on this connection. To filter, pass an absolute `cwd`. Pass `nextCursor`
+  back as `cursor` with the same filter. Restart listing if the cursor's
+  session has closed.
+- `session/cancel` stops a turn and keeps the handle. `session/close` also
+  retires the handle, waits for the active turn to settle and leaves saved
+  history intact. Closing an unknown or already closed handle succeeds.
+  Prompt and model requests for unavailable handles return `-32002`.
+- Up to two sessions can run prompts concurrently in disjoint workspaces.
+  Wait for the previous response before reusing a session, the same directory
+  or a parent or child directory. Workspace confinement, original protection
+  and output recovery each limit the process to one prompt. Overlapping or
+  excess prompts return `-32602` without queuing.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 

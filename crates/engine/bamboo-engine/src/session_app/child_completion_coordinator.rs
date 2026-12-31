@@ -1476,7 +1476,6 @@ pub type RootShellResumeResolver = Arc<
 
 /// The CLI owns this binding while its original invocation is active.
 pub struct HeadlessRunDeadlineBinding {
-    session_id: String,
     deadline: RunDeadline,
 }
 
@@ -1511,7 +1510,8 @@ pub struct ChildCompletionCoordinator {
     /// scheduler ownership cycle while still routing idle child activation
     /// through the canonical placement-aware spawn core.
     spawn_scheduler: Arc<RwLock<Weak<SpawnScheduler>>>,
-    headless_run_deadline: Arc<parking_lot::Mutex<Weak<HeadlessRunDeadlineBinding>>>,
+    headless_run_deadlines:
+        Arc<parking_lot::Mutex<HashMap<String, Weak<HeadlessRunDeadlineBinding>>>>,
 }
 
 impl ChildCompletionCoordinator {
@@ -1565,7 +1565,7 @@ impl ChildCompletionCoordinator {
             root_shell_resume_resolver: Arc::default(),
             guardian_spawner: Arc::new(RwLock::new(None)),
             spawn_scheduler: Arc::new(RwLock::new(Weak::new())),
-            headless_run_deadline: Arc::new(parking_lot::Mutex::new(Weak::new())),
+            headless_run_deadlines: Arc::default(),
         }
     }
 
@@ -1577,19 +1577,18 @@ impl ChildCompletionCoordinator {
         session_id: String,
         deadline: RunDeadline,
     ) -> Arc<HeadlessRunDeadlineBinding> {
-        let binding = Arc::new(HeadlessRunDeadlineBinding {
-            session_id,
-            deadline,
-        });
-        *self.headless_run_deadline.lock() = Arc::downgrade(&binding);
+        let binding = Arc::new(HeadlessRunDeadlineBinding { deadline });
+        let mut deadlines = self.headless_run_deadlines.lock();
+        deadlines.retain(|_, entry| entry.strong_count() != 0);
+        deadlines.insert(session_id, Arc::downgrade(&binding));
         binding
     }
 
     pub fn headless_run_deadline_for(&self, session_id: &str) -> Option<RunDeadline> {
-        self.headless_run_deadline
+        self.headless_run_deadlines
             .lock()
-            .upgrade()
-            .filter(|binding| binding.session_id == session_id)
+            .get(session_id)
+            .and_then(Weak::upgrade)
             .map(|binding| binding.deadline)
     }
 
@@ -9443,6 +9442,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_headless_deadlines_follow_only_their_current_root() {
+        let (_temp, _, _, host, _, _) = completion_inbox_fixture().await;
+        let bind = |id: &str, budget| {
+            host.bind_headless_run_deadline(
+                id.into(),
+                RunDeadline::new(std::time::Duration::from_secs(budget)),
+            )
+        };
+        let reserve = |id| {
+            host.headless_run_deadline_for(id)
+                .map(|deadline| deadline.delivery_reserve().as_secs())
+        };
+        let a = bind("a", 10);
+        let b = bind("b", 20);
+        assert_eq!(reserve("a"), Some(1));
+        assert_eq!(reserve("b"), Some(2));
+        drop(b);
+        assert_eq!(reserve("a"), Some(1));
+        assert_eq!(reserve("b"), None);
+        let newer = bind("a", 30);
+        drop(a);
+        assert_eq!(reserve("a"), Some(3));
+        drop(newer);
+        assert_eq!(reserve("a"), None);
     }
 
     pub(super) async fn completion_inbox_fixture() -> (
