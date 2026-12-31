@@ -240,7 +240,7 @@ pub(super) fn coordinator_child(envelope: &SessionMessageEnvelope) -> Option<&st
     let meta = &body.provider_message.as_ref()?.metadata;
     (envelope.kind == SessionMessageKind::ChildOutcome
         && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
-        && envelope.id.as_str().strip_prefix("stable-").is_some_and(valid_digest)
+        && envelope.id.as_str().strip_prefix("stable-").is_some_and(crate::is_lowercase_hex_64)
         && !child.trim().is_empty() && child != envelope.target_session_id
         && matches!(body.status.as_str(), "completed" | "error" | "cancelled" | "timeout" | "skipped")
         && meta.get("runtime_kind").and_then(|v| v.as_str()) == Some("child_completion_resume")

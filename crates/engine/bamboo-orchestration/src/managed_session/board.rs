@@ -247,7 +247,12 @@ impl WorkerBoard {
                             goal = Some(row.id.as_str());
                         }
                         if let Some(report) = board.observe(&by_input, &envelope, row, i) {
-                            reports.insert(row.id.as_str(), report);
+                            reports.insert(row.id.as_str(), (report, true));
+                        } else if let Some(update) = completed_delivery_update(row, &session.id) {
+                            // A visible reply may include other admitted Workers.
+                            // They can corroborate its exact text but cannot create
+                            // board entries or be hidden by the projection.
+                            reports.insert(row.id.as_str(), (update.report, false));
                         }
                     }
                 } else if is_new_user_request(row) && !is_hidden_from_ui(row) {
@@ -271,11 +276,13 @@ impl WorkerBoard {
                     {
                         continue;
                     }
+                    let mut on_board = true;
                     let originals: Option<Vec<_>> = sources
                         .iter()
                         .enumerate()
                         .map(|(index, id)| {
-                            let text = reports.get(id.as_str()?)?;
+                            let (text, indexed) = reports.get(id.as_str()?)?;
+                            on_board &= *indexed;
                             let suffix = checks.map(|a| &a[index]).filter(|v| !v.is_null());
                             match suffix {
                                 None => Some(text.clone()),
@@ -296,7 +303,7 @@ impl WorkerBoard {
                         for id in sources.iter().filter_map(Value::as_str) {
                             acknowledged.entry(id).or_insert(row.id.as_str());
                         }
-                        if checks.is_some() {
+                        if checks.is_some() || !on_board {
                             continue;
                         }
                         // Only a Host-private draft immediately followed by its proven

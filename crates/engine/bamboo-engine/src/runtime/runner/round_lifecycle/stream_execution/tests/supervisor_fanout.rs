@@ -487,3 +487,39 @@ fn goal_receipt_is_acknowledged_only_by_the_durable_visible_copy() {
         display.id
     );
 }
+
+#[test]
+fn mixed_visible_delivery_survives_restart_without_resending_the_goal() {
+    let mut s = parent();
+    let manager = dispatch(&mut s, 1);
+    let call = &mut s.messages[1].tool_calls.as_mut().unwrap()[0];
+    let mut args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+    args["goal"] = json!({"scope":"standalone"});
+    call.function.arguments = args.to_string();
+    // The other receipt is valid but its dispatch is outside retained history.
+    let ordinary = dispatch(&mut parent(), 2);
+    // Keep enough live assignments to exercise actual context folding.
+    let _ = dispatch(&mut s, 3);
+    let _ = dispatch(&mut s, 4);
+    let notices = admit(&mut s, vec![manager, ordinary]);
+    let display = crate::runtime::runner::loop_execution::delivery_for_replay(&s, &notices);
+    assert_eq!(display.content.matches("兼容性检查").count(), 2);
+    s.add_message(display.clone());
+    let mut restarted: Session = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    let read = |s: &Session| WorkerBoard::read(s, s.messages.len());
+    assert_eq!(read(&restarted).page(None, 0, 5)["total"], 3);
+    assert!(read(&restarted).pending_goal_reports(&restarted).is_empty());
+    let mut wire = restarted.messages.clone();
+    read(&restarted)
+        .projection(&restarted, &wire, true)
+        .unwrap()
+        .apply(&mut wire);
+    assert!(wire.contains(&display));
+    restarted
+        .messages
+        .last_mut()
+        .unwrap()
+        .content
+        .push_str(" changed");
+    assert_eq!(read(&restarted).pending_goal_reports(&restarted).len(), 1);
+}
