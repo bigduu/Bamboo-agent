@@ -121,12 +121,24 @@ type Parse = fn(&[u8]) -> io::Result<Session>;
 
 impl History {
     pub(super) async fn read(&self, path: &Path, parse: Parse) -> io::Result<Session> {
+        self.read_mapped(path, parse, std::convert::identity).await
+    }
+
+    // Full saves distinguish a missing/unreadable file from an invalid
+    // authority or malformed Session. Only translate file errors here.
+    pub(super) async fn read_mapped(
+        &self,
+        path: &Path,
+        parse: Parse,
+        file_error: fn(io::Error) -> io::Error,
+    ) -> io::Result<Session> {
         let path = path.to_owned();
         let history = self.clone();
         tokio::task::spawn_blocking(move || {
             tracing::trace!(target: "bamboo_storage::v2::cold_main", "Reading complete Session Main");
-            let manifest = cold_main::read_plain(&path, usize::MAX)?;
-            let snapshot = history_log::hydrate_snapshot(&path, manifest, usize::MAX)?;
+            let manifest = cold_main::read_plain(&path, usize::MAX).map_err(file_error)?;
+            let snapshot = history_log::hydrate_snapshot(&path, manifest, usize::MAX)
+                .map_err(file_error)?;
             history.decode(snapshot, parse)
         })
         .await?

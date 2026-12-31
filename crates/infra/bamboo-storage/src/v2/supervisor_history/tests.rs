@@ -104,6 +104,14 @@ async fn warmed_read_and_full_save_reject_damaged_rows_and_changed_authority() -
         error.to_string(),
         "session_authority: invalid canonical session.json"
     );
+    let error = store.save_session(&session).await.unwrap_err();
+    let conflict = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<bamboo_domain::SessionAuthorityConflict>())
+        .expect("full saves retain the typed Root conflict");
+    assert!(conflict
+        .0
+        .starts_with("Root context changed or unavailable: invalid canonical main: "));
     fs::write(&main, bytes)?;
     assert_eq!(
         store.load_session(ID).await?.unwrap().messages,

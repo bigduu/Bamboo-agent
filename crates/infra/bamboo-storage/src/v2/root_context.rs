@@ -813,10 +813,31 @@ impl SessionStoreV2 {
                 // A full save already serializes the transcript and must not
                 // replace damaged or stale canonical history from a caller's
                 // snapshot. Only runtime-only paths skip this large read.
-                let main = self
-                    .read_full_session_main(&incoming.id, &directory.join("session.json"))
-                    .await
-                    .map_err(|error| conflict(format!("canonical main file: {error}")))?;
+                let path = directory.join("session.json");
+                let main = if incoming.id == DEFAULT_SUPERVISOR_SESSION_ID {
+                    self.supervisor_history
+                        .read_mapped(
+                            &path,
+                            |bytes| {
+                                let raw =
+                                    std::str::from_utf8(bytes).map_err(crate::invalid_data)?;
+                                serde_json::from_str(raw).map_err(|error| {
+                                    other_io_error(format!("invalid canonical main: {error}"))
+                                })
+                            },
+                            |error| other_io_error(format!("canonical main file: {error}")),
+                        )
+                        .await
+                        .map_err(|error| conflict(error.to_string()))?
+                } else {
+                    let raw = cold_main::read_text(path)
+                        .await
+                        .map_err(|error| conflict(format!("canonical main file: {error}")))?;
+                    compact_main::validate_full_main(raw.as_bytes())
+                        .map_err(|error| conflict(error.to_string()))?;
+                    serde_json::from_str(&raw)
+                        .map_err(|error| conflict(format!("invalid canonical main: {error}")))?
+                };
                 Some(Box::new(main))
             } else {
                 None
