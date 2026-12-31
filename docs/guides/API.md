@@ -621,7 +621,11 @@ List each path explicitly when assigning a check to a built-in `explorer`. For a
 
 With Agent Team guidance enabled for an ordinary Root, give each check an entry, a goal and the evidence to return. For example, ask one member to trace pricing from its failing test while you trace billing. Compare the findings against the acceptance criteria and reopen only missing, changed or conflicting evidence and required checks.
 
-The first decision can use successful Read batches from the immediately preceding comparable turn. One batch suggests local work. Several batches with additional inputs can justify considering a split. An older archive is never used for this estimate. If the new request and previous answer remain fully visible, the coordinator can still consider the new work on its own merits. A suggestion grants no authority. Complete short Read reports may omit repeated parent identifiers in model input. Inspection and durable history retain the original.
+When a request lists separate file entries, the coordinator first compares local parallel reads with the cost of a handoff. Explicit assignments and limits take priority. A suggestion grants no authority.
+
+For a specific split suggestion, the preceding completed turn must have the same number of entries. The coordinator must have read them locally, then made at least two more successful, single-path Read calls in separate rounds. Bamboo checks the path spelling and the recorded text result. It cannot establish file identity or distinguish every directory from a file. Earlier delegation, batched follow-ups, retries, partial reads, incomplete receipts or archived history leave the cost uncertain. The model can still choose to delegate within its permissions and budget. When it does, pass the scope, entry and exact reply fields. Ask the member to return those fields or explain what blocked the check.
+
+Complete short Read reports may omit repeated parent identifiers in model input. Inspection and durable history retain the original.
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
 

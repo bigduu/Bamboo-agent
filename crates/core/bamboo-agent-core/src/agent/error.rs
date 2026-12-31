@@ -59,6 +59,7 @@ struct StreamTimeoutIdentity {
     diagnostic_id: uuid::Uuid,
     observed_at: chrono::DateTime<chrono::Utc>,
     last_http_retry: Option<(u16, Duration)>,
+    last_activity: Option<bamboo_domain::StreamActivity>,
     interrupted_attempt_tokens: Option<(u64, u64)>,
 }
 
@@ -80,6 +81,7 @@ impl StreamTimeoutError {
                 diagnostic_id: uuid::Uuid::new_v4(),
                 observed_at: chrono::Utc::now(),
                 last_http_retry: None,
+                last_activity: None,
                 interrupted_attempt_tokens: None,
             }),
             phase,
@@ -98,6 +100,12 @@ impl StreamTimeoutError {
     /// request was being retried. No response body, URL, or credential is kept.
     pub fn with_last_http_retry(mut self, status: u16, delay: Duration) -> Self {
         self.identity.last_http_retry = Some((status, delay));
+        self
+    }
+
+    /// Record the last observed stream category without changing retry eligibility.
+    pub fn with_last_activity(mut self, activity: bamboo_domain::StreamActivity) -> Self {
+        self.identity.last_activity = Some(activity);
         self
     }
 
@@ -164,6 +172,7 @@ impl StreamTimeoutError {
                 phase: self.phase.to_string(),
                 deadline_ms: millis(self.deadline)?,
                 last_transport_ms_ago: millis(self.last_transport)?,
+                last_activity: self.identity.last_activity,
                 last_semantic_ms_ago,
                 semantic_output_started: self.semantic_output_started(),
                 retry_safe: self.retry_safe(),
@@ -193,6 +202,9 @@ impl fmt::Display for StreamTimeoutError {
             self.semantic_output_started(),
             self.retry_safe(),
         )?;
+        if let Some(activity) = self.identity.last_activity {
+            write!(formatter, ", last_activity={}", activity.as_str())?;
+        }
         if let Some((status, delay)) = self.last_http_retry() {
             write!(
                 formatter,

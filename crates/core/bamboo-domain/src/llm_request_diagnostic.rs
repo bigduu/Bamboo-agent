@@ -71,6 +71,39 @@ struct InitialRequestDiagnosticFields {
     upstream_outcome: String,
 }
 
+/// The latest observation at the watchdog boundary, never a provider event
+/// name or proof that a heartbeat arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamActivity {
+    TransportMarker,
+    EmptyDelta,
+    Usage,
+    Protocol,
+    Semantic,
+    Unknown,
+}
+
+impl StreamActivity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TransportMarker => "transport_marker",
+            Self::EmptyDelta => "empty_delta",
+            Self::Usage => "usage",
+            Self::Protocol => "protocol",
+            Self::Semantic => "semantic",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+// Missing on legacy receipts. A present field must be a literal category,
+// including on cold reads (no null or externally tagged object forms).
+fn read_activity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StreamActivity>, D::Error> {
+    let label = String::deserialize(d)?;
+    StreamActivity::deserialize(serde::de::value::StrDeserializer::new(&label)).map(Some)
+}
+
 /// Public watchdog evidence only. The validated wrapper below is required
 /// before these fields may be persisted or attached to a client error event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +121,12 @@ pub struct StreamTimeoutDiagnostic {
     pub phase: String,
     pub deadline_ms: u64,
     pub last_transport_ms_ago: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_activity"
+    )]
+    pub last_activity: Option<StreamActivity>,
     pub last_semantic_ms_ago: Option<u64>,
     pub semantic_output_started: bool,
     pub retry_safe: bool,
@@ -125,6 +164,11 @@ impl StreamTimeoutDiagnostic {
             && self.last_semantic_ms_ago.is_none_or(|elapsed| {
                 elapsed <= MAX_SAFE_INTEGER && self.last_transport_ms_ago <= elapsed
             })
+            && self.last_activity.is_none_or(|activity| {
+                self.phase != "bootstrap"
+                    && (activity != StreamActivity::Semantic
+                        || self.last_semantic_ms_ago == Some(self.last_transport_ms_ago))
+            })
             && self.semantic_output_started == has_semantic
             && (!self.retry_safe || !has_semantic)
             && match self.phase.as_str() {
@@ -160,6 +204,10 @@ impl StreamTimeoutDiagnostic {
             self.semantic_output_started,
             self.retry_safe,
         );
+        if let Some(activity) = self.last_activity {
+            message.push_str(", last_activity=");
+            message.push_str(activity.as_str());
+        }
         if let (Some(status), Some(delay)) = (self.last_http_status, self.retry_delay_ms) {
             use std::fmt::Write;
             let _ = write!(
@@ -461,6 +509,7 @@ mod tests {
             phase: "transport_idle".into(),
             deadline_ms: 120_000,
             last_transport_ms_ago: 120_002,
+            last_activity: None,
             last_semantic_ms_ago: Some(120_002),
             semantic_output_started: true,
             retry_safe: false,
@@ -662,6 +711,10 @@ mod tests {
             ("deadline_ms", serde_json::json!(0)),
             ("deadline_ms", serde_json::json!(86_400_001_u64)),
             ("last_transport_ms_ago", serde_json::json!(120_003)),
+            ("last_activity", serde_json::json!("PRIVATE_EVENT")),
+            ("last_activity", serde_json::json!("heartbeat")),
+            ("last_activity", serde_json::json!(null)),
+            ("last_activity", serde_json::json!({"usage": null})),
             (
                 "last_semantic_ms_ago",
                 serde_json::json!(9_007_199_254_740_992_u64),
