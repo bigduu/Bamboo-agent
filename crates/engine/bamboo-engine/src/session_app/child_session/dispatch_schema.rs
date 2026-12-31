@@ -25,7 +25,7 @@ pub fn parameters() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task/correction: files, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
+            "message": {"type":"string", "description":"First task or follow-up. Give paths, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
@@ -33,15 +33,15 @@ pub fn parameters() -> Value {
 
 pub fn description() -> &'static str {
     concat!(
-        "Send a complete message to delegate parallel or context-heavy work. ",
-        "Omit target to start a member. Prefer matching reusable_targets for follow-ups. ",
-        "For new children omit role for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only checks. Pass paths directly without probes or board setup. ",
+        "Delegate bounded parallel or context-heavy work to durable children. ",
+        "Prefer matching reusable_targets for follow-ups. ",
+        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each receipt. Continue with target=actor_id of that Child. ",
+        "Check each assignment receipt and match follow-up actor_id to the intended Child. ",
         "Work first. Wait only for unfinished work. Completion resumes parent. ",
         "Untargeted waits may signal work_available/results_available once per ready Task/new result even without a plan. ",
         "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
