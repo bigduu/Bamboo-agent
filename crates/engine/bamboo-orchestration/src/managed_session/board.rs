@@ -12,6 +12,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const DELIVERY_SOURCES: &str = "worker_delivery_sources_v1";
+pub const DELIVERY_CHECKS: &str = "worker_delivery_checks_v1";
+pub const PATHS_VERIFIED: &str = "The reported paths were verified in the claimed Git revision.";
+pub const PATHS_MISSING: &str = "Some reported paths are absent from the claimed Git revision.";
+pub const GIT_UNAVAILABLE: &str = "Git verification was unavailable for this delivery.";
+
 const RECENT: usize = 2;
 const MAX_RECENT_INSTRUCTION_BYTES: usize = 2048;
 pub const DELIVERY_DRAFT: &str = "worker_delivery_draft_v1";
@@ -42,6 +47,10 @@ struct Assignment {
     run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_ack: Option<String>,
+    #[serde(skip)]
+    report_index: Option<usize>,
     #[serde(skip)]
     birth: Option<DateTime<Utc>>,
     #[serde(skip)]
@@ -178,6 +187,8 @@ fn admission(
         sequence: 0,
         run_id: None,
         report: None,
+        delivery_ack: None,
+        report_index: None,
     })
 }
 
@@ -206,6 +217,7 @@ impl WorkerBoard {
         let mut origins = HashMap::new();
         let pm = session.is_project_manager_session();
         let mut reports = HashMap::new();
+        let mut acknowledged = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
             if row.role == Role::User {
                 if let Some(marker) = row.metadata.as_ref().and_then(|m| m.get("session_message")) {
@@ -235,7 +247,12 @@ impl WorkerBoard {
                             goal = Some(row.id.as_str());
                         }
                         if let Some(report) = board.observe(&by_input, &envelope, row, i) {
-                            reports.insert(row.id.as_str(), report);
+                            reports.insert(row.id.as_str(), (report, true));
+                        } else if let Some(update) = completed_delivery_update(row, &session.id) {
+                            // A visible reply may include other admitted Workers.
+                            // They can corroborate its exact text but cannot create
+                            // board entries or be hidden by the projection.
+                            reports.insert(row.id.as_str(), (update.report, false));
                         }
                     }
                 } else if is_new_user_request(row) && !is_hidden_from_ui(row) {
@@ -252,13 +269,43 @@ impl WorkerBoard {
                     .as_ref()
                     .and_then(|m| m[DELIVERY_SOURCES].as_array())
                 {
+                    // Rebuild receipt acknowledgements from the exact visible copy.
+                    // A verification adds evidence. Keep that whole copy in context.
+                    let checks = row.metadata.as_ref().and_then(|m| m.get(DELIVERY_CHECKS));
+                    if checks.is_some_and(|v| v.as_array().is_none_or(|a| a.len() != sources.len()))
+                    {
+                        continue;
+                    }
+                    let mut on_board = true;
                     let originals: Option<Vec<_>> = sources
                         .iter()
-                        .map(|id| reports.get(id.as_str()?).map(String::as_str))
+                        .enumerate()
+                        .map(|(index, id)| {
+                            let (text, indexed) = reports.get(id.as_str()?)?;
+                            on_board &= *indexed;
+                            let suffix = checks.map(|a| &a[index]).filter(|v| !v.is_null());
+                            match suffix {
+                                None => Some(text.clone()),
+                                Some(value) => match value.as_str()? {
+                                    check @ (PATHS_VERIFIED | PATHS_MISSING | GIT_UNAVAILABLE) => {
+                                        Some(format!("{text}\n\n{check}"))
+                                    }
+                                    _ => None,
+                                },
+                            }
+                        })
                         .collect();
-                    if originals
-                        .is_some_and(|parts| !parts.is_empty() && parts.join("\n\n") == row.content)
+                    if !is_hidden_from_ui(row)
+                        && originals.is_some_and(|parts| {
+                            !parts.is_empty() && parts.join("\n\n") == row.content
+                        })
                     {
+                        for id in sources.iter().filter_map(Value::as_str) {
+                            acknowledged.entry(id).or_insert(row.id.as_str());
+                        }
+                        if checks.is_some() || !on_board {
+                            continue;
+                        }
                         // Only a Host-private draft immediately followed by its proven
                         // display copy belongs to the same delivery. Never infer this
                         // from hidden_from_ui alone.
@@ -314,6 +361,13 @@ impl WorkerBoard {
                     by_input.insert(item.input.clone(), board.items.len());
                     board.items.push(item);
                 }
+            }
+        }
+        for item in board.items.iter_mut().filter(|a| a.manager) {
+            if let Some(i) = item.report_index {
+                item.delivery_ack = acknowledged
+                    .get(rows[i].id.as_str())
+                    .map(|id| (*id).to_owned());
             }
         }
         board
@@ -402,8 +456,25 @@ impl WorkerBoard {
         item.run_id = Some(run.into());
         let update = completed_delivery_update(row, &env.target_session_id)?;
         self.notices.push(i);
+        item.report_index = Some(i);
         item.report = Some(clipped(&update.report, 600));
         Some(update.report)
+    }
+
+    /// Reconcile the same admitted report after a mixed Inbox prefix or
+    /// restart. Never synthesize an answer from the clipped board text.
+    pub fn pending_goal_reports(&self, session: &Session) -> Vec<super::CompletedDeliveryUpdate> {
+        self.items
+            .iter()
+            .filter(|item| item.manager && item.delivery_ack.is_none())
+            .filter_map(|item| {
+                let row = session.messages.get(item.report_index?)?;
+                let update = completed_delivery_update(row, &session.id)?;
+                (update.target_session_id == item.session_id
+                    && item.run_id.as_deref() == Some(&update.run_id))
+                .then_some(update)
+            })
+            .collect()
     }
 
     pub fn page(&self, goal: Option<&str>, offset: usize, limit: usize) -> Value {
