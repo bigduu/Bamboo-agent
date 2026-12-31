@@ -518,10 +518,18 @@ enum Commands {
     /// List sessions on a running server (stop one with `bamboo stop <id>`).
     Sessions(ConnArgs),
 
-    /// Stop a running agent session's loop by id (POST /api/v1/stop/{id}).
+    /// Request cancellation of a run. Without --run-id the request is
+    /// session-wide and applies to the current run when the server receives it.
+    #[command(
+        after_help = "EXAMPLES:\n  bamboo stop <session-id>\n  bamboo stop <session-id> --run-id <run-id>"
+    )]
     Stop {
-        /// Session id to stop.
+        /// Session containing the run.
         session_id: String,
+        /// Target only this run. A failed request never retries session-wide.
+        /// Acknowledgement confirms the request, not termination.
+        #[arg(long)]
+        run_id: Option<String>,
         #[command(flatten)]
         conn: ConnArgs,
     },
@@ -1667,8 +1675,16 @@ async fn run(cli: Cli, telemetry: &mut TelemetryGuard) {
         Commands::Health(conn) => report(telemetry, admin_cli::health(conn).await),
         Commands::Status(conn) => report(telemetry, admin_cli::status(conn).await),
         Commands::Sessions(conn) => report(telemetry, admin_cli::sessions_list(conn).await),
-        Commands::Stop { session_id, conn } => {
-            report(telemetry, admin_cli::stop(conn, &session_id).await)
+        Commands::Stop {
+            session_id,
+            run_id,
+            conn,
+        } => {
+            let result = match run_id {
+                Some(id) => admin_cli::stop_run(conn, &session_id, &id).await,
+                None => admin_cli::stop(conn, &session_id).await,
+            };
+            report(telemetry, result);
         }
         Commands::Respond {
             session_id,

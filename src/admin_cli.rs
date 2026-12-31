@@ -289,6 +289,49 @@ pub async fn stop(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Request cancellation of one execution. A delayed command must never
+/// silently stop the session's new owner, even on an older server.
+pub async fn stop_run(conn: ConnArgs, session_id: &str, run_id: &str) -> anyhow::Result<()> {
+    guard_id_segment("session id", session_id)?;
+    anyhow::ensure!(
+        (1..=128).contains(&run_id.len()) && run_id.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid --run-id (expected 1 to 128 visible ASCII characters without spaces)"
+    );
+    let base = conn.api_base();
+    // A redirect could replay the POST against the session-wide route.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let request = client
+        .post(format!("{base}/sessions/{session_id}/runs/stop"))
+        .header("Bamboo-Run-Id", run_id);
+    let response = send_request(&base, request, REQUEST_TIMEOUT).await?;
+    match response.status() {
+        reqwest::StatusCode::OK | reqwest::StatusCode::ACCEPTED => {}
+        reqwest::StatusCode::CONFLICT => anyhow::bail!(
+            "run '{run_id}' is no longer the current cancellable run of session '{session_id}' (HTTP 409)"
+        ),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+            anyhow::bail!("run-specific stop unavailable (HTTP {}). Check the session and server version.", response.status())
+        }
+        status => anyhow::bail!("run-specific stop failed: HTTP {status}"),
+    }
+
+    #[derive(serde::Deserialize)]
+    struct StopReceipt {
+        success: bool,
+        session_id: String,
+        run_id: String,
+    }
+    let receipt = response.json::<StopReceipt>().await;
+    anyhow::ensure!(
+        matches!(receipt, Ok(r) if r.success && r.session_id == session_id && r.run_id == run_id),
+        "server did not acknowledge cancellation for run '{run_id}' in session '{session_id}'"
+    );
+    println!("cancellation requested for run '{run_id}' in session '{session_id}' (termination unconfirmed)");
+    Ok(())
+}
+
 /// `bamboo history <session-id>` — print a session's UI-visible message
 /// transcript (a thin read over `GET /api/v1/history/{id}`). Handy for reviewing
 /// what a headless `-p` run actually did, or an interactive session's log,
