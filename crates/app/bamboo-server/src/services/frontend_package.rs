@@ -674,6 +674,8 @@ mod tests {
                 .expect("universal manifest should be embedded"),
         )
         .expect("universal manifest should parse");
+        assert_eq!(universal["packageVersion"], manifest.frontend_version);
+        assert_eq!(universal["entrypoint"], manifest.entry);
         assert_eq!(
             universal["sourceRevision"],
             "6e2c3b130ed2358848f2b6e3b6b4b47b9236762c"
