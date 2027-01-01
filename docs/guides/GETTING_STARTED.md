@@ -772,9 +772,16 @@ launch. On Unix, the directory must belong to the current user with mode
 `0700`. It must already exist and be empty on first use.
 
 ```sh
-session_dir="$(mktemp -d)"
+session_dir="$HOME/.local/share/acp-jobs/job-42"
+mkdir -p -m 700 "$session_dir"
 bamboo acp --isolated --session-dir "$session_dir"
 ```
+
+Choose a different local directory for each job. Keep it on durable storage
+outside system temporary directories. Git checkouts may be recreated at
+the original path. Do not include the private directory in the checkout
+or synchronize it to another worker. An idle process timeout does not
+expire a completed checkpoint.
 
 Only this mode advertises `agentCapabilities.sessionCapabilities.resume`.
 Save the `sessionId` returned by `session/new`. After a successful turn,
