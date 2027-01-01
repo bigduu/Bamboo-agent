@@ -80,9 +80,8 @@ impl Tail {
 }
 
 #[derive(Deserialize)]
-struct Payload<'a, Groups> {
-    #[serde(borrow)]
-    messages: Option<&'a RawValue>,
+struct Payload<Messages, Groups = Messages> {
+    messages: Option<Messages>,
     provider_transcript: Option<Native<Groups>>,
 }
 
@@ -118,7 +117,7 @@ pub(super) fn is_log(name: &str) -> bool {
 }
 
 fn fields(bytes: &[u8]) -> io::Result<Vec<(Stream, &RawValue)>> {
-    let payload: Payload<'_, &RawValue> = serde_json::from_slice(bytes)?;
+    let payload: Payload<&RawValue> = serde_json::from_slice(bytes)?;
     let mut fields = Vec::with_capacity(2);
     if let Some(value) = payload.messages {
         fields.push((Stream::Messages, value));
@@ -200,19 +199,31 @@ struct WriteArray<'a> {
     items: Vec<&'a RawValue>,
 }
 
-// Reads can encounter a manifest in place of an array. On write the groups
-// are an array, so borrow its rows during the initial scan of Main.
-fn write_arrays(bytes: &[u8]) -> io::Result<Vec<WriteArray<'_>>> {
-    let payload: Payload<'_, Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+// Reads can encounter manifests. Writes borrow both streams' rows during
+// the initial scan, except for the literal placeholder of preencoded messages.
+fn write_arrays(bytes: &[u8], preencoded: bool) -> io::Result<Vec<WriteArray<'_>>> {
     let mut arrays = Vec::with_capacity(2);
-    if let Some(messages) = payload.messages {
+    let (messages, provider) = if preencoded {
+        let payload: Payload<&RawValue, Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+        let raw = payload.messages.ok_or_else(invalid)?.get();
+        if raw != "[]" {
+            return Err(invalid());
+        }
         arrays.push(WriteArray {
             stream: Stream::Messages,
-            raw: messages.get(),
-            items: serde_json::from_str(messages.get())?,
+            raw,
+            items: Vec::new(),
         });
-    }
-    if let Some(items) = payload.provider_transcript.and_then(|p| p.groups) {
+        (None, payload.provider_transcript)
+    } else {
+        let payload: Payload<Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+        (payload.messages, payload.provider_transcript)
+    };
+    for (stream, items) in [
+        (Stream::Messages, messages),
+        (Stream::Provider, provider.and_then(|p| p.groups)),
+    ] {
+        let Some(items) = items else { continue };
         // An empty array stays inline. For nonempty arrays Serde gives us
         // the exact outer item spans, excluding the surrounding whitespace.
         if let (Some(first), Some(last)) = (items.first(), items.last()) {
@@ -221,7 +232,7 @@ fn write_arrays(bytes: &[u8]) -> io::Result<Vec<WriteArray<'_>>> {
             let left = memchr::memrchr(b'[', &bytes[..begin]).ok_or_else(invalid)?;
             let right = end + memchr::memchr(b']', &bytes[end..]).ok_or_else(invalid)?;
             arrays.push(WriteArray {
-                stream: Stream::Provider,
+                stream,
                 raw: std::str::from_utf8(&bytes[left..=right]).map_err(|_| invalid())?,
                 items,
             });
@@ -972,15 +983,10 @@ pub(super) fn prepare_against(
     }
     let mut start = 0;
     if !cold_main::is_archived(bytes) {
-        for array in write_arrays(bytes)? {
+        for array in write_arrays(bytes, rows.is_some())? {
             let kind = array.stream;
             let data = match kind {
-                Stream::Messages if rows.is_some() => {
-                    if array.raw != "[]" {
-                        return Err(invalid());
-                    }
-                    rows.take().ok_or_else(invalid)?
-                }
+                Stream::Messages if rows.is_some() => rows.take().ok_or_else(invalid)?,
                 _ => lines(array.raw, &array.items)?,
             };
             if data.is_empty() {

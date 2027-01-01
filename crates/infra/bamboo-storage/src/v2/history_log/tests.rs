@@ -315,6 +315,57 @@ fn empty_provider_groups_stay_inline_and_non_object_rows_are_rejected() -> io::R
 }
 
 #[test]
+fn inline_message_rows_preserve_nested_syntax_and_outer_whitespace() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let rows = [
+        r#"
+  {"text":"你好 ] , [ \"quoted\"","items":[[],[1e0]]} "#,
+        r#"
+  {"items":[{"n":-0.0}],"unknown":true}
+ "#,
+    ];
+    let snapshot = format!(
+        r#"{{"before":[],"messages" : [{}],"after":[1],"provider_transcript":{{"groups":[{{"b":2}}]}}}}"#,
+        rows.join(",")
+    );
+    durable_atomic_write_blocking(&main, snapshot.as_bytes(), |_| Ok(()))?;
+    assert_eq!(
+        cold_main::read_blocking(&main, usize::MAX)?,
+        snapshot.as_bytes()
+    );
+    let physical = fs::read_to_string(stream(&main, Stream::Messages))?;
+    let fragments: Vec<String> = physical
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(fragments, rows);
+    Ok(())
+}
+
+#[test]
+fn only_preencoded_messages_require_a_literal_empty_array() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    for snapshot in [r#"{}"#, r#"{"messages":null}"#, r#"{"messages":[ ]}"#] {
+        let pending = prepare(&main, snapshot.as_bytes())?;
+        assert_eq!(pending.main, snapshot.as_bytes());
+        assert!(pending.created.is_empty());
+        assert!(prepare_with_rows(&main, snapshot.as_bytes(), Some(vec![])).is_err());
+    }
+    let populated = br#"{"messages":[{"n":1}]}"#;
+    assert!(prepare_with_rows(&main, populated, Some(b"{}\n".to_vec())).is_err());
+    for invalid in [
+        r#"{"messages":{}}"#,
+        r#"{"messages":[null]}"#,
+        r#"{"messages":[{},[]]}"#,
+    ] {
+        assert!(prepare(&main, invalid.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn both_streams_commit_together_and_rotate_on_edits() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.json");
