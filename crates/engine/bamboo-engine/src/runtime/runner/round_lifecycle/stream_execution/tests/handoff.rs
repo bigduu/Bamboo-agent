@@ -145,6 +145,11 @@ async fn dispatch_and_admitted_report_reach_the_next_provider_request() {
         assert!(!note.content.contains("prior/"));
         assert!(note.content.contains("required checks"));
         assert_eq!(
+            note.content.contains("If covered, answer now."),
+            reported && local_read
+        );
+        assert!(!note.content.contains("Last turn"));
+        assert_eq!(
             note.content.contains("Never guess paths"),
             reported && local_read
         );
@@ -166,6 +171,185 @@ fn read(root: &mut Session, id: &str, path: &str) {
     let mut result = Message::tool_result(id, "private-answer");
     result.metadata = Some(json!({"tool_name":"Read","success":true}));
     root.add_message(result);
+}
+
+// Use a second sealed completion, with its own source, after a new Human
+// message. Nothing from the first assignment is a path in the new one.
+fn next_report(root: &mut Session) {
+    root.add_message(Message::assistant("private-previous-answer", None));
+    let input = SessionMessageEnvelope::user_input(&root.id, "Next request");
+    root.add_message(input.to_provider_message().unwrap());
+    root.session_inbox_admission_mut().record(input.id, 3);
+    let mut next = crate::session_app::child_completion_coordinator::read_notice_parent(
+        "private-next-answer",
+        true,
+        0,
+    );
+    let report = next.messages.pop().unwrap();
+    let meta = report.metadata.as_ref().unwrap();
+    let actor = &meta["child_session_id"];
+    let chat = json!({"target":actor,"message":"Check the next branch"});
+    root.add_message(Message::assistant(
+        "",
+        Some(vec![ToolCall::function(
+            "next",
+            "SubAgent",
+            chat.to_string(),
+        )]),
+    ));
+    let receipt =
+        json!({"actor_id":actor,"observed_status":"queued","delivery_message_id":"next-receipt"});
+    let mut result = Message::tool_result("next", receipt.to_string());
+    result.metadata = Some(json!({"tool_name":"SubAgent","success":true}));
+    root.add_message(result);
+    read(root, "own", "local");
+    root.session_inbox_admission_mut().record(
+        serde_json::from_value(meta["session_message"]["id"].clone()).unwrap(),
+        4,
+    );
+    root.add_message(report);
+}
+
+#[tokio::test]
+async fn previous_assignment_read_only_changes_the_next_merge_decision() {
+    let _lock = isolate_prompt_safe_env_cache().await;
+    let (mut root, config, tools) = fixture(true);
+    read(&mut root, "earlier", "private-assignment");
+    read(&mut root, "later", "unrelated");
+    next_report(&mut root);
+    let llm = request(&mut root, &config, &tools).await;
+    let body = llm.requested_responses_body.lock().unwrap().take().unwrap();
+    assert_eq!(
+        body["input"]
+            .to_string()
+            .matches("[Member findings]")
+            .count(),
+        1
+    );
+    let wire = llm.requested_messages.lock().unwrap();
+    let note = &wire
+        .iter()
+        .find(|row| row.content.starts_with("[Member findings]"))
+        .unwrap()
+        .content;
+    assert!(note.contains("Last turn you read a path"));
+    assert!(note.contains("unverified") && note.contains("If covered, answer now."));
+    assert!(note.contains("required checks") && note.contains("Never guess paths"));
+    assert!(!note.contains("private-") && note.len() <= 280);
+    assert!(!serde_json::to_string(&root)
+        .unwrap()
+        .contains("Last turn you read"));
+    read(&mut root, "after", "additional");
+    let hint =
+        super::super::handoff::advice(&root, &config, &browser_history_prepared(&root), &tools)
+            .unwrap();
+    assert!(hint.starts_with("[Delta review]") && !hint.contains("Last turn"));
+}
+
+#[test]
+fn uncertain_history_keeps_the_current_decision_only() {
+    for case in [
+        "nonmatch",
+        "failed",
+        "edited",
+        "partial",
+        "gap",
+        "unadmitted",
+        "intervening",
+        "unpaired",
+        "empty",
+        "commentary",
+        "truncated",
+        "hidden",
+        "omitted",
+        "compressed",
+        "write",
+    ] {
+        let (mut root, config, tools) = fixture(true);
+        read(
+            &mut root,
+            "earlier",
+            if case == "nonmatch" {
+                "private-assignment-copy"
+            } else {
+                "private-assignment"
+            },
+        );
+        next_report(&mut root);
+        match case {
+            "failed" => root.messages[5].tool_success = Some(false),
+            "edited" => root.messages[3].content.push('!'),
+            "partial" => {
+                root.messages[3].metadata.as_mut().unwrap()["child_output_truncated"] = json!(true)
+            }
+            "gap" => {
+                root.messages.remove(0);
+            }
+            "unadmitted" => {
+                *root.session_inbox_admission_mut() = Default::default();
+                for (index, sequence) in [(0, 1), (7, 3), (12, 4)] {
+                    let id = root.messages[index].metadata.as_ref().unwrap()["session_message"]
+                        ["id"]
+                        .clone();
+                    root.session_inbox_admission_mut()
+                        .record(serde_json::from_value(id).unwrap(), sequence);
+                }
+            }
+            "intervening" => {
+                let row = SessionMessageEnvelope::user_input(&root.id, "unrelated");
+                root.messages.insert(7, row.to_provider_message().unwrap());
+                root.messages.insert(8, Message::assistant("done", None));
+            }
+            "unpaired" => root.messages[5].tool_call_id = None,
+            "empty" => root.messages[6].content.clear(),
+            "commentary" => {
+                root.messages[6].phase = Some(bamboo_agent_core::MessagePhase::Commentary)
+            }
+            "truncated" => root.messages[6].metadata = Some(json!({"output_truncated":true})),
+            "hidden" => root.messages[1].compressed = true,
+            "write" => {
+                root.messages[4].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .name = "Write".into();
+                root.messages[5].metadata.as_mut().unwrap()["tool_name"] = json!("Write");
+            }
+            _ => {}
+        }
+        let mut prepared = browser_history_prepared(&root);
+        if case == "omitted" {
+            prepared.messages.remove(4);
+        } else if case == "compressed" {
+            prepared
+                .compressed_message_ids
+                .push(root.messages[2].id.clone());
+        }
+        let note = super::super::handoff::advice(&root, &config, &prepared, &tools).unwrap();
+        assert!(!note.contains("Last turn"), "{case}");
+        assert!(
+            note.contains("If covered, answer now.") && note.len() <= 224,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_unresolved_second_owner_keeps_the_existing_checks() {
+    let (mut root, config, tools) = fixture(true);
+    let report = root.messages.pop().unwrap();
+    read(&mut root, "local", "private-path");
+    let message = json!({"message":"Independent work"});
+    let call = ToolCall::function("other", "SubAgent", message.to_string());
+    root.add_message(Message::assistant("", Some(vec![call])));
+    let receipt = json!({"actor_id":"another-owner","observed_status":"running_in_background"});
+    let mut result = Message::tool_result("other", receipt.to_string());
+    result.metadata = Some(json!({"tool_name":"SubAgent","success":true}));
+    root.add_message(result);
+    root.add_message(report);
+    let note =
+        super::super::handoff::advice(&root, &config, &browser_history_prepared(&root), &tools)
+            .unwrap();
+    assert!(note.starts_with("[Member findings]") && note.contains("Never guess paths"));
+    assert!(!note.contains("answer now"));
 }
 
 #[tokio::test]
