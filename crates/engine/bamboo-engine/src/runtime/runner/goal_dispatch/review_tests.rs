@@ -87,6 +87,8 @@ async fn review_fixture(
     // used to replay the admitted inputs in the running Host.
     let mut projection = Session::new(&root.id, "model");
     projection.created_at = root.created_at;
+    projection.set_root_orchestration_only(true).unwrap();
+    assert!(bamboo_domain::SessionCallerReference::from(&root).matches_session(&projection));
     projection.set_task_list(root.task_list.clone().unwrap());
     projection.set_task_list_version_meta("6");
     store.save_session(&projection).await.unwrap();
