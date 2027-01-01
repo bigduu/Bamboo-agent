@@ -4454,6 +4454,21 @@ async fn run_pipeline_inner(
             session,
             &mut state.runtime_state,
         );
+        // Admit and checkpoint every receipt even when the only work in
+        // this activation is a second copy of an already displayed result.
+        if delivery_opening
+            && delivery.duplicate_opening()
+            && !resumed_progress_question
+            && session.pending_question.is_none()
+            && config.initial_untrusted_inputs().is_none()
+            && config.effective_counted_loop().is_none()
+            && !config.goal_loop_active()
+            && !crate::runtime::loop_control::suspension::active(config)
+            && !cancel_token.is_cancelled()
+        {
+            receipt.settle().await?;
+            break;
+        }
         if fresh_human_input || resumed_progress_question {
             last_unloaded = None;
             if matches!(correction, Some(DiscoveryCorrection::Unloaded(_))) {

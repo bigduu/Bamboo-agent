@@ -303,10 +303,7 @@ pub(crate) fn supervised_root_outcome_envelope(
         ..outcome.clone()
     };
     SessionMessageEnvelope::runtime_instruction(
-        SessionMessageId::stable(
-            "supervised-root-outcome:v1",
-            &serde_json::json!({"supervisor":supervisor,"supervisor_created_at":supervisor_created_at,"outcome":&data}),
-        ),
+        SessionMessageId::supervised_root_outcome(supervisor, supervisor_created_at, &data),
         "supervised_root_outcome".into(),
         supervisor.session_id.clone(),
         bamboo_domain::SessionRuntimeInstruction::with_content(
