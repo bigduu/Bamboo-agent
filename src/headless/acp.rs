@@ -36,6 +36,7 @@ use uuid::Uuid;
 mod diagnostics;
 pub(super) mod input;
 pub(super) mod models;
+pub(super) mod permissions;
 mod persistent;
 mod sessions;
 pub(super) mod workspace;
@@ -107,6 +108,9 @@ pub struct AcpArgs {
     /// Trust this stdio client to append approved system instructions for individual sessions.
     #[arg(long)]
     allow_system_prompt: bool,
+    /// Trust this editor to relay one-time tool approvals over stdio.
+    #[arg(long)]
+    ask_client: bool,
     /// Pin all sessions to this model. Omit to allow compatible runtime_models on the selected provider.
     #[arg(long)]
     model: Option<String>,
@@ -477,12 +481,7 @@ pub async fn serve_with_data_binding(
                             let response = std::panic::AssertUnwindSafe(endpoint.run_prompt(
                                 prompt,
                                 &mut clean,
-                                |update| {
-                                    connection.send_notification(SessionNotification::new(
-                                        session.clone(),
-                                        update,
-                                    ))
-                                },
+                                &connection,
                             ))
                             .catch_unwind()
                             .await
@@ -648,7 +647,7 @@ impl Endpoint {
         &self,
         prompt: Prompt,
         clean: &mut bool,
-        mut notify: impl FnMut(SessionUpdate) -> Result<(), Error>,
+        connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<PromptResponse, Error> {
         // A rejected recheck has no running task to drain. Keep an existing
         // checkpoint intact until all current authority checks pass.
@@ -678,6 +677,9 @@ impl Endpoint {
             directory.begin(&prompt.session)?;
         }
         *clean = false;
+        let notify = |update| {
+            connection.send_notification(SessionNotification::new(prompt.session.clone(), update))
+        };
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
             acp_previous_model: prompt.previous,
@@ -687,6 +689,7 @@ impl Endpoint {
                 .read_scope(self, prompt.cancellation.clone()),
             acp_parts: prompt.parts,
             events: Some(sender),
+            ask_client: self.args.ask_client,
             artifact_root: self.args.artifacts_dir.clone(),
             settings_root: self.settings_root.clone(),
             cancellation: prompt.cancellation,
@@ -716,11 +719,24 @@ impl Endpoint {
         let (terminal, exit) = loop {
             tokio::select! {
                 result = &mut execute => break result,
-                Some(event) = events.recv() => forward(event),
+                Some(frame) = events.recv() => match frame {
+                    permissions::Frame::Event(event) => forward(event),
+                    permissions::Frame::Review(review) => {
+                        // Keep the original prompt's cancellation and deadline live
+                        // while the SDK waits for this client's decision.
+                        tokio::select! {
+                            biased;
+                            result = &mut execute => break result,
+                            _ = review.present(self, &prompt.workspace, connection, &prompt.session, prompt.turn_id, &control) => {}
+                        }
+                    }
+                },
             }
         };
-        while let Ok(event) = events.try_recv() {
-            forward(event);
+        while let Ok(frame) = events.try_recv() {
+            if let permissions::Frame::Event(event) = frame {
+                forward(event);
+            }
         }
 
         *clean = !terminal.cleanup_unconfirmed;
@@ -788,8 +804,8 @@ fn prompt_response(
     turn_usage: Option<TokenUsage>,
 ) -> PromptResponse {
     let counts = |u: TokenUsage| Usage::new(u.total_tokens, u.prompt_tokens, u.completion_tokens);
-    // Keep the cumulative ACP field compatible. Only the current runner
-    // knows this prompt's usage, including all of its tool rounds.
+    // Keep the cumulative ACP field compatible. Turn usage comes from the
+    // exact runners of this prompt, including approval continuations.
     let mut result = PromptResponse::new(stop).usage(session_usage.map(counts));
     if let Some(turn) = turn_usage.filter(|_| stop != StopReason::Cancelled) {
         result.meta = Some(serde_json::Map::from_iter([(
@@ -820,6 +836,13 @@ fn correlate(
     announced: &mut HashSet<ToolCallId>,
     update: SessionUpdate,
 ) -> impl Iterator<Item = SessionUpdate> {
+    // Replaying an approved tool resumes the original pending call.
+    let update = match update {
+        SessionUpdate::ToolCall(call) if announced.contains(&call.tool_call_id) => {
+            SessionUpdate::ToolCallUpdate(call.into())
+        }
+        update => update,
+    };
     let introduction = match &update {
         SessionUpdate::ToolCall(call) => {
             announced.insert(call.tool_call_id.clone());

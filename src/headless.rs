@@ -325,7 +325,8 @@ struct RunControl {
     artifact_root: Option<PathBuf>,
     // Isolated ACP keeps settings and session data in different private roots.
     settings_root: Option<PathBuf>,
-    events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    events: Option<mpsc::UnboundedSender<acp::permissions::Frame>>,
+    ask_client: bool,
     cancellation: CancellationToken,
 }
 
@@ -1329,7 +1330,7 @@ async fn run_session(
         admission_us = admission_started.elapsed().as_micros() as u64, "Initial execution requested");
     // Retain this runner's receipt if a follow-on activation replaces the
     // live runner before the execution tree becomes quiescent.
-    let runner = if let Some(response) =
+    let mut runner = if let Some(response) =
         response.filter(|_| output.is_machine() || terminal.artifacts.is_some())
     {
         let accepted = body::to_bytes(response.into_body())
@@ -1353,6 +1354,21 @@ async fn run_session(
         None
     };
 
+    // A resumed approval can start a new runner for this same prompt.
+    // Fold each retired receipt once without retaining past runners or
+    // borrowing another activation's usage from the session.
+    let mut counted_runs = std::collections::HashSet::new();
+    let mut turn_usage = None;
+    let mut record_usage = |runner: &bamboo_server::app_state::AgentRunner| {
+        if let Some(usage) = runner.terminal_usage() {
+            if counted_runs.insert(runner.run_id.clone()) {
+                turn_usage
+                    .get_or_insert_with(TokenUsage::default)
+                    .add_assign(usage);
+            }
+        }
+    };
+
     // ---- drive the run ----
     // Drain each execution segment to quiescence. When the run pauses on a
     // pending question (e.g. a permission gate, since headless has no UI
@@ -1367,6 +1383,7 @@ async fn run_session(
     let mut checked_stranded_review = false;
     'run: loop {
         let mut saw_terminal = false;
+        let mut requested_approvals = std::collections::HashSet::new();
         let mut last_event = Instant::now();
         let mut poll = tokio::time::interval(Duration::from_millis(400));
         let started = Instant::now();
@@ -1402,7 +1419,12 @@ async fn run_session(
                                 artifacts.observe(&event);
                             }
                             if let Some(events) = &control.events {
-                                let _ = events.send(event.clone());
+                                if control.ask_client {
+                                    if let AgentEvent::ToolApprovalRequested { tool_call_id, .. } = &event {
+                                        requested_approvals.insert(tool_call_id.clone());
+                                    }
+                                }
+                                let _ = events.send(acp::permissions::Frame::Event(event.clone()));
                             }
                             if let Ok(value) = serde_json::to_value(&event) {
                                 match value["type"].as_str().unwrap_or("") {
@@ -1501,9 +1523,13 @@ async fn run_session(
             }
         }
 
-        // Segment quiescent. Stop on error or when using machine output.
-        // Otherwise resume through a pending question if one is parked, else done.
-        if cancelled || exit.is_err() || output.is_machine() || terminal.stdout_failed {
+        // Only an explicitly trusted ACP client can answer a gate from this segment.
+        let ask_client = output == OutputMode::Protocol && control.ask_client;
+        if cancelled
+            || exit.is_err()
+            || terminal.stdout_failed
+            || (output.is_machine() && (!ask_client || requested_approvals.is_empty()))
+        {
             break 'run;
         }
         let (pending, approval) =
@@ -1521,7 +1547,24 @@ async fn run_session(
                 }
             };
 
-        let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
+        let answer = async {
+            if ask_client {
+                if !requested_approvals.contains(&pending.tool_call_id) {
+                    return None;
+                }
+                acp::permissions::ask(
+                    control,
+                    &session_id,
+                    &prompt_id,
+                    &pending,
+                    approval.as_ref()?,
+                )
+                .await
+            } else {
+                prompt_pending_response(&pending).await
+            }
+        };
+        let response = match before_stop(&mut stop, answer).await {
             Ok(response) => response,
             Err(expired) => {
                 timed_out = expired;
@@ -1547,6 +1590,7 @@ async fn run_session(
                 break 'run;
             }
         };
+        let denied = ask_client && response == "Deny";
         let respond = Box::pin(async {
             if let Some(decision) = decision {
                 use actix_web::ResponseError;
@@ -1599,8 +1643,36 @@ async fn run_session(
                         .as_ref()
                         .and_then(|r| r["auto_resume_status"].as_str())
                     {
-                        Some("started" | "already_running") => {}
-                        Some("completed") => break 'run,
+                        Some(status @ ("started" | "already_running" | "completed")) => {
+                            // A denial has no replay to emit the final tool event.
+                            if denied {
+                                if let Some(events) = &control.events {
+                                    let _ = events.send(acp::permissions::Frame::Event(
+                                        AgentEvent::ToolError {
+                                            tool_call_id: pending.tool_call_id.clone(),
+                                            error: "Permission denied".into(),
+                                        },
+                                    ));
+                                }
+                            }
+                            if status == "completed" {
+                                break 'run;
+                            }
+                            if ask_client {
+                                if let Some(previous) = runner.take() {
+                                    record_usage(&previous);
+                                }
+                                let resumed =
+                                    result.as_ref().and_then(|r| r["resume"]["run_id"].as_str());
+                                runner = data
+                                    .agent_runners
+                                    .read()
+                                    .await
+                                    .get(&session_id)
+                                    .filter(|r| Some(r.run_id.as_str()) == resumed)
+                                    .cloned();
+                            }
+                        }
                         _ => {
                             exit=Err("Permission decision returned without a confirmed resume. Check the saved session.".into());
                             break 'run;
@@ -1724,7 +1796,10 @@ async fn run_session(
         terminal.artifact_session = final_session;
     }
     if output.is_machine() || terminal.artifacts.is_some() {
-        terminal.usage = runner.and_then(|runner| runner.terminal_usage());
+        if let Some(last) = runner {
+            record_usage(&last);
+        }
+        terminal.usage = turn_usage;
     }
     if output.is_machine() {
         terminal.reply = final_reply;

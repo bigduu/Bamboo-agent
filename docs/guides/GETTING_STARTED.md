@@ -779,6 +779,28 @@ and tool calls. Use Bamboo settings for permissions, skills and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Decide tool requests in an editor
+
+Start `bamboo acp --ask-client` only with a trusted editor that shows the
+requested operation and obtains a decision from the user. This lets that
+stdio client decide individual tool requests in its live sessions. Without
+the flag an approval still pauses the run and the prompt returns an error.
+
+- Keep the original `session/prompt` open while handling
+  `session/request_permission`. Show the Host question for that session
+  and tool call. Return the exact offered `optionId` for `allow_once` or
+  `reject_once`. Never cache option IDs or resubmit the prompt.
+- Approval resumes the parked operation through Bamboo's normal checks.
+  Rejection skips the operation and reports a failed tool. Neither choice
+  creates a rule. Clarification questions stay with their existing owner.
+- Cancel the prompt with `session/cancel` and answer outstanding requests
+  with the `cancelled` outcome. Disconnection, invalid replies and clients
+  without permission support cannot authorize a tool. A prompt's
+  `--timeout` continues to run during review.
+- For an unanswered editor request Bamboo sends one pending update after
+  15 minutes and denies that operation once after 30 minutes if still
+  available. Earlier Host limits apply.
+
 #### Select a Project and limit native reads
 
 For a registered workspace, start the client with `bamboo acp --project-id ID`.
