@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 pub(super) struct Revision {
     pub(super) number: u32,
     inputs: BTreeMap<usize, u32>,
+    format_used: bool,
     pub(super) needs_review: bool,
 }
 
@@ -148,6 +149,17 @@ impl Wave<'_> {
         Some(Refresh { id, message })
     }
 
+    pub(super) fn format_due(&self, index: usize) -> bool {
+        self.results.get(&index).is_some_and(|row| {
+            !row.revision.format_used
+                && self
+                    .dispatch
+                    .repair_format
+                    .contains(&self.plan.items[index].id)
+                && verification::integer(&row.text).is_none()
+        })
+    }
+
     pub(super) fn accept(&mut self, index: usize, result: ResultRow) -> Option<()> {
         self.record(index, result, false)
     }
@@ -170,6 +182,12 @@ impl Wave<'_> {
         if inputs.keys().any(|i| invalid.contains(i)) {
             return None;
         }
+        let repairing = !amendment && !invalid.contains(&index) && self.format_due(index);
+        let format_used = repairing
+            || self
+                .results
+                .get(&index)
+                .is_some_and(|r| r.revision.format_used);
         let number = match self.results.get(&index) {
             None if !amendment => 1,
             Some(old)
@@ -181,7 +199,8 @@ impl Wave<'_> {
                     && (if amendment {
                         !invalid.contains(&index)
                     } else {
-                        invalid.contains(&index)
+                        repairing
+                            || invalid.contains(&index)
                             || (old.revision.number == 1
                                 && self.dispatch.correction(&task.id).is_some())
                     }) =>
@@ -193,7 +212,8 @@ impl Wave<'_> {
         result.revision = Revision {
             number,
             inputs,
-            needs_review: amendment || invalid.contains(&index),
+            format_used,
+            needs_review: repairing || amendment || invalid.contains(&index),
         };
         self.results.insert(index, result);
         Some(())

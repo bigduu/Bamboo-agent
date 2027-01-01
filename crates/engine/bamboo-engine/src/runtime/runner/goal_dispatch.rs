@@ -37,6 +37,9 @@ struct Dispatch {
     mode: String,
     #[serde(default)]
     rework: Vec<Correction>,
+    // Only the authenticated first input grants this, never Task arguments.
+    #[serde(skip)]
+    repair_format: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +341,7 @@ impl Wave<'_> {
         }
         let invalid = self.stale()?;
         let mut redo = vec![];
+        let mut formats = vec![];
         for (&index, result) in &self.results {
             let item = projected.get_mut(index)?;
             if invalid.contains(&index) {
@@ -354,9 +358,16 @@ impl Wave<'_> {
                     })
             {
                 redo.push(index);
+            } else if self.format_due(index) {
+                formats.push(index);
             } else {
                 item.status = TaskItemStatus::Completed;
             }
+        }
+        // An amendment can invalidate a malformed descendant in the same wave.
+        // Settle it first so only a current result consumes the format allowance.
+        if redo.is_empty() {
+            redo = formats;
         }
         let graph = TaskGraph::new(&projected);
         graph.validate().ok()?;
@@ -384,11 +395,17 @@ impl Wave<'_> {
                 args["message"] = json!(refresh.message);
                 call_id = refresh.id;
             } else if let Some(prior) = self.results.get(&i) {
-                let correction = &self.dispatch.correction(&item.id)?.message;
-                args["target"] = json!(prior.actor);
-                args["message"] = json!(format!(
-                    "{PREFIX}Correction for the same task. {correction}"
-                ));
+                if self.format_due(i) {
+                    call_id = format!("goal_{}_{}_format_{}", self.key, i, prior.revision.number);
+                    args["target"] = json!(prior.actor);
+                    args["message"]=json!(format!("{PREFIX}Format repair for your latest result. Preserve the same value. Reply only with its canonical signed decimal integer, without a plus sign, leading zeros, expression, units or prose."));
+                } else {
+                    let correction = &self.dispatch.correction(&item.id)?.message;
+                    args["target"] = json!(prior.actor);
+                    args["message"] = json!(format!(
+                        "{PREFIX}Correction for the same task. {correction}"
+                    ));
+                }
             } else {
                 let mut msg = format!("{PREFIX}{}", item.description);
                 if !item.depends_on.is_empty() {
@@ -702,6 +719,7 @@ mod tests {
             targets: vec!["sum".into()],
             verify_results,
             rework: vec![],
+            repair_format: vec![],
         }
         .snapshot(&source)
         .unwrap();
@@ -840,6 +858,7 @@ mod tests {
             dispatch: Dispatch {
                 mode: "ready".into(),
                 rework: vec![],
+                repair_format: vec![],
             },
             key: "job".into(),
             results: BTreeMap::new(),
@@ -868,6 +887,7 @@ mod tests {
             dispatch: Dispatch {
                 mode: "ready".into(),
                 rework: vec![],
+                repair_format: vec![],
             },
             key: wave.key.clone(),
             results: std::mem::take(&mut wave.results),
@@ -956,6 +976,7 @@ mod tests {
             dispatch: Dispatch {
                 mode: "ready".into(),
                 rework: vec![],
+                repair_format: vec![],
             },
             key: "job".into(),
             results: BTreeMap::new(),
@@ -1056,6 +1077,77 @@ mod tests {
         let latest = second_store.load_session(&root.id).await.unwrap().unwrap();
         assert_eq!(latest.task_list_version_meta().as_deref(), Some("9"));
         assert_eq!(latest.task_list.unwrap().items[0].notes, "Manager decision");
+    }
+
+    #[test]
+    fn format_repair_is_single_use_and_requires_the_same_worker_before_dependents() {
+        let (mut args, plan) = plan();
+        args["dispatch"] = json!({"mode":"ready","repair_format":["sum"]});
+        assert!(Dispatch::parse(&args, &plan).is_none());
+        args["dispatch"] = json!({"mode":"ready"});
+        for reply in ["5", "2 + 3 = 5"] {
+            let mut w = Wave {
+                plan: &plan,
+                dispatch: Dispatch::parse(&args, &plan).unwrap(),
+                key: "key".into(),
+                results: BTreeMap::new(),
+            };
+            w.accept(0, result("a", "2", false)).unwrap();
+            w.accept(1, result("b", "3", false)).unwrap();
+            w.accept(2, result("sum", "2 + 3 = 5", false)).unwrap();
+            assert_eq!(w.ready().unwrap()[0].0, 3);
+            w.dispatch.repair_format = vec!["sum".into()];
+            let pending = w.ready().unwrap();
+            let [(2, call)] = pending.as_slice() else {
+                panic!("expected a single format repair")
+            };
+            let request: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(request["target"], "sum");
+            assert!(request["message"]
+                .as_str()
+                .unwrap()
+                .contains("Format repair"));
+            assert!(!call.function.arguments.contains("2 + 3 = 5"));
+            assert_eq!(w.ready().unwrap(), pending);
+            assert!(w.accept(2, result("other", reply, true)).is_none());
+            assert!(w.accept(2, result("sum", reply, false)).is_none());
+            w.accept(2, result("sum", reply, true)).unwrap();
+            assert!(!w.format_due(2));
+            assert_eq!(w.ready().unwrap()[0].0, 3);
+            assert_eq!(w.results[&2].revision.number, 2);
+            assert_eq!(w.input_data(3).unwrap(), json!({"sum":reply}).to_string());
+        }
+    }
+
+    #[test]
+    fn canonical_mismatch_is_never_a_format_retry_and_amendments_supersede_stale_work() {
+        let (mut args, plan) = plan();
+        args["dispatch"]["rework"][0]["after_results"] = json!(true);
+        let mut w = Wave {
+            plan: &plan,
+            dispatch: Dispatch::parse(&args, &plan).unwrap(),
+            key: "job".into(),
+            results: BTreeMap::new(),
+        };
+        w.dispatch.repair_format = vec!["b".into(), "end".into()];
+        w.accept(0, result("a", "2", false)).unwrap();
+        w.accept(1, result("b", "-100", false)).unwrap();
+        assert_eq!(w.ready().unwrap()[0].0, 2);
+        w.accept(2, result("sum", "5", false)).unwrap();
+        w.accept(3, result("end", "answer: 5", false)).unwrap();
+        let first = w.ready().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0);
+        w.accept(0, result("a", "4", true)).unwrap();
+        assert_eq!(w.ready().unwrap()[0].0, 2);
+        w.accept(2, result("sum", "7", true)).unwrap();
+        assert!(w.ready().unwrap()[0]
+            .1
+            .function
+            .arguments
+            .contains("Recompute"));
+        w.accept(3, result("end", "7", true)).unwrap();
+        assert!(w.ready().unwrap().is_empty());
     }
 
     #[test]

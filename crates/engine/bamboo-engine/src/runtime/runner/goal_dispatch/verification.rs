@@ -144,7 +144,7 @@ pub(in crate::runtime::runner) async fn retract_unreported(
     Ok(())
 }
 
-fn integer(text: &str) -> Option<i64> {
+pub(super) fn integer(text: &str) -> Option<i64> {
     let value = text.parse::<i64>().ok()?;
     (value.to_string() == text).then_some(value)
 }
