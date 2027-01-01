@@ -22,6 +22,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
   result or revoke consent. Dispatch still requires manual resume (#5373).
 - Deliver verified read-only Goal results directly from the Supervisor Inbox
   when a turn contains only eligible receipts (#5579).
+- Preserve an explicit HOLD and its observed value in Supervisor replies
+  backed by a verified Host receipt (#5599).
 - Let a new local member with an explicit project or global profile assign
   an inspection to a built-in explorer or reviewer and wait for its result.
   The inspector gets a subset of the member's file tools. Both keep their

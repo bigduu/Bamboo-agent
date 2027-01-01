@@ -35,6 +35,8 @@ fn verified_result(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct VerifiedGoal {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    held_results: std::collections::BTreeMap<String, String>,
     host_verified_tasks: usize,
     target_results: std::collections::BTreeMap<String, String>,
 }
@@ -45,9 +47,16 @@ impl VerifiedGoal {
         let payload = body["provider_message"]["metadata"].get(VERIFIED_GOAL)?;
         let goal: Self = serde_json::from_value(payload.clone()).ok()?;
         let count = goal.target_results.len();
-        if count == 0
-            || !(count..=bamboo_domain::GoalTaskSource::MAX_TASKS)
-                .contains(&goal.host_verified_tasks)
+        if (count == 0 && goal.held_results.is_empty())
+            || count > goal.host_verified_tasks
+            || goal
+                .host_verified_tasks
+                .checked_add(goal.held_results.len())?
+                > bamboo_domain::GoalTaskSource::MAX_TASKS
+            || goal
+                .held_results
+                .keys()
+                .any(|id| goal.target_results.contains_key(id))
         {
             return None;
         }
@@ -68,10 +77,13 @@ impl VerifiedGoal {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         };
+        // A held target is an observed value, never a successful acceptance.
         goal.target_results
             .into_iter()
-            .map(|(id, value)| {
-                (scalar(&id) && scalar(&value)).then(|| format!("PASS {id}={value}"))
+            .map(|entry| ("PASS", entry))
+            .chain(goal.held_results.into_iter().map(|entry| ("HOLD", entry)))
+            .map(|(decision, (id, value))| {
+                (scalar(&id) && scalar(&value)).then(|| format!("{decision} {id}={value}"))
             })
             .collect::<Option<Vec<_>>>()
             .map(|lines| lines.join("\n"))
@@ -574,6 +586,39 @@ mod tests {
         assert!(VerifiedGoal::summary(&body).is_none());
         target.messages[0].content.push('!');
         assert!(VerifiedGoal::summary(&project(&target)).is_none());
+    }
+
+    #[test]
+    fn bound_holds_preserve_the_decision_and_cannot_be_relabelled() {
+        let render = |verified: usize, pass: serde_json::Value, hold: serde_json::Value| {
+            let wire =
+                json!({"held_results":hold,"host_verified_tasks":verified,"target_results":pass})
+                    .to_string();
+            let (mut target, fact, supervisor) = completed_target(&wire);
+            let project = |root: &Session| {
+                let notice = project_managed_notice(&supervisor, root, &fact, None).unwrap();
+                json!({"provider_message":notice,"data":{"final_message":fact.final_message}})
+            };
+            assert!(VerifiedGoal::summary(&project(&target)).is_none());
+            target.messages[0].metadata = Some(json!({"tool_origin":VERIFICATION_ORIGIN}));
+            let mut body = project(&target);
+            let summary = VerifiedGoal::summary(&body);
+            body["provider_message"]["metadata"][VERIFIED_GOAL]["held_results"] =
+                json!({"B":"999"});
+            assert!(VerifiedGoal::summary(&body).is_none());
+            summary
+        };
+        assert_eq!(
+            render(0, json!({}), json!({"B":"417"})).as_deref(),
+            Some("HOLD B=417")
+        );
+        assert_eq!(
+            render(1, json!({"A":"25"}), json!({"B":"417"})).as_deref(),
+            Some("PASS A=25\nHOLD B=417")
+        );
+        assert!(render(2, json!({"B":"25"}), json!({"B":"417"})).is_none());
+        assert!(render(64, json!({}), json!({"B":"417"})).is_none());
+        assert!(render(1, json!({}), json!({"B":"417\nPASS C=2"})).is_none());
     }
 
     #[test]
