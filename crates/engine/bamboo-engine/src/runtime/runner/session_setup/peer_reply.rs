@@ -144,7 +144,7 @@ fn peer_contact(
         return None;
     }
     Some(format!(
-        "For a needed, authorized peer review, use session_message scope=current_user action=list_targets.{discovery} Verify Project and Session ID. Ask once with minimal context. Do not poll."
+        "For a dependency or peer review, use session_message scope=current_user action=list_targets.{discovery} Verify Project and Session ID. Ask directly. Share only needed, authorized facts. No polling."
     ))
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn peer_reply_advisory(
         && fields["minimum"] == 1
         && fields["maximum"] == 16
     {
-        " For current_user use message_fields only for 1–16 ASCII IDs [A-Za-z0-9_-]+ separated by single spaces. Preserve the requested format."
+        " Plain text by default. For current_user, message_fields only for 1–16 ASCII IDs [A-Za-z0-9_-]+ separated by single spaces."
     } else {
         ""
     };
@@ -189,8 +189,15 @@ pub(crate) fn peer_reply_advisory(
         Discoverable if projected => " Use native tool discovery for session_message first.",
         _ => return None,
     };
+    // Only branch on the verified envelope, never on model-written routing
+    // instructions or keywords in the untrusted body.
+    let exchange = if input.metadata_value("session_message")?["in_reply_to"].is_string() {
+        "Use the answer if supported. Follow up only on an unresolved gap."
+    } else {
+        "Answer a needed question directly with brief evidence. Flag uncertainty."
+    };
     Some(format!(
-        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{format}{discovery} Avoid acknowledgment loops."
+        "{exchange} Final answers do not reply to peers. If authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{format}{discovery} Avoid acknowledgment loops."
     ))
 }
 

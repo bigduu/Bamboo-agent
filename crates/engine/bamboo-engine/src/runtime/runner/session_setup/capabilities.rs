@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 #[path = "worker_assignment.rs"]
 mod worker_assignment;
+pub(crate) use worker_assignment::ActiveWorkers;
 
 #[path = "peer_reply.rs"]
 mod peer_reply;
@@ -116,6 +117,7 @@ pub(crate) async fn round_schemas(
             .unwrap_or(false);
         }
     }
+    config.active_workers = ActiveWorkers::observe(session, config, tools, &schemas).await;
     config.prior_team.clear();
     if let Some(port) = config
         .team_observer
@@ -742,10 +744,18 @@ pub(crate) fn guidance(
             768 + (board_end - board_position),
         );
     }
+    let short = " Share dependent work by team_board key.";
+    if let Some(workers) = &config.active_workers {
+        workers.append(
+            &routes,
+            config,
+            &mut content,
+            768 + (board_end - board_position).saturating_sub(short.len()),
+        );
+    }
     // Keep the live capability facts and discovery instructions intact when
     // a task or project already fills most of the 768-byte guide.
     if content.len() > 768 && board_end > board_position {
-        let short = " Share dependent work by team_board key.";
         let spare = 768usize.saturating_sub(content.len() - (board_end - board_position));
         content.replace_range(
             board_position..board_end,

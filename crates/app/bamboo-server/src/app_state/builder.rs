@@ -973,6 +973,15 @@ impl AppState {
             session_activation_router.clone(),
         );
         let official_plugins = Arc::new(crate::handlers::agent::plugin::OfficialPlugins::default());
+        let directory = Arc::new(
+            super::running_session_directory::ProjectRunningSessionDirectory {
+                storage: storage.clone(),
+                messenger: session_messenger.clone(),
+                router: session_activation_router.clone(),
+                runners: agent_runners.clone(),
+                scheduler: Default::default(),
+            },
+        );
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -994,8 +1003,7 @@ impl AppState {
                 .clone()
                 .with_interactive_activation(official_plugins.clone()),
             session_messenger.clone(),
-            agent_runners.clone(),
-            session_activation_router.clone(),
+            directory.clone(),
             Some(root_creator.caller_port()),
             tickets.managed_work_service(),
             diagnostics.clone(),
@@ -1324,6 +1332,10 @@ impl AppState {
                 ),
             )),
         );
+        directory
+            .scheduler
+            .set(Arc::downgrade(&spawn_scheduler))
+            .expect("running directory is assembled once");
         child_completion_coordinator
             .set_spawn_scheduler(&spawn_scheduler)
             .await;

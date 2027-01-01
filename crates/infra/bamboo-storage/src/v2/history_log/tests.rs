@@ -3,6 +3,28 @@ use crate::v2::{durable_atomic_write_blocking, DurableWritePhase, SessionStoreV2
 use bamboo_domain::{Message, Session, Storage};
 
 #[test]
+fn history_rows_reserve_space_for_assistant_reasoning() -> io::Result<()> {
+    let mut session = Session::new("reasoning-rows", "model");
+    for _ in 0..8 {
+        session.add_message(Message::assistant_with_reasoning(
+            "answer",
+            None,
+            Some("r".repeat(16 * 1024)),
+        ));
+    }
+    let mut expected = Vec::new();
+    for message in &session.messages {
+        serde_json::to_writer(&mut expected, message)?;
+        expected.push(b'\n');
+    }
+    let (_, rows) = encode_session(&mut session)?;
+    assert_eq!(rows, expected);
+    // These plain strings should fit the text estimate plus the usual envelope.
+    assert!(rows.capacity() <= rows.len() + session.messages.len() * 256);
+    Ok(())
+}
+
+#[test]
 fn escaped_rows_retained_after_excess_reservation() -> io::Result<()> {
     let mut session = Session::new("rows", "model");
     session.add_message(Message::user("a\"b\n".repeat(32 * 1024)));
