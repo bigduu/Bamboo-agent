@@ -40,7 +40,7 @@ hex = "0.4"
 bamboo-storage = { path = "../../infra/bamboo-storage", features = ["test-utils"] }
 bamboo-domain = { path = "../../core/bamboo-domain", features = ["test-utils"] }
 bamboo-metrics = { path = "../../infra/bamboo-metrics" }
-jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
+jsonschema = { version = "0.68.0", default-features = false, features = ["idna"] }
 bamboo-config = { path = "../../infra/bamboo-config", features = ["test-utils"] }
 tempfile = "3"
 futures = "0.3"
