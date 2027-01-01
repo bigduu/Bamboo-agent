@@ -382,6 +382,8 @@ pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadlin
 /// One request can be prepared more than once while checkpoints converge.
 #[derive(Default)]
 pub(super) struct RoundPreparation {
+    pub(super) task_progress:
+        Option<bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     pub deadline: RoundSummaryDeadline,
     semantic: bamboo_compression::retrieval_window::SemanticRecovery,
     // Standalone fits and evidence selection need a projection before returning.
@@ -997,11 +999,12 @@ async fn checkpoint_retrieval_overflow_prompt_degradation(
 
 fn build_compression_context_blocks(
     session: &Session,
+    progress: Option<&bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     app_data_dir: Option<&std::path::Path>,
 ) -> Vec<ContextBlock> {
     let mut blocks = Vec::new();
     blocks.extend(build_active_workflow_context_block(session));
-    blocks.extend(build_task_list_context_block(session));
+    blocks.extend(build_task_list_context_block(session, progress));
     blocks.extend(build_external_memory_context_block(session));
     blocks.extend(build_project_resources_context_block(session));
     // Plan blocks come straight from session state, not reparsed markers.
@@ -1416,6 +1419,7 @@ async fn build_retrieval_window_accounting_frame(
         model_name,
         tool_schemas,
         llm,
+        ..
     } = projection;
     let active_messages = active_messages_for_budget(session);
     let mut active_ids = HashSet::new();
@@ -1681,6 +1685,7 @@ async fn prepare_retrieval_window(
         model_name,
         tool_schemas,
         llm,
+        ..
     } = projection;
     let budget = config
         .context_management
@@ -2283,6 +2288,7 @@ async fn projected_summary_request_tokens(
         model_name,
         tool_schemas,
         llm,
+        ..
     } = projection;
     let mut staged = Box::new(session.clone());
     apply_compression_plan(&mut staged, plan.clone());
