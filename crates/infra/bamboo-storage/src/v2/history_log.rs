@@ -272,10 +272,14 @@ impl quick_cache::Weighter<Uuid, Arc<Verified>> for Weight {
         }
     }
 }
+const HISTORY_CACHE_BYTES: usize = 48 * 1024 * 1024;
+
 // The first argument estimates the item count for sharding. The actual
 // admission and eviction budget charges owned capacity or borrowed row bytes.
 static RECENT: LazyLock<quick_cache::sync::Cache<Uuid, Arc<Verified>, Weight>> =
-    LazyLock::new(|| quick_cache::sync::Cache::with_weighter(4, 48 * 1024 * 1024, Weight));
+    LazyLock::new(|| {
+        quick_cache::sync::Cache::with_weighter(4, HISTORY_CACHE_BYTES as u64, Weight)
+    });
 
 fn checksum(hash: &Context) -> String {
     hex::encode(hash.clone().finish().as_ref())
@@ -296,8 +300,19 @@ fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
     prefix
 }
 
+// Escaping quotes and newlines can double the allocation beyond the row
+// budget even when the serialized transcript still fits. Compact only on
+// this miss path and charge the capacity the allocator actually returns.
+fn rows_for_cache(mut bytes: Vec<u8>, budget: usize) -> Option<Vec<u8>> {
+    let eligible = 64 * 1024..=budget;
+    if bytes.capacity() > budget && eligible.contains(&bytes.len()) {
+        bytes.shrink_to_fit();
+    }
+    eligible.contains(&bytes.capacity()).then_some(bytes)
+}
+
 fn cache_rows(generation: Uuid, bytes: Vec<u8>, hash: Context) {
-    if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
+    if let Some(bytes) = rows_for_cache(bytes, HISTORY_CACHE_BYTES) {
         RECENT.insert(
             generation,
             Arc::new(Verified {

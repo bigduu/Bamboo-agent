@@ -2,6 +2,31 @@ use super::*;
 use crate::v2::{durable_atomic_write_blocking, DurableWritePhase, SessionStoreV2};
 use bamboo_domain::{Message, Session, Storage};
 
+#[test]
+fn escaped_rows_retained_after_excess_reservation() -> io::Result<()> {
+    let mut session = Session::new("rows", "model");
+    session.add_message(Message::user("a\"b\n".repeat(32 * 1024)));
+    let (_, rows) = encode_session(&mut session)?;
+    let budget = rows.len();
+    let mut inflated = Vec::with_capacity(budget + 1);
+    inflated.extend_from_slice(&rows);
+    let retained = rows_for_cache(inflated, budget).expect("encoded rows fit the budget");
+    assert_eq!(retained, rows);
+    assert_eq!(retained.capacity(), budget);
+    assert!(rows_for_cache(retained, budget - 1).is_none());
+    Ok(())
+}
+
+#[test]
+fn ordinary_row_allocations_keep_their_capacity() {
+    let mut rows = Vec::with_capacity(128 * 1024);
+    rows.resize(96 * 1024, b'x');
+    let capacity = rows.capacity();
+    let retained = rows_for_cache(rows, capacity).unwrap();
+    assert_eq!(retained.capacity(), capacity);
+    assert!(rows_for_cache(vec![0; 1024], capacity).is_none());
+}
+
 fn stream(main: &Path, kind: Stream) -> PathBuf {
     let bytes = fs::read(main).unwrap();
     let (_, raw) = fields(&bytes)
