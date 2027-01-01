@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::input_guard::normalize_required_text;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
-use bamboo_domain::trim_optional_string;
 use bamboo_domain::{task_status_label, TaskEvidence, TaskItem, TaskItemStatus, TaskList};
+use bamboo_domain::{trim_nonempty, trim_optional_string};
 use bamboo_domain::{TaskPhase, TaskPriority};
 use serde::Deserialize;
 use serde_json::json;
@@ -125,20 +125,18 @@ fn normalize_string_list(values: Vec<String>) -> Vec<String> {
     normalized
 }
 
-fn parse_requested_task_id(
-    id: Option<String>,
-    task_id: Option<String>,
-) -> Result<Option<String>, ToolError> {
-    let id = trim_optional_string(id);
-    let task_id = trim_optional_string(task_id);
-    match (id, task_id) {
-        (Some(id), Some(task_id)) if id != task_id => Err(ToolError::InvalidArguments(format!(
-            "Conflicting task identifiers in tasks[]: id='{}' does not match taskId='{}'",
-            id, task_id
+fn requested_task_id(
+    index: usize,
+    task: &TaskWriteItem,
+) -> Result<Option<(&'static str, &str)>, ToolError> {
+    let id = task.id.as_deref().and_then(trim_nonempty);
+    let alias = task.task_id.as_deref().and_then(trim_nonempty);
+    match (id, alias) {
+        (Some(id), Some(alias)) if id != alias => Err(ToolError::InvalidArguments(format!(
+            "Conflicting task identifiers at tasks[{index}].id and tasks[{index}].taskId ('{id}' and '{alias}')"
         ))),
-        (Some(id), Some(_)) => Ok(Some(id)),
-        (Some(id), None) => Ok(Some(id)),
-        (None, Some(task_id)) => Ok(Some(task_id)),
+        (Some(id), _) => Ok(Some(("id", id))),
+        (None, Some(alias)) => Ok(Some(("taskId", alias))),
         (None, None) => Ok(None),
     }
 }
@@ -190,22 +188,24 @@ fn update_task_statuses(
         })?
         .clone();
     let mut updated_ids = HashSet::new();
-    for update in updates {
-        let id = normalize_required_text(Some(update.id), "updates[].id")?;
+    for (index, update) in updates.into_iter().enumerate() {
+        let id = normalize_required_text(Some(update.id), &format!("updates[{index}].id"))?;
         let mut matching = list.items.iter_mut().filter(|item| item.id == id);
-        let item = matching
-            .next()
-            .ok_or_else(|| ToolError::InvalidArguments(format!("Unknown Task step ID '{id}'")))?;
+        let item = matching.next().ok_or_else(|| {
+            ToolError::InvalidArguments(format!(
+                "Unknown Task step ID '{id}' at updates[{index}].id"
+            ))
+        })?;
         if matching.next().is_some() || !updated_ids.insert(id.clone()) {
             return Err(ToolError::InvalidArguments(format!(
-                "Task status update requires a unique step ID: '{id}'"
+                "Task status update requires a unique step ID at updates[{index}].id (got '{id}')"
             )));
         }
         if item.status != update.status && update.status == TaskItemStatus::Completed {
             if let Some(gap) = completion_gap(&item.completion_criteria, &update.criteria_met) {
                 let details = gap.diagnostic();
                 return Err(ToolError::InvalidArguments(format!(
-                    "Task step '{id}' is {}. Include missing completion criteria by ID in criteriaMet. unmatchedIndices are zero-based positions in criteriaMet. Put proof in evidence.\n{details}",
+                    "Task step '{id}' is {}. Include missing completion criteria by ID in updates[{index}].criteriaMet. unmatchedIndices are zero-based positions in criteriaMet. Put proof in evidence.\n{details}",
                     task_status_label(&item.status),
                 )));
             }
@@ -248,16 +248,17 @@ fn replacement_task_ids(
 ) -> Result<Vec<String>, ToolError> {
     let mut reserved = HashSet::new();
     let mut ids = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let id = parse_requested_task_id(task.id.clone(), task.task_id.clone())?;
-        if let Some(requested) = &id {
-            if !reserved.insert(requested.clone()) {
-                return Err(ToolError::InvalidArguments(format!(
-                    "Duplicate task id '{requested}' in tasks[] payload"
-                )));
-            }
+    for (index, task) in tasks.iter().enumerate() {
+        let Some((field, requested)) = requested_task_id(index, task)? else {
+            ids.push(None);
+            continue;
+        };
+        if !reserved.insert(requested.to_owned()) {
+            return Err(ToolError::InvalidArguments(format!(
+                "Duplicate task id '{requested}' at tasks[{index}].{field}"
+            )));
         }
-        ids.push(id);
+        ids.push(Some(requested.to_owned()));
     }
 
     // A later retained row has a stronger claim than an earlier positional rename.
@@ -418,8 +419,9 @@ impl TaskTool {
             .unwrap_or_default();
         let ids = replacement_task_ids(&items_source, existing_items)?;
         let mut items = Vec::with_capacity(items_source.len());
-        for (task, task_id) in items_source.into_iter().zip(ids) {
-            let description = normalize_required_text(Some(task.content), "tasks[].content")?;
+        for (index, (task, task_id)) in items_source.into_iter().zip(ids).enumerate() {
+            let description =
+                normalize_required_text(Some(task.content), &format!("tasks[{index}].content"))?;
             let status = match task.status.as_str() {
                 "pending" => TaskItemStatus::Pending,
                 "in_progress" => TaskItemStatus::InProgress,
@@ -427,7 +429,7 @@ impl TaskTool {
                 "blocked" => TaskItemStatus::Blocked,
                 _ => {
                     return Err(ToolError::InvalidArguments(format!(
-                        "Invalid task status '{}' (expected pending/in_progress/completed/blocked)",
+                        "Invalid task status '{}' at tasks[{index}].status (expected pending/in_progress/completed/blocked)",
                         task.status
                     )))
                 }
@@ -851,6 +853,66 @@ mod tests {
         let message = error.to_string();
         serde_json::from_str(message.lines().last().unwrap())
             .unwrap_or_else(|_| panic!("{message}"))
+    }
+
+    #[test]
+    fn task_replacement_errors_identify_the_input_row_and_field() {
+        let replace = |second| {
+            TaskTool::task_list_from_args(
+                &json!({"tasks":[{"id":"a","content":"First","status":"pending"}, second]}),
+                "session",
+            )
+        };
+        let valid = json!({"taskId":"b","content":"Second","status":"pending"});
+        for (key, value, path) in [
+            ("content", "  ", "tasks[1].content"),
+            ("status", "done", "tasks[1].status"),
+            ("taskId", " a ", "tasks[1].taskId"),
+            ("id", "c", "tasks[1].id"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(value);
+            let message = replace(invalid).unwrap_err().to_string();
+            assert!(message.contains(path), "{message}");
+        }
+        assert_eq!(replace(valid).unwrap().items[1].id, "b");
+    }
+
+    #[test]
+    fn task_update_errors_distinguish_the_row_from_criterion_positions() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"First","status":"pending"},
+                {"id":"b","content":"Second","status":"pending","completionCriteria":["tests"]}
+            ]}),
+            "session",
+        )
+        .unwrap();
+        let apply = |id: &str, criterion: &str| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"updates":[
+                    {"id":"a","status":"in_progress"},
+                    {"id":id,"status":"completed","criteriaMet":[criterion]}
+                ]}),
+                "session",
+                Some(&plan),
+                None,
+            )
+        };
+        for id in [" ", "missing", " a "] {
+            let message = apply(id, "c1").unwrap_err().to_string();
+            assert!(message.contains("updates[1].id"), "{message}");
+        }
+        let error = apply("b", "c2").unwrap_err();
+        assert!(
+            error.to_string().contains("updates[1].criteriaMet"),
+            "{error}"
+        );
+        assert_eq!(diagnostic(error)["unmatchedIndices"], json!([0]));
+        assert_eq!(plan.items[0].status, TaskItemStatus::Pending);
+        let updated = apply("b", "c1").unwrap();
+        assert_eq!(updated.items[0].status, TaskItemStatus::InProgress);
+        assert_eq!(updated.items[1].status, TaskItemStatus::Completed);
     }
 
     #[test]
