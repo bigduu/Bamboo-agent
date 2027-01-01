@@ -14,12 +14,12 @@ use std::path::PathBuf;
 const COST_ALLOCATION: &str = concat!(
     "Follow user limits and assignments. Batch independent Reads locally. ",
     "Use authorized delegation within budget when requested or when savings exceed handoff and recheck costs. ",
-    "Give the owner the scope and exact reply fields.",
+    "Ask for a brief answer with key evidence.",
 );
 const SERIAL_ALLOCATION: &str = concat!(
     "[Work split] The previous checks used serial Reads. Follow user limits and assignments. ",
     "If independent work justifies the cost, use authorized SubAgent chat within budget. ",
-    "Reuse a suitable member. Pass scope, entry and exact reply fields. Request only those fields or a blocker. ",
+    "Reuse a suitable member. Pass scope and entry. Ask for a brief answer with key evidence. ",
     "Work on a separate chain. Check gaps or conflicts.",
 );
 
