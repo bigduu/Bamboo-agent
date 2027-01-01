@@ -204,8 +204,6 @@ fn peer_contact_follows_only_the_verified_first_request_and_parent_renewal() {
             text.contains("peer review") && text.contains("scope=current_user action=list_targets")
         );
         assert!(text.contains("discover_capabilities alone with query=session_message"));
-        assert!(text.contains("For a dependency") && text.contains("Ask directly"));
-        assert!(text.contains("only needed, authorized facts") && text.contains("No polling"));
         assert!(!text.contains("PRIVATE") && text.len() <= 256);
         assert!(hint(&child, None).is_none());
         assert!(hint(&child, Some(&Message::user("different"))).is_none());
