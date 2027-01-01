@@ -534,7 +534,9 @@ mod tests {
             assert!(text.contains(&selected));
             assert_eq!(text.contains("STAGING-ONLY"), cycle < 26);
             assert_eq!(text.contains("HOLD-ALL"), (26..45).contains(&cycle));
-            let work = build_task_list_context_block(&session).unwrap().content;
+            let work = build_task_list_context_block(&session, None)
+                .unwrap()
+                .content;
             assert!(work.contains(if cycle < 20 {
                 "[ ] step-7"
             } else if cycle < 35 {

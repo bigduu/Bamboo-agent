@@ -784,9 +784,18 @@ pub(crate) fn build_instruction_overlay_context_block(session: &Session) -> Opti
     ))
 }
 
-pub(crate) fn build_task_list_context_block(session: &Session) -> Option<ContextBlock> {
+pub(crate) fn build_task_list_context_block(
+    session: &Session,
+    progress: Option<&bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
+) -> Option<ContextBlock> {
     use bamboo_orchestration::managed_session::goal;
-    let mut content = session.format_task_list_for_prompt();
+    let mut content = match (
+        progress.filter(|p| p.applies_to(session)),
+        session.own_task_list(),
+    ) {
+        (Some(progress), Some(list)) => progress.prompt(list),
+        _ => session.format_task_list_for_prompt(),
+    };
     if goal::active(session) {
         if let Some(wave) = session.task_list.as_ref().and_then(goal::progress) {
             content.push_str("\nHost task graph (IDs are data) ");
@@ -1304,25 +1313,29 @@ mod tests {
             )],
         ));
 
-        let block = build_task_list_context_block(&session).expect("task block should exist");
+        let block = build_task_list_context_block(&session, None).expect("task block should exist");
 
         assert_eq!(block.block_type, ContextBlockType::TaskSnapshot);
         assert_eq!(block.priority, ContextBlockPriority::High);
         assert!(block.content.contains("Current Task List"));
         assert!(block.content.contains("Implement prompt envelope"));
         session.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Pending;
-        assert!(build_task_list_context_block(&session)
+        assert!(build_task_list_context_block(&session, None)
             .unwrap()
             .content
             .contains("expected_version"));
         session.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Completed;
-        let finished = build_task_list_context_block(&session).unwrap().content;
+        let finished = build_task_list_context_block(&session, None)
+            .unwrap()
+            .content;
         session
             .metadata
             .insert("task_list_version".into(), "99".into());
         assert_eq!(
             finished,
-            build_task_list_context_block(&session).unwrap().content
+            build_task_list_context_block(&session, None)
+                .unwrap()
+                .content
         );
     }
 
