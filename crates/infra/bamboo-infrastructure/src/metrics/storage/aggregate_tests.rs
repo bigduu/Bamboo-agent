@@ -69,7 +69,16 @@ async fn tool_decisions_preserve_historical_gaps_filters_and_retention() {
          DROP TABLE tool_decision_rounds;",
         )
         .unwrap();
-    let storage = SqliteMetricsStorage::new(dir.path().join("metrics.db"));
+    let path = dir.path().join("metrics.db");
+    let reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let legacy = load_session_detail(&reader, "s").unwrap().unwrap();
+    assert_eq!(legacy.rounds[0].tool_decisions, None);
+    assert!(load_session_detail(&reader, "absent").unwrap().is_none());
+    assert!(reader.is_autocommit());
+    drop(reader);
+
+    let storage = SqliteMetricsStorage::new(path);
     storage.init().await.unwrap();
     let next = at() + chrono::Duration::days(1);
     for (id, model, time) in [
