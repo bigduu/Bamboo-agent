@@ -144,6 +144,26 @@ class SourceDocumentationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("docs/hidden-plan.md", result.stderr)
 
+    def test_stale_event_base_at_checkout_depth_two_requires_fresh_validation(self):
+        self.add("src/base.rs")
+        actual_base = self.save()
+        self.add("src/feature.rs")
+        head = self.save()
+        self.git("checkout", "-q", "--detach", actual_base)
+        self.git("merge", "-q", "--no-ff", "--no-edit", head)
+        source = self.repo
+        self.repo = source / "checkout"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("fetch", "-q", "--depth=2", source.as_uri(), "HEAD")
+        self.git("checkout", "-q", "--detach", "FETCH_HEAD")
+        rejected = self.check(pr_head=head)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("Stale PR event base.", rejected.stderr)
+        self.assertNotIn("Git exit 128", rejected.stderr)
+        self.assertEqual(self.check(base=actual_base, pr_head=head).returncode, 0)
+        self.assertNotEqual(self.check(base=actual_base, pr_head=actual_base).returncode, 0)
+
     def test_exact_merge_and_event_head_are_bound(self):
         self.add("src/check.rs")
         pr_head = self.save()

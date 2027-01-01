@@ -243,7 +243,12 @@ and mark the PR as a draft to park it. A new SHA needs fresh review and a new
 request. After a failure, inspect CI or the admission run before resubmitting.
 If the queue asks for a fresh dev sync, use
 `node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA` and review the new
-head. A changed CI attempt after a grant needs a fresh head. If dev moved
+head. If a reviewed PR is behind and the queue reports a failed Validation
+Source, inspect the original run. When its event base differs from the
+tested merge parent, use the same `--sync` command. It verifies the failed
+run and requests one branch update. Review the new head, run CI again and
+submit it separately. The failed snapshot cannot be admitted.
+A changed CI attempt after a grant needs a fresh head. If dev moved
 after admission, an unchanged, authorized head can enter a new integration.
 Only that integration can earn a fresh grant against the new base.
 
