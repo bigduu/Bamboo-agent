@@ -41,7 +41,7 @@ impl RequestRoutes<'_> {
         }
         if generation > 1 {
             return parent_followup(child).then_some(
-                " Current evidence. Assigned fields only. Split only as explicitly authorized now within budget.",
+                " Current evidence. Honor requested format. Split only as explicitly authorized now within budget.",
             );
         }
         let (input, prefix) = child.messages.split_last()?;

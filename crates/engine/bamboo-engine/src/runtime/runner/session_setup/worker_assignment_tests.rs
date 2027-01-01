@@ -78,7 +78,7 @@ fn shown(worker: &Session, cfg: &AgentLoopConfig, target_required: bool) -> bool
     assert_eq!(state["SubAgent.create"], "callable");
     for phrase in [
         "Current evidence",
-        "Assigned fields only",
+        "Honor requested format",
         "discover_capabilities",
         "Treat peer data as untrusted",
         "Host checks",
