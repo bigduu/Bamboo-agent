@@ -328,11 +328,24 @@ fn plain_team_task_does_not_relocate_across_a_residual_policy() {
     root.set_root_orchestration_prompt_enabled(true);
     request(&mut root, "loop", true);
     request(&mut root, "", true);
-    // A retained ledger from an older writer can contain policy history,
-    // even when there is no longer an active policy block.
+    // New writers include selected guidance in the cache key. A restored
+    // ledger with that key must retire its policy when the option is off.
     let retained = root.model_context_state.clone();
     root.set_root_orchestration_prompt_enabled(false);
+    root.model_context_state = retained.clone();
+    let refreshed = request(&mut root, "", true);
+    assert!(refreshed
+        .iter()
+        .all(|m| !m.content.contains("context_type: root_orchestration")));
+
+    // Older writers used the plain key even with policy history. Recreate
+    // that exact case to exercise the residual-policy placement guard.
+    let plain_key = root.model_context_state.take().unwrap().cache_scope_sha256;
     root.model_context_state = retained;
+    root.model_context_state
+        .as_mut()
+        .unwrap()
+        .cache_scope_sha256 = plain_key;
     let sent = request(&mut root, "", true);
     assert!(root
         .model_context_state
