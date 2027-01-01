@@ -306,6 +306,43 @@ fn replacement_task_ids(
         .collect())
 }
 
+fn check_replacement_outcomes(
+    existing: &[TaskItem],
+    replacement: &[TaskItem],
+) -> Result<(), ToolError> {
+    for (index, old) in existing.iter().enumerate() {
+        if old.status == TaskItemStatus::Completed || old.completion_criteria.is_empty() {
+            continue;
+        }
+        let step = index + 1;
+        let Some((row, item)) = replacement
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.id == old.id)
+        else {
+            return Err(invalid_task_args(format!(
+                "restore step {step} from the current plan in tasks with its original ID, content and completionCriteria"
+            )));
+        };
+        if item.description != old.description {
+            return Err(invalid_task_args(format!(
+                "tasks[{row}].content must match step {step} in the current plan. To change the method for a pending or blocked step, use replan.changes[].approach"
+            )));
+        }
+        if let Some(missing) = old
+            .completion_criteria
+            .iter()
+            .position(|criterion| !item.completion_criteria.contains(criterion))
+        {
+            return Err(invalid_task_args(format!(
+                "tasks[{row}].completionCriteria must include the original text of criterion {} from step {step} in the current plan",
+                missing + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub struct TaskTool;
 
 /// Completion diagnostics for the current write only. Never stored on the plan.
@@ -520,22 +557,7 @@ impl TaskTool {
         // not erase acceptance criteria on unfinished tasks, even before
         // those tasks acquire a Host observer.
         if feedback.is_some() {
-            for old in existing_items.iter().filter(|i| {
-                i.status != TaskItemStatus::Completed && !i.completion_criteria.is_empty()
-            }) {
-                if !items.iter().any(|i| {
-                    i.id == old.id
-                        && i.description == old.description
-                        && old
-                            .completion_criteria
-                            .iter()
-                            .all(|criterion| i.completion_criteria.contains(criterion))
-                }) {
-                    return Err(invalid_task_args(
-                        "retain unfinished outcomes and criteria. Use replan to adapt the method",
-                    ));
-                }
-            }
+            check_replacement_outcomes(existing_items, &items)?;
         }
         Ok(TaskList {
             session_id: session_id.to_string(),
@@ -593,7 +615,7 @@ impl Tool for TaskTool {
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Replace the list, dropping omitted steps. Reuse IDs for renames and assign fresh IDs to new steps.",
+                    "description": "Replace all. Keep unfinished steps with criteria intact. Reuse IDs for renames, fresh IDs for additions.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1056,6 +1078,68 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Create a Task list"));
+    }
+
+    #[test]
+    fn replacement_outcome_guidance_explains_which_steps_to_keep() {
+        let schema = TaskTool::new().parameters_schema();
+        let guidance = schema["properties"]["tasks"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(guidance.contains("unfinished steps with criteria"));
+        assert!(guidance.contains("Reuse IDs"));
+        assert!(guidance.contains("fresh IDs"));
+    }
+
+    #[test]
+    fn replacement_outcome_errors_distinguish_current_steps_from_submitted_rows() {
+        let first = json!({"id":"a","content":"Draft","status":"pending"});
+        let second = json!({"id":"b","content":"Verify","status":"blocked",
+            "completionCriteria":["check totals","check dates"]});
+        let done = json!({"id":"c","content":"Prepare","status":"completed",
+            "completionCriteria":["ready"],"criteriaMet":["ready"]});
+        let plan =
+            TaskTool::task_list_from_args(&json!({"tasks":[done, first, second]}), "session")
+                .unwrap();
+        assert_eq!(plan.items[0].status, TaskItemStatus::Completed);
+        let apply = |tasks| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"tasks":tasks}),
+                "session",
+                Some(&plan),
+                None,
+            )
+        };
+        let mut renamed = second.clone();
+        renamed["content"] = json!("Recheck");
+        let mut reduced = second.clone();
+        reduced["completionCriteria"] = json!(["check totals"]);
+        for (tasks, field, hint) in [
+            (json!([first]), "tasks", "original ID"),
+            (json!([renamed, first]), "tasks[0].content", "approach"),
+            (
+                json!([reduced, first]),
+                "tasks[0].completionCriteria",
+                "criterion 2",
+            ),
+        ] {
+            let error = apply(tasks).unwrap_err();
+            let message = error.to_string();
+            let reason = message.lines().next().unwrap();
+            for expected in ["step 3", field, hint] {
+                assert!(reason.contains(expected), "{reason}");
+            }
+            assert_eq!(
+                diagnostic(error)["schema"],
+                TaskTool::new().parameters_schema()
+            );
+        }
+        let mut corrected = second.clone();
+        corrected["completionCriteria"] = json!(["check dates", "check totals", "check sources"]);
+        // The completed step and the step without criteria may still be omitted.
+        let updated = apply(json!([corrected])).unwrap();
+        assert_eq!(updated.items[0].id, "b");
+        assert_eq!(updated.items[0].completion_criteria.len(), 3);
     }
 
     #[test]
