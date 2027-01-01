@@ -61,6 +61,15 @@ impl ProjectRunningSessionDirectory {
 
 #[async_trait]
 impl RunningSessionDirectory for ProjectRunningSessionDirectory {
+    async fn active_sibling_workers(&self, caller: &SessionCallerReference) -> Vec<String> {
+        self.targets(caller, None, 3, true)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|target| target.session_id)
+            .collect()
+    }
+
     async fn list_running(
         &self,
         ctx: &ToolCtx,
@@ -71,12 +80,49 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
             .ok_or_else(authority_unavailable)?;
+        self.targets(caller, query, limit, false).await
+    }
+}
+
+fn ordinary_worker(session: &Session) -> bool {
+    use bamboo_engine::session_app::child_session::named_profile::{
+        has_named_profile, NATIVE_LEAF_ROLE_HINT,
+    };
+    session.kind == bamboo_domain::SessionKind::Child
+        && session.parent_session_id.is_some()
+        && session.parent_created_at.is_some()
+        && session.subagent_type().as_deref() == Some("worker")
+        && session
+            .metadata
+            .get("spawned_by")
+            .is_some_and(|v| v == "SubAgent")
+        && !session
+            .metadata
+            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+        && !session.metadata.contains_key(CONNECT_SESSION_ORIGIN_KEY)
+        && !has_named_profile(session)
+        && !session.metadata.contains_key(NATIVE_LEAF_ROLE_HINT)
+}
+
+impl ProjectRunningSessionDirectory {
+    async fn targets(
+        &self,
+        caller: &SessionCallerReference,
+        query: Option<&str>,
+        limit: usize,
+        siblings_only: bool,
+    ) -> Result<Vec<RunningSessionTarget>, ToolError> {
         let source = self.caller_session(caller).await?;
         let scope = self
             .storage
             .find_host_session_scope(caller)
             .await
             .map_err(|_| authority_unavailable())?;
+        // Automatic hints are narrower than an explicit directory request.
+        // Leave finite scopes to their own, explicitly requested directory.
+        if siblings_only && (scope.is_some() || !ordinary_worker(&source)) {
+            return Ok(Vec::new());
+        }
         let mut candidates: Vec<_> = self
             .runners
             .read()
@@ -97,6 +143,9 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
             return Ok(Vec::new());
         }
         candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        if siblings_only {
+            candidates.truncate(8);
+        }
 
         let scoped = match scope.as_ref() {
             Some(token) => self
@@ -153,8 +202,19 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
                 };
                 (target, true, true)
             };
-            let title = bounded_label(&target.title, 160);
-            let brief = may_include_task
+            if siblings_only
+                && (!ordinary_worker(&target)
+                    || target.parent_session_id != source.parent_session_id
+                    || target.parent_created_at != source.parent_created_at)
+            {
+                continue;
+            }
+            let title = if siblings_only {
+                String::new()
+            } else {
+                bounded_label(&target.title, 160)
+            };
+            let brief = (may_include_task && !siblings_only)
                 .then(|| task_brief(&target))
                 .flatten()
                 .unwrap_or_else(|| title.clone());
@@ -421,6 +481,68 @@ mod tests {
             list(&state, &caller, None, false).await["targets"],
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn active_sibling_workers_require_live_ordinary_peers_of_the_same_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Box::pin(AppState::new_with_provider(
+            home.path().into(),
+            bamboo_llm::Config::default(),
+            Arc::new(super::super::UnconfiguredProvider {
+                message: "running directory must never call a model".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+        let project = "coordination-tree";
+        let parent = root("parent", project);
+        state.storage.save_session(&parent).await.unwrap();
+        let worker = |id: &str, parent: &Session| {
+            let mut session = Session::new_child_of(id, parent, "model", "PRIVATE TITLE");
+            session.set_project_id_meta(project);
+            session.set_raw_metadata("spawned_by", "SubAgent");
+            session.set_subagent_type("worker");
+            session
+        };
+        let caller = worker("caller", &parent);
+        let peer = worker("sibling", &parent);
+        let mut explorer = worker("explorer", &parent);
+        explorer.set_subagent_type("explorer");
+        let descendant = worker("descendant", &peer);
+        let mut registrations = Vec::new();
+        for session in [&caller, &peer, &explorer, &descendant] {
+            state.storage.save_session(session).await.unwrap();
+            let mut runner = AgentRunner::new();
+            runner.status = AgentStatus::Running;
+            registrations.push(
+                state
+                    .session_activation_router
+                    .register_session_run(session, &runner.run_id)
+                    .await
+                    .unwrap(),
+            );
+            state
+                .agent_runners
+                .write()
+                .await
+                .insert(session.id.clone(), runner);
+        }
+        let proof = state
+            .tools_for(ToolSurface::Child)
+            .framework_session_tool_for_exact("session_coordination")
+            .unwrap();
+        let caller = SessionCallerReference::from(&caller);
+        assert_eq!(proof.active_sibling_workers(&caller).await, vec![peer.id]);
+        let mut stale = caller.clone();
+        stale.created_at += chrono::Duration::seconds(1);
+        assert!(proof.active_sibling_workers(&stale).await.is_empty());
+        assert!(proof
+            .active_sibling_workers(&SessionCallerReference::from(&explorer))
+            .await
+            .is_empty());
+        registrations[1].begin_finalization().await;
+        assert!(proof.active_sibling_workers(&caller).await.is_empty());
     }
 
     #[tokio::test]

@@ -1165,6 +1165,7 @@ pub struct AgentLoopConfig {
         Option<std::sync::Weak<dyn crate::session_app::child_session::ChildSessionPort>>,
     pub(crate) prior_team:
         Vec<crate::session_app::child_completion_coordinator::team_continuity::TeamMember>,
+    pub(crate) active_workers: Option<super::runner::session_setup::capabilities::ActiveWorkers>,
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
     /// Current request only. Requires a Host-checked local Read assignment
@@ -1344,6 +1345,7 @@ impl Default for AgentLoopConfig {
             capability_observations: Default::default(),
             team_observer: None,
             prior_team: Vec::new(),
+            active_workers: None,
             native_exec_guidance: false,
             compact_read_context: false,
             tool_projection_usage: (0, 0),
