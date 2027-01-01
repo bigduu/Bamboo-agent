@@ -10,6 +10,8 @@ pub struct TaskListResponse {
     pub title: Option<String>,
     pub items: Vec<TaskItem>,
     pub progress: TaskProgress,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_task_ids: Vec<String>,
     pub version: u64,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
@@ -47,6 +49,7 @@ pub(super) fn to_task_list_response(
         session_id,
         title,
         items,
+        unavailable_task_ids: Vec::new(),
         progress: TaskProgress {
             completed,
             total,

@@ -173,6 +173,12 @@ impl GoalTaskSnapshot {
     /// Check the immutable parts again when evaluating results. A mutable
     /// status review cannot authorize changes to the saved criteria.
     pub fn matches_plan(&self, plan: &crate::TaskList) -> bool {
+        self.matches_structure(plan) && plan.items.iter().all(|item| item.blockers.is_empty())
+    }
+
+    /// A read-only progress view can show blocked work. Dispatch and review
+    /// must still use matches_plan, which rejects outstanding blockers.
+    pub fn matches_structure(&self, plan: &crate::TaskList) -> bool {
         self.tasks.len() == plan.items.len()
             && self.tasks.iter().zip(&plan.items).all(|(saved, item)| {
                 saved.id == item.id
@@ -182,8 +188,11 @@ impl GoalTaskSnapshot {
                     && saved.phase == item.phase
                     && saved.priority == item.priority
                     && item.parent_id.is_none()
-                    && item.blockers.is_empty()
             })
+    }
+
+    pub fn task_ids(&self) -> impl Iterator<Item = &str> {
+        self.tasks.iter().map(|task| task.id.as_str())
     }
 
     pub fn task_arguments(&self) -> serde_json::Value {

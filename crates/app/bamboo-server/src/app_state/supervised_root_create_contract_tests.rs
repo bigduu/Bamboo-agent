@@ -2187,6 +2187,58 @@ async fn saved_goal_is_frozen_for_one_creation_and_only_sent_as_inbox_metadata()
     assert_eq!(args["tasks"][3]["dependsOn"], json!(["C", "D", "F"]));
     assert_eq!(args["tasks"][3]["completionCriteria"], json!(["exact sum"]));
     assert!(!args.to_string().contains("private note") && !args.to_string().contains("unrelated"));
+    // The Project Manager's execution can advance and reopen independently
+    // of the source version and the frozen dispatch. Use the actual Host
+    // receipt and guarded, message-free storage view here.
+    {
+        use bamboo_domain::{FunctionCall, Message, TaskItemStatus, ToolCall};
+        use bamboo_orchestration::managed_session::board::task_progress::TaskProgress;
+        let mut source = store.load_session(id).await.unwrap().unwrap();
+        let call = ToolCall {
+            id: "delegate".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "session_control".into(),
+                arguments: json!({"action":"create","request":request,
+                    "goal":{"scope":"project","ready_from":request.ready_from}})
+                .to_string(),
+            },
+        };
+        source.add_message(Message::assistant("Sending the plan", Some(vec![call])));
+        source.add_message(Message::tool_result("delegate", created.to_string()));
+        let mut execution = bamboo_tools::TaskTool::task_list_from_args(&args, target).unwrap();
+        execution.items[0].notes = "Manager private".into();
+        for (version, status) in [
+            ("1", TaskItemStatus::Completed),
+            ("2", TaskItemStatus::InProgress),
+        ] {
+            execution.items[0].status = status.clone();
+            assert!(f
+                .creator
+                .repo
+                .update_task_list_control_plane(target, &execution, version)
+                .await
+                .unwrap());
+            let progress = TaskProgress::read(&source, Some(store.as_ref()))
+                .await
+                .unwrap();
+            assert!(progress.unavailable().is_empty());
+            let display = progress.display(source.own_task_list().unwrap().clone());
+            assert_eq!(display.items[0].status, status);
+            assert_eq!(display.items[0].notes, "private note");
+            assert_eq!(display.items[2].status, TaskItemStatus::Pending);
+            assert!(progress.prompt(&display).contains("unrelated"));
+            assert!(!progress.prompt(&display).contains("Manager private"));
+            assert_eq!(
+                source.own_task_list().unwrap().items[0].status,
+                TaskItemStatus::Pending
+            );
+        }
+        source.set_task_list_version_meta("8");
+        assert!(TaskProgress::read(&source, Some(store.as_ref()))
+            .await
+            .is_none());
+    }
     plan.items[4].depends_on[2] = "E".into();
     // A concurrent edit cannot slip between snapshot selection and
     // reservation. After release a new selector sees the edit, but the

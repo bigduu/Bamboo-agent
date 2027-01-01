@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+pub mod task_progress;
+
 pub const DELIVERY_SOURCES: &str = "worker_delivery_sources_v1";
 pub const DELIVERY_CHECKS: &str = "worker_delivery_checks_v1";
 pub const PATHS_VERIFIED: &str = "The reported paths were verified in the claimed Git revision.";
@@ -59,6 +61,8 @@ struct Assignment {
     sequence: u64,
     #[serde(skip)]
     input: String,
+    #[serde(skip)]
+    ready: Option<(bamboo_domain::GoalTaskSource, SupervisorCurrentUserTarget)>,
 }
 
 fn clipped(text: &str, max: usize) -> String {
@@ -125,6 +129,7 @@ fn admission(
         return None;
     }
     let id = r["target_session_id"].as_str()?;
+    let mut ready = None;
     let (project_id, birth) = if pm {
         let project = session.project_id_meta()?;
         if r["project_id"] != project {
@@ -156,6 +161,19 @@ fn admission(
         {
             return None;
         }
+        if manager && !followup {
+            // The display reference contains only the graph selector.
+            // Never replay or interpret optional execution/review instructions.
+            ready = args["goal"]
+                .get("ready_from")
+                .and_then(|source| {
+                    serde_json::from_value(json!({
+                        "task_version": source["task_version"], "targets": source["targets"]
+                    }))
+                    .ok()
+                })
+                .map(|source| (source, target.clone()));
+        }
         (
             target.project_id.map(|p| p.as_str().to_owned()),
             Some(target.created_at),
@@ -168,6 +186,7 @@ fn admission(
         return None;
     }
     Some(Assignment {
+        ready,
         goal_id: if manager { operation } else { goal }.into(),
         manager,
         project_id,

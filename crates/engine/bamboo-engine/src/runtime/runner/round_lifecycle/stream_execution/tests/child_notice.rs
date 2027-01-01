@@ -33,6 +33,7 @@ fn request_with_config(
         false,
         false,
         None,
+        None,
         Some(&mut hashes),
     );
     let rows = envelope.ir.flatten();
