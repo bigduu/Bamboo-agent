@@ -40,7 +40,7 @@ pub fn shared_brief_schema() -> Value {
 pub fn description() -> &'static str {
     concat!(
         "Delegate parallel or context-heavy work. Prefer matching reusable_targets. ",
-        "Use default workers (omit role) for subprojects needing a team. Let peers clarify gaps directly or share a fresh team_board key when authorized. Use role=explorer for independent read-only investigation. Pass assigned paths directly. ",
+        "For new children use default workers (omit role) for subprojects needing a team. Ask peers directly or share a fresh team_board key when authorized. Use role=explorer for independent read-only investigation. Pass assigned paths directly. ",
         "Handle simple work locally. Supervisors only coordinate, read and delegate, reporting blockers if unauthorized. ",
         "Each Child uses only tools and permissions exposed to it by the runtime. Authorize nesting explicitly. ",
         "Shared worktree. Other checkouts/Roots need Host approval. No physical IDs. Check receipts and follow-up actor_id. ",
