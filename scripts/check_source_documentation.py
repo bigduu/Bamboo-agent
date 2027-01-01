@@ -129,11 +129,17 @@ def main():
     parser.add_argument("--pr-head", help="Require an actual merge of BASE and this PR head.")
     args = parser.parse_args()
     try:
-        base, candidate = commit(args.base), commit(args.candidate)
+        candidate = commit(args.candidate)
         if args.pr_head:
             parents = git("show", "-s", "--format=%P", candidate).decode().split()
-            if parents != [base, commit(args.pr_head)]:
-                parser.error("The checkout does not match the pull request's base and head.")
+            # A stale event SHA can be absent from a depth-two checkout. Never
+            # substitute the actual parent for the event's required base.
+            if (len(parents) == 2 and parents[1] == args.pr_head
+                    and re.fullmatch(r"[0-9a-f]{40}", args.base) and parents[0] != args.base):
+                parser.error("Stale PR event base.")
+        base = commit(args.base)
+        if args.pr_head and parents != [base, commit(args.pr_head)]:
+            parser.error("The checkout does not match the pull request's base and head.")
         rejected = rejected_additions(base, candidate)
         instruction_error = root_instruction_error(base, candidate)
     except subprocess.CalledProcessError as error:
