@@ -778,6 +778,8 @@ pub struct PermissionConfig {
     /// In-process capability set only by the serving Host. Never persisted
     /// as user policy or inferred from an SDK's permission settings.
     approval_deadlines: AtomicBool,
+    // Process-only policy. Independent of approval mode and hot-reloaded grants.
+    scoped_native_reads: AtomicBool,
     /// Active permission mode controlling auto-approval behavior
     mode: RwLock<PermissionMode>,
     /// Minimum risk level that requires confirmation when no explicit rule or
@@ -839,6 +841,7 @@ impl PermissionConfig {
             session_grant_duration: session_duration,
             enabled: AtomicBool::new(enabled),
             approval_deadlines: AtomicBool::new(false),
+            scoped_native_reads: AtomicBool::new(false),
             mode: RwLock::new(PermissionMode::Default),
             confirm_threshold: RwLock::new(RiskLevel::Low),
             ask_rules: RwLock::new(Vec::new()),
@@ -904,6 +907,15 @@ impl PermissionConfig {
     /// high-risk operations (execute command, delete, git write, terminal) ask.
     pub fn set_confirm_threshold(&self, threshold: RiskLevel) {
         *self.confirm_threshold.write().recover_poison() = threshold;
+    }
+
+    /// Require a live Host scope in the native Read executor, even in bypass mode.
+    pub fn require_scoped_native_reads(&self) {
+        self.scoped_native_reads.store(true, Ordering::Release);
+    }
+
+    pub fn scoped_native_reads_required(&self) -> bool {
+        self.scoped_native_reads.load(Ordering::Acquire)
     }
 
     /// Advertise that a running Host can resolve timed approvals.
@@ -2203,6 +2215,7 @@ impl PermissionConfig {
             session_grant_duration: Duration::from_secs(config.session_grant_duration_secs),
             enabled: AtomicBool::new(config.enabled),
             approval_deadlines: AtomicBool::new(false),
+            scoped_native_reads: AtomicBool::new(false),
             mode: RwLock::new(mode),
             confirm_threshold: RwLock::new(confirm_threshold),
             ask_rules: RwLock::new(ask_rules),

@@ -204,6 +204,10 @@ impl HeadlessRun {
         self.commands.acceptance_review_after_commands()
     }
 
+    pub fn bind_read_scope(&self, scope: Arc<bamboo_tools::tools::read::ReadScope>) {
+        self.commands.bind_read_scope(scope);
+    }
+
     pub fn enable_argument_recovery(&self) {
         self.commands.enable_argument_recovery(&self.root);
     }

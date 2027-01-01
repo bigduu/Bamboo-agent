@@ -12,7 +12,7 @@ use bamboo_tools::permission::PermissionMode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{invalid, Endpoint};
+use super::{invalid, workspace::Workspace, Endpoint};
 
 pub(super) struct Directory {
     root: PathBuf,
@@ -23,7 +23,9 @@ pub(super) struct Directory {
 #[serde(deny_unknown_fields)]
 pub(super) struct Checkpoint {
     id: Uuid,
-    pub root: PathBuf,
+    root: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read_roots: Vec<(PathBuf, u64, u64)>,
     pub native: Uuid,
     pub usage: Option<TokenUsage>,
     cursor: Cursor,
@@ -40,6 +42,8 @@ impl Checkpoint {
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<bamboo_domain::ProjectId>,
     last_message: String,
     target: ProviderModelRef,
     permission: PermissionMode,
@@ -218,19 +222,21 @@ impl Directory {
         &self,
         endpoint: &Endpoint,
         id: &SessionId,
-        root: PathBuf,
+        workspace: &Workspace,
         native: &str,
         usage: Option<TokenUsage>,
         target: &ProviderModelRef,
     ) -> Result<(), Error> {
         let id = parse_handle(id)?;
         let native = Uuid::parse_str(native).map_err(|_| Error::internal_error())?;
-        let cursor = cursor(endpoint, native, &root, target)
+        workspace.validate(endpoint)?;
+        let cursor = cursor(endpoint, native, &workspace.execution, target)
             .await
             .ok_or_else(Error::internal_error)?;
         let checkpoint = Checkpoint {
             id,
-            root,
+            root: workspace.root.clone(),
+            read_roots: workspace.identities(),
             native,
             usage,
             cursor,
@@ -251,8 +257,9 @@ impl Directory {
         &self,
         endpoint: &Endpoint,
         id: &SessionId,
-        root: &Path,
+        workspace: &Workspace,
     ) -> Result<Checkpoint, Error> {
+        let root = &workspace.root;
         let missing = || Error::from(schema::Error::session_not_found(id.clone()));
         let key = parse_handle(id)?;
         let path = self.path(key);
@@ -264,11 +271,17 @@ impl Directory {
             serde_json::from_reader(File::open(path).map_err(|_| missing())?)
                 .map_err(|_| missing())?;
         if key != checkpoint.id
-            || checkpoint.root != root
+            || checkpoint.root != *root
+            || checkpoint.read_roots != workspace.identities()
             || !endpoint.model_available(checkpoint.target()).await
-            || cursor(endpoint, checkpoint.native, root, checkpoint.target())
-                .await
-                .as_ref()
+            || cursor(
+                endpoint,
+                checkpoint.native,
+                &workspace.execution,
+                checkpoint.target(),
+            )
+            .await
+            .as_ref()
                 != Some(&checkpoint.cursor)
         {
             return Err(missing());
@@ -300,12 +313,7 @@ async fn cursor(
     {
         return None;
     }
-    let workspace = saved.workspace.as_deref()?;
-    if Path::new(workspace).canonicalize().ok()? != root
-        || saved
-            .workspace_path_meta()
-            .is_some_and(|value| value != workspace)
-    {
+    if !super::workspace::matches_saved(&saved, endpoint.args.project_id.as_ref(), root) {
         return None;
     }
     let permission = match endpoint.args.permission_mode.as_deref() {
@@ -335,6 +343,7 @@ async fn cursor(
         return None;
     }
     Some(Cursor {
+        project_id: endpoint.args.project_id.clone(),
         last_message: saved.messages.last()?.id.clone(),
         target: target.clone(),
         permission,

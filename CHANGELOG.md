@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Pin ACP sessions to an active Project with `--project-id`. Limit the
+  native Read tool to approved session directories with `--read-root`
+  (#5458, #5481).
 - Allow a trusted ACP client to append instructions to one session with
   `bamboo acp --allow-system-prompt` (#5465).
 - Choose an approved model for the next ACP turn in one session.
