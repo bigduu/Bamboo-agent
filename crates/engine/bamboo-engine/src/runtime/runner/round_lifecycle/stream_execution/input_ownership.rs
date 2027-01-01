@@ -24,6 +24,18 @@ const REPEATED_ROUNDS: &str = concat!(
     "Work on a separate chain. Check gaps or conflicts.",
 );
 
+fn closed_answer(row: &super::Message) -> bool {
+    row.role == Role::Assistant
+        && !row.content.trim().is_empty()
+        && row.phase != Some(MessagePhase::Commentary)
+        && !row.has_tool_calls()
+        && !is_interrupted_assistant_output(row)
+        && !crate::session_app::execute::is_hidden_from_ui(row)
+        && row
+            .metadata_value("output_truncated")
+            .is_none_or(|flag| flag == false)
+}
+
 pub(super) fn advisory(
     session: &Session,
     config: &AgentLoopConfig,
@@ -85,16 +97,11 @@ pub(super) fn advisory(
         // Never interrupt a pending call, a partial answer or a queued turn.
         let reply = before.last()?;
         if cursor.len() < 2
-            || reply.role != Role::Assistant
+            || !closed_answer(reply)
             || reply.compressed
             || reply.compression_level != 0
             || reply.compressed_by_event_id.is_some()
             || (archived && !visible_boundary(context, reply, input))
-            || reply.phase == Some(MessagePhase::Commentary)
-            || crate::session_app::execute::is_hidden_from_ui(reply)
-            || is_interrupted_assistant_output(reply)
-            || reply.content.trim().is_empty()
-            || reply.has_tool_calls()
         {
             return None;
         }
@@ -202,12 +209,7 @@ pub(super) fn followup_rounds(
             .admissions_since(&receipt.id)
             .map(|r| r.id.as_str())
             .eq([input.id.as_str(), current.id.as_str()])
-        || answer.role != Role::Assistant
-        || answer.content.trim().is_empty()
-        || answer.phase == Some(MessagePhase::Commentary)
-        || answer.has_tool_calls()
-        || is_interrupted_assistant_output(answer)
-        || crate::session_app::execute::is_hidden_from_ui(answer)
+        || !closed_answer(answer)
         || turn.iter().any(|m| {
             !super::team_timing::bounded(m)
                 || m.compressed

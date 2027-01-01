@@ -157,6 +157,24 @@ fn next_turn(case: &str) -> (Session, PreparedContext) {
 }
 
 #[test]
+fn require_a_complete_answer_before_recommending_another_split() {
+    use super::super::input_ownership::followup_rounds;
+    for case in ["read_deep", "read_parallel"] {
+        for (flag, expected) in [
+            (serde_json::json!(true), None),
+            (serde_json::json!("false"), None),
+            (serde_json::json!(false), Some(2)),
+        ] {
+            let (mut root, mut context) = next_turn(case);
+            let index = root.messages.len() - 2;
+            root.messages[index].metadata = Some(serde_json::json!({"output_truncated":flag}));
+            context.messages.clone_from(&root.messages);
+            assert_eq!(followup_rounds(&root, &context, 2), expected, "{case}");
+        }
+    }
+}
+
+#[test]
 fn count_verified_followup_rounds_once_per_batch() {
     use super::super::input_ownership::followup_rounds;
     for case in [
