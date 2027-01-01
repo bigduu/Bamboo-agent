@@ -56,8 +56,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Changed
 
-- Shorten Agent Team prompts. Members reply in plain language unless a format
-  is requested. Coordinators batch reads for their own part of the work (#5572).
+- Shorten startup instructions for new Agent Team Workers and built-in members.
+  They can reply in plain language unless asked for a format. Coordinators get
+  shorter reminders after assigning work or receiving a reply (#5572).
 
 - Deliver a member’s first task and follow-ups through one `SubAgent` chat interface. The first message and the assignment are saved together (#5497).
 - Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.

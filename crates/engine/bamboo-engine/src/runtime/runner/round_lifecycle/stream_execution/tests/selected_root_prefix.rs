@@ -57,48 +57,6 @@ fn project(
 }
 
 #[test]
-fn selected_policy_replaces_pre_upgrade_prefix_once_without_subagent_schema() {
-    let _env_lock = isolate_prompt_safe_env_cache_blocking();
-    let (mut root, config) = selected();
-    let mode = CapabilityLoadingMode::StickyFallback;
-    let tools = [provider_visible_schema(
-        "Read",
-        "read",
-        serde_json::json!({}),
-    )];
-    // Before the policy entered the cache key, selected and plain Roots
-    // with identical tools shared the same scope. Recreate that key.
-    let mut plain = root.clone();
-    plain.set_root_orchestration_prompt_enabled(false);
-    let prepared = workspace_prepared_context();
-    super::super::build_request_envelope_reconciled_for_loading_mode(
-        &mut plain,
-        &prepared,
-        &config,
-        &tools,
-        &tools,
-        "test-model",
-        mode,
-        None,
-        false,
-        None,
-    );
-    let (prior, _) = project(&mut root, &config, &tools, mode, None);
-    let state = root.model_context_state.as_mut().unwrap();
-    state.cache_scope_sha256 = plain.model_context_state.unwrap().cache_scope_sha256;
-    let stored = serde_json::to_string(&root).unwrap();
-    let mut resumed: Session = serde_json::from_str(&stored).unwrap();
-    resumed.add_message(Message::user(&prior.rendered_text));
-    let (current, _) = project(&mut resumed, &config, &tools, mode, None);
-    assert!(current.epoch > prior.epoch);
-    assert_ne!(current.id, prior.id);
-    assert_eq!(
-        current,
-        project(&mut resumed, &config, &tools, mode, None).0
-    );
-}
-
-#[test]
 fn repeated_sticky_tool_surface_keeps_selected_root_guidance_stable() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut root, config) = selected();

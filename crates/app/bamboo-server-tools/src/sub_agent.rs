@@ -1896,7 +1896,7 @@ mod tests {
         let label_description = schema["properties"]["role"]["description"]
             .as_str()
             .expect("role description");
-        assert!(label_description.contains("when permitted by the runtime"));
+        assert!(label_description.contains("runtime exposes to the child"));
         for role in ["explorer", "implementer", "reviewer"] {
             assert!(label_description.contains(role));
         }

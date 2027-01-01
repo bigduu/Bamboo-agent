@@ -4309,13 +4309,13 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
     assert_eq!(first_blocks.len(), 1);
     for choice in [
         "Before reading, choose who does each part.",
-        "Honor user assignments.",
-        "If authorized, split independent work when requested or worthwhile.",
-        "Respect capacity and budget.",
+        "Follow user instructions and scope.",
+        "Keep quick checks local.",
+        "If allowed, split independent work when requested or worth the coordination cost.",
         "Reuse suitable members.",
-        "When delegating, use explorer for a leaf check",
-        "Worker (omit role and target)",
-        "Check delivered evidence first.",
+        "Respect capacity and budget.",
+        "Sequence dependencies and conflicts.",
+        "Own the outcome.",
     ] {
         assert_eq!(
             first_blocks[0].content.matches(choice).count(),
@@ -4323,9 +4323,18 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
             "{choice}"
         );
     }
+    assert!(first_blocks[0]
+        .content
+        .contains("explorer role for a leaf check"));
+    assert!(first_blocks[0]
+        .content
+        .contains("Worker (omit role and target)"));
     assert!(!first_blocks[0]
         .content
         .contains("For uncertain or multi-step work"));
+    assert!(first_blocks[0]
+        .content
+        .contains("Inspect authoritative child progress"));
 
     let stored = serde_json::to_string(&root).expect("persist selected root");
     let mut resumed: Session = serde_json::from_str(&stored).expect("reload selected root");

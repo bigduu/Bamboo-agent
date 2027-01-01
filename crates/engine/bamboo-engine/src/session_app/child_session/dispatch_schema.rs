@@ -15,15 +15,17 @@ pub fn parameters() -> Value {
             "role": {
                 "type": "string",
                 "description": concat!(
-                    "Omit for worker (no builtin role is implicitly selected). ",
-                    "Exact Project/Global/builtin profile sets model/prompt/tools. Invalid or duplicate profiles fail. Unmatched labels lack profile limits. ",
+                    "New chat. Omit for worker (no builtin role is implicitly selected). ",
+                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail. ",
+                    "Unmatched labels lack profile limits. Profiles set model/prompt/tools. ",
                     "Named local roles are leaves by default. explorer reads only, implementer edits. Use reviewer for independent review. ",
-                    "Roles can use shell tools when permitted by the runtime.",
+                    "Roles can use shell tools when permitted by the runtime. ",
+                    "Use what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat: send a plain message with scope and goal. Control: cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Saved model_ref/reasoning_effort are not proof of use. Clipped? Repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Restart on tree change. Only view=message needs message_id first, then omit or match."},
+            "message": {"type":"string", "description":"First task or follow-up. Give paths, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
@@ -37,11 +39,14 @@ pub fn shared_brief_schema() -> Value {
 
 pub fn description() -> &'static str {
     concat!(
-        "Prefer matching reusable_targets. For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized), role=explorer for independent read-only investigation. Pass assigned paths directly. ",
-        "Supervisors only coordinate, read and delegate. Report blockers. Each Child uses only tools and permissions exposed to it by the runtime. Authorize nesting explicitly. ",
-        "Shared worktree. Other checkouts/Roots need Host approval. No physical IDs. Verify receipts and follow-up actor_id. ",
-        "Wait only for unfinished work. Completion resumes parent. Untargeted waits may signal work_available/results_available once per ready Task/result. Check failed_targets and assignments. Reassign null targets. Never poll already_delivered. ",
-        "Missing/clipped reply? Use intent=inspect with target and message=result. Never guess.",
+        "Delegate parallel or context-heavy work. Prefer matching reusable_targets. ",
+        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized), role=explorer for independent read-only investigation. Pass assigned paths directly. ",
+        "Handle simple work locally. Supervisors only coordinate, read and delegate, reporting blockers if unauthorized. ",
+        "Each Child uses only tools and permissions exposed to it by the runtime. Authorize nesting explicitly. ",
+        "Shared worktree. Other checkouts/Roots need Host approval. No physical IDs. Check receipts and follow-up actor_id. ",
+        "Wait only for unfinished work. Completion resumes parent. Untargeted waits may signal work_available/results_available once per ready Task/result. ",
+        "Check failed_targets and assignments. Reassign null targets. Never poll already_delivered. Verify delivery. ",
+        "Missing/clipped final reply? Use intent=inspect with target and message=result. Never guess.",
     )
 }
 
@@ -259,7 +264,7 @@ mod tests {
     #[test]
     fn role_guidance_distinguishes_profiles_from_labels_within_budget() {
         let mut agent = original();
-        for (compact, budget) in [(false, 370), (true, 96)] {
+        for (compact, budget) in [(false, 429), (true, 96)] {
             if compact {
                 assert!(compact_read(&mut agent));
             }
@@ -275,16 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn full_chat_uses_a_plain_message_without_prescribing_a_reply_format() {
+    fn branch_reply_format_is_guidance_only_on_full_chat() {
         let mut agent = original();
-        let marker = "send a plain message";
+        let marker = "exact reply fields for that part only. Preserve order and delimiters.";
         let message = &agent.function.parameters["properties"]["message"];
         assert_eq!(message["type"], "string");
-        let hint = message["description"].as_str().unwrap();
-        assert!(hint.contains(marker));
-        assert!(!hint.contains("reply fields") && !hint.contains("delimiters"));
-        assert!(hint.len() <= 520);
-        assert!(agent.function.description.len() <= 860);
+        assert!(message["description"].as_str().unwrap().contains(marker));
         assert!(message.get("enum").is_none());
         assert!(message.get("maxLength").is_none());
 

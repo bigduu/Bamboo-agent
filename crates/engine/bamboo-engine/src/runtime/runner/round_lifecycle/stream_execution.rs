@@ -1724,13 +1724,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     let selected_ordinary_root =
         session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
     let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
-    // On upgrade, replace the old selected policy even when SubAgent is
-    // deferred and its updated schema cannot rotate the prefix. Hash only
-    // stable guidance, before adding any live handoff.
-    let selected_policy_digest = orchestration
-        .as_ref()
-        .filter(|_| selected_ordinary_root)
-        .map(bamboo_domain::model_context_block_sha256);
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())
@@ -1956,9 +1949,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     {
         cache_scope["user_sources_sha256"] =
             bamboo_domain::model_context_block_sha256(block).into();
-    }
-    if let Some(digest) = selected_policy_digest {
-        cache_scope["selected_root_policy_sha256"] = digest.into();
     }
     if let Some(digest) = supervisor_policy_digest {
         // Refresh the generated prefix when the role policy changes. Current
