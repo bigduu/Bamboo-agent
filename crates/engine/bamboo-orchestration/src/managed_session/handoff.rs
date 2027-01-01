@@ -212,6 +212,25 @@ pub struct CompletedDeliveryUpdate {
     pub target_session_id: String,
     pub run_id: String,
     pub report: String,
+    pub available: bool,
+    pub(crate) birth: Option<serde_json::Value>,
+    pub(crate) sequence: Option<u64>,
+    pub(crate) final_message: Option<serde_json::Value>,
+}
+
+impl CompletedDeliveryUpdate {
+    pub fn same_completion(&self, other: &Self) -> bool {
+        self.target_session_id == other.target_session_id
+            && self.birth == other.birth
+            && self.run_id == other.run_id
+            && self.sequence == other.sequence
+    }
+
+    pub fn same_evidence(&self, other: &Self) -> bool {
+        self.same_completion(other)
+            && self.final_message == other.final_message
+            && self.report == other.report
+    }
 }
 
 /// Render only the Worker report attached to a newly admitted completion.
@@ -255,6 +274,7 @@ pub fn completed_delivery_update(
         });
     let target_session_id = body["data"]["target_session_id"].as_str()?;
     let run_id = body["data"]["run_id"].as_str()?;
+    let available = report.is_some();
     let report = report.unwrap_or_else(|| {
         let mut text = format!(
             "Worker run completed. Its report is unavailable.\n\nSession {} · Run {}",
@@ -271,6 +291,10 @@ pub fn completed_delivery_update(
         target_session_id: target_session_id.to_owned(),
         run_id: run_id.to_owned(),
         report,
+        available,
+        birth: body["data"].get("target_created_at").cloned(),
+        sequence: body["data"]["sequence"].as_u64(),
+        final_message: body["data"].get("final_message").cloned(),
     })
 }
 

@@ -1,5 +1,6 @@
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_domain::{session::history::is_hidden_from_ui, MessagePhase};
+use bamboo_orchestration::managed_session::board::{PublishedDelivery, WorkerBoard};
 use bamboo_orchestration::managed_session::{completed_delivery_update, CompletedDeliveryUpdate};
 use serde_json::Value;
 
@@ -11,12 +12,17 @@ pub(super) struct DeliveryReplies {
 
 struct DeliveryReport {
     update: CompletedDeliveryUpdate,
+    published: Option<PublishedDelivery>,
     git_verification: Option<&'static str>,
 }
 
 impl DeliveryReplies {
     pub(super) fn pending(&self) -> bool {
         !self.reports.is_empty()
+    }
+
+    pub(super) fn duplicate_opening(&self) -> bool {
+        self.private_reply && self.pending() && self.reports.iter().all(|r| r.published.is_some())
     }
 
     pub(super) fn observe_admission(
@@ -32,14 +38,14 @@ impl DeliveryReplies {
             .iter()
             .map(|message| completed_delivery_update(message, &session.id));
         if self.pending() {
-            self.extend(updates.flatten());
+            self.extend_admitted(session, updates.flatten());
             if self.private_reply && admitted.iter().any(admitted_human_input) {
                 self.private_reply = false;
             }
         } else if opening_without_human && !self.pending() {
             if let Some(opening) = updates.collect::<Option<Vec<_>>>() {
                 self.private_reply = true;
-                self.extend(opening);
+                self.extend_admitted(session, opening);
             }
         }
     }
@@ -47,7 +53,6 @@ impl DeliveryReplies {
     /// Reconcile at the normal final writer, including runs opened by a
     /// different message. Leave the user's answer and privacy mode alone.
     pub(super) fn recover_goals(&mut self, session: &Session) {
-        use bamboo_orchestration::managed_session::board::WorkerBoard;
         if session.supervisor_incarnation_id().is_some()
             && session.messages.iter().any(|row| {
                 row.role == Role::Assistant
@@ -57,23 +62,46 @@ impl DeliveryReplies {
                     })
             })
         {
-            self.extend(
-                WorkerBoard::read(session, session.messages.len()).pending_goal_reports(session),
-            );
+            let board = WorkerBoard::read(session, session.messages.len());
+            self.extend(board.pending_goal_reports(session), &board);
         }
     }
 
-    fn extend(&mut self, updates: impl IntoIterator<Item = CompletedDeliveryUpdate>) {
+    fn extend_admitted(
+        &mut self,
+        session: &Session,
+        updates: impl IntoIterator<Item = CompletedDeliveryUpdate>,
+    ) {
+        let mut updates = updates.into_iter().peekable();
+        if updates.peek().is_none() {
+            return;
+        }
+        let board = WorkerBoard::read(session, session.messages.len());
+        self.extend(updates, &board);
+    }
+
+    fn extend(
+        &mut self,
+        updates: impl IntoIterator<Item = CompletedDeliveryUpdate>,
+        board: &WorkerBoard,
+    ) {
         for update in updates {
-            if !self.reports.iter().any(|report| {
-                report.update.target_session_id == update.target_session_id
-                    && report.update.run_id == update.run_id
+            let published = board.published_delivery(&update.source_id);
+            if let Some(previous) = self.reports.iter_mut().find(|r| {
+                r.update.same_evidence(&update)
+                    || (r.update.same_completion(&update) && r.update.available != update.available)
             }) {
-                self.reports.push(DeliveryReport {
-                    update,
-                    git_verification: None,
-                });
+                if !previous.update.available && update.available {
+                    previous.update = update;
+                    previous.published = published;
+                }
+                continue;
             }
+            self.reports.push(DeliveryReport {
+                update,
+                published,
+                git_verification: None,
+            });
         }
     }
 
@@ -129,7 +157,14 @@ impl DeliveryReplies {
         }
     }
 
-    pub(super) fn into_message(self) -> Option<Message> {
+    pub(super) fn into_message(mut self) -> Option<Message> {
+        // Keep the receipt selectable until tool verification has settled.
+        self.reports.retain(|r| match &r.published {
+            None => true,
+            Some(copy) => {
+                r.git_verification.is_some() && r.git_verification != copy.verification.as_deref()
+            }
+        });
         if !self.pending() {
             return None;
         }
@@ -234,6 +269,225 @@ mod tests {
         .unwrap()
     }
 
+    fn admitted(parent: &mut Session, n: u64, run: &str, result: &str) -> Message {
+        admitted_with(parent, n, run, result, |_| {})
+    }
+
+    fn admitted_with(
+        parent: &mut Session,
+        n: u64,
+        run: &str,
+        result: &str,
+        change: impl FnOnce(&mut Value),
+    ) -> Message {
+        let supervisor = bamboo_domain::SupervisorReference {
+            session_id: parent.id.clone(),
+            incarnation_id: parent.supervisor_incarnation_id().unwrap(),
+        };
+        let mut data = json!({
+            "target_session_id":"worker","target_created_at":parent.created_at,
+            "run_id":run,"sequence":1,"status":"completed",
+            "inputs":[{"receipt_id":format!("input-{n}"),"generation":n,"operation_id":format!("op-{n}")}]
+        });
+        change(&mut data);
+        let reference = data.as_object_mut().unwrap().remove("final_message");
+        // Keep this independent of the production constructor to pin the wire ID.
+        let id = SessionMessageId::stable(
+            "supervised-root-outcome:v1",
+            &json!({"supervisor":supervisor,"supervisor_created_at":parent.created_at,"outcome":data}),
+        );
+        if let Some(reference) = reference {
+            data["final_message"] = reference;
+        }
+        parent.session_inbox_admission_mut().record(id.clone(), n);
+        let notice = SessionMessageEnvelope::runtime_instruction(
+            id,
+            "supervised_root_outcome".into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction::with_content(
+                "supervised_root_outcome_v1".into(),
+                SessionMessageContent::text(format!(
+                    "# Managed Session handoff\n- Worker report text: {}",
+                    json!(result)
+                )),
+                Some(data),
+            ),
+            parent.created_at,
+            Some(format!("op-{n}")),
+        )
+        .to_provider_message()
+        .unwrap();
+        parent.add_message(notice.clone());
+        notice
+    }
+
+    fn opening(session: &Session, messages: &[Message]) -> DeliveryReplies {
+        let mut delivery = DeliveryReplies::default();
+        delivery.observe_admission(session, true, messages);
+        delivery
+    }
+
+    #[test]
+    fn only_a_committed_display_copy_covers_another_receipt_across_restarts() {
+        let mut parent = supervisor();
+        let first = admitted(&mut parent, 1, "run", "sample result");
+        let second = admitted(&mut parent, 2, "run", "sample result");
+        let one = std::slice::from_ref(&first);
+        let two = std::slice::from_ref(&second);
+        let mut staggered = opening(&parent, one);
+        staggered.observe_admission(&parent, false, two);
+        for delivery in [
+            staggered,
+            opening(&parent, &[first.clone(), second.clone()]),
+        ] {
+            assert_eq!(
+                delivery
+                    .into_message()
+                    .unwrap()
+                    .content
+                    .matches("sample result")
+                    .count(),
+                1
+            );
+        }
+        let first_reply = opening(&parent, one).into_message().unwrap();
+        assert!(opening(&parent, two).into_message().is_some());
+        // Only the first receipt was present when this display copy was saved.
+        parent.messages.pop();
+        parent.add_message(first_reply);
+        let mut restored: Session = serde_json::from_value(json!(parent)).unwrap();
+        restored.add_message(second.clone());
+        assert!(opening(&restored, two).into_message().is_none());
+        let next = admitted(&mut restored, 3, "next", "sample result");
+        assert!(opening(&restored, &[next]).into_message().is_some());
+        let changed = admitted(&mut restored, 4, "run", "changed evidence");
+        assert!(opening(&restored, &[changed]).into_message().is_some());
+        restored.messages[1].content.push('!');
+        assert!(opening(&restored, two).into_message().is_some());
+    }
+
+    #[test]
+    fn a_retained_display_copy_outlives_the_bounded_admission_cursor() {
+        use bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY;
+        let mut parent = supervisor();
+        let first = admitted(&mut parent, 1, "run", "result");
+        let reply = opening(&parent, std::slice::from_ref(&first))
+            .into_message()
+            .unwrap();
+        parent.add_message(reply);
+        let last = SESSION_INBOX_ADMITTED_CAPACITY as u64 + 1;
+        for n in 2..=last {
+            parent
+                .session_inbox_admission_mut()
+                .record(SessionMessageId::new(), n);
+        }
+        let mut restored: Session = serde_json::from_value(json!(parent)).unwrap();
+        assert!(!restored
+            .session_inbox_admission()
+            .unwrap()
+            .contains_str(&first.id));
+        let second = admitted(&mut restored, last + 1, "run", "result");
+        let two = std::slice::from_ref(&second);
+        assert!(opening(&restored, two).duplicate_opening());
+        restored.messages[0].content.push('!');
+        assert!(!opening(&restored, two).duplicate_opening());
+    }
+
+    #[test]
+    fn duplicate_proof_is_local_to_the_supervisor_and_exact_worker_lifetime() {
+        let mut parent = supervisor();
+        let first = admitted(&mut parent, 1, "run", "result");
+        let report = opening(&parent, &[first]).into_message().unwrap();
+        parent.add_message(report);
+        let second = admitted(&mut parent, 2, "run", "result");
+        let two = std::slice::from_ref(&second);
+        assert!(opening(&parent, two).duplicate_opening());
+        let mut replacement = parent.clone();
+        replacement.authority_identity = SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        assert!(!opening(&replacement, two).duplicate_opening());
+        let mut mismatched = parent.clone();
+        mismatched.created_at += chrono::Duration::seconds(1);
+        assert!(!opening(&mismatched, two).duplicate_opening());
+        let mut hidden = parent.clone();
+        hidden.messages[1].metadata.as_mut().unwrap()["hidden_from_ui"] = json!(true);
+        assert!(!opening(&hidden, two).duplicate_opening());
+
+        let birth = parent.created_at + chrono::Duration::seconds(1);
+        let other_worker = admitted_with(&mut parent, 3, "run", "result", |data| {
+            data["target_created_at"] = json!(birth)
+        });
+        let other_fact = admitted_with(&mut parent, 4, "run", "result", |data| {
+            data["sequence"] = json!(2)
+        });
+        let other_message = admitted_with(&mut parent, 5, "run", "result", |data| {
+            data["final_message"] = json!({"message_id":"other","content_sha256":"a".repeat(64)})
+        });
+        let mixed = opening(
+            &parent,
+            &[second.clone(), other_worker, other_fact, other_message],
+        );
+        assert_eq!(
+            mixed
+                .into_message()
+                .unwrap()
+                .content
+                .matches("result")
+                .count(),
+            3
+        );
+
+        let human = SessionMessageEnvelope::user_input(&parent.id, "Repeat the result")
+            .to_provider_message()
+            .unwrap();
+        assert!(!opening(&parent, &[second.clone(), human]).private_reply);
+        for (subsystem, instruction) in [
+            ("supervised_root_outcome", "managed_root_blocker_v1"),
+            (
+                "supervisor_approval_handoff",
+                "supervisor_approval_handoff_v1",
+            ),
+        ] {
+            let other = SessionMessageEnvelope::runtime_instruction(
+                SessionMessageId::new(),
+                subsystem.into(),
+                parent.id.clone(),
+                SessionRuntimeInstruction::with_content(
+                    instruction.into(),
+                    SessionMessageContent::text("Act on this"),
+                    None,
+                ),
+                parent.created_at,
+                None,
+            )
+            .to_provider_message()
+            .unwrap();
+            assert!(!opening(&parent, &[second.clone(), other]).private_reply);
+        }
+    }
+
+    #[test]
+    fn an_available_report_can_replace_an_unavailable_report() {
+        let mut parent = supervisor();
+        let missing = admitted(&mut parent, 1, "run", "");
+        let available = admitted(&mut parent, 2, "run", "sample result");
+        let mut delivery = opening(&parent, std::slice::from_ref(&missing));
+        delivery.observe_admission(&parent, false, std::slice::from_ref(&available));
+        assert!(delivery
+            .into_message()
+            .unwrap()
+            .content
+            .contains("sample result"));
+        let reply = opening(&parent, &[missing]).into_message().unwrap();
+        parent.add_message(reply);
+        assert!(opening(&parent, &[available])
+            .into_message()
+            .unwrap()
+            .content
+            .contains("sample result"));
+    }
+
     #[test]
     fn a_later_completion_survives_a_human_taking_over_the_reply() {
         let parent = supervisor();
@@ -310,13 +564,13 @@ mod tests {
 
     #[test]
     fn git_verification_requires_a_matching_tool_call_and_receipt_for_the_current_run() {
-        let parent = supervisor();
-        let mut delivery = DeliveryReplies::default();
-        delivery.observe_admission(
-            &parent,
-            true,
-            &[completion(&parent, "run", "Worker result")],
-        );
+        let mut parent = supervisor();
+        let first = admitted(&mut parent, 1, "run", "Worker result");
+        let reply = opening(&parent, &[first]).into_message().unwrap();
+        parent.add_message(reply);
+        let second = admitted(&mut parent, 2, "run", "Worker result");
+        let mut delivery = opening(&parent, &[second]);
+        assert!(delivery.duplicate_opening());
         let call = Message::assistant(
             "",
             Some(vec![ToolCall::function(

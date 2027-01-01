@@ -636,6 +636,13 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn split_notices_keep_both_receipts_and_publish_one_report() {
+        super::super::observer_subscriptions::tests::split_delivery_tests::exercise_split_delivery(
+        )
+        .await;
+    }
+
+    #[actix_web::test]
     async fn subscribed_creation_preserves_the_worker_report_after_supervisor_provider_error() {
         super::super::observer_subscriptions::tests::exercise_scoped_delivery_when_supervisor_provider_fails().await;
     }
