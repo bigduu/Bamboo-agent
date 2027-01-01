@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock, Weak},
+};
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolCtx, ToolError};
@@ -18,6 +21,7 @@ pub(super) struct ProjectRunningSessionDirectory {
     pub(super) messenger: Arc<SessionMessenger>,
     pub(super) router: Arc<SessionActivationRouter>,
     pub(super) runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+    pub(super) scheduler: OnceLock<Weak<super::SpawnScheduler>>,
 }
 
 impl ProjectRunningSessionDirectory {
@@ -35,6 +39,39 @@ impl ProjectRunningSessionDirectory {
         Ok(current)
     }
 
+    fn runner_live(runners: &RwLock<HashMap<String, AgentRunner>>, id: &str, run_id: &str) -> bool {
+        runners.try_read().is_ok_and(|entries| {
+            entries.get(id).is_some_and(|runner| {
+                runner.run_id == run_id
+                    && matches!(runner.status, AgentStatus::Running)
+                    && !runner.cancel_token.is_cancelled()
+            })
+        })
+    }
+
+    // Native Child runs own a physical task, but their activation registration
+    // is not a birth-bound delivery lease. Only an ID-only observation may
+    // use this proof. Explicit directory/send operations keep their own guard.
+    async fn active_worker(&self, target: &Session, run_id: &str) -> bool {
+        let Some(native_run) = target.raw_metadata("runtime.local_task.run_id") else {
+            return self.is_running(target, run_id).await;
+        };
+        if native_run != run_id
+            || target.raw_metadata("runtime.local_task.state") != Some("running")
+            || !self.router.owns_run(&target.id, run_id).await
+        {
+            return false;
+        }
+        self.scheduler
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|scheduler| {
+                scheduler.native_task_liveness(&target.id, run_id, target.created_at)
+            })
+            .is_some()
+            && Self::runner_live(&self.runners, &target.id, run_id)
+    }
+
     async fn is_running(&self, target: &Session, run_id: &str) -> bool {
         let id = target.id.clone();
         let birth = target.created_at;
@@ -46,13 +83,7 @@ impl ProjectRunningSessionDirectory {
                 return false;
             };
             // Never wait for the runner table while holding its publication fence.
-            runners.try_read().is_ok_and(|entries| {
-                entries.get(&id).is_some_and(|runner| {
-                    runner.run_id == run_id
-                        && matches!(runner.status, AgentStatus::Running)
-                        && !runner.cancel_token.is_cancelled()
-                })
-            })
+            Self::runner_live(&runners, &id, &run_id)
         })
         .await
         .unwrap_or(false)
@@ -91,6 +122,7 @@ fn ordinary_worker(session: &Session) -> bool {
     session.kind == bamboo_domain::SessionKind::Child
         && session.parent_session_id.is_some()
         && session.parent_created_at.is_some()
+        && !session.is_child_launch_cancelled(session.child_launch_generation())
         && session.subagent_type().as_deref() == Some("worker")
         && session
             .metadata
@@ -222,8 +254,15 @@ impl ProjectRunningSessionDirectory {
                 ![&id, &title, &brief]
                     .iter()
                     .any(|field| field.to_lowercase().contains(query))
-            }) || !self.is_running(&target, &run_id).await
-            {
+            }) {
+                continue;
+            }
+            let active = if siblings_only {
+                self.active_worker(&target, &run_id).await
+            } else {
+                self.is_running(&target, &run_id).await
+            };
+            if !active {
                 continue;
             }
             result.push(RunningSessionTarget {
@@ -506,12 +545,28 @@ mod tests {
             session
         };
         let caller = worker("caller", &parent);
-        let peer = worker("sibling", &parent);
+        let mut peer = worker("sibling", &parent);
+        peer.advance_child_launch_generation().unwrap();
+        peer.cancel_child_launch_generation();
+        peer.advance_child_launch_generation().unwrap();
+        let mut cancelled = worker("cancelled", &parent);
+        cancelled.advance_child_launch_generation().unwrap();
+        cancelled.cancel_child_launch_generation();
+        let mut stale_run = worker("stale", &parent);
+        stale_run.set_raw_metadata("runtime.local_task.run_id", "previous");
+        stale_run.set_raw_metadata("runtime.local_task.state", "running");
         let mut explorer = worker("explorer", &parent);
         explorer.set_subagent_type("explorer");
         let descendant = worker("descendant", &peer);
         let mut registrations = Vec::new();
-        for session in [&caller, &peer, &explorer, &descendant] {
+        for session in [
+            &caller,
+            &peer,
+            &explorer,
+            &descendant,
+            &cancelled,
+            &stale_run,
+        ] {
             state.storage.save_session(session).await.unwrap();
             let mut runner = AgentRunner::new();
             runner.status = AgentStatus::Running;
