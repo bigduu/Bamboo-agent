@@ -18,7 +18,7 @@ use bamboo_agent_core::TokenUsage;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::invalid;
+use super::{invalid, ProviderModelRef};
 
 const PAGE_SIZE: usize = 32;
 const MAX_PROMPTS: usize = 2;
@@ -34,6 +34,8 @@ struct Session {
     cwd: PathBuf,
     root: PathBuf,
     bamboo_session: Option<String>,
+    selected: Option<ProviderModelRef>,
+    previous: Option<ProviderModelRef>,
     usage: Option<TokenUsage>,
 }
 
@@ -48,6 +50,7 @@ struct ActivePrompt {
 pub(super) struct Admission {
     pub workspace: PathBuf,
     pub bamboo_session: Option<String>,
+    pub previous: Option<ProviderModelRef>,
     pub cancellation: CancellationToken,
 }
 
@@ -68,6 +71,8 @@ impl Sessions {
                 cwd,
                 root,
                 bamboo_session: None,
+                selected: None,
+                previous: None,
                 usage: None,
             },
         );
@@ -89,12 +94,37 @@ impl Sessions {
             id.0,
             Session {
                 cwd,
+                selected: Some(checkpoint.target().clone()),
+                previous: Some(checkpoint.target().clone()),
                 root: checkpoint.root,
                 bamboo_session: Some(checkpoint.native.to_string()),
                 usage: checkpoint.usage,
             },
         );
         Ok(())
+    }
+
+    pub(super) fn select(
+        &mut self,
+        id: &SessionId,
+        target: &ProviderModelRef,
+    ) -> Result<(), Error> {
+        self.require(id)?;
+        self.items.get_mut(&id.0).expect("checked session").selected = Some(target.clone());
+        Ok(())
+    }
+
+    pub(super) fn selected(
+        &self,
+        id: &SessionId,
+        default: &ProviderModelRef,
+    ) -> Result<ProviderModelRef, Error> {
+        self.require(id)?;
+        Ok(self.items[&id.0]
+            .selected
+            .as_ref()
+            .unwrap_or(default)
+            .clone())
     }
 
     fn available(&self, id: &SessionId) -> bool {
@@ -186,6 +216,7 @@ impl Sessions {
         Ok(Admission {
             workspace: session.root.clone(),
             bamboo_session: session.bamboo_session.clone(),
+            previous: session.previous.clone(),
             cancellation,
         })
     }
@@ -222,10 +253,12 @@ impl Sessions {
         id: &SessionId,
         bamboo_session: Option<String>,
         usage: Option<TokenUsage>,
+        target: &ProviderModelRef,
     ) -> Option<TokenUsage> {
         let session = self.items.get_mut(&id.0).expect("admitted ACP session");
         if bamboo_session.is_some() {
             session.bamboo_session = bamboo_session;
+            session.previous = Some(target.clone());
         }
         if let Some(usage) = usage {
             session
@@ -271,6 +304,22 @@ pub(super) fn canonical_root(cwd: &Path) -> Result<PathBuf, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_profile_write_keeps_the_previous_binding_and_the_next_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = ProviderModelRef::new("provider", "initial");
+        let next = ProviderModelRef::new("provider", "next");
+        let mut sessions = Sessions::default();
+        let id = sessions.create(dir.path().to_owned(), None).unwrap();
+        sessions.record(&id, Some("native".into()), None, &initial);
+        sessions.select(&id, &next).unwrap();
+        sessions.record(&id, None, None, &next);
+        assert_eq!(sessions.selected(&id, &initial).unwrap(), next);
+        let retry = sessions.admit(&id, RequestId::Number(1), false).unwrap();
+        assert_eq!(retry.previous, Some(initial));
+        assert_eq!(retry.bamboo_session.as_deref(), Some("native"));
+    }
 
     #[test]
     fn workspace_and_request_reservations_last_through_cleanup() {

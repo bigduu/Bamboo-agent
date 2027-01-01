@@ -29,6 +29,12 @@ pub(super) struct Checkpoint {
     cursor: Cursor,
 }
 
+impl Checkpoint {
+    pub(super) fn target(&self) -> &ProviderModelRef {
+        &self.cursor.target
+    }
+}
+
 // Follow-ups inherit the native session's routing and permissions. A new
 // client must not accidentally resume a more privileged or different model.
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -215,10 +221,11 @@ impl Directory {
         root: PathBuf,
         native: &str,
         usage: Option<TokenUsage>,
+        target: &ProviderModelRef,
     ) -> Result<(), Error> {
         let id = parse_handle(id)?;
         let native = Uuid::parse_str(native).map_err(|_| Error::internal_error())?;
-        let cursor = cursor(endpoint, native, &root)
+        let cursor = cursor(endpoint, native, &root, target)
             .await
             .ok_or_else(Error::internal_error)?;
         let checkpoint = Checkpoint {
@@ -258,7 +265,11 @@ impl Directory {
                 .map_err(|_| missing())?;
         if key != checkpoint.id
             || checkpoint.root != root
-            || cursor(endpoint, checkpoint.native, root).await.as_ref() != Some(&checkpoint.cursor)
+            || !endpoint.model_available(checkpoint.target()).await
+            || cursor(endpoint, checkpoint.native, root, checkpoint.target())
+                .await
+                .as_ref()
+                != Some(&checkpoint.cursor)
         {
             return Err(missing());
         }
@@ -273,7 +284,12 @@ fn parse_handle(id: &SessionId) -> Result<Uuid, Error> {
         .ok_or_else(|| schema::Error::session_not_found(id.clone()).into())
 }
 
-async fn cursor(endpoint: &Endpoint, native: Uuid, root: &Path) -> Option<Cursor> {
+async fn cursor(
+    endpoint: &Endpoint,
+    native: Uuid,
+    root: &Path,
+    target: &ProviderModelRef,
+) -> Option<Cursor> {
     let key = native.to_string();
     let saved = endpoint.state.storage.load_session(&key).await.ok()??;
     if saved.id != key
@@ -301,7 +317,7 @@ async fn cursor(endpoint: &Endpoint, native: Uuid, root: &Path) -> Option<Cursor
             .map(|config| config.mode())
             .unwrap_or_default(),
     };
-    if saved.model_ref.as_ref() != Some(&endpoint.target) {
+    if saved.model_ref.as_ref() != Some(target) {
         return None;
     }
     // Even a text follow-up can resend earlier attachments. A matching model
@@ -320,7 +336,7 @@ async fn cursor(endpoint: &Endpoint, native: Uuid, root: &Path) -> Option<Cursor
     }
     Some(Cursor {
         last_message: saved.messages.last()?.id.clone(),
-        target: endpoint.target.clone(),
+        target: target.clone(),
         permission,
         session_mode: saved.runtime_permission_mode(),
     })
