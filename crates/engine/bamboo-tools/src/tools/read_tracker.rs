@@ -160,7 +160,7 @@ fn modified_ns(metadata: &std::fs::Metadata) -> Option<u128> {
         .map(|duration| duration.as_nanos())
 }
 
-fn metadata_matches(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+pub(super) fn metadata_matches(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.len() == right.len()
         && left.file_type() == right.file_type()
         && modified_ns(left) == modified_ns(right)

@@ -18,7 +18,7 @@ use bamboo_agent_core::TokenUsage;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{invalid, ProviderModelRef};
+use super::{invalid, workspace::Workspace, ProviderModelRef};
 
 const PAGE_SIZE: usize = 32;
 const MAX_PROMPTS: usize = 2;
@@ -31,8 +31,7 @@ pub(super) struct Sessions {
 }
 
 struct Session {
-    cwd: PathBuf,
-    root: PathBuf,
+    workspace: Workspace,
     bamboo_session: Option<String>,
     instructions: Option<Arc<str>>,
     selected: Option<ProviderModelRef>,
@@ -41,7 +40,7 @@ struct Session {
 }
 
 struct ActivePrompt {
-    root: PathBuf,
+    workspace: Workspace,
     request_id: RequestId,
     cancellation: CancellationToken,
     closing: Vec<Responder<CloseSessionResponse>>,
@@ -49,7 +48,7 @@ struct ActivePrompt {
 }
 
 pub(super) struct Admission {
-    pub workspace: PathBuf,
+    pub workspace: Workspace,
     pub bamboo_session: Option<String>,
     pub instructions: Option<Arc<str>>,
     pub previous: Option<ProviderModelRef>,
@@ -59,20 +58,14 @@ pub(super) struct Admission {
 impl Sessions {
     pub(super) fn create(
         &mut self,
-        cwd: PathBuf,
-        private: Option<&super::persistent::Directory>,
+        workspace: Workspace,
         instructions: Option<Arc<str>>,
     ) -> Result<SessionId, Error> {
-        let root = canonical_root(&cwd)?;
-        if let Some(directory) = private {
-            directory.check_workspace(&root)?;
-        }
         let id = SessionId::new(Uuid::new_v4().to_string());
         self.items.insert(
             id.0.clone(),
             Session {
-                cwd,
-                root,
+                workspace,
                 bamboo_session: None,
                 instructions,
                 selected: None,
@@ -86,7 +79,7 @@ impl Sessions {
     pub(super) fn resume(
         &mut self,
         id: SessionId,
-        cwd: PathBuf,
+        workspace: Workspace,
         checkpoint: super::persistent::Checkpoint,
         instructions: Option<Arc<str>>,
     ) -> Result<(), Error> {
@@ -98,11 +91,10 @@ impl Sessions {
         self.items.insert(
             id.0,
             Session {
-                cwd,
+                workspace,
                 instructions,
                 selected: Some(checkpoint.target().clone()),
                 previous: Some(checkpoint.target().clone()),
-                root: checkpoint.root,
                 bamboo_session: Some(checkpoint.native.to_string()),
                 usage: checkpoint.usage,
             },
@@ -152,7 +144,12 @@ impl Sessions {
     }
 
     pub(super) fn list(&self, request: ListSessionsRequest) -> Result<ListSessionsResponse, Error> {
-        let matches = |s: &Session| request.cwd.as_ref().is_none_or(|cwd| *cwd == s.cwd);
+        let matches = |s: &Session| {
+            request
+                .cwd
+                .as_ref()
+                .is_none_or(|cwd| *cwd == s.workspace.cwd)
+        };
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err(invalid("ACP list cwd must be absolute"));
         }
@@ -174,8 +171,10 @@ impl Sessions {
             .range((start, Unbounded))
             .filter_map(|(key, session)| {
                 let id = SessionId::new(key.clone());
-                (matches(session) && self.available(&id))
-                    .then(|| SessionInfo::new(id, session.cwd.clone()))
+                (matches(session) && self.available(&id)).then(|| {
+                    SessionInfo::new(id, session.workspace.cwd.clone())
+                        .additional_directories(session.workspace.extra.clone())
+                })
             });
         let page: Vec<_> = entries.by_ref().take(PAGE_SIZE).collect();
         let cursor = entries
@@ -198,21 +197,25 @@ impl Sessions {
             || self.active.values().any(|other| {
                 exclusive
                     || other.request_id == request_id
-                    || session.root.starts_with(&other.root)
-                    || other.root.starts_with(&session.root)
+                    || session.workspace.paths().any(|path| {
+                        other
+                            .workspace
+                            .paths()
+                            .any(|other| path.starts_with(other) || other.starts_with(path))
+                    })
             })
         {
             return Err(invalid("ACP prompt capacity or workspace already in use"));
         }
         // A resumed Bamboo session still uses its original workspace.
-        if canonical_root(&session.cwd)? != session.root {
+        if canonical_root(&session.workspace.cwd)? != session.workspace.root {
             return Err(invalid("ACP workspace changed since session creation"));
         }
         let cancellation = CancellationToken::new();
         self.active.insert(
             id.clone(),
             ActivePrompt {
-                root: session.root.clone(),
+                workspace: session.workspace.clone(),
                 request_id,
                 cancellation: cancellation.clone(),
                 closing: Vec::new(),
@@ -220,7 +223,7 @@ impl Sessions {
             },
         );
         Ok(Admission {
-            workspace: session.root.clone(),
+            workspace: session.workspace.clone(),
             instructions: session.instructions.clone(),
             bamboo_session: session.bamboo_session.clone(),
             previous: session.previous.clone(),
@@ -312,13 +315,19 @@ pub(super) fn canonical_root(cwd: &Path) -> Result<PathBuf, Error> {
 mod tests {
     use super::*;
 
+    fn create(sessions: &mut Sessions, path: PathBuf) -> SessionId {
+        sessions
+            .create(Workspace::new(path, Vec::new(), &[]).unwrap(), None)
+            .unwrap()
+    }
+
     #[test]
     fn rejected_profile_write_keeps_the_previous_binding_and_the_next_selection() {
         let dir = tempfile::tempdir().unwrap();
         let initial = ProviderModelRef::new("provider", "initial");
         let next = ProviderModelRef::new("provider", "next");
         let mut sessions = Sessions::default();
-        let id = sessions.create(dir.path().to_owned(), None, None).unwrap();
+        let id = create(&mut sessions, dir.path().to_owned());
         sessions.record(&id, Some("native".into()), None, &initial);
         sessions.select(&id, &next).unwrap();
         sessions.record(&id, None, None, &next);
@@ -336,10 +345,10 @@ mod tests {
             std::fs::create_dir(root.join(name)).unwrap();
         }
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a"), None, None).unwrap();
-        let sibling = sessions.create(root.join("ab"), None, None).unwrap();
-        let same = sessions.create(root.join("ab/../a"), None, None).unwrap();
-        let parent = sessions.create(root, None, None).unwrap();
+        let a = create(&mut sessions, root.join("a"));
+        let sibling = create(&mut sessions, root.join("ab"));
+        let same = create(&mut sessions, root.join("ab/../a"));
+        let parent = create(&mut sessions, root);
         let id = RequestId::Number;
         sessions.admit(&a, id(1), false).unwrap();
         assert!(sessions.admit(&sibling, id(1), false).is_err());
@@ -365,8 +374,8 @@ mod tests {
         std::fs::create_dir(root.join("a")).unwrap();
         symlink(root.join("a"), &alias).unwrap();
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a"), None, None).unwrap();
-        let other = sessions.create(alias.clone(), None, None).unwrap();
+        let a = create(&mut sessions, root.join("a"));
+        let other = create(&mut sessions, alias.clone());
         sessions.admit(&a, RequestId::Number(1), false).unwrap();
         assert!(sessions.admit(&other, RequestId::Number(2), false).is_err());
         sessions.finish(&a, true);

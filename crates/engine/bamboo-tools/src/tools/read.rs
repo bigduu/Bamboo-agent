@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 use std::path::Path;
 
+mod scoped;
+pub use scoped::{ReadRoot, ReadScope};
 mod streamed;
 pub use streamed::PreparedRead;
 

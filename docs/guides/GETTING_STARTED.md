@@ -779,6 +779,44 @@ and tool calls. Use Bamboo settings for permissions, skills and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Select a Project and limit native reads
+
+For a registered workspace, start the client with `bamboo acp --project-id ID`.
+Use the ID of the active Project in this Host's registry, including when
+Projects share the same directory. The working directory must belong to
+that Project. Leave out the flag for an unassigned workspace. An isolated
+runtime has its own registry and does not inherit personal Projects.
+
+By default, `cwd` selects the workspace and the usual Bamboo permission
+rules apply. It does not restrict the native `Read` tool to that folder.
+To restrict file reads and directory listings, supply each permitted root
+at launch. For example, with two disjoint directories in the same Project,
+
+```sh
+bamboo acp --project-id "$PROJECT_ID" \
+  --read-root "$HOME/work/app" --read-root "$HOME/work/docs"
+```
+
+- Use 1 to 16 existing, absolute, non-overlapping directories. Omit
+  `--project-id` if the directories are unassigned. The client chooses
+  one of the approved directories as `cwd`.
+- Check `sessionCapabilities.additionalDirectories` before requesting
+  additional roots. Send their canonical absolute paths in
+  `additionalDirectories` on `session/new`. The session can read only
+  the selected roots. Unselected launch directories remain outside
+  that session. Overlapping sessions take turns.
+- On private `session/resume`, supply the same launch permissions and
+  repeat the complete list in the original order. A different scope
+  cannot restore the checkpoint. Start a new session to change scope.
+- Native `Read` checks the current session and Project before releasing
+  content. Use plain files and directories under the canonical paths.
+  Reads outside the scope, symlinks, parent traversal, an unavailable
+  grant or a replaced root fail closed. Existing permission checks still
+  apply. Children receive no implicit grant to use the Root's directories.
+- The option covers native `Read` only. Use OS isolation to restrict shell
+  commands, other tools and processes. Backups and recovery serve separate
+  purposes.
+
 #### Isolate an ACP job
 
 For a scheduler or evaluation harness, start one process per independent job.
