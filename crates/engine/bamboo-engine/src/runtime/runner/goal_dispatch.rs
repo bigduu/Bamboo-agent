@@ -42,6 +42,8 @@ struct Dispatch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Correction {
+    #[serde(default)]
+    after_results: bool,
     id: String,
     message: String,
 }
@@ -154,17 +156,21 @@ impl Dispatch {
             }
         }
         for correction in &dispatch.rework {
-            if !known.remove(&correction.id) || !valid_text(&correction.message) {
+            if !known.remove(&correction.id)
+                || !valid_text(&correction.message)
+                || (correction.after_results
+                    && plan
+                        .items
+                        .iter()
+                        .any(|item| item.id == correction.id && !item.depends_on.is_empty()))
+            {
                 return None;
             }
         }
         Some(dispatch)
     }
-    fn correction(&self, id: &str) -> Option<&str> {
-        self.rework
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.message.as_str())
+    fn correction(&self, id: &str) -> Option<&Correction> {
+        self.rework.iter().find(|c| c.id == id)
     }
 }
 
@@ -337,7 +343,16 @@ impl Wave<'_> {
             if invalid.contains(&index) {
                 continue;
             }
-            if result.revision.number == 1 && self.dispatch.correction(&item.id).is_some() {
+            // A saved amendment is issued only after all first receipts.
+            // Ordinary Task corrections still precede dependent launches.
+            if result.revision.number == 1
+                && self
+                    .dispatch
+                    .correction(&item.id)
+                    .is_some_and(|correction| {
+                        !correction.after_results || self.results.len() == self.plan.items.len()
+                    })
+            {
                 redo.push(index);
             } else {
                 item.status = TaskItemStatus::Completed;
@@ -369,7 +384,7 @@ impl Wave<'_> {
                 args["message"] = json!(refresh.message);
                 call_id = refresh.id;
             } else if let Some(prior) = self.results.get(&i) {
-                let correction = self.dispatch.correction(&item.id)?;
+                let correction = &self.dispatch.correction(&item.id)?.message;
                 args["target"] = json!(prior.actor);
                 args["message"] = json!(format!(
                     "{PREFIX}Correction for the same task. {correction}"
@@ -686,6 +701,7 @@ mod tests {
             task_version: 3,
             targets: vec!["sum".into()],
             verify_results,
+            rework: vec![],
         }
         .snapshot(&source)
         .unwrap();
@@ -1040,6 +1056,42 @@ mod tests {
         let latest = second_store.load_session(&root.id).await.unwrap().unwrap();
         assert_eq!(latest.task_list_version_meta().as_deref(), Some("9"));
         assert_eq!(latest.task_list.unwrap().items[0].notes, "Manager decision");
+    }
+
+    #[test]
+    fn deferred_amendment_waits_for_complete_graph_and_refreshes_only_its_descendants() {
+        let (mut args, plan) = plan();
+        args["dispatch"]["rework"][0]["after_results"] = json!(true);
+        let mut w = Wave {
+            plan: &plan,
+            dispatch: Dispatch::parse(&args, &plan).unwrap(),
+            key: "late".into(),
+            results: BTreeMap::new(),
+        };
+        w.accept(0, result("child-a", "2", false)).unwrap();
+        w.accept(1, result("child-b", "3", false)).unwrap();
+        assert_eq!(w.ready().unwrap()[0].0, 2);
+        w.accept(2, result("child-sum", "5", false)).unwrap();
+        assert_eq!(w.ready().unwrap()[0].0, 3);
+        w.accept(3, result("child-end", "5", false)).unwrap();
+        let calls = w.ready().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls, w.ready().unwrap());
+        let payload: Value = serde_json::from_str(&calls[0].1.function.arguments).unwrap();
+        assert_eq!(payload["target"], "child-a");
+        assert!(payload["message"].as_str().unwrap().ends_with("recount"));
+        assert!(w.accept(0, result("impostor", "4", true)).is_none());
+        w.accept(0, result("child-a", "4", true)).unwrap();
+        for (index, child) in [(2, "child-sum"), (3, "child-end")] {
+            let calls = w.ready().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, index);
+            let args: Value = serde_json::from_str(&calls[0].1.function.arguments).unwrap();
+            assert_eq!(args["target"], child);
+            w.accept(index, result(child, "7", true)).unwrap();
+        }
+        assert_eq!(w.results[&1].revision.number, 1);
+        assert!(w.ready().unwrap().is_empty());
     }
 
     #[test]
