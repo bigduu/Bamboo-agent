@@ -319,6 +319,7 @@ impl OutputMode {
 #[derive(Default)]
 struct RunControl {
     acp_parts: Vec<acp::input::Part>,
+    acp_previous_model: Option<bamboo_domain::ProviderModelRef>,
     artifact_root: Option<PathBuf>,
     // Isolated ACP keeps settings and session data in different private roots.
     settings_root: Option<PathBuf>,
@@ -327,6 +328,7 @@ struct RunControl {
 }
 
 struct StreamResult {
+    acp_model_bound: bool,
     submission: Option<submission::Reservation>,
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
@@ -345,6 +347,7 @@ struct StreamResult {
 impl Default for StreamResult {
     fn default() -> Self {
         Self {
+            acp_model_bound: false,
             submission: None,
             session_id: None,
             run_id: None,
@@ -1100,6 +1103,14 @@ async fn run_session(
                 );
             }
         }
+        if protocol_resume {
+            if let (Some(previous), Some(selected)) =
+                (&control.acp_previous_model, &session_model_ref)
+            {
+                acp::models::apply_selection(&state, &mut session, previous, selected).await?;
+                terminal.acp_model_bound = true;
+            }
+        }
         let parts = acp::input::store_parts(&state, &session, &control.acp_parts).await?;
         let prompt = if via_inbox {
             let mut envelope =
@@ -1140,6 +1151,7 @@ async fn run_session(
         session.add_message(prompt);
         if !via_inbox {
             save_prompt_session(&state, &session).await?;
+            terminal.acp_model_bound = output == OutputMode::Protocol;
         }
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             let permission_mode = state

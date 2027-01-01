@@ -717,8 +717,20 @@ present. Execution markers describe Bamboo's outcome before the client
 receives a reply. A missing final marker alone does not establish a cause.
 
 `bamboo acp` serves ACP v1 over stdio. It streams assistant text, reasoning
-and tool calls and exposes the configured model. Use Bamboo settings for
-permissions, skills and MCP.
+and tool calls. Use Bamboo settings for permissions, skills and MCP.
+
+- Pass `--model` to pin every session to a single model. Without that
+  flag the picker also offers compatible entries in the selected provider's
+  explicit `runtime_models` list. All choices share the connection's
+  negotiated native image capability. Provider discovery adds no choices.
+  Removing an alternative from the list revokes it for future prompts.
+  Reconnect to pick up new entries.
+- Read the `model` option in `session/new` or `session/resume` and pass
+  one of its values to `session/set_config_option`. The choice takes
+  effect on this session's next prompt. A running turn keeps its model.
+  Other sessions and the shared default stay unchanged. A private checkpoint
+  records the model used for the last completed turn. Restart with that
+  model still eligible to resume the conversation.
 
 - Include unsaved editor text as a `resource` block in `session/prompt`.
   Bamboo accepts UTF-8 text with no MIME type, a `text/*` type or
@@ -814,7 +826,7 @@ canonical `cwd` and an empty `mcpServers` array. The response contains the
 model configuration. Resume does not stream old messages or call the model.
 Send only the new input to `session/prompt` using the original ID.
 
-Keep the same settings home, provider, model and permission mode. Store
+Keep the same settings home, provider, permitted model and permission mode. Store
 artifacts and recovery output separately. This mode disables automatic
 redispatch of pending work and scheduled jobs when the process starts.
 One process holds the directory at a time. `session/list` continues to

@@ -14,11 +14,9 @@ use agent_client_protocol::v1::schema::{
     ContentChunk, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
     RequestId, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionListCapabilities,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, Usage,
+    SessionCloseCapabilities, SessionId, SessionListCapabilities, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest, StopReason, ToolCall,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
@@ -36,6 +34,7 @@ use uuid::Uuid;
 
 mod diagnostics;
 pub(super) mod input;
+pub(super) mod models;
 mod persistent;
 mod sessions;
 
@@ -97,7 +96,7 @@ pub struct AcpArgs {
         value_name = "ABSOLUTE_PRIVATE_DIR"
     )]
     session_dir: Option<PathBuf>,
-    /// Model ID, optionally prefixed with its Bamboo provider and a colon.
+    /// Pin all sessions to this model. Omit to allow compatible runtime_models on the selected provider.
     #[arg(long)]
     model: Option<String>,
     /// Bamboo provider or provider instance ID.
@@ -135,6 +134,8 @@ struct Prompt {
     turn_id: Uuid,
     args: HeadlessArgs,
     parts: Vec<input::Part>,
+    target: ProviderModelRef,
+    previous: Option<ProviderModelRef>,
     cancellation: CancellationToken,
 }
 
@@ -144,6 +145,7 @@ struct Endpoint {
     settings_root: Option<PathBuf>,
     args: AcpArgs,
     target: ProviderModelRef,
+    choices: Vec<ProviderModelRef>,
     images: bool,
     sessions: Mutex<Sessions>,
     diagnostics: Diagnostics,
@@ -261,6 +263,7 @@ pub async fn serve_with_data_binding(
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let images = input::accepts_images(&state, &target).await;
     let endpoint = Arc::new(Endpoint {
+        choices: models::choices(&state, &target, args.model.is_some(), images).await,
         images,
         state: state.clone(),
         persistent,
@@ -337,7 +340,7 @@ pub async fn serve_with_data_binding(
                 )
                 .on_receive_request(
                     async move |request: NewSessionRequest, responder, _| {
-                        let result = for_new.new_session(request);
+                        let result = for_new.new_session(request).await;
                         for_new.diagnostics.record(
                             Stage::SessionNew,
                             Outcome::from_result(&result),
@@ -380,7 +383,7 @@ pub async fn serve_with_data_binding(
                 .on_receive_request(
                     async move |request: SetSessionConfigOptionRequest, responder, _| {
                         let session = for_options.sessions.lock().known_id(&request.session_id);
-                        let result = for_options.set_option(request);
+                        let result = for_options.set_option(request).await;
                         for_options.diagnostics.record(
                             Stage::ModelSelection,
                             Outcome::from_result(&result),
@@ -503,18 +506,19 @@ pub async fn serve_with_data_binding(
 }
 
 impl Endpoint {
-    fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+    async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
         self.check_setup(
             &request.cwd,
             !request.mcp_servers.is_empty()
                 || !request.additional_directories.is_empty()
                 || request.system_prompt.is_some(),
         )?;
+        let options = self.config_options(&self.target).await?;
         let id = self
             .sessions
             .lock()
             .create(request.cwd, self.persistent.as_ref())?;
-        Ok(NewSessionResponse::new(id).config_options(self.config_options()))
+        Ok(NewSessionResponse::new(id).config_options(options))
     }
 
     async fn resume_session(
@@ -534,10 +538,11 @@ impl Endpoint {
         let root = sessions::canonical_root(&request.cwd)?;
         directory.check_workspace(&root)?;
         let checkpoint = directory.load(self, &request.session_id, &root).await?;
+        let options = self.config_options(checkpoint.target()).await?;
         self.sessions
             .lock()
             .resume(request.session_id, request.cwd, checkpoint)?;
-        Ok(ResumeSessionResponse::new().config_options(self.config_options()))
+        Ok(ResumeSessionResponse::new().config_options(options))
     }
 
     fn check_setup(&self, cwd: &Path, custom_scope: bool) -> Result<(), Error> {
@@ -554,49 +559,19 @@ impl Endpoint {
         Ok(())
     }
 
-    fn config_options(&self) -> Vec<SessionConfigOption> {
-        let model = &self.target.model;
-        vec![SessionConfigOption::select(
-            "model",
-            "Model",
-            model.clone(),
-            vec![SessionConfigSelectOption::new(model.clone(), model.clone())],
-        )
-        .category(SessionConfigOptionCategory::Model)]
-    }
-
-    fn set_option(
-        &self,
-        request: SetSessionConfigOptionRequest,
-    ) -> Result<SetSessionConfigOptionResponse, Error> {
-        self.sessions.lock().require(&request.session_id)?;
-        let SessionConfigOptionValue::ValueId { value } = request.value else {
-            return Err(invalid("ACP model selection requires a model ID"));
-        };
-        let value = value.0.as_ref();
-        let valid = request.config_id.0.as_ref() == "model"
-            && (value == self.target.model
-                || value == format!("{}/{}", self.target.provider, self.target.model));
-        if !valid {
-            return Err(invalid(
-                "ACP can select the model configured for this Bamboo process",
-            ));
-        }
-        Ok(SetSessionConfigOptionResponse::new(self.config_options()))
-    }
-
     async fn admit_prompt(
         &self,
         request: PromptRequest,
         request_id: RequestId,
     ) -> Result<Prompt, Error> {
-        self.sessions.lock().require(&request.session_id)?;
+        let target = self
+            .sessions
+            .lock()
+            .selected(&request.session_id, &self.target)?;
         let (text, parts) = input::parse(request.prompt, self.images).await?;
-        // A text follow-up also carries history. Reconnect to renegotiate
-        // the route if Vision disappears during this connection.
-        if self.images && !input::accepts_images(&self.state, &self.target).await {
+        if !self.model_available(&target).await {
             return Err(invalid(
-                "native image input is no longer available, reconnect to ACP",
+                "ACP model or Vision policy changed, reconnect to ACP",
             ));
         }
         // Recovery and original protection have process-wide roots. Confinement
@@ -604,15 +579,18 @@ impl Endpoint {
         let exclusive = self.args.protect_workspace_originals.is_some()
             || self.args.recovery_dir.is_some()
             || bamboo_config::paths::workspace_confinement_enforced();
-        let session = self
-            .sessions
-            .lock()
-            .admit(&request.session_id, request_id, exclusive)?;
+        let session = {
+            let mut sessions = self.sessions.lock();
+            if sessions.selected(&request.session_id, &self.target)? != target {
+                return Err(invalid("ACP model changed during prompt admission"));
+            }
+            sessions.admit(&request.session_id, request_id, exclusive)?
+        };
         let turn_id = Uuid::new_v4();
         let args = HeadlessArgs {
             prompt: text,
             session: session.bamboo_session,
-            model: Some(format!("{}:{}", self.target.provider, self.target.model)),
+            model: Some(format!("{}:{}", target.provider, target.model)),
             provider: None,
             workspace: Some(session.workspace),
             project_id: None,
@@ -632,6 +610,8 @@ impl Endpoint {
             recovery_roots: self.args.recovery_root.clone(),
         };
         Ok(Prompt {
+            target,
+            previous: session.previous,
             parts,
             session: request.session_id,
             turn_id,
@@ -652,6 +632,7 @@ impl Endpoint {
         }
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
+            acp_previous_model: prompt.previous,
             acp_parts: prompt.parts,
             events: Some(sender),
             artifact_root: self.args.artifacts_dir.clone(),
@@ -693,8 +674,13 @@ impl Endpoint {
         *clean = !terminal.cleanup_unconfirmed;
         let session_usage = self.sessions.lock().record(
             &prompt.session,
-            terminal.session_id.clone(),
+            // Startup may fail after allocating an ID but before saving the selection.
+            terminal
+                .session_id
+                .clone()
+                .filter(|_| terminal.acp_model_bound),
             terminal.usage,
+            &prompt.target,
         );
         if terminal.cleanup_unconfirmed {
             return Err(Error::internal_error()
@@ -735,6 +721,7 @@ impl Endpoint {
                             .as_deref()
                             .ok_or_else(Error::internal_error)?,
                         session_usage,
+                        &prompt.target,
                     )
                     .await?;
             }

@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Choose an approved model for the next ACP turn in one session.
+  An explicit `--model` keeps the connection pinned (#5460).
 - Send unsaved text and PNG or JPEG screenshots from ACP editors.
   Screenshots require explicit Vision support on the selected model (#5462).
 - Resume a private native session across scheduler restarts with
