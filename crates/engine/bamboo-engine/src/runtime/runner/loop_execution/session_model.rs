@@ -200,6 +200,12 @@ pub(super) async fn execute(
         if super::super::goal_dispatch::awaiting_snapshot(session) {
             return Err(AgentError::Tool("Host cannot safely initialize the saved Task graph. Check the first input, native Task and SubAgent availability and dispatch policy before retrying.".into()));
         }
+        // An opted-in deterministic Goal can only finish from the native
+        // verified receipt path above. A model stream could otherwise announce
+        // an uncommitted result before any final-message validator runs.
+        if super::super::goal_dispatch::owns_verdict(session) {
+            return Err(AgentError::Tool("Host could not confirm the current Goal receipts and Task board. No verified decision was published.".into()));
+        }
         let launch = desktop
             .as_mut()
             .zip(memory)

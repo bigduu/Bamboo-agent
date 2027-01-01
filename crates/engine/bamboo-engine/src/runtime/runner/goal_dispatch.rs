@@ -20,7 +20,7 @@ mod verification;
 use inbox::{fold, State};
 pub(super) use revisions::reopen_changed_results;
 use revisions::Revision;
-pub(super) use verification::{retract_unreported, status_receipt, validate_review};
+pub(super) use verification::{owns_verdict, retract_unreported, status_receipt, validate_review};
 
 pub(crate) const VERIFICATION_ORIGIN: &str = "host_goal_verification";
 pub(crate) const ORIGIN: &str = "host_goal_dispatch";
@@ -578,9 +578,12 @@ pub(super) async fn next(
     }
     let wave = match fold(session)? {
         State::Ready(wave) => wave,
-        State::Provisional(wave, check)
-            if check.report.is_some() && native_task(session, executor, schemas) =>
-        {
+        State::Provisional(wave, check) if native_task(session, executor, schemas) => {
+            if check.report.is_none() {
+                return verification::held_report(session, &wave, config, true)
+                    .await
+                    .map(Next::Verified);
+            }
             wave.verify_latest(config, session).await?;
             return Some(Next::Verified(check.publish(session, config).await?));
         }
@@ -596,7 +599,11 @@ pub(super) async fn next(
         {
             return None;
         }
-        let check = verification::check(session, &wave, false)?;
+        let Some(check) = verification::check(session, &wave, false) else {
+            return verification::held_report(session, &wave, config, false)
+                .await
+                .map(Next::Verified);
+        };
         wave.verify_latest(config, session).await?;
         return Some(Next::Tools(vec![check.update]));
     }

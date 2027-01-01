@@ -242,6 +242,10 @@ async fn manual_review_preserves_freeform_default_off_and_matching_sum() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut root, config) = review_fixture(dir.path(), enabled, rule).await;
+        assert_eq!(
+            verification::owns_verdict(&root),
+            enabled && rule == "sum_i64"
+        );
         assert!(
             review_target(&mut root, &config, json!(["C1"]), "Reviewed 685").await,
             "{rule}"
@@ -297,6 +301,22 @@ async fn partial_goal_saves_matching_prerequisites_without_publishing_a_pass() {
     };
     wave.verify_latest(&config, &root).await.unwrap();
     assert!(check.publish(&root, &config).await.is_none());
+    assert!(verification::owns_verdict(&root));
+    let report = verification::held_report(&root, &wave, &config, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap(),
+        json!({"held_results":{"sum":"685"},"host_verified_tasks":2,"target_results":{}})
+    );
+    assert!(verification::held_report(&root, &wave, &config, false)
+        .await
+        .is_none());
+    let mut changed = root.clone();
+    changed.set_task_list_version_meta("42");
+    assert!(verification::held_report(&changed, &wave, &config, true)
+        .await
+        .is_none());
     let (events, _rx) = tokio::sync::mpsc::channel(8);
     verification::retract_unreported(&mut root, &config, &mut None, &events)
         .await
@@ -364,6 +384,12 @@ async fn changed_worker_rolls_back_partial_review_before_manager_handoff() {
     let store = config.storage.as_ref().unwrap();
     let child = store.load_session("child-0").await.unwrap().unwrap();
     store.begin_host_run(&child, "recompute").await.unwrap();
+    let State::Provisional(wave, _) = fold(&root).unwrap() else {
+        panic!("expected pending write")
+    };
+    assert!(verification::held_report(&root, &wave, &config, true)
+        .await
+        .is_none());
     let (events, _rx) = tokio::sync::mpsc::channel(8);
     verification::retract_unreported(&mut root, &config, &mut None, &events)
         .await
