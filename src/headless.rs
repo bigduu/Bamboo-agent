@@ -320,6 +320,7 @@ impl OutputMode {
 struct RunControl {
     acp_parts: Vec<acp::input::Part>,
     acp_previous_model: Option<bamboo_domain::ProviderModelRef>,
+    acp_instructions: Option<std::sync::Arc<str>>,
     artifact_root: Option<PathBuf>,
     // Isolated ACP keeps settings and session data in different private roots.
     settings_root: Option<PathBuf>,
@@ -1022,6 +1023,13 @@ async fn run_session(
     // the entire invocation, including resumed interactions.
     let originals;
     let prompt_id;
+    // A live actor can consume the Inbox before handle_execute returns.
+    // Install the trusted append before publishing its input.
+    let instructed_run = control.acp_instructions.as_ref().map(|text| {
+        state
+            .session_activation_router
+            .bind_headless_run_with_instructions(session_id.clone(), Some(text.clone()))
+    });
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -1202,9 +1210,11 @@ async fn run_session(
     // Without input protection keep the ordinary execution-admission clock.
     deadline::dispatch();
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
-    let invocation = state
-        .session_activation_router
-        .bind_headless_run(session_id.clone());
+    let invocation = instructed_run.unwrap_or_else(|| {
+        state
+            .session_activation_router
+            .bind_headless_run(session_id.clone())
+    });
     if config_snapshot.context_management.strategy
         == bamboo_config::ContextManagementStrategy::StateFirst
     {

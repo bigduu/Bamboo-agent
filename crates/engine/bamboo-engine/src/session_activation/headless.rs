@@ -11,6 +11,7 @@ use super::SessionActivationRouter;
 /// resumed prompt deliberately excludes resources of earlier invocations.
 pub struct HeadlessRun {
     root: String,
+    instructions: Option<Arc<str>>,
     runners: Mutex<Vec<Weak<HeadlessRunner>>>,
     retired: tokio::sync::Notify,
     stopped: CancellationToken,
@@ -59,14 +60,20 @@ impl SessionActivationRouter {
     /// A child or a retiring runner for a previous prompt must not overwrite
     /// the current invocation's result.
     pub(crate) fn begin_headless_round(&self, session: &str) -> Option<Arc<HeadlessRun>> {
-        let commands = ExecCommandScope::current()?;
-        let run = self.headless.lock().get(session)?.upgrade()?;
-        if !Arc::ptr_eq(&commands, &run.commands) {
-            return None;
-        }
+        let run = self.current_headless_root(session)?;
         // A failed follow-up must not inherit a previous tool round's reason.
         *run.last_response.lock() = None;
         Some(run)
+    }
+
+    fn current_headless_root(&self, session: &str) -> Option<Arc<HeadlessRun>> {
+        let commands = ExecCommandScope::current()?;
+        let run = self.headless.lock().get(session)?.upgrade()?;
+        Arc::ptr_eq(&commands, &run.commands).then_some(run)
+    }
+
+    pub(crate) fn headless_instructions(&self, session: &str) -> Option<Arc<str>> {
+        self.current_headless_root(session)?.instructions.clone()
     }
 
     pub(crate) fn has_live_headless_root(&self, id: &str) -> bool {
@@ -78,7 +85,18 @@ impl SessionActivationRouter {
     }
 
     pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
+        self.bind_headless_run_with_instructions(root, None)
+    }
+
+    /// Bind Host-approved instructions to this invocation's Root only. Never
+    /// inherit them through a Child's shared command scope or a later binding.
+    pub fn bind_headless_run_with_instructions(
+        &self,
+        root: String,
+        instructions: Option<Arc<str>>,
+    ) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
+            instructions,
             commands: Arc::new(ExecCommandScope::headless(&root)),
             last_response: Mutex::default(),
             root,
@@ -254,6 +272,25 @@ impl HeadlessRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_instructions_require_the_current_root_and_command_scope() {
+        let router = SessionActivationRouter::new();
+        let _run = router.bind_headless_run_with_instructions("a".into(), Some("metric".into()));
+        let (_owner, scope) = router
+            .register_headless_runner("a", "a", &CancellationToken::new())
+            .unwrap();
+        assert!(router.headless_instructions("a").is_none());
+        scope
+            .scope(async {
+                assert_eq!(router.headless_instructions("a").as_deref(), Some("metric"));
+                assert!(router.headless_instructions("child").is_none());
+                let _replacement =
+                    router.bind_headless_run_with_instructions("a".into(), Some("imperial".into()));
+                assert!(router.headless_instructions("a").is_none());
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn parallel_headless_roots_keep_their_runners_and_successor_rounds() {

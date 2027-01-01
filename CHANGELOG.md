@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Allow a trusted ACP client to append instructions to one session with
+  `bamboo acp --allow-system-prompt` (#5465).
 - Choose an approved model for the next ACP turn in one session.
   An explicit `--model` keeps the connection pinned (#5460).
 - Send unsaved text and PNG or JPEG screenshots from ACP editors.

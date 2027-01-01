@@ -34,6 +34,7 @@ struct Session {
     cwd: PathBuf,
     root: PathBuf,
     bamboo_session: Option<String>,
+    instructions: Option<Arc<str>>,
     selected: Option<ProviderModelRef>,
     previous: Option<ProviderModelRef>,
     usage: Option<TokenUsage>,
@@ -50,6 +51,7 @@ struct ActivePrompt {
 pub(super) struct Admission {
     pub workspace: PathBuf,
     pub bamboo_session: Option<String>,
+    pub instructions: Option<Arc<str>>,
     pub previous: Option<ProviderModelRef>,
     pub cancellation: CancellationToken,
 }
@@ -59,6 +61,7 @@ impl Sessions {
         &mut self,
         cwd: PathBuf,
         private: Option<&super::persistent::Directory>,
+        instructions: Option<Arc<str>>,
     ) -> Result<SessionId, Error> {
         let root = canonical_root(&cwd)?;
         if let Some(directory) = private {
@@ -71,6 +74,7 @@ impl Sessions {
                 cwd,
                 root,
                 bamboo_session: None,
+                instructions,
                 selected: None,
                 previous: None,
                 usage: None,
@@ -84,6 +88,7 @@ impl Sessions {
         id: SessionId,
         cwd: PathBuf,
         checkpoint: super::persistent::Checkpoint,
+        instructions: Option<Arc<str>>,
     ) -> Result<(), Error> {
         // An asynchronous native lookup may have raced another resume. Never
         // replace a live handle or a reservation awaiting cleanup.
@@ -94,6 +99,7 @@ impl Sessions {
             id.0,
             Session {
                 cwd,
+                instructions,
                 selected: Some(checkpoint.target().clone()),
                 previous: Some(checkpoint.target().clone()),
                 root: checkpoint.root,
@@ -215,6 +221,7 @@ impl Sessions {
         );
         Ok(Admission {
             workspace: session.root.clone(),
+            instructions: session.instructions.clone(),
             bamboo_session: session.bamboo_session.clone(),
             previous: session.previous.clone(),
             cancellation,
@@ -311,7 +318,7 @@ mod tests {
         let initial = ProviderModelRef::new("provider", "initial");
         let next = ProviderModelRef::new("provider", "next");
         let mut sessions = Sessions::default();
-        let id = sessions.create(dir.path().to_owned(), None).unwrap();
+        let id = sessions.create(dir.path().to_owned(), None, None).unwrap();
         sessions.record(&id, Some("native".into()), None, &initial);
         sessions.select(&id, &next).unwrap();
         sessions.record(&id, None, None, &next);
@@ -329,10 +336,10 @@ mod tests {
             std::fs::create_dir(root.join(name)).unwrap();
         }
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a"), None).unwrap();
-        let sibling = sessions.create(root.join("ab"), None).unwrap();
-        let same = sessions.create(root.join("ab/../a"), None).unwrap();
-        let parent = sessions.create(root, None).unwrap();
+        let a = sessions.create(root.join("a"), None, None).unwrap();
+        let sibling = sessions.create(root.join("ab"), None, None).unwrap();
+        let same = sessions.create(root.join("ab/../a"), None, None).unwrap();
+        let parent = sessions.create(root, None, None).unwrap();
         let id = RequestId::Number;
         sessions.admit(&a, id(1), false).unwrap();
         assert!(sessions.admit(&sibling, id(1), false).is_err());
@@ -358,8 +365,8 @@ mod tests {
         std::fs::create_dir(root.join("a")).unwrap();
         symlink(root.join("a"), &alias).unwrap();
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a"), None).unwrap();
-        let other = sessions.create(alias.clone(), None).unwrap();
+        let a = sessions.create(root.join("a"), None, None).unwrap();
+        let other = sessions.create(alias.clone(), None, None).unwrap();
         sessions.admit(&a, RequestId::Number(1), false).unwrap();
         assert!(sessions.admit(&other, RequestId::Number(2), false).is_err());
         sessions.finish(&a, true);

@@ -4,6 +4,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 #[path = "acp_input.rs"]
 mod input;
+#[path = "acp_instructions.rs"]
+mod instructions;
 #[path = "acp_isolation.rs"]
 mod isolation;
 #[path = "acp_models.rs"]
