@@ -4736,6 +4736,27 @@ async fn execute_prepared_stream(
         }
     }
 
+    if visible
+        && consider_advice
+        && consider_team
+        && !response_rejected
+        && recovery.is_none()
+        && !super::is_output_token_limit(finish_reason)
+        && stream_output.tool_calls.is_empty()
+    {
+        // A later decision must still match the actual committed answer.
+        let _ = handoff::remember(
+            session,
+            config,
+            &prepared_context,
+            &prepared_envelope.ir,
+            &stream_output,
+            completion
+                .observed_provider_usage()
+                .or(stream_output.provider_usage),
+        );
+    }
+
     // Bind only this successful attempt. Failed/replaced drafts without a
     // matching committed assistant message remain unreadable to the Host.
     if let (Some((round_id, lessons)), Some(store)) =

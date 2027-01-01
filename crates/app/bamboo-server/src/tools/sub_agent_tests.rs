@@ -8565,17 +8565,12 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
             Some(h.parent_session_id.as_str())
         );
         assert_eq!(child.metadata["assignment_prompt"], message);
-        // Named roles encode the complete task as JSON in their protected
-        // context packet; the generic worker keeps the literal assignment.
-        let visible_assignment = if index == 1 {
-            serde_json::to_string(message).unwrap()
-        } else {
-            message.to_owned()
-        };
-        assert!(child
-            .messages
-            .iter()
-            .any(|m| m.role == Role::User && m.content.contains(&visible_assignment)));
+        assert_eq!(child.metadata["child.chat_opening"], "v3");
+        let mut users = child.messages.iter().filter(|m| m.role == Role::User);
+        assert_eq!(users.next().unwrap().content, message);
+        assert!(users.next().is_none());
+        let binding = bamboo_domain::ChildContextBinding::from_session(&child).unwrap();
+        assert_eq!(binding.is_some(), index == 1);
         if index == 1 {
             assert_eq!(child.subagent_type().as_deref(), Some("explorer"));
             assert!(!child.agent_runtime_state.as_ref().unwrap().read_only);
@@ -8721,15 +8716,8 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
         let binding = bamboo_domain::ChildContextBinding::from_session(&child)
             .expect("the protected assignment remains valid")
             .expect("named child has a protected assignment");
-        let encoded = serde_json::to_string(&message).unwrap();
-        assert_eq!(
-            binding
-                .payload
-                .required_assignment
-                .matches(&encoded)
-                .count(),
-            1
-        );
+        assert_eq!(child.metadata["child.chat_opening"], "v3");
+        assert_eq!(binding.payload.required_assignment, message);
     }
 }
 

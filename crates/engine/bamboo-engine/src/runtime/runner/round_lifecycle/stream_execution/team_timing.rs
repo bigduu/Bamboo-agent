@@ -107,7 +107,7 @@ pub(super) fn capture(
 
 // Bound work even on long sessions. An absent/modified current turn, a
 // continuation delta or ambiguous correlation cannot establish zero results.
-fn measure(session: &Session, ir: &PromptIR) -> Option<Snapshot> {
+pub(super) fn measure(session: &Session, ir: &PromptIR) -> Option<Snapshot> {
     if ir.continuation.is_some() {
         return None;
     }
