@@ -1,10 +1,50 @@
 //! Validate the entire turn before reserving a session or touching its checkpoint.
 use super::{invalid, AppState, Error, ProviderModelRef};
-use agent_client_protocol::v1::schema::{ContentBlock, EmbeddedResourceResource};
+use agent_client_protocol::v1::schema::{
+    ContentBlock, EmbeddedResourceResource, SystemPrompt, SystemPromptMode,
+};
 use bamboo_domain::{ImageUrlRef, MessagePart, Session};
 use base64::Engine;
 use image::{ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
+
+/// Only an explicit connection grant can introduce instructions. Content
+/// blocks on ordinary turns always stay on the user-input path.
+pub(super) fn instructions(
+    prompt: Option<SystemPrompt>,
+    allowed: bool,
+) -> Result<Option<std::sync::Arc<str>>, Error> {
+    const LIMIT: usize = 8192;
+    let Some(prompt) = prompt else {
+        return Ok(None);
+    };
+    if !allowed || prompt.mode != SystemPromptMode::Append {
+        return Err(invalid("ACP system prompt mode is unavailable"));
+    }
+    if !(1..=16).contains(&prompt.content.len()) {
+        return Err(invalid("expected 1 to 16 instruction blocks"));
+    }
+    let mut text = String::new();
+    for block in prompt.content {
+        let ContentBlock::Text(block) = block else {
+            return Err(invalid("ACP instructions require plain text"));
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        if block.text.len() > LIMIT.saturating_sub(text.len())
+            || block.text.trim().is_empty()
+            || block
+                .text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(invalid("invalid ACP instructions or over 8192 UTF-8 bytes"));
+        }
+        text.push_str(&block.text);
+    }
+    Ok(Some(text.into()))
+}
 
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_ENCODED_IMAGES: usize = 8 * 1024 * 1024;
