@@ -861,9 +861,13 @@ impl Pending {
 pub(super) fn encode_session(
     session: &mut bamboo_domain::Session,
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    // Reserve for the text and typical envelope to avoid doubling the
-    // buffer when serializing the closing fields of a large message.
-    let capacity = session.messages.iter().map(|m| m.content.len() + 256).sum();
+    // Assistant reasoning can be longer than the visible answer. Reserve
+    // both text fields plus the usual per-message envelope.
+    let capacity = session
+        .messages
+        .iter()
+        .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 256)
+        .sum();
     let mut rows = Vec::with_capacity(capacity);
     for message in &session.messages {
         serde_json::to_writer(&mut rows, message)?;
