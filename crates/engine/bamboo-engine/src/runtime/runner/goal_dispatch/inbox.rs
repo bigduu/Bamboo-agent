@@ -265,6 +265,11 @@ pub(super) fn fold_history<'a>(
         key: hex::encode(&Sha256::digest(request.id.as_bytes())[..10]),
         results: BTreeMap::new(),
     };
+    if let Some(snapshot) = admitted_snapshot(session) {
+        if snapshot.source.verify_results && snapshot.matches_plan(plan) {
+            wave.dispatch.repair_format = snapshot.source.repair_format;
+        }
+    }
     history = rest;
     let mut admitted = Admissions {
         parent: session,

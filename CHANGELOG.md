@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Authorize a single same-Worker formatting retry for selected integer results on a verified read-only Goal (#5627).
+
 - Resume a private native session across scheduler restarts with
   `bamboo acp --isolated --session-dir` and ACP `session/resume` (#5573).
 - Run `bamboo acp --isolated` for scheduled jobs that need existing provider

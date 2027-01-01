@@ -34,6 +34,8 @@ When starting a [coding Ticket through the API](./crates/infra/bamboo-skills/ass
 
 For a saved read-only Goal with `goal.ready_from.verify_results=true`, you can authorize an input correction in advance. For example, set `rework` inside `ready_from` to `[{"id":"F","message":"Use the revised count of 12."}]`. After the first round of results, Bamboo sends the correction once to the original Worker and refreshes affected dependents. Choose only input tasks without prerequisites. Omit the field when no correction is authorized.
 
+To allow a single formatting retry for task H, add `"repair_format":["H"]` to the verified `ready_from` request. If the Worker returns prose or an equation, the Host asks that same Worker for the integer alone before dispatching dependents. Only select `sum_i64` or canonical integer `exact=` tasks. Exclude amendments and any task where retries are prohibited. A well-formed wrong value never triggers this retry.
+
 For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
