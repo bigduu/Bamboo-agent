@@ -27,6 +27,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "split_delivery_tests.rs"]
+mod split_delivery_tests;
+
 #[path = "observer_background_exec_tests.rs"]
 pub(in crate::app_state) mod background_exec;
 

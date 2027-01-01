@@ -212,6 +212,19 @@ impl SessionMessageId {
         Self(format!("stable-{}", hex::encode(digest.finalize())))
     }
 
+    /// One receipt per subscribed input. The final message is attached by
+    /// the presentation layer after the outcome identity is established.
+    pub fn supervised_root_outcome(
+        supervisor: &crate::SupervisorReference,
+        supervisor_created_at: DateTime<Utc>,
+        outcome: &serde_json::Value,
+    ) -> Self {
+        Self::stable(
+            "supervised-root-outcome:v1",
+            &serde_json::json!({"supervisor":supervisor,"supervisor_created_at":supervisor_created_at,"outcome":outcome}),
+        )
+    }
+
     /// Stable id for the bounded compatibility migration from the legacy
     /// `pending_injected_messages` array.
     pub fn legacy(session_id: &str, index: usize, value: &serde_json::Value) -> Self {
