@@ -83,6 +83,22 @@ pub struct RootInboxAdmission {
 /// would shrink the transcript.  Keep the durable ordering and append only the
 /// live messages whose ids are not durable yet.
 pub fn append_missing_runtime_messages(session: &mut Session, durable: &Session) -> usize {
+    // Keep matching messages in place. An ID alone does not establish that
+    // the runner still has the durable content or compression state.
+    let mut prefix = 0;
+    for (live, saved) in session.messages.iter_mut().zip(&durable.messages) {
+        if live.id != saved.id {
+            break;
+        }
+        if live != saved {
+            live.clone_from(saved);
+        } else if saved.metadata.is_some() {
+            // Equal JSON values can serialize differently (e.g. signed zero).
+            live.metadata.clone_from(&saved.metadata);
+        }
+        prefix += 1;
+    }
+
     let mut seen = durable
         .messages
         .iter()
@@ -90,12 +106,14 @@ pub fn append_missing_runtime_messages(session: &mut Session, durable: &Session)
         .collect::<std::collections::HashSet<_>>();
     let missing = session
         .messages
-        .iter()
+        .drain(prefix..)
         .filter(|message| seen.insert(message.id.clone()))
-        .cloned()
         .collect::<Vec<_>>();
     let appended = missing.len();
-    session.messages = durable.messages.iter().cloned().chain(missing).collect();
+    session
+        .messages
+        .extend_from_slice(&durable.messages[prefix..]);
+    session.messages.extend(missing);
     // Provider-native groups are message-anchored and append-only as well. A
     // concurrent durable prefix must not be erased by a stale runner save, and
     // a runner's newly completed group must remain paired with its new message.
@@ -995,6 +1013,61 @@ mod arc_forwarding_tests {
 mod tests {
     use super::*;
     use crate::{Message, SessionMessageEnvelope};
+
+    #[test]
+    fn checkpoint_reuses_matching_history_and_moves_new_messages() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("x".repeat(64 * 1024))];
+        let mut runner = durable.clone();
+        runner.messages.push(Message::assistant("answer", None));
+        let history = runner.messages[0].content.as_ptr();
+        let reply = runner.messages[1].content.as_ptr();
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages[0].content.as_ptr(), history);
+        assert_eq!(runner.messages[1].content.as_ptr(), reply);
+        assert_eq!(runner.messages[0], durable.messages[0]);
+        assert_eq!(runner.messages[1].content, "answer");
+    }
+
+    #[test]
+    fn checkpoint_keeps_durable_edits_and_duplicates_before_first_missing_reply() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("original"), Message::assistant("later", None)];
+        let mut runner = durable.clone();
+        let new = Message::user("new");
+        runner.messages.insert(1, new.clone());
+        let mut duplicate = new.clone();
+        duplicate.content = "ignored".into();
+        runner.messages.push(duplicate);
+
+        durable.messages[0].content = "edited".into();
+        durable.messages[0].compressed = true;
+        durable.messages.insert(1, Message::user("concurrent"));
+        durable.messages.push(durable.messages[0].clone());
+        let mut expected = durable.messages.clone();
+        expected.push(new);
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages, expected);
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages, expected);
+    }
+
+    #[test]
+    fn checkpoint_retains_exact_durable_metadata_when_numbers_compare_equal() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("same")];
+        durable.messages[0].metadata = Some(serde_json::json!({"value": -0.0}));
+        let mut runner = durable.clone();
+        runner.messages[0].metadata = Some(serde_json::json!({"value": 0.0}));
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+        assert_eq!(
+            serde_json::to_vec(&runner.messages).unwrap(),
+            serde_json::to_vec(&durable.messages).unwrap()
+        );
+    }
 
     fn durable_history() -> Session {
         let mut durable = Session::new("root", "model");
