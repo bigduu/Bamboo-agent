@@ -15,14 +15,14 @@ use crate::session_app::{
 };
 use std::collections::{HashMap, HashSet};
 
-const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment. Combine supported fields with your Read. Only reopen gaps, conflicts, changes or required checks. Never guess paths.";
-const REVISITED: &str = "[Delta review] Your Read used a path mentioned in the assignment. Match the unverified reply to this assignment before tracing further. Recheck only gaps, conflicts, changes or required checks. Never guess paths.";
+const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment and your Read. Reopen only gaps, conflicts, changes or required checks. Never guess paths.";
+const REVISITED: &str = "[Delta review] You read a path mentioned in the assignment. Check the unverified reply first. Reopen only gaps, conflicts, changes or required checks. Never guess paths.";
 const WINDOW: usize = 96;
 
-const ASSIGNED: &str = "[Input ownership] Keep the goal and acceptance criteria. Leave assigned inputs and links to their owners. Do separate work. Recheck only gaps, conflicts, changes or required checks.";
-const OWNER_PENDING: &str = "[Owner pending] No report yet for this assignment. Finish your part. If blocked, use only available waiting options. Save budget for conflicts and required checks. Avoid retracing assigned inputs.";
-const DELIVERED: &str = "[Member findings] Match the unverified report to the goal and required fields. Use supported findings directly. Reopen only gaps, conflicts, changes or required checks.";
-const AFTER_LOCAL_READ: &str = "[Member findings] Check unverified fields against the assignment. Merge supported findings now. Reopen only gaps, conflicts, changes or required checks on authorized paths from the user or your own Read results. Never guess paths.";
+const ASSIGNED: &str = "[Input ownership] Leave assigned inputs and links to their owners. Do your part. Recheck only gaps, conflicts, changes or required checks.";
+const OWNER_PENDING: &str = "[Owner pending] No reply yet. Do your part. If blocked, use only available waiting options. Save budget for conflicts and required checks.";
+const DELIVERED: &str = "[Member findings] Check the unverified reply against the assignment. Reuse supported findings. Reopen only gaps, conflicts, changes or required checks.";
+const AFTER_LOCAL_READ: &str = "[Member findings] Check the unverified reply and merge supported findings. For gaps, conflicts, changes or required checks, use authorized paths from the user or your own Read results. Never guess paths.";
 
 // The Host can resume from a Child outcome without a new Human activation.
 // Bind the exact sequence of inbox rows starting at the latest human input,
