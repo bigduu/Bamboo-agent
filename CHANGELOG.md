@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Reduce repeated task text in the Supervisor’s initial context while retaining full Worker instructions (#5634).
+
 - Resume a private native session across scheduler restarts with
   `bamboo acp --session-dir` and ACP `session/resume`. The explicit
   `--isolated` flag is optional with `--session-dir` (#5573, #5586).

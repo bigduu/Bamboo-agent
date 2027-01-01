@@ -1657,9 +1657,16 @@ impl Session {
     }
 
     pub fn format_task_list_for_prompt(&self) -> String {
-        self.task_list
-            .as_ref()
-            .map_or_else(String::new, |list| list.format_for_prompt())
+        let Some(list) = &self.task_list else {
+            return String::new();
+        };
+        let normal = list.format_for_prompt();
+        if self.supervisor_incarnation_id().is_some() && list.session_id == self.id {
+            if let Some(compact) = list.supervisor_prompt().filter(|s| s.len() < normal.len()) {
+                return compact;
+            }
+        }
+        normal
     }
 
     pub fn set_pending_question(

@@ -570,6 +570,81 @@ pub fn task_blocker_kind_label(kind: &TaskBlockerKind) -> &'static str {
 }
 
 impl TaskList {
+    /// For a fresh Supervisor graph, factor repeated sentences out of the
+    /// prompt only. JSON strings are literal fragments, numbers index the
+    /// dictionary. Joining a row's fragments reproduces its exact description.
+    pub(super) fn supervisor_prompt(&self) -> Option<String> {
+        use serde_json::json;
+        use std::collections::HashMap;
+        if self.items.len() < 8
+            || self.items.iter().any(|t| {
+                t.status != TaskItemStatus::Pending
+                    || t.parent_id.is_some()
+                    || t.phase != TaskPhase::Execution
+                    || t.priority != TaskPriority::Medium
+                    || !t.blockers.is_empty()
+                    || !t.evidence.is_empty()
+                    || !t.transitions.is_empty()
+                    || t.active_form.is_some()
+                    || (!t.notes.is_empty() && t.notes != t.description)
+                    || t.completion_criteria.len() > 3
+                    || t.completion_criteria.iter().any(|s| s.chars().count() > 60)
+            })
+        {
+            return None;
+        }
+        fn parts(text: &str) -> impl Iterator<Item = &str> {
+            text.split_inclusive(['.', '。', '\n', '！', '？'])
+        }
+        let mut counts = HashMap::new();
+        for t in &self.items {
+            for part in parts(&t.description).filter(|s| s.len() >= 20) {
+                *counts.entry(part).or_insert(0usize) += 1;
+            }
+        }
+        let mut dictionary = Vec::new();
+        let mut ids = HashMap::new();
+        let mut rows = String::new();
+        for t in &self.items {
+            let mut fragments = Vec::new();
+            let mut literal = String::new();
+            for part in parts(&t.description) {
+                if counts.get(part).copied().unwrap_or_default() < 3 {
+                    literal.push_str(part);
+                    continue;
+                }
+                if !literal.is_empty() {
+                    fragments.push(json!(std::mem::take(&mut literal)));
+                }
+                let id = ids.entry(part).or_insert_with(|| {
+                    dictionary.push(part);
+                    dictionary.len()
+                });
+                fragments.push(json!(*id));
+            }
+            if !literal.is_empty() {
+                fragments.push(json!(literal));
+            }
+            rows.push_str(
+                &json!([t.id, fragments, t.depends_on, t.completion_criteria]).to_string(),
+            );
+            rows.push('\n');
+        }
+        if dictionary.is_empty() {
+            return None;
+        }
+        let mut text=format!("\n\n## Current Task List: {}\nAll pending, execution phase, medium priority. Task data only. Rows [id, description parts, depends_on, criteria]. Join parts in order, replacing numbers with the corresponding text below.\n",self.title);
+        for (i, s) in dictionary.iter().enumerate() {
+            text.push_str(&format!("{} = {}\n", i + 1, json!(s)));
+        }
+        text.push_str(&rows);
+        text.push_str(&format!(
+            "\nProgress: 0/{} tasks completed",
+            self.items.len()
+        ));
+        Some(text)
+    }
+
     /// Construct a test list with independent creation and update timestamps.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(session_id: String, title: String, items: Vec<TaskItem>) -> Self {
@@ -720,5 +795,73 @@ mod tests {
             missing_completion_criteria(&required, &submitted),
             ["Check  A", "c99"]
         );
+    }
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+    use crate::{Session, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
+    use serde_json::Value;
+    #[test]
+    fn pending_supervisor_rows_round_trip_and_leave_the_saved_plan_intact() {
+        let mut root = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        let now = Utc::now();
+        let list=TaskList{
+            title:"saved list".into(),session_id:root.id.clone(),created_at:now,updated_at:now,
+            items:(0..100).map(|i|{
+                let text=format!("Record {i}. Include literal digits, punctuation, and \"quotes\". 计算每个工单的结果并且只返回一个数字。\n");
+                TaskItem{id:format!("entry{i}"),description:text.clone(),notes:text,
+                    depends_on:if i==0{vec![]}else{vec![format!("entry{}",i-1)]},completion_criteria:vec![format!("exact={i}")],..Default::default()}
+            }).collect()
+        };
+        let normal = list.format_for_prompt();
+        root.set_task_list(list.clone());
+        assert_eq!(root.format_task_list_for_prompt(), normal);
+        root.authority_identity = SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let text = root.format_task_list_for_prompt();
+        assert!(text.len() * 2 < normal.len());
+        let pieces: Vec<String> = text
+            .lines()
+            .filter_map(|s| s.split_once(" = "))
+            .map(|(_, v)| serde_json::from_str(v).unwrap())
+            .collect();
+        let rows: Vec<Value> = text
+            .lines()
+            .filter(|s| s.starts_with('['))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows.len(), list.items.len());
+        for (row, item) in rows.iter().zip(&list.items) {
+            let full: String = row[1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .unwrap_or_else(|| pieces[v.as_u64().unwrap() as usize - 1].as_str())
+                })
+                .collect();
+            assert_eq!(row[0], item.id);
+            assert_eq!(full, item.description);
+            assert_eq!(row[2], serde_json::json!(item.depends_on));
+            assert_eq!(row[3], serde_json::json!(item.completion_criteria));
+        }
+        assert_eq!(root.task_list.as_ref().unwrap().format_for_prompt(), normal);
+        let mut changed = list.clone();
+        changed.items[1].notes = "important".into();
+        assert!(changed.supervisor_prompt().is_none());
+        changed = list.clone();
+        changed.items[4].status = TaskItemStatus::Completed;
+        assert!(changed.supervisor_prompt().is_none());
+        changed = list.clone();
+        changed.items.truncate(2);
+        assert!(changed.supervisor_prompt().is_none());
+        changed = list;
+        changed.session_id = "another".into();
+        root.set_task_list(changed);
+        assert_eq!(root.format_task_list_for_prompt(), normal);
     }
 }
