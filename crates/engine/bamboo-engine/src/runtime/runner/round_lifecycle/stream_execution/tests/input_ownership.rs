@@ -8,7 +8,7 @@ use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessage
 const MARKER: &str = "let each owner read their inputs first";
 const BRANCH: &str = "[Work split]";
 const SERIAL: &str = "previous checks used serial Reads";
-const COST: &str = "Batch independent Reads locally";
+const COST: &str = "Batch only your own independent Reads.";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
@@ -480,24 +480,21 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(note.content.contains("If authorized"));
             assert!(note.content.contains("discovery and verification"));
         } else {
-            for phrase in [
-                "Follow user limits and assignments",
-                "within budget",
-                "exact reply fields",
-            ] {
-                assert!(note.content.contains(phrase), "{phrase}");
-            }
+            // The one-shot hint supplements the Root policy without imposing
+            // a report format or making delegation mandatory.
+            assert!(!note.content.contains("fields"));
             if marker == COST {
-                assert!(note.content.contains("when requested"));
+                assert!(note.content.len() <= 112);
+                assert!(note.content.contains("optional splits"));
                 assert!(note.content.contains("handoff and recheck costs"));
                 assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
             } else {
-                assert!(note.content.contains(BRANCH));
+                assert!(note.content.len() <= 144);
+                assert!(note.content.starts_with(BRANCH));
                 assert!(note.content.contains(SERIAL));
-                assert!(note.content.contains("authorized SubAgent chat"));
-                assert!(note.content.contains("only those fields or a blocker"));
-                assert!(note.content.contains("Reuse a suitable member"));
-                assert!(note.content.contains("Check gaps or conflicts"));
+                assert!(note.content.contains("If these checks are independent"));
+                assert!(note.content.contains("consider SubAgent chat"));
+                assert!(note.content.contains("while you trace another"));
                 assert!(!wire.iter().any(|row| row.content.contains(COST)));
             }
             assert!(!note.content.contains("delegate one now"));
