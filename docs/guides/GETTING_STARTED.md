@@ -762,7 +762,7 @@ after a crash. The flag does not restrict workspace file access, undo tool
 actions or remove explicitly exported artifacts and recovery files. Keep
 `--artifacts-dir` and `--recovery-dir` outside both the workspace and the
 Bamboo home. The CLI rejects `--protect-workspace-originals` with
-`--isolated` because the input backup requires durable storage.
+both `--isolated` and `--session-dir`. Input backups require the regular Bamboo home.
 
 #### Resume a private ACP session after restart
 
@@ -774,8 +774,14 @@ launch. On Unix, the directory must belong to the current user with mode
 ```sh
 session_dir="$HOME/.local/share/acp-jobs/job-42"
 mkdir -p -m 700 "$session_dir"
-bamboo acp --isolated --session-dir "$session_dir"
+bamboo acp --session-dir "$session_dir"
 ```
+
+`--session-dir` implies `--isolated`. The longer form
+`bamboo acp --isolated --session-dir "$session_dir"` still works and is
+compatible with earlier releases that require both flags. You can switch
+between the two forms on restart. The selected Bamboo home supplies settings.
+The private directory holds the session history and indexes.
 
 Choose a different local directory for each job. Keep it on durable storage
 outside system temporary directories. Git checkouts may be recreated at
@@ -785,7 +791,7 @@ expire a completed checkpoint.
 
 Only this mode advertises `agentCapabilities.sessionCapabilities.resume`.
 Save the `sessionId` returned by `session/new`. After a successful turn,
-stop the first process and restart it with the same arguments and settings.
+stop the first process and restart it with the same directory and settings.
 After `initialize`, send `session/resume` with the saved ID, the same
 canonical `cwd` and an empty `mcpServers` array. The response contains the
 model configuration. Resume does not stream old messages or call the model.

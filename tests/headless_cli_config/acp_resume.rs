@@ -3,7 +3,7 @@ use super::*;
 use bamboo_infrastructure::test_support::within_secs;
 use std::fs;
 
-fn private_dir(home: &Path) -> tempfile::TempDir {
+pub(super) fn private_dir(home: &Path) -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
@@ -16,7 +16,6 @@ fn persistent(home: &Path, directory: &Path, server: &MockServer) -> Command {
     command
         .args([
             "acp",
-            "--isolated",
             "--provider",
             "anthropic",
             "--model",
@@ -56,7 +55,7 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
                 json!({"type":"text","text":""}),
                 json!({"type":"text_delta","text":"native reply"}),
             ))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         let launch = || persistent(&home, dir, &server);
@@ -73,7 +72,12 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
         let (reply, _) = client.response(json!(3)).await;
         assert_eq!(reply["stopReason"], "end_turn");
         assert_eq!(reply["usage"]["totalTokens"], 13);
-        let conflict = run_to_exit(&mut launch()).await;
+        let record = dir.join(format!("{}.json", sid.as_str().unwrap()));
+        let checkpoint = || serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+        let original = checkpoint();
+        assert_eq!(&original["id"], sid);
+        assert!(original["native"].is_string());
+        let conflict = run_to_exit(launch().arg("--isolated")).await;
         assert!(!conflict.status.success());
         assert!(String::from_utf8_lossy(&conflict.stderr).contains("already in use"));
         drop(client.input);
@@ -95,7 +99,7 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
         drop(client.input);
         assert!(process.wait().await.unwrap().success());
 
-        let (mut process, mut client) = connect(&mut launch()).await;
+        let (mut process, mut client) = connect(launch().arg("--isolated")).await;
         let page = client.request(2, "session/list", json!({})).await;
         assert_eq!(page["sessions"], json!([]));
         let different = home.join("other-workspace");
@@ -119,11 +123,40 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
         let (reply, _) = client.response(json!(4)).await;
         assert_eq!(reply["stopReason"], "end_turn");
         assert_eq!(reply["usage"]["totalTokens"], 26);
+        assert_eq!(checkpoint()["native"], original["native"]);
         client
             .request(5, "session/close", json!({"sessionId":sid}))
             .await;
-        let record = dir.join(format!("{}.json", sid.as_str().unwrap()));
-        let mut damaged: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        let conflict = run_to_exit(&mut launch()).await;
+        assert!(!conflict.status.success());
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("already in use"));
+        drop(client.input);
+        assert!(process.wait().await.unwrap().success());
+
+        // Return to the short form with the same settings selected explicitly.
+        let (mut process, mut client) = connect(
+            launch()
+                .env("BAMBOO_DATA_DIR", home.join("wrong-home"))
+                .arg("--data-dir")
+                .arg(home.join("bamboo")),
+        )
+        .await;
+        client
+            .send(json!({"id":2, "method":"session/resume",
+            "params":{"sessionId":sid,"cwd":cwd,"mcpServers":[]}}))
+            .await;
+        let (_, updates) = client.response(json!(2)).await;
+        assert!(updates.is_empty());
+        client.prompt(json!(3), sid, "finish gamma-9012").await;
+        let (reply, _) = client.response(json!(3)).await;
+        assert_eq!(reply["stopReason"], "end_turn");
+        assert_eq!(reply["usage"]["totalTokens"], 39);
+        client
+            .request(4, "session/close", json!({"sessionId":sid}))
+            .await;
+        let mut damaged = checkpoint();
+        assert_eq!(&damaged["id"], sid);
+        assert_eq!(damaged["native"], original["native"]);
         damaged["native"] = json!(uuid::Uuid::new_v4());
         fs::write(&record, damaged.to_string()).unwrap();
         denied(&mut client, sid, &cwd).await;
@@ -131,6 +164,9 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
         denied(&mut client, sid, &cwd).await;
         drop(client.input);
         assert!(process.wait().await.unwrap().success());
+        assert!(!home.join("wrong-home").exists());
+        assert!(!home.join("bamboo/sessions-index.sqlite3").exists());
+        assert!(!home.join("bamboo/sessions").exists());
 
         let other = private_dir(&home);
         let (mut process, mut client) =
@@ -144,11 +180,18 @@ async fn persistent_acp_resumes_native_history_only_from_its_private_directory_a
             .filter(|r| r.url.path() == "/v1/messages")
             .map(|r| String::from_utf8_lossy(&r.body))
             .collect();
-        assert_eq!(bodies.len(), 2);
-        assert!(bodies[0].contains("remember alpha-5471"));
-        assert!(bodies[1].contains("remember alpha-5471"));
-        assert!(bodies[1].contains("native reply"));
-        assert!(bodies[1].contains("continue beta-6882"));
+        let inputs = [
+            "remember alpha-5471",
+            "continue beta-6882",
+            "finish gamma-9012",
+        ];
+        assert_eq!(bodies.len(), inputs.len());
+        for (turn, body) in bodies.iter().enumerate() {
+            assert_eq!(body.matches("native reply").count(), turn);
+            for input in &inputs[..=turn] {
+                assert_eq!(body.matches(input).count(), 1);
+            }
+        }
     })
     .await;
 }
@@ -241,9 +284,16 @@ async fn persistent_acp_requires_an_explicit_private_root_outside_personal_stora
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let dir = private_dir(&home);
-    let plain = run_to_exit(bamboo(&home).args(["acp", "--session-dir"]).arg(dir.path())).await;
-    assert_eq!(plain.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&plain.stderr).contains("--isolated"));
+    let conflict = run_to_exit(
+        bamboo(&home)
+            .args(["acp", "--session-dir"])
+            .arg(dir.path())
+            .arg("--protect-workspace-originals")
+            .arg(&home),
+    )
+    .await;
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--protect-workspace-originals"));
     let personal = home.join("bamboo");
     fs::create_dir(&personal).unwrap();
     #[cfg(unix)]
@@ -273,15 +323,15 @@ async fn persistent_acp_requires_an_explicit_private_root_outside_personal_stora
         .unwrap();
         unsafe_paths.extend([dir.path().to_owned(), link]);
     }
-    for path in unsafe_paths {
-        let rejected = run_to_exit(
-            bamboo(&home)
-                .args(["acp", "--isolated", "--session-dir"])
-                .arg(path),
-        )
-        .await;
-        assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("private ACP"));
+    for flags in [
+        &["acp", "--session-dir"][..],
+        &["acp", "--isolated", "--session-dir"],
+    ] {
+        for path in &unsafe_paths {
+            let rejected = run_to_exit(bamboo(&home).args(flags).arg(path)).await;
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("private ACP"));
+        }
     }
     assert!(fs::read_dir(&personal).unwrap().next().is_none());
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
