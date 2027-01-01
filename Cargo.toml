@@ -183,6 +183,9 @@ anyhow = "1"
 thiserror = "2"
 
 # Utilities
+base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+mime = "0.3"
 dirs = "7"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }

@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Send unsaved text and PNG or JPEG screenshots from ACP editors.
+  Screenshots require explicit Vision support on the selected model (#5462).
 - Resume a private native session across scheduler restarts with
   `bamboo acp --session-dir` and ACP `session/resume`. The explicit
   `--isolated` flag is optional with `--session-dir` (#5573, #5586).

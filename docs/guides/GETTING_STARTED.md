@@ -720,6 +720,23 @@ receives a reply. A missing final marker alone does not establish a cause.
 and tool calls and exposes the configured model. Use Bamboo settings for
 permissions, skills and MCP.
 
+- Include unsaved editor text as a `resource` block in `session/prompt`.
+  Bamboo accepts UTF-8 text with no MIME type, a `text/*` type or
+  `application/json`. The selection stays in the user message in input
+  order. Bamboo ignores the embedded URI after validation. A
+  `resource_link` continues to send the name and URI as text.
+- Check `agentCapabilities.promptCapabilities` at initialization.
+  `embeddedContext` supports text. For inline screenshots, set
+  `model_capabilities.<model>.supports_vision` to `true` on the selected
+  provider instance and check that `image` is true. Send standard base64
+  PNG or JPEG data in an `image` block. Accepted images are stored with
+  the session. Resuming a session with user images requires the same
+  explicit Vision support, even for a text follow-up. Removing it leaves
+  the checkpoint intact. Audio and binary resource blobs are unsupported.
+- Prompts with inline content allow up to 128 blocks, 1 MiB of text and
+  four images totaling at most 8 MiB of base64 data. Each image is
+  limited to 4096 pixels per side and a 64 MiB decoder allocation budget.
+  An invalid block rejects the whole prompt before it enters history.
 - `session/list` returns up to 32 live handles and their working directories
   on this connection. To filter, pass an absolute `cwd`. Pass `nextCursor`
   back as `cursor` with the same filter. Restart listing if the cursor's
