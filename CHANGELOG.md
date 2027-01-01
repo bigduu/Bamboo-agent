@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Let a trusted editor approve or reject a tool once during the original
+  prompt with `bamboo acp --ask-client` (#5455).
 - Pin ACP sessions to an active Project with `--project-id`. Limit the
   native Read tool to approved session directories with `--read-root`
   (#5458, #5481).

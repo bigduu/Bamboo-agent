@@ -1,6 +1,9 @@
 //! Exercise tool progress and permission decisions over stdio and a terminal.
 use super::*;
 
+#[path = "acp_permissions.rs"]
+mod permissions;
+
 const PRINT: &[&str] = &["-p", "Run the fixture"];
 const TARGET: &str = "denied.txt";
 const MARKER: &str = "synthetic-write-body";
@@ -10,6 +13,16 @@ async fn tool_fixture(
     mode: &str,
     tool: &str,
     entry: &[&str],
+) -> (MockServer, Command) {
+    tool_fixture_count(workspace, mode, tool, entry, 1).await
+}
+
+async fn tool_fixture_count(
+    workspace: &Path,
+    mode: &str,
+    tool: &str,
+    entry: &[&str],
+    requests: u64,
 ) -> (MockServer, Command) {
     let data = workspace.join("bamboo");
     std::fs::create_dir_all(&data).unwrap();
@@ -39,7 +52,13 @@ async fn tool_fixture(
     mount_anthropic_catalog(&server, "/v1").await;
     Mock::given(path("/v1/messages"))
         .and(body_string_contains("toolu_fixture"))
-        .respond_with(anthropic_stream())
+        .respond_with(anthropic_counted_stream(
+            12,
+            4,
+            "end_turn",
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":ANSWER}),
+        ))
         .with_priority(1)
         .mount(&server)
         .await;
@@ -52,7 +71,7 @@ async fn tool_fixture(
             json!({"type":"input_json_delta","partial_json":args.to_string()}),
         ))
         .with_priority(2)
-        .expect(1)
+        .expect(requests)
         .mount(&server)
         .await;
     let mut command = bamboo(workspace);
