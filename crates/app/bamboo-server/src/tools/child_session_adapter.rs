@@ -3,6 +3,7 @@
 //! The unified `SubAgentTool` delegates to this adapter instead of
 //! duplicating `ChildSessionPort` implementations.
 
+mod board_finding;
 mod write_scope;
 use bamboo_domain::is_terminal_child_status;
 use std::collections::HashMap;
@@ -1598,6 +1599,17 @@ impl ChildSessionPort for ChildSessionAdapter {
         })
     }
 
+    async fn latest_peer_finding(
+        &self,
+        worker: &Session,
+        since: chrono::DateTime<Utc>,
+    ) -> Option<bamboo_engine::session_cache::BoardFinding> {
+        let entry = self.sessions_cache.get(&worker.id)?;
+        let notes = self.enabled_board_notes(worker).await;
+        let revision = board_finding::latest(notes, &worker.id, since, Utc::now())?;
+        entry.unseen_finding(worker, revision)
+    }
+
     async fn worker_contributions(
         &self,
         parent: &Session,
@@ -1605,29 +1617,8 @@ impl ChildSessionPort for ChildSessionAdapter {
         use bamboo_orchestration::worker_matching::Contribution;
         use bamboo_storage::v2::team_board::Kind;
 
-        let disabled = |name: &String| {
-            bamboo_domain::resolve_disabled_tool_reference_name(name, |n| n == "team_board")
-                .as_deref()
-                == Some("team_board")
-        };
-        if self
-            .config
-            .read()
+        self.enabled_board_notes(parent)
             .await
-            .disabled_tool_references()
-            .iter()
-            .any(disabled)
-            || parent.metadata.get("disabled_tools").is_some_and(|raw| {
-                serde_json::from_str::<Vec<String>>(raw)
-                    .map_or(true, |names| names.iter().any(disabled))
-            })
-        {
-            return Vec::new();
-        }
-        self.session_store
-            .team_notes(&parent.into())
-            .await
-            .unwrap_or_default()
             .into_iter()
             .filter(|note| {
                 !note.withdrawn

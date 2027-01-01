@@ -1,3 +1,4 @@
+mod board_notice;
 mod handoff;
 mod headless_receipts;
 mod input_ownership;
@@ -3060,6 +3061,7 @@ async fn execute_prepared_stream(
         projected_schemas,
         mut draft,
         observation_checkpoint,
+        board_notice,
     ) = loop {
         let (required_tool, loading_mode, selection) = if tools_disabled {
             (
@@ -3148,7 +3150,23 @@ async fn execute_prepared_stream(
         } else {
             None
         };
-        let team_hint = if peer_hint.is_some() {
+        let board_notice = if may_reply
+            && evidence.is_none()
+            && previous_response_id.is_none()
+            && !child_batch_wait
+            && !config.features_final_evidence_check
+            && !frame.output_limit_recovery.is_some_and(|p| p.private_delivery_reply)
+            && !crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(session)
+        {
+            board_notice::pending(
+                session, config, request_context.messages.last(), tool_schemas, wire_schemas, loading_mode,
+            ).await
+        } else {
+            None
+        };
+        let team_hint = if let Some(notice) = &board_notice {
+            Some(board_notice::hint(notice.revision))
+        } else if peer_hint.is_some() {
             peer_hint
         } else if consider_advice && consider_team && recovery.is_none() {
             capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
@@ -3517,6 +3535,7 @@ async fn execute_prepared_stream(
             projected,
             draft,
             observation_checkpoint,
+            board_notice,
         );
     };
     let session = &mut *draft.session;
@@ -4562,6 +4581,9 @@ async fn execute_prepared_stream(
         })
         .map(|plan| plan.receipt);
     if !response_rejected && matches!(status, bamboo_domain::ModelCallStatus::Success) {
+        if let Some(notice) = board_notice.filter(|_| visible) {
+            notice.shown();
+        }
         if let Some(reads) = reads {
             tool_dispatch.reads = reads.completed;
         }
