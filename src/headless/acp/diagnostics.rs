@@ -20,6 +20,7 @@ pub(super) enum Stage {
     Connection,
     Initialize,
     SessionNew,
+    SessionResume,
     ModelSelection,
     PromptAdmission,
     PromptExecution,
@@ -137,6 +138,7 @@ mod tests {
         let args = AcpArgs {
             data_dir: None,
             isolated: false,
+            session_dir: None,
             model: None,
             provider: None,
             permission_mode: Some("private-token".into()),
@@ -212,7 +214,7 @@ mod tests {
     fn rejected_requests_can_only_reference_an_issued_session() {
         let mut sessions = super::super::Sessions::default();
         let dir = tempfile::tempdir().unwrap();
-        let issued = sessions.create(dir.path().to_owned()).unwrap();
+        let issued = sessions.create(dir.path().to_owned(), None).unwrap();
         assert_eq!(sessions.known_id(&issued), Some(issued));
         assert!(sessions
             .known_id(&SessionId::new(Uuid::new_v4().to_string()))

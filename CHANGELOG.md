@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Resume a private native session across scheduler restarts with
+  `bamboo acp --isolated --session-dir` and ACP `session/resume` (#5573).
 - Run `bamboo acp --isolated` for scheduled jobs that need existing provider
   settings and a fresh session history for each connection (#5560).
 - Let owners opt a project goal into time-limited, read-only monitoring

@@ -4,6 +4,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 #[path = "acp_isolation.rs"]
 mod isolation;
+#[path = "acp_resume.rs"]
+mod resume;
 #[path = "acp_sessions.rs"]
 mod sessions;
 #[path = "tool_status.rs"]
