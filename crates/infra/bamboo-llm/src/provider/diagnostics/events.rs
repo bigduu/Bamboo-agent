@@ -7,6 +7,9 @@ impl CompletionDiagnostics {
     pub fn observe_event(&self, event: &str, value: &Value) {
         let event = value.str_field("type").unwrap_or(event);
         self.observe_replay_event(event, value);
+        if self.is_agent_round() {
+            self.record_service_tier(event, value);
+        }
         if self.observes_single_answer() {
             self.state().answer.observe(event, value);
         }

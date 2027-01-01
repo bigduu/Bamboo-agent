@@ -224,6 +224,10 @@ impl CompletionDiagnostics {
         }
         state.changed_protocol |= state.endpoint.is_some_and(|previous| previous != endpoint);
         state.endpoint = Some(endpoint);
+        // Only report an effort backed by the actual request controls.
+        if let Some(trace) = &mut state.attribution {
+            trace.effort = candidate.and_then(|controls| controls.lowerable_effort);
+        }
         if let Some(expected) = requested {
             if candidate != Some(expected.controls) || state.changed_protocol {
                 return Err(LLMError::RequestFailed(
@@ -236,6 +240,11 @@ impl CompletionDiagnostics {
                     step: OutputLimitStep::Converge,
                     ..expected
                 });
+            if expected.lowers_effort() {
+                if let Some(trace) = &mut state.attribution {
+                    trace.effort = Some(ReasoningEffort::Low);
+                }
+            }
             return Ok(expected.lowers_effort());
         }
         if !state.changed_protocol {

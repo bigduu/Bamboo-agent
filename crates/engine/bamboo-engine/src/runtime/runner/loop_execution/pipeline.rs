@@ -4317,6 +4317,10 @@ async fn run_pipeline_inner(
                 "output-limit task recovery reached the run budget; confirmed progress is in the session".into(),
             ));
         }
+        use bamboo_llm::provider::RequestStage;
+        let logical_request_id = split_recovery
+            .as_ref()
+            .map_or_else(uuid::Uuid::new_v4, |split| split.logical_request_id);
         let split_request = split_recovery
             .as_mut()
             .map(SplitRecovery::next_request)
@@ -4927,7 +4931,23 @@ async fn run_pipeline_inner(
                 }
                 None => tool_schemas.as_slice(),
             };
-            let llm_output = match boxed_for_debug(|| super::session_model::execute(
+            let stage = match split_request.as_ref().map(|(stage, _)| stage) {
+                Some(SplitStage::Plan) if split_recovery.as_ref().is_some_and(SplitRecovery::correcting_plan) => RequestStage::SplitCorrection,
+                Some(SplitStage::Plan) => RequestStage::SplitPlan {
+                    repeated_reasoning: split_recovery.as_ref().is_some_and(|s| s.repeated_reasoning),
+                },
+                Some(SplitStage::Work) => RequestStage::SplitWork,
+                Some(SplitStage::Report) => RequestStage::SplitReport,
+                None => match output_limit_recovery {
+                    Some(retry) if retry.is_convergence() => RequestStage::Convergence,
+                    Some(retry) if retry.is_truncated_client_tool_retry() => RequestStage::TruncatedTool,
+                    Some(_) => RequestStage::LowerEffort,
+                    None if disconnect.get().is_some() => RequestStage::StreamResume,
+                    None if attempt > 1 => RequestStage::TurnRetry,
+                    None => RequestStage::Initial,
+                },
+            };
+            let llm_output = match boxed_for_debug(|| stage.scope(logical_request_id, super::session_model::execute(
                 session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
                 (ordinary && pending_observation.is_none()
@@ -4948,7 +4968,7 @@ async fn run_pipeline_inner(
                 ),
                 Some(recovery_policy),
                 desktop,
-            ))
+            )))
             .await
             {
                 Ok(output) => output,
@@ -5064,7 +5084,7 @@ async fn run_pipeline_inner(
                                     tools.as_ref(),
                                     session,
                                 );
-                            match boxed_for_debug(|| super::session_model::execute(
+                            match boxed_for_debug(|| RequestStage::ContextOverflow.scope(logical_request_id, super::session_model::execute(
                                 session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
                                 None,
@@ -5082,7 +5102,7 @@ async fn run_pipeline_inner(
                                     ..Default::default()
                                 }),
                                 None,
-                            ))
+                            )))
                             .await
                             {
                                 Ok(output) => output,
@@ -5356,7 +5376,7 @@ async fn run_pipeline_inner(
                             && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
                         {
                             split_recovery = Some(SplitRecovery::new(
-                                candidate.for_task_split(), previous_prompt_tokens,
+                                candidate.for_task_split(), previous_prompt_tokens, logical_request_id, reasoning_repeated,
                             ));
                             record_interruption();
                             abort_in_flight_evaluations(state, event_tx, "output_limit_task_split").await;

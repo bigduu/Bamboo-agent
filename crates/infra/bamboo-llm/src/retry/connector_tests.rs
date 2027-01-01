@@ -833,20 +833,36 @@ async fn header_timeout_reports_the_retry_that_reaches_the_server() {
         .mount(&server)
         .await;
     let client = reqwest::Client::new();
-    let log = retry_log(async {
-        let (response, _) = send_managed_request(
-            &config(2),
-            "generic",
-            InitialRequestLimits {
-                total_budget: Duration::from_secs(4),
-                attempt_timeout: Duration::from_millis(500),
-            },
-            || client.post(server.uri()),
-        )
+    use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics, RequestStage};
+    let id = uuid::Uuid::new_v4();
+    let log = retry_log(RequestStage::Initial.scope(id, async {
+        let diagnostics = CompletionDiagnostics::for_agent_round(None);
+        scope_completion_diagnostics(diagnostics, async {
+            let (response, _) = send_managed_request(
+                &config(2),
+                "generic",
+                InitialRequestLimits {
+                    total_budget: Duration::from_secs(4),
+                    attempt_timeout: Duration::from_millis(500),
+                },
+                || client.post(server.uri()),
+            )
+            .await;
+            assert_eq!(response.unwrap().status(), 200);
+        })
         .await;
-        assert_eq!(response.unwrap().status(), 200);
-    })
+    }))
     .await;
+    assert_eq!(log.matches("LLM request attempt").count(), 2, "{log}");
+    assert_eq!(
+        log.matches(&format!("logical_request_id={id}")).count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        log.contains("LLM retry_scheduled") && log.contains("headers_timeout"),
+        "{log}"
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     assert_eq!(log.matches("LLM HTTP retry started").count(), 1);
     assert!(log.contains("attempt=2;retry_delay_ms="), "{log}");

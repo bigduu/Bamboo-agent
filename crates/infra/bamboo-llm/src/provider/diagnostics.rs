@@ -3,6 +3,8 @@ use bamboo_domain::ProviderProtocol;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod attribution;
+pub use attribution::RequestStage;
 mod chat_input;
 mod events;
 mod output_limit;
@@ -44,6 +46,7 @@ enum Mode {
 
 #[derive(Debug, Default)]
 struct CompletionDiagnosticState {
+    attribution: Option<attribution::Attribution>,
     transport_attempted: Option<bool>,
     answer: single_answer::SingleAnswer,
     chat_input: Option<ChatInput>,
@@ -90,7 +93,17 @@ impl CompletionDiagnostics {
     }
 
     pub(crate) fn mark_transport_started(&self) {
-        self.state().transport_attempted = Some(true);
+        let trace = {
+            let mut state = self.state();
+            state.transport_attempted = Some(true);
+            state
+                .attribution
+                .as_mut()
+                .map(attribution::Attribution::start)
+        };
+        if let Some(trace) = trace {
+            trace.record();
+        }
     }
 
     pub(crate) fn mark_privacy_held(&self) {
@@ -118,6 +131,10 @@ impl CompletionDiagnostics {
 
     pub fn for_agent_round(recovery: Option<OutputLimitRecovery>) -> Self {
         Self {
+            state: Arc::new(Mutex::new(CompletionDiagnosticState {
+                attribution: attribution::Attribution::current(),
+                ..Default::default()
+            })),
             mode: Mode::AgentRound {
                 recovery,
                 private_retry: false,
