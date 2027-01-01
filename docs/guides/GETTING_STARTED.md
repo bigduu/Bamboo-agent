@@ -750,7 +750,7 @@ bamboo acp --isolated --data-dir /path/to/configured-bamboo-home
 
 The usual `--data-dir` and `BAMBOO_DATA_DIR` precedence selects the provider,
 credentials, permissions, skills and MCP settings. Bamboo opens them in place.
-Each connection gets its own private temporary directory for sessions,
+By default each isolated connection gets its own private temporary directory for sessions,
 search indexes, startup recovery and local memory. Consecutive prompts in
 one ACP session retain context. The next process starts with empty history.
 Plain `bamboo acp` continues to use the configured home for sessions.
@@ -763,6 +763,43 @@ actions or remove explicitly exported artifacts and recovery files. Keep
 `--artifacts-dir` and `--recovery-dir` outside both the workspace and the
 Bamboo home. The CLI rejects `--protect-workspace-originals` with
 `--isolated` because the input backup requires durable storage.
+
+#### Resume a private ACP session after restart
+
+For a multi-turn job, allocate a dedicated directory outside the workspace
+and the Bamboo settings directory. Use the same absolute paths on every
+launch. On Unix, the directory must belong to the current user with mode
+`0700`. It must already exist and be empty on first use.
+
+```sh
+session_dir="$HOME/.local/share/acp-jobs/job-42"
+mkdir -p -m 700 "$session_dir"
+bamboo acp --isolated --session-dir "$session_dir"
+```
+
+Choose a different local directory for each job. Keep it on durable storage
+outside system temporary directories. Git checkouts may be recreated at
+the original path. Do not include the private directory in the checkout
+or synchronize it to another worker. An idle process timeout does not
+expire a completed checkpoint.
+
+Only this mode advertises `agentCapabilities.sessionCapabilities.resume`.
+Save the `sessionId` returned by `session/new`. After a successful turn,
+stop the first process and restart it with the same arguments and settings.
+After `initialize`, send `session/resume` with the saved ID, the same
+canonical `cwd` and an empty `mcpServers` array. The response contains the
+model configuration. Resume does not stream old messages or call the model.
+Send only the new input to `session/prompt` using the original ID.
+
+Keep the same settings home, provider, model and permission mode. Store
+artifacts and recovery output separately. This mode disables automatic
+redispatch of pending work and scheduled jobs when the process starts.
+One process holds the directory at a time. `session/list` continues to
+show only live handles on the current connection. A new turn withdraws
+the last resume checkpoint until it completes. If the process dies during
+execution or a checkpoint is unavailable, check the original job before
+retrying. The scheduler owns retention and deletion of this directory,
+including native history, local memory and indexes. Treat it as private.
 
 #### Read the ACP prompt result
 

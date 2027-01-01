@@ -52,8 +52,15 @@ pub(super) struct Admission {
 }
 
 impl Sessions {
-    pub(super) fn create(&mut self, cwd: PathBuf) -> Result<SessionId, Error> {
+    pub(super) fn create(
+        &mut self,
+        cwd: PathBuf,
+        private: Option<&super::persistent::Directory>,
+    ) -> Result<SessionId, Error> {
         let root = canonical_root(&cwd)?;
+        if let Some(directory) = private {
+            directory.check_workspace(&root)?;
+        }
         let id = SessionId::new(Uuid::new_v4().to_string());
         self.items.insert(
             id.0.clone(),
@@ -65,6 +72,29 @@ impl Sessions {
             },
         );
         Ok(id)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        id: SessionId,
+        cwd: PathBuf,
+        checkpoint: super::persistent::Checkpoint,
+    ) -> Result<(), Error> {
+        // An asynchronous native lookup may have raced another resume. Never
+        // replace a live handle or a reservation awaiting cleanup.
+        if self.items.contains_key(&id.0) || self.active.contains_key(&id) {
+            return Err(invalid("ACP session already attached"));
+        }
+        self.items.insert(
+            id.0,
+            Session {
+                cwd,
+                root: checkpoint.root,
+                bamboo_session: Some(checkpoint.native.to_string()),
+                usage: checkpoint.usage,
+            },
+        );
+        Ok(())
     }
 
     fn available(&self, id: &SessionId) -> bool {
@@ -226,7 +256,7 @@ impl Sessions {
     }
 }
 
-fn canonical_root(cwd: &Path) -> Result<PathBuf, Error> {
+pub(super) fn canonical_root(cwd: &Path) -> Result<PathBuf, Error> {
     let root = cwd
         .canonicalize()
         .map_err(|_| invalid("ACP workspace unavailable"))?;
@@ -250,10 +280,10 @@ mod tests {
             std::fs::create_dir(root.join(name)).unwrap();
         }
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a")).unwrap();
-        let sibling = sessions.create(root.join("ab")).unwrap();
-        let same = sessions.create(root.join("ab/../a")).unwrap();
-        let parent = sessions.create(root).unwrap();
+        let a = sessions.create(root.join("a"), None).unwrap();
+        let sibling = sessions.create(root.join("ab"), None).unwrap();
+        let same = sessions.create(root.join("ab/../a"), None).unwrap();
+        let parent = sessions.create(root, None).unwrap();
         let id = RequestId::Number;
         sessions.admit(&a, id(1), false).unwrap();
         assert!(sessions.admit(&sibling, id(1), false).is_err());
@@ -279,8 +309,8 @@ mod tests {
         std::fs::create_dir(root.join("a")).unwrap();
         symlink(root.join("a"), &alias).unwrap();
         let mut sessions = Sessions::default();
-        let a = sessions.create(root.join("a")).unwrap();
-        let other = sessions.create(alias.clone()).unwrap();
+        let a = sessions.create(root.join("a"), None).unwrap();
+        let other = sessions.create(alias.clone(), None).unwrap();
         sessions.admit(&a, RequestId::Number(1), false).unwrap();
         assert!(sessions.admit(&other, RequestId::Number(2), false).is_err());
         sessions.finish(&a, true);
