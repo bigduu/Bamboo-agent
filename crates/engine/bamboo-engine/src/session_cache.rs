@@ -16,6 +16,9 @@ pub type SessionCache = Arc<SessionCacheMap>;
 pub struct SessionSnapshot {
     session: ArcSwap<Session>,
     model_selection: OnceLock<watch::Sender<u64>>,
+    /// One short-lived Root answer fingerprint and its reported input cache
+    /// misses. Eviction drops the hint. Never part of Session or its history.
+    pub(crate) handoff_usage: ArcSwapOption<([u8; 32], u32)>,
 }
 
 impl SessionSnapshot {
@@ -23,6 +26,7 @@ impl SessionSnapshot {
         Self {
             session: ArcSwap::from_pointee(session),
             model_selection: OnceLock::new(),
+            handoff_usage: ArcSwapOption::empty(),
         }
     }
 

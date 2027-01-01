@@ -11,17 +11,30 @@ use std::path::PathBuf;
 
 // Entry points describe the work. They say nothing about independence,
 // handoff cost, or permission to act.
-const COST_ALLOCATION: &str = concat!(
-    "Follow user limits and assignments. Batch independent Reads locally. ",
-    "Use authorized delegation within budget when requested or when savings exceed handoff and recheck costs. ",
+const ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. Consider the work beyond each entry. ",
+    "For independent investigations, use authorized SubAgent chat within budget ",
+    "while you work on another part. Keep simple lookups local. ",
     "Ask for a brief answer with key evidence.",
 );
-const SERIAL_ALLOCATION: &str = concat!(
-    "[Work split] The previous checks used serial Reads. Follow user limits and assignments. ",
-    "If independent work justifies the cost, use authorized SubAgent chat within budget. ",
+const REPEATED_ROUNDS: &str = concat!(
+    "[Work split] The last investigation took multiple follow-up rounds. ",
+    "Follow user limits and assignments. For independent work, use authorized SubAgent chat within budget. ",
     "Reuse a suitable member. Pass scope and entry. Ask for a brief answer with key evidence. ",
     "Work on a separate chain. Check gaps or conflicts.",
 );
+
+fn closed_answer(row: &super::Message) -> bool {
+    row.role == Role::Assistant
+        && !row.content.trim().is_empty()
+        && row.phase != Some(MessagePhase::Commentary)
+        && !row.has_tool_calls()
+        && !is_interrupted_assistant_output(row)
+        && !crate::session_app::execute::is_hidden_from_ui(row)
+        && row
+            .metadata_value("output_truncated")
+            .is_none_or(|flag| flag == false)
+}
 
 pub(super) fn advisory(
     session: &Session,
@@ -84,16 +97,11 @@ pub(super) fn advisory(
         // Never interrupt a pending call, a partial answer or a queued turn.
         let reply = before.last()?;
         if cursor.len() < 2
-            || reply.role != Role::Assistant
+            || !closed_answer(reply)
             || reply.compressed
             || reply.compression_level != 0
             || reply.compressed_by_event_id.is_some()
             || (archived && !visible_boundary(context, reply, input))
-            || reply.phase == Some(MessagePhase::Commentary)
-            || crate::session_app::execute::is_hidden_from_ui(reply)
-            || is_interrupted_assistant_output(reply)
-            || reply.content.trim().is_empty()
-            || reply.has_tool_calls()
         {
             return None;
         }
@@ -122,14 +130,14 @@ pub(super) fn advisory(
         // independent file chains. Keep the conditional, generic advice.
         return Some(generic);
     };
-    let serial = !initial
+    let multi_round = !initial
         && !archived
-        && matches!(serial_followups(session, context, paths.len()), Some(2..));
+        && matches!(followup_rounds(session, context, paths.len()), Some(2..));
     Some(
-        if serial {
-            SERIAL_ALLOCATION
+        if multi_round {
+            REPEATED_ROUNDS
         } else {
-            COST_ALLOCATION
+            ALLOCATION
         }
         .into(),
     )
@@ -179,11 +187,10 @@ fn separate_items(text: &str) -> bool {
     false
 }
 
-// A run of individual lookups after the entry points is evidence of
-// serial effort. Interleaving the entries and their dependencies or batching
-// the follow-ups makes that estimate ambiguous. Never read an older turn
-// to replace missing evidence in the most recent one.
-pub(super) fn serial_followups(
+// A batch of lookups costs one decision round, regardless of its width.
+// Count only fully witnessed rounds after all entries were read. This says
+// nothing about whether the next request has the same dependencies.
+pub(super) fn followup_rounds(
     session: &Session,
     context: &PreparedContext,
     width: usize,
@@ -202,10 +209,7 @@ pub(super) fn serial_followups(
             .admissions_since(&receipt.id)
             .map(|r| r.id.as_str())
             .eq([input.id.as_str(), current.id.as_str()])
-        || answer.role != Role::Assistant
-        || answer.content.trim().is_empty()
-        || answer.phase == Some(MessagePhase::Commentary)
-        || answer.has_tool_calls()
+        || !closed_answer(answer)
         || turn.iter().any(|m| {
             !super::team_timing::bounded(m)
                 || m.compressed
@@ -227,9 +231,6 @@ pub(super) fn serial_followups(
         }
         let after_entries = needed.is_empty();
         if after_entries {
-            if calls.len() != 1 {
-                return None;
-            }
             followups += 1;
         }
         let (receipts, next) = rest.split_at(calls.len());
