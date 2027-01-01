@@ -187,7 +187,7 @@ pub(crate) fn build_session_coordination_context_block(
     )
     .plan_read_only;
     let mut content = format!(
-        "Use `session_coordination` action=list_running to find live peers. Avoid polling. Keyed handoffs skip this directory. {discovery}"
+        "Use `session_coordination` action=list_running only for authorized active runs. Avoid polling. Keyed handoffs skip this directory. {discovery}"
     );
     if !plan_read_only && supports("send") {
         content.push_str(concat!(
