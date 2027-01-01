@@ -13,25 +13,37 @@ fn read_only(args: &Value) -> bool {
     )
 }
 
+// Keep the explicit post operation for permission routing. Only default absent
+// fields, so malformed keys never silently turn a failed handoff into a new note.
+fn parse_action(mut args: Value) -> serde_json::Result<Action> {
+    if args["action"] == "post" {
+        if args.get("kind").is_none() {
+            args["kind"] = json!("finding");
+        }
+        if args["kind"] == "finding" && args.get("key").is_none() {
+            // The store still checks uniqueness under its tree lock. A collision
+            // is a conflict, never an edit. No caller or message data in the key.
+            args["key"] = json!(format!("note-{}", uuid::Uuid::new_v4().simple()));
+        }
+    }
+    serde_json::from_value(args)
+}
+
 #[async_trait]
 impl Tool for TeamBoard {
     bamboo_agent_core::static_tool_metadata!(
         "team_board",
         concat!(
-            "One handoff per fresh shared key across kinds. ",
-            "Producer posts kind=finding with key and text once. ",
-            "Consumer calls receive once by key for a peer finding, contract, evidence or blocker. ",
-            "Optional after requires a newer revision. ",
-            "Report missing data to the parent without polling. ",
+            "Post text alone for a team note (action=post). Peers can search by topic. ",
+            "For a handoff, post kind=finding with key and text once per fresh key. ",
+            "Peers receive once by key for findings, contracts, evidence or blockers. ",
+            "Use after for newer revisions. Report gaps to parent without polling. ",
             "Post kind=offer for unowned work or kind=claim for your own. ",
             "Use action=claim on exact offer revisions. ",
             "Stop on conflict. ",
-            "Only holders release claims back to offers or split them into 2–8 offers. ",
-            "Recruit suggests a SubAgent call for an offer. ",
-            "Add a trusted assignment and invoke separately if authorized. ",
-            "Use members for wait revisions. ",
-            "Wait pauses this turn. ",
-            "Wake targets an exact volunteer wait only. ",
+            "Only holders release or split claims into offers. ",
+            "Recruit suggests SubAgent for an offer. Add trusted scope and invoke separately if authorized. ",
+            "Wait pauses this turn. Wake only an exact volunteer wait from members. ",
             "Retire permanently ends Child participation and automatic reuse, reopening claims while preserving evidence and explicit Host actions. ",
             "Give a final answer afterward. ",
             "History filters the latest 512 team changes by key. ",
@@ -48,8 +60,8 @@ impl Tool for TeamBoard {
         "reason":{"type":"string","description":"Wait or retire requires dependency or handoff reason (512 bytes max)."},
         "seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Required for wait. Receive defaults to 15. Timeout preserves membership."},
         "target":{"type":"string","description":"Wake only. Use session_id from members."},
-        "key":{"type":"string","description":"Team-unique task ID or task_id/topic (1–128 bytes). Exact key for receive, notes or assignments."},
-        "kind":{"type":"string","enum":["offer","claim","contract","finding","blocker","evidence"],"description":"Required to post. Search filter. Optional type guard on receive or edit."},
+        "key":{"type":"string","description":"Team key (1–128 bytes). Generated if omitted for findings. Exact for receive."},
+        "kind":{"type":"string","enum":["offer","claim","contract","finding","blocker","evidence"],"description":"Post defaults to finding. Search filter or guard on receive or edit."},
         "text":{"type":"string","description":"Post/edit only (2048 bytes max)."},
         "query":{"type":"string","description":"Search substring."},
         "revision":{"type":"integer","minimum":1,"description":"Required exact revision for edit, withdraw, claim, release, split, recruit and wake."},
@@ -74,12 +86,11 @@ impl Tool for TeamBoard {
         }
         let usage = match args["action"].as_str() {
             Some("receive") => "Receive once with key and optional kind, after, seconds.",
-            Some("post") => "Post once with a fresh key, kind and text.",
+            Some("post") => "Post with text. Only findings can omit the key.",
             Some("edit") => "Edit needs key, exact revision and text. Optional kind must match.",
             _ => "Invalid team_board action or fields",
         };
-        let action: Action =
-            serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(usage.into()))?;
+        let action = parse_action(args).map_err(|_| ToolError::InvalidArguments(usage.into()))?;
         let result = self
             .0
             .team_board(caller, action)
@@ -92,6 +103,108 @@ impl Tool for TeamBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_domain::{Session, SessionCallerReference, Storage};
+
+    fn caller(session: &Session) -> ToolCtx {
+        let mut ctx = ToolCtx::none("board");
+        ctx.session_id = Some(session.id.as_str().into());
+        ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(session)));
+        ctx
+    }
+
+    fn reply(outcome: ToolOutcome) -> Value {
+        let ToolOutcome::Completed(result) = outcome else {
+            panic!("expected a board receipt")
+        };
+        assert!(result.success);
+        serde_json::from_str(&result.result).unwrap()
+    }
+
+    #[tokio::test]
+    async fn team_board_plain_notes_are_distinct_and_searchable_without_coordination() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
+        let root = Session::new("parent", "m");
+        let a = Session::new_child_of("alpha", &root, "m", "first");
+        let b = Session::new_child_of("beta", &root, "m", "second");
+        let other = Session::new("other", "m");
+        for session in [&root, &a, &b, &other] {
+            store.save_session(session).await.unwrap();
+        }
+        let board = TeamBoard(Arc::new(store));
+        let text = "重试时沿用原来的订单号。";
+        let post = json!({"action":"post","text":text});
+        assert_eq!(board.classify(&post), ToolClass::MUTATING_SERIAL);
+        let mut reader = caller(&b);
+        reader.plan_read_only = true;
+        assert!(board.invoke(post.clone(), reader.clone()).await.is_err());
+        assert!(board
+            .invoke(post.clone(), ToolCtx::none("board"))
+            .await
+            .is_err());
+
+        let (first, second) = tokio::join!(
+            board.invoke(post.clone(), caller(&a)),
+            board.invoke(post, caller(&b))
+        );
+        let first = reply(first.unwrap());
+        let second = reply(second.unwrap());
+        let key = first["note"]["key"].as_str().unwrap();
+        assert_ne!(key, second["note"]["key"].as_str().unwrap());
+        assert_ne!(first["note"]["revision"], second["note"]["revision"]);
+        assert_eq!(first["note"]["author"], a.id);
+        assert_eq!(first["note"]["text"], text);
+        assert_eq!(first["note"]["kind"], "finding");
+        let search = json!({"action":"search","query":"订单"});
+        let found = reply(board.invoke(search.clone(), reader.clone()).await.unwrap());
+        let notes = found["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.contains(&first["note"]) && notes.contains(&second["note"]));
+        assert_eq!(
+            reply(board.invoke(search, caller(&other)).await.unwrap())["notes"],
+            json!([])
+        );
+        let receive = json!({"action":"receive","key":key,"seconds":1});
+        assert_eq!(
+            reply(board.invoke(receive, reader).await.unwrap())["note"],
+            first["note"]
+        );
+
+        let conflict = json!({"action":"post","key":key,"text":"replacement"});
+        assert!(board.invoke(conflict, caller(&a)).await.is_err());
+        let edit = json!({"action":"edit","key":key,"revision":first["note"]["revision"],"text":"corrected"});
+        let edited = reply(board.invoke(edit, caller(&a)).await.unwrap());
+        assert_eq!(edited["note"]["text"], "corrected");
+        assert_eq!(edited["note"]["kind"], "finding");
+    }
+
+    #[tokio::test]
+    async fn team_board_plain_notes_preserve_strict_fields_and_byte_limits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
+        let root = Session::new("parent", "m");
+        store.save_session(&root).await.unwrap();
+        let board = TeamBoard(Arc::new(store));
+        for args in [
+            json!({"text":"missing action"}),
+            json!({"action":"post","text":"x","key":null}),
+            json!({"action":"post","text":"x","key":""}),
+            json!({"action":"post","text":"x","kind":null}),
+            json!({"action":"post","text":"x","kind":"claim"}),
+            json!({"action":"post","text":"x","kind":"offer"}),
+            json!({"action":"post","text":"x","revision":1}),
+            json!({"action":"post","text":"x","unexpected":false}),
+            json!({"action":"post","text":"  "}),
+            json!({"action":"post","text":"重".repeat(683)}),
+        ] {
+            assert!(board.invoke(args, caller(&root)).await.is_err());
+        }
+        let text = format!("{}ab", "重".repeat(682));
+        let post = json!({"action":"post","kind":"finding","text":text});
+        let sent = reply(board.invoke(post, caller(&root)).await.unwrap());
+        assert_eq!(sent["note"]["revision"], 1);
+        assert_eq!(sent["note"]["text"], text);
+    }
 
     #[tokio::test]
     async fn team_board_and_related_tools_fit_the_repeated_schema_budget() {
@@ -157,7 +270,6 @@ mod tests {
 
     #[tokio::test]
     async fn team_board_typed_handoff_needs_one_post_and_one_receive() {
-        use bamboo_domain::{Session, SessionCallerReference, Storage};
         let home = tempfile::tempdir().unwrap();
         let store = SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("parent", "m");
@@ -167,12 +279,6 @@ mod tests {
             store.save_session(session).await.unwrap();
         }
         let board = TeamBoard(Arc::new(store));
-        let caller = |session: &Session| {
-            let mut ctx = ToolCtx::none("board");
-            ctx.session_id = Some(session.id.as_str().into());
-            ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(session)));
-            ctx
-        };
         let mut reader = caller(&consumer);
         reader.plan_read_only = true;
         let post = json!({"action":"post","key":"batch/items","kind":"finding","text":"items"});
@@ -186,17 +292,10 @@ mod tests {
             board.invoke(post, caller(&producer)),
             board.invoke(receive, reader)
         );
-        let note = |outcome: ToolOutcome| {
-            let ToolOutcome::Completed(result) = outcome else {
-                panic!("expected a board receipt")
-            };
-            assert!(result.success);
-            serde_json::from_str::<Value>(&result.result).unwrap()["note"].clone()
-        };
-        let sent = note(sent.unwrap());
+        let sent = reply(sent.unwrap())["note"].clone();
         assert_eq!(sent["revision"], 1);
         assert_eq!(sent["text"], "items");
-        assert_eq!(note(received.unwrap()), sent);
+        assert_eq!(reply(received.unwrap())["note"], sent);
     }
 
     #[tokio::test]
@@ -205,6 +304,7 @@ mod tests {
         let store = SessionStoreV2::for_test(home.path()).await;
         let board = TeamBoard(Arc::new(store));
         let description = board.description();
+        assert!(description.contains("Post text alone for a team note"));
         assert!(description.contains("kind=finding with key and text"));
         assert!(description.contains("receive once by key"));
         assert!(description.contains("without polling"));

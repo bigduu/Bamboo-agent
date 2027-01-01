@@ -123,6 +123,25 @@ fn check_direct_child(
 }
 
 impl ChildSessionAdapter {
+    async fn board_enabled(&self, session: &Session) -> bool {
+        let disabled = |name: &String| {
+            bamboo_domain::resolve_disabled_tool_reference_name(name, |n| n == "team_board")
+                .as_deref()
+                == Some("team_board")
+        };
+        !(self
+            .config
+            .read()
+            .await
+            .disabled_tool_references()
+            .iter()
+            .any(disabled)
+            || session.metadata.get("disabled_tools").is_some_and(|raw| {
+                serde_json::from_str::<Vec<String>>(raw)
+                    .map_or(true, |names| names.iter().any(disabled))
+            }))
+    }
+
     fn scheduler(&self) -> Result<Arc<SpawnScheduler>, ChildSessionError> {
         self.scheduler
             .acquire()
@@ -1598,6 +1617,23 @@ impl ChildSessionPort for ChildSessionAdapter {
         })
     }
 
+    async fn latest_peer_finding(
+        &self,
+        worker: &Session,
+        since: chrono::DateTime<Utc>,
+    ) -> Option<bamboo_engine::session_cache::BoardFinding> {
+        let entry = self.sessions_cache.get(&worker.id)?;
+        let seen = entry.acknowledged_finding(worker)?;
+        if !self.board_enabled(worker).await {
+            return None;
+        }
+        let revision = self
+            .session_store
+            .latest_peer_finding(&worker.into(), since, seen)
+            .await?;
+        entry.unseen_finding(worker, revision)
+    }
+
     async fn worker_contributions(
         &self,
         parent: &Session,
@@ -1605,23 +1641,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         use bamboo_orchestration::worker_matching::Contribution;
         use bamboo_storage::v2::team_board::Kind;
 
-        let disabled = |name: &String| {
-            bamboo_domain::resolve_disabled_tool_reference_name(name, |n| n == "team_board")
-                .as_deref()
-                == Some("team_board")
-        };
-        if self
-            .config
-            .read()
-            .await
-            .disabled_tool_references()
-            .iter()
-            .any(disabled)
-            || parent.metadata.get("disabled_tools").is_some_and(|raw| {
-                serde_json::from_str::<Vec<String>>(raw)
-                    .map_or(true, |names| names.iter().any(disabled))
-            })
-        {
+        if !self.board_enabled(parent).await {
             return Vec::new();
         }
         self.session_store

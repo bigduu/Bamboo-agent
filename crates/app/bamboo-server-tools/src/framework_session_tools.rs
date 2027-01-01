@@ -148,6 +148,7 @@ pub fn assemble_framework_session_tools_with_tickets(
         permission_executor,
     ));
     let guard = Arc::new(LiveConfigurationGuard {
+        directory: coordination.as_ref().map(|tool| tool.directory.clone()),
         root_creator,
         config,
         installed: inner.clone(),
@@ -203,12 +204,28 @@ pub fn assemble_remote_session_message(
 }
 
 struct LiveConfigurationGuard {
+    directory: Option<Arc<dyn crate::session_coordination::RunningSessionDirectory>>,
     root_creator: Arc<dyn SessionRootCreatePort>,
     config: Arc<RwLock<bamboo_llm::Config>>,
     installed: Arc<dyn ToolExecutor>,
 }
 #[async_trait]
 impl FrameworkSessionToolGuard for LiveConfigurationGuard {
+    async fn active_sibling_workers(&self, caller: &SessionCallerReference) -> Vec<String> {
+        let Some(directory) = self.directory.as_ref() else {
+            return Vec::new();
+        };
+        if self.disabled(Kind::Coordination).await {
+            return Vec::new();
+        }
+        let ids = directory.active_sibling_workers(caller).await;
+        if self.disabled(Kind::Coordination).await {
+            Vec::new()
+        } else {
+            ids
+        }
+    }
+
     async fn root_creation_available(&self, caller: &SessionCallerReference) -> bool {
         self.root_creator.creation_available(caller).await
     }
@@ -220,20 +237,26 @@ impl FrameworkSessionToolGuard for LiveConfigurationGuard {
         _: &serde_json::Value,
         _: &ToolCtx,
     ) -> Result<(), ToolError> {
-        let config = self.config.read().await;
-        if config.disabled_tool_references().iter().any(|reference| {
-            bamboo_domain::resolve_session_tool_reference(Some(2), reference, |name| {
-                self.installed.owns_exact_tool(name)
-            })
-            .as_deref()
-                == Some(kind.execution_name())
-        }) {
+        if self.disabled(kind).await {
             return Err(ToolError::Execution(format!(
                 "framework_session_disabled: {} is disabled by this Host",
                 kind.execution_name()
             )));
         }
         Ok(())
+    }
+}
+
+impl LiveConfigurationGuard {
+    async fn disabled(&self, kind: Kind) -> bool {
+        let config = self.config.read().await;
+        config.disabled_tool_references().iter().any(|reference| {
+            bamboo_domain::resolve_session_tool_reference(Some(2), reference, |name| {
+                self.installed.owns_exact_tool(name)
+            })
+            .as_deref()
+                == Some(kind.execution_name())
+        })
     }
 }
 

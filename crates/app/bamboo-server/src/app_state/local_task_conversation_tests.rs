@@ -85,10 +85,19 @@ impl Request {
 
 struct ConversationProvider {
     requests: mpsc::UnboundedSender<Request>,
+    loading: bamboo_domain::CapabilityLoadingMode,
 }
 
 #[async_trait]
 impl LLMProvider for ConversationProvider {
+    async fn capability_loading_mode(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> bamboo_domain::CapabilityLoadingMode {
+        self.loading
+    }
+
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -237,7 +246,10 @@ async fn wait_until_finished(
 async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_without_broker() {
     let home = tempfile::tempdir().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(ConversationProvider { requests: send });
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+    });
     let mut config = Config::from_data_dir(Some(home.path().to_path_buf()));
     config.provider = PROVIDER.into();
     config.subagents_mut().max_concurrent = Some(2);
@@ -602,7 +614,10 @@ async fn assert_installed_root_child_lifecycle(role: Option<&str>) {
     // fixtures do; do not relax the production no-follow boundary.
     let home_dir = home.path().canonicalize().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(ConversationProvider { requests: send });
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+    });
     let mut config = Config::from_data_dir(Some(home_dir.clone()));
     config.provider = PROVIDER.into();
     config.subagents_mut().max_concurrent = Some(1);
@@ -977,4 +992,132 @@ async fn assert_installed_root_child_lifecycle(role: Option<&str>) {
     assert!(!home.path().join("broker.json").exists());
     assert!(!home.path().join("subagents").exists());
     tokio::time::timeout(WAIT, state.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn active_sibling_workers_on_real_native_assignments_without_granting_steer() {
+    use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::StickyFallback,
+    });
+    let mut config = Config::from_data_dir(Some(dir.clone()));
+    config.provider = PROVIDER.into();
+    config.subagents_mut().max_concurrent = Some(2);
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(2);
+    let state = AppState::new_with_provider(dir.clone(), config, provider.clone())
+        .await
+        .unwrap();
+    state.provider_registry.replace_with(ProviderRegistry::new(
+        HashMap::from([(PROVIDER.into(), provider as Arc<dyn LLMProvider>)]),
+        PROVIDER.into(),
+    ));
+    let mut parent = Session::new("sibling-root", MODEL);
+    parent.model_ref = Some(ProviderModelRef::new(PROVIDER, MODEL));
+    parent.set_provider_name(PROVIDER);
+    parent.title_generated = true;
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    parent.workspace = Some(workspace.to_string_lossy().into());
+    parent.set_workspace_path_meta(workspace.to_string_lossy());
+    parent.add_message(Message::user("Check two independent sources."));
+    state.storage.save_session(&parent).await.unwrap();
+    for (kind, resource) in [
+        (PermissionType::ExecuteCommand, "SubAgent create"),
+        (PermissionType::WriteFile, "SubAgent cancel"),
+    ] {
+        state
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .grant_typed_scoped_session_permission(
+                &parent.id,
+                kind,
+                PermissionMatcher {
+                    id: format!("native-{resource}"),
+                    kind: PermissionMatcherKind::ExactResource,
+                    value: resource.into(),
+                },
+            )
+            .unwrap();
+    }
+    let mut active = Vec::new();
+    for (call, task) in [
+        ("create-first", "PRIVATE-SOURCE-A"),
+        ("create-second", "SOURCE-B"),
+    ] {
+        let created = installed_root_subagent(
+            &state,
+            &parent.id,
+            call,
+            json!({"intent":"chat", "message":task}),
+        )
+        .await;
+        let id = created["actor_id"].as_str().unwrap().to_owned();
+        let request = next_request(&mut requests, &state, &parent.id, &id).await;
+        assert!(request.messages.iter().any(|m| m.content.contains(task)));
+        active.push((id, request));
+    }
+    let (first, second) = (&active[0], &active[1]);
+    let guide = |req: &Request| {
+        req.messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let prompt = guide(&second.1);
+    assert!(
+        prompt.contains("session_coordination") && prompt.contains("As Worker")
+            || prompt.contains("Active sibling workers"),
+        "{prompt}"
+    );
+    assert!(!guide(&first.1).contains("Active sibling workers"));
+    assert!(!prompt.contains("PRIVATE-SOURCE-A"));
+    let target = state.storage.expect_session(&first.0).await;
+    let router = state.session_activation_router.clone();
+    let run_id = router.current_run_id(&target.id).await.unwrap();
+    let conflict = tokio::task::spawn_blocking(move || {
+        use bamboo_domain::SessionActivationPort;
+        router
+            .retain_expected_run_blocking(&target.id, target.created_at, &run_id)
+            .err()
+            .unwrap()
+            .reason
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        conflict,
+        bamboo_domain::SessionRunConflictReason::UnboundLifetime
+    );
+    let exposed = prompt.contains("Active sibling workers") && prompt.contains(&first.0);
+    let caller = state.storage.expect_session(&second.0).await;
+    let proof = state
+        .tools_for(crate::tools::ToolSurface::Child)
+        .framework_session_tool_for_exact("session_coordination")
+        .unwrap();
+    for (i, (id, request)) in active.into_iter().enumerate() {
+        let cancelled = installed_root_subagent(
+            &state,
+            &parent.id,
+            &format!("cancel-{i}"),
+            json!({"intent":"control","target":id,"message":"cancel"}),
+        )
+        .await;
+        assert_eq!(cancelled["observed_status"], "cancelled");
+        assert!(request.reply.is_closed());
+        assert!(proof
+            .active_sibling_workers(&(&caller).into())
+            .await
+            .is_empty());
+    }
+    tokio::time::timeout(WAIT, state.shutdown()).await.unwrap();
+    assert!(
+        exposed,
+        "second native Worker never saw the first on the wire: {prompt}"
+    );
 }

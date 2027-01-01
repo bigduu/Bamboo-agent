@@ -53,6 +53,14 @@ impl FrameworkSessionToolKind {
 /// Restriction-only checks, separate from the one native permission evaluation.
 #[async_trait]
 pub trait FrameworkSessionToolGuard: Send + Sync {
+    /// Observed sibling IDs for a new assignment. Never authorizes contact.
+    async fn active_sibling_workers(
+        &self,
+        _caller: &bamboo_domain::SessionCallerReference,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Read-only route hint for an ordinary caller. Unknown Hosts fail closed.
     async fn root_creation_available(
         &self,
@@ -134,6 +142,20 @@ impl HostFrameworkSessionTool {
             && self.is_current()
             && self.guard.root_creation_available(caller).await
             && self.is_current()
+    }
+    pub async fn active_sibling_workers(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+    ) -> Vec<String> {
+        if self.kind != FrameworkSessionToolKind::Coordination || !self.is_current() {
+            return Vec::new();
+        }
+        let ids = self.guard.active_sibling_workers(caller).await;
+        if self.is_current() {
+            ids
+        } else {
+            Vec::new()
+        }
     }
     pub async fn check_restrictions(
         &self,

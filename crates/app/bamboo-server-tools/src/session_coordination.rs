@@ -28,6 +28,14 @@ pub struct RunningSessionTarget {
 
 #[async_trait]
 pub trait RunningSessionDirectory: Send + Sync {
+    /// Optional Host observation. No transcript, task text or delivery handle.
+    async fn active_sibling_workers(
+        &self,
+        _caller: &bamboo_domain::SessionCallerReference,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
     async fn list_running(
         &self,
         ctx: &ToolCtx,
@@ -54,7 +62,7 @@ enum CoordinationArgs {
 /// Constructed by the canonical application Host. The default same-Project
 /// policy is available only on this surface, not through the generic SDK tool.
 pub struct SessionCoordinationTool {
-    directory: Arc<dyn RunningSessionDirectory>,
+    pub(crate) directory: Arc<dyn RunningSessionDirectory>,
     storage: Arc<dyn Storage>,
     messenger: Arc<SessionMessenger>,
 }
