@@ -209,6 +209,9 @@ async fn isolated_connections() {
             command.env_remove("BAMBOO_CONFIG_ENCRYPTION_KEY");
         }
         let (mut process, mut client) = connect(&mut command).await;
+        assert!(client.capabilities["sessionCapabilities"]
+            .get("resume")
+            .is_none());
         let session = client
             .request(
                 2,

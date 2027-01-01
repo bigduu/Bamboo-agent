@@ -153,7 +153,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 | --- | --- |
 | 通过 HTTP 发起对话并接收事件 | 运行 `bamboo serve`，参考 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)和 [API 与 SSE 事件流](./docs/guides/API.md)。带前端的构建还可在 [localhost:9562](http://127.0.0.1:9562) 打开网页对话。 |
 | 接入支持 ACP 的编辑器或评测工具 | 用 `bamboo acp` 通过标准输入输出提供 [ACP v1](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)。 |
-| 让调度任务与个人会话分开 | 每个任务启动一个 [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job) 进程。它沿用已有模型配置，把会话保存在临时目录。 |
+| 让调度任务与个人会话分开 | [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job) 沿用已有模型配置，默认使用临时目录。加上 [`--session-dir`](./docs/guides/GETTING_STARTED.md#resume-a-private-acp-session-after-restart) 后，进程重启也能续接私有会话。 |
 | 在 Rust 进程中嵌入运行时 | 从 [Rust SDK 示例](./examples/sdk_quickstart.rs)开始。 |
 | 连接已有服务 | 使用 [Python、JavaScript、TypeScript、Go 或 Java 客户端](./sdk/)。可通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
 | 接收消息和追踪请求 | 用 [Magpie](./docs/guides/CONNECT.md) 连接 Telegram 或飞书，用 [OpenTelemetry](./docs/guides/OPENTELEMETRY.md) 追踪请求。 |

@@ -13,9 +13,10 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CancelRequestNotification, CloseSessionRequest,
     ContentBlock, ContentChunk, Implementation, InitializeRequest, InitializeResponse,
     ListSessionsRequest, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    RequestId, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
-    SessionListCapabilities, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    RequestId, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
+    SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionListCapabilities,
+    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallId, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
@@ -34,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod diagnostics;
+mod persistent;
 mod sessions;
 
 use sessions::Sessions;
@@ -84,9 +86,12 @@ pub struct AcpArgs {
     /// Bamboo settings directory. Also stores sessions unless --isolated is set.
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
-    /// Use fresh temporary session storage for this connection with the selected Bamboo settings.
+    /// Keep sessions separate from the selected Bamboo settings. Temporary unless --session-dir is set.
     #[arg(long, conflicts_with = "protect_workspace_originals")]
     isolated: bool,
+    /// Retain isolated sessions for session/resume. Supply an empty private directory on first use.
+    #[arg(long, requires = "isolated", value_name = "ABSOLUTE_PRIVATE_DIR")]
+    session_dir: Option<PathBuf>,
     /// Model ID, optionally prefixed with its Bamboo provider and a colon.
     #[arg(long)]
     model: Option<String>,
@@ -129,6 +134,7 @@ struct Prompt {
 
 struct Endpoint {
     state: web::Data<AppState>,
+    persistent: Option<persistent::Directory>,
     settings_root: Option<PathBuf>,
     args: AcpArgs,
     target: ProviderModelRef,
@@ -140,12 +146,20 @@ async fn startup(
     args: &AcpArgs,
     data_dir: PathBuf,
     bind: fn(&Path),
+    persistent: Option<&persistent::Directory>,
 ) -> Result<(Option<tempfile::TempDir>, web::Data<AppState>), String> {
     super::validate_timeout_secs(args.timeout)?;
     if let Some(permission_mode) = args.permission_mode.as_deref() {
         super::parse_permission_mode(permission_mode)?;
     }
-    if args.isolated {
+    if let Some(directory) = persistent {
+        let runtime = directory.runtime();
+        bind(&runtime);
+        let state = AppState::new_for_persistent_acp(data_dir, &runtime)
+            .await
+            .error_context("boot private ACP state")?;
+        Ok((None, web::Data::new(state)))
+    } else if args.isolated {
         let mut builder = tempfile::Builder::new();
         builder.prefix("bamboo-acp-");
         #[cfg(unix)]
@@ -206,9 +220,19 @@ pub async fn serve_with_data_binding(
     bind: fn(&Path),
 ) -> Result<(), String> {
     let settings_root = args.isolated.then(|| data_dir.clone());
+    let persistent = args
+        .session_dir
+        .as_deref()
+        .map(|path| persistent::Directory::open(path, &data_dir, &args))
+        .transpose()
+        .error_context("open private ACP session directory")?;
+    let can_resume = persistent.is_some();
     let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
     let (_runtime, state) = diagnostics
-        .track(Stage::Startup, startup(&args, data_dir, bind))
+        .track(
+            Stage::Startup,
+            startup(&args, data_dir, bind, persistent.as_ref()),
+        )
         .await?;
     if let Some(root) = args.protect_workspace_originals.as_deref() {
         // The host exports the entire ACP artifact root, not only the
@@ -228,6 +252,7 @@ pub async fn serve_with_data_binding(
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let endpoint = Arc::new(Endpoint {
         state: state.clone(),
+        persistent,
         settings_root,
         args,
         target,
@@ -236,6 +261,7 @@ pub async fn serve_with_data_binding(
     });
     let for_init = diagnostics.clone();
     let for_new = endpoint.clone();
+    let for_resume = endpoint.clone();
     let for_options = endpoint.clone();
     let for_list = endpoint.clone();
     let for_close = endpoint.clone();
@@ -271,6 +297,7 @@ pub async fn serve_with_data_binding(
                                     AgentCapabilities::new().session_capabilities(
                                         SessionCapabilities::new()
                                             .list(SessionListCapabilities::new())
+                                            .resume(can_resume.then(SessionResumeCapabilities::new))
                                             .close(SessionCloseCapabilities::new()),
                                     ),
                                 )
@@ -296,6 +323,20 @@ pub async fn serve_with_data_binding(
                             Stage::SessionNew,
                             Outcome::from_result(&result),
                             result.as_ref().ok().map(|r| &r.session_id),
+                            None,
+                        );
+                        responder.respond_with_result(result)
+                    },
+                    on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: ResumeSessionRequest, responder, _| {
+                        let id = request.session_id.clone();
+                        let result = for_resume.resume_session(request).await;
+                        for_resume.diagnostics.record(
+                            Stage::SessionResume,
+                            Outcome::from_result(&result),
+                            result.is_ok().then_some(&id),
                             None,
                         );
                         responder.respond_with_result(result)
@@ -442,21 +483,54 @@ pub async fn serve_with_data_binding(
 
 impl Endpoint {
     fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
-        if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+        self.check_setup(
+            &request.cwd,
+            !request.mcp_servers.is_empty()
+                || !request.additional_directories.is_empty()
+                || request.system_prompt.is_some(),
+        )?;
+        let id = self
+            .sessions
+            .lock()
+            .create(request.cwd, self.persistent.as_ref())?;
+        Ok(NewSessionResponse::new(id).config_options(self.config_options()))
+    }
+
+    async fn resume_session(
+        &self,
+        request: ResumeSessionRequest,
+    ) -> Result<ResumeSessionResponse, Error> {
+        let directory = self
+            .persistent
+            .as_ref()
+            .ok_or_else(Error::method_not_found)?;
+        self.check_setup(
+            &request.cwd,
+            !request.mcp_servers.is_empty()
+                || !request.additional_directories.is_empty()
+                || request.system_prompt.is_some(),
+        )?;
+        let root = sessions::canonical_root(&request.cwd)?;
+        directory.check_workspace(&root)?;
+        let checkpoint = directory.load(self, &request.session_id, &root).await?;
+        self.sessions
+            .lock()
+            .resume(request.session_id, request.cwd, checkpoint)?;
+        Ok(ResumeSessionResponse::new().config_options(self.config_options()))
+    }
+
+    fn check_setup(&self, cwd: &Path, custom_scope: bool) -> Result<(), Error> {
+        if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(invalid(
                 "ACP session cwd must be an existing absolute directory",
             ));
         }
-        if !request.mcp_servers.is_empty()
-            || !request.additional_directories.is_empty()
-            || request.system_prompt.is_some()
-        {
+        if custom_scope {
             return Err(invalid(
                 "Configure MCP, workspace scope and instructions in Bamboo",
             ));
         }
-        let id = self.sessions.lock().create(request.cwd)?;
-        Ok(NewSessionResponse::new(id).config_options(self.config_options()))
+        Ok(())
     }
 
     fn config_options(&self) -> Vec<SessionConfigOption> {
@@ -549,6 +623,10 @@ impl Endpoint {
         clean: &mut bool,
         mut notify: impl FnMut(SessionUpdate) -> Result<(), Error>,
     ) -> Result<PromptResponse, Error> {
+        let root = prompt.args.workspace.clone();
+        if let Some(directory) = &self.persistent {
+            directory.begin(&prompt.session)?;
+        }
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
             events: Some(sender),
@@ -589,10 +667,11 @@ impl Endpoint {
         }
 
         *clean = !terminal.cleanup_unconfirmed;
-        let session_usage =
-            self.sessions
-                .lock()
-                .record(&prompt.session, terminal.session_id, terminal.usage);
+        let session_usage = self.sessions.lock().record(
+            &prompt.session,
+            terminal.session_id.clone(),
+            terminal.usage,
+        );
         if terminal.cleanup_unconfirmed {
             return Err(Error::internal_error()
                 .data(json!({"detail": "runner or command cleanup unconfirmed"})));
@@ -620,6 +699,22 @@ impl Endpoint {
                 StopReason::EndTurn
             }
         };
+        if let Some(directory) = &self.persistent {
+            if stop != StopReason::Cancelled {
+                directory
+                    .save(
+                        self,
+                        &prompt.session,
+                        root.ok_or_else(Error::internal_error)?,
+                        terminal
+                            .session_id
+                            .as_deref()
+                            .ok_or_else(Error::internal_error)?,
+                        session_usage,
+                    )
+                    .await?;
+            }
+        }
         Ok(prompt_response(stop, session_usage, terminal.usage))
     }
 }
