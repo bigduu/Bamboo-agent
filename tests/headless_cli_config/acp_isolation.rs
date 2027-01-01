@@ -79,6 +79,16 @@ async fn acp_isolated_leaves_a_running_hosts_deployment_untouched() {
 
 #[tokio::test]
 async fn acp_isolated_excludes_the_personal_home_from_output_recovery() {
+    check_recovery_exclusion(None).await;
+}
+
+#[tokio::test]
+async fn acp_session_dir_excludes_the_personal_home_from_output_recovery() {
+    let job = super::resume::private_dir(&std::env::temp_dir());
+    check_recovery_exclusion(Some(job.path())).await;
+}
+
+async fn check_recovery_exclusion(session_dir: Option<&Path>) {
     tokio::time::timeout(Duration::from_secs(45), async {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().canonicalize().unwrap();
@@ -89,11 +99,15 @@ async fn acp_isolated_excludes_the_personal_home_from_output_recovery() {
         let server = MockServer::start().await;
         let mut command = bamboo(&home);
         gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
+        command.arg("acp");
+        if let Some(path) = session_dir {
+            command.arg("--session-dir").arg(path);
+        } else {
+            command.arg("--isolated");
+        }
         let (mut process, mut client) = connect(
             command
                 .args([
-                    "acp",
-                    "--isolated",
                     "--provider",
                     "anthropic",
                     "--model",
