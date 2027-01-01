@@ -206,19 +206,31 @@ async fn persistent_acp_never_replays_an_interrupted_turn_or_pending_child_on_re
         child.set_last_run_status("pending");
         child.advance_child_launch_generation().unwrap();
         child.mark_child_auto_run_launch_intent();
-        {
-            let store = bamboo_storage::SessionStoreV2::for_test(&runtime).await;
-            store.save_session(&parent).await.unwrap();
-            store.save_session(&child).await.unwrap();
-            // Finish deferred SQLite work before handing back the directory.
-            store.flush_search_index().await;
-        }
+        // Simulate a separate host that has fully exited. Flushing alone
+        // leaves a worker holding SQLite handles until its runtime drops.
+        // It must not remove WAL files during the next host's directory scan.
+        let host = runtime.clone();
+        let child_id = child.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            executor.block_on(async {
+                let store = bamboo_storage::SessionStoreV2::for_test(&host).await;
+                store.save_session(&parent).await.unwrap();
+                store.save_session(&child).await.unwrap();
+                store.flush_search_index().await;
+            });
+        })
+        .await
+        .unwrap();
         let (mut process, mut client) = connect(&mut launch()).await;
         denied(&mut client, sid, &cwd).await;
         drop(client.input);
         assert!(process.wait().await.unwrap().success());
         let store = bamboo_storage::SessionStoreV2::for_test(&runtime).await;
-        let saved = store.load_session(&child.id).await.unwrap().unwrap();
+        let saved = store.load_session(&child_id).await.unwrap().unwrap();
         assert_eq!(saved.recoverable_child_launch_generation(), Some(1));
     })
     .await;
