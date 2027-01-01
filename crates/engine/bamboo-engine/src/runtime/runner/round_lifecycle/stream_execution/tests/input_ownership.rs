@@ -484,9 +484,12 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             // a report format or making delegation mandatory.
             assert!(!note.content.contains("fields"));
             if marker == COST {
-                assert!(note.content.len() <= 112);
-                assert!(note.content.contains("optional splits"));
-                assert!(note.content.contains("handoff and recheck costs"));
+                assert!(note.content.len() <= 172);
+                assert!(note.content.contains("optional handoff and recheck costs"));
+                assert!(note
+                    .content
+                    .contains("Verify each conclusion against this turn's evidence"));
+                assert!(note.content.contains("Follow any requested format exactly"));
                 assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
             } else {
                 assert!(note.content.len() <= 144);
