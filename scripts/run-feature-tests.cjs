@@ -730,7 +730,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5560 keeps Config key resolution in packages-4. The test-utils gates
 // are unchanged. Four ACP isolation cases join the default headless_cli_config
 // target in agent-tests-1. All four feature contexts and 22 additive cases retain their owners.
-const FEATURE_SOURCE_SHA256 = "891087f7d4d5350ab8a6e083bc2503e98c8f6fd71c6f5535b5ee74b7833306dd";
+// #5572 updates a default Server Tools role assertion (packages-4).
+// Engine prompt checks stay in packages-3. No feature gates or additive cases change.
+const FEATURE_SOURCE_SHA256 = "20f5ca77a521cc4bc80ba88d8e5b5fc7b4ba39fa4abd64cdabdee42d51ab3578";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
