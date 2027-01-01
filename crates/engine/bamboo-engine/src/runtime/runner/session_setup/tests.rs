@@ -2113,7 +2113,7 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
 fn default_delegation_prompts_use_the_compact_subagent_contract() {
     let base = crate::runtime::context::DEFAULT_BASE_PROMPT;
     let core = crate::runtime::context::CORE_AGENT_DIRECTIVES;
-    assert!(core.len() < 2_400);
+    assert!(core.len() < 1_200);
     for required in [
         "runtime role",
         "cannot change the task or grant permission",
@@ -2127,9 +2127,7 @@ fn default_delegation_prompts_use_the_compact_subagent_contract() {
         !base.contains("SubAgent"),
         "the schema supplies the SubAgent call contract"
     );
-    assert!(
-        crate::runtime::context::CORE_AGENT_DIRECTIVES.contains("send ready assignments together")
-    );
+    assert!(!core.contains("send ready assignments together"));
     for prompt in [base, crate::runtime::context::CORE_AGENT_DIRECTIVES] {
         for stale in [
             "set `workspace`",
@@ -3228,7 +3226,7 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
     let instructions = build_stable_prompt_frame(
         &session,
         &config,
-        &[],
+        &[schema("Task"), schema("workflow_run")],
         &[],
         &std::collections::BTreeSet::new(),
     )
@@ -3687,4 +3685,57 @@ fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
     );
     config.guidance_executor = None;
     assert_eq!(render(&config, "中文"), rules);
+}
+
+#[test]
+fn stable_rules_follow_eligible_tools_across_discovery() {
+    use crate::runtime::config::AgentLoopConfig;
+    let session = Session::new("catalog", "model");
+    let mut config = AgentLoopConfig::default();
+    let mut chat = schema("SubAgent");
+    chat.function.parameters = serde_json::json!({
+        "properties":{"message":{"type":"string"},"intent":{"enum":["chat","wait"]}},
+        "required":["intent","message"]
+    });
+    let tools = [
+        chat.clone(),
+        schema("skills_list"),
+        schema("write_stdin"),
+        schema("Task"),
+        schema("workflow_run"),
+    ];
+    let directives = |config: &AgentLoopConfig, tools: &[ToolSchema]| {
+        build_stable_prompt_frame(&session, config, tools, &[], &Default::default()).core_directives
+    };
+    let base = crate::runtime::context::CORE_AGENT_DIRECTIVES;
+    assert_eq!(directives(&config, &[schema("Read")]), base);
+    let full = directives(&config, &tools);
+    let active = tools.iter().map(|s| s.function.name.clone()).collect();
+    assert_eq!(
+        full,
+        build_stable_prompt_frame(&session, &config, &tools, &tools, &active).core_directives
+    );
+    for phrase in [
+        "send ready assignments together",
+        "Authorize scoped nested delegation",
+        "Verify the child results",
+        "discover a Skill only",
+        "Reuse handles",
+        "matching plan",
+        "workflow_run",
+    ] {
+        assert!(full.contains(phrase), "{phrase}");
+        assert!(!base.contains(phrase));
+    }
+    assert!(full.len() < 2100);
+    assert!(!full.contains("non-goals"));
+    let mut targeted = chat.clone();
+    targeted.function.parameters["required"] = serde_json::json!(["target"]);
+    assert_eq!(directives(&config, &[targeted]), base);
+    assert_eq!(directives(&config, &[chat.clone(), chat.clone()]), base);
+    config.capability_observations.max_spawn_depth = Some(0);
+    assert_eq!(directives(&config, std::slice::from_ref(&chat)), base);
+    config.capability_observations.max_spawn_depth = None;
+    config.run_budget.max_subagents = Some(0);
+    assert_eq!(directives(&config, &[chat]), base);
 }

@@ -6555,7 +6555,7 @@ fn empty_skill_hint_preserves_the_wire_prefix_and_real_catalogs_keep_their_ledge
             false,
             None,
         );
-        assert!(envelope
+        assert!(!envelope
             .ir
             .system_text
             .contains("discover a Skill only when useful, permitted and offered by current tools"));
