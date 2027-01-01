@@ -63,6 +63,14 @@ async fn review_fixture(
     enabled: bool,
     target: &str,
 ) -> (Session, AgentLoopConfig) {
+    fixture_with_criteria(path, enabled, ["exact=415", "exact=270", target]).await
+}
+
+async fn fixture_with_criteria(
+    path: &std::path::Path,
+    enabled: bool,
+    criteria: [&str; 3],
+) -> (Session, AgentLoopConfig) {
     let store = bamboo_storage::SessionStoreV2::shared_for_test(path.to_path_buf()).await;
     let config = AgentLoopConfig {
         storage: Some(store.clone()),
@@ -73,8 +81,7 @@ async fn review_fixture(
         ))),
         ..Default::default()
     };
-    let mut root =
-        super::super::tests::assigned_with_rules(enabled, ["exact=415", "exact=270", target]);
+    let mut root = super::super::tests::assigned_with_rules(enabled, criteria);
     let call = snapshot_call(&root).unwrap();
     let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
     let list = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
@@ -121,6 +128,31 @@ async fn review_fixture(
     let wave = replay(&root).unwrap();
     wave.verify_latest(&config, &root).await.unwrap();
     (root, config)
+}
+
+#[tokio::test]
+async fn no_matching_inputs_holds_the_target_without_a_synthetic_task_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut root, config) =
+        fixture_with_criteria(dir.path(), true, ["exact=414", "exact=271", "sum_i64"]).await;
+    let wave = replay(&root).unwrap();
+    assert!(verification::check(&root, &wave, false).is_none());
+    let report = verification::held_report(&root, &wave, &config, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap(),
+        json!({"held_results":{"sum":"685"},"host_verified_tasks":0,"target_results":{}})
+    );
+    assert_eq!(root.task_list_version_meta().as_deref(), Some("6"));
+    let plan = root.task_list.as_mut().unwrap();
+    plan.items[0].completion_criteria = vec!["manual override".into()];
+    assert!(verification::owns_verdict(&root));
+    if let Some(edited) = replay(&root) {
+        assert!(verification::held_report(&root, &edited, &config, false)
+            .await
+            .is_none());
+    }
 }
 
 async fn review_target(
@@ -242,6 +274,10 @@ async fn manual_review_preserves_freeform_default_off_and_matching_sum() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut root, config) = review_fixture(dir.path(), enabled, rule).await;
+        assert_eq!(
+            verification::owns_verdict(&root),
+            enabled && rule == "sum_i64"
+        );
         assert!(
             review_target(&mut root, &config, json!(["C1"]), "Reviewed 685").await,
             "{rule}"
@@ -297,6 +333,22 @@ async fn partial_goal_saves_matching_prerequisites_without_publishing_a_pass() {
     };
     wave.verify_latest(&config, &root).await.unwrap();
     assert!(check.publish(&root, &config).await.is_none());
+    assert!(verification::owns_verdict(&root));
+    let report = verification::held_report(&root, &wave, &config, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap(),
+        json!({"held_results":{"sum":"685"},"host_verified_tasks":2,"target_results":{}})
+    );
+    assert!(verification::held_report(&root, &wave, &config, false)
+        .await
+        .is_none());
+    let mut changed = root.clone();
+    changed.set_task_list_version_meta("42");
+    assert!(verification::held_report(&changed, &wave, &config, true)
+        .await
+        .is_none());
     let (events, _rx) = tokio::sync::mpsc::channel(8);
     verification::retract_unreported(&mut root, &config, &mut None, &events)
         .await
@@ -364,6 +416,12 @@ async fn changed_worker_rolls_back_partial_review_before_manager_handoff() {
     let store = config.storage.as_ref().unwrap();
     let child = store.load_session("child-0").await.unwrap().unwrap();
     store.begin_host_run(&child, "recompute").await.unwrap();
+    let State::Provisional(wave, _) = fold(&root).unwrap() else {
+        panic!("expected pending write")
+    };
+    assert!(verification::held_report(&root, &wave, &config, true)
+        .await
+        .is_none());
     let (events, _rx) = tokio::sync::mpsc::channel(8);
     verification::retract_unreported(&mut root, &config, &mut None, &events)
         .await

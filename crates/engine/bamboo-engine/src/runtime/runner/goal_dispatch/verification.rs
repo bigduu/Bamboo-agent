@@ -282,6 +282,92 @@ fn matching_rule(wave: &Wave<'_>, index: usize) -> Option<&'static str> {
     matches(&task.completion_criteria, &row.text, inputs.into_iter())
 }
 
+// The admitted graph determines who may publish. A later edit to a
+// mutable board cannot downgrade an explicitly deterministic assignment
+// into an ordinary model-authored answer.
+pub(in crate::runtime::runner) fn owns_verdict(session: &Session) -> bool {
+    if !goal::active(session) {
+        return false;
+    }
+    let Some(snapshot) = admitted_snapshot(session).filter(|s| s.source.verify_results) else {
+        return false;
+    };
+    let args = snapshot.task_arguments();
+    bamboo_tools::TaskTool::task_list_from_args(&args, &session.id).is_ok_and(|plan| {
+        plan.items
+            .iter()
+            .all(|item| deterministic_rule(&item.completion_criteria).is_some())
+    })
+}
+
+fn blocked_items(wave: &Wave<'_>) -> std::collections::BTreeSet<usize> {
+    let mut blocked = wave
+        .results
+        .keys()
+        .copied()
+        .filter(|&i| matching_rule(wave, i).is_none())
+        .collect();
+    wave.include_dependents(&mut blocked);
+    blocked
+}
+
+// Partial writes never produce an unconditional PASS. A failed target
+// carries its observed value in a separate map. No updates are necessary
+// when the entire graph fails, including a single failed input.
+pub(super) async fn held_report(
+    session: &Session,
+    wave: &Wave<'_>,
+    config: &AgentLoopConfig,
+    committed: bool,
+) -> Option<String> {
+    if !owns_verdict(session)
+        || session
+            .metadata
+            .contains_key(bamboo_orchestration::delivery_targets::KEY)
+        || !wave.ready()?.is_empty()
+        || !wave.stale()?.is_empty()
+        || wave.results.len() != wave.plan.items.len()
+    {
+        return None;
+    }
+    let snapshot = admitted_snapshot(session)?;
+    let blocked = blocked_items(wave);
+    if !snapshot.matches_plan(wave.plan)
+        || blocked.is_empty()
+        || (!committed && blocked.len() != wave.plan.items.len())
+    {
+        return None;
+    }
+    let mut held = BTreeMap::new();
+    let mut passed = BTreeMap::new();
+    for (i, item) in wave.plan.items.iter().enumerate() {
+        let open = blocked.contains(&i);
+        if open
+            != matches!(
+                item.status,
+                TaskItemStatus::Pending | TaskItemStatus::InProgress
+            )
+            || (!open && item.status != TaskItemStatus::Completed)
+        {
+            return None;
+        }
+        if snapshot.source.targets.contains(&item.id) {
+            let output = if open { &mut held } else { &mut passed };
+            output.insert(&item.id, &wave.results.get(&i)?.text);
+        }
+    }
+    if held.is_empty() || held.len() + passed.len() != snapshot.source.targets.len() {
+        return None;
+    }
+    let result=json!({"held_results":held,"host_verified_tasks":wave.plan.items.len()-blocked.len(),"target_results":passed}).to_string();
+    if result.len() > MAX_TEXT {
+        return None;
+    }
+    wave.verify_latest(config, session).await?;
+    durable_matches(session, config).await?;
+    Some(result)
+}
+
 pub(super) const REVIEW_DECLINED: &str = "Task updates not saved. A verified Goal needs a current Child result matching its deterministic criterion. Keep the item open, report the discrepancy or ask the same Child to correct it, then review again.";
 
 // The Manager can review individual items after automatic verification
@@ -398,13 +484,7 @@ fn build(session: &Session, wave: &Wave<'_>, phase: Phase) -> Option<Check> {
         return None;
     }
     // A correct sum of incorrect inputs must remain open as well.
-    let mut blocked = wave
-        .results
-        .keys()
-        .copied()
-        .filter(|&i| matching_rule(wave, i).is_none())
-        .collect();
-    wave.include_dependents(&mut blocked);
+    let blocked = blocked_items(wave);
     let mut credited = Vec::new();
     let mut updates = Vec::with_capacity(wave.results.len());
     let mut outputs = BTreeMap::new();

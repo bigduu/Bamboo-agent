@@ -25,6 +25,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Keep verified prerequisites complete when a read-only Goal fails a later
   check. The Manager can correct the remaining items without resubmitting
   those results (#5596).
+- Reserve deterministic Goal decisions for the Host. Keep held values
+  separate from accepted results when a check fails (#5601).
 - Let a new local member with an explicit project or global profile assign
   an inspection to a built-in explorer or reviewer and wait for its result.
   The inspector gets a subset of the member's file tools. Both keep their

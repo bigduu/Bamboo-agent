@@ -40,7 +40,7 @@ For project work, you can ask the same conversation to coordinate separate sessi
 
 The default Supervisor coordinates your projects and sessions in this Bamboo instance. Each execution session uses its own tools and permissions. Review pending approvals, ask for missing evidence and decide whether to accept the work.
 
-For a saved read-only Task graph, you can opt into automatic checks with `ready_from.verify_results`. Use one criterion per item, such as `exact=42` or `sum_i64` for the sum of its direct inputs. Once results arrive, Bamboo marks each item complete only if it and all its prerequisites pass. A mismatch leaves that item and its dependents open for the Manager. The Host reports success only when the whole graph passes.
+For a saved read-only Task graph, you can opt into automatic checks with `ready_from.verify_results`. Use one criterion per item, such as `exact=42` or `sum_i64` for the sum of its direct inputs. Once results arrive, Bamboo marks each item complete only if it and all its prerequisites pass. For fully deterministic checks, the Host alone publishes the verdict. A mismatch leaves the item and its dependents open and puts affected target values in `held_results`. Only confirmed targets appear in `target_results`. If the Host cannot confirm the receipts and board, it stops without a verdict.
 
 **[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
 
