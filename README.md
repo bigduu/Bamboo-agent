@@ -38,6 +38,8 @@ For project work, you can ask the same conversation to coordinate separate sessi
 
 ![Example workflow. Supervisor assigns two checks and brings back a build log and a missing setup step for review.](docs/demos/supervisor-en.svg)
 
+For large pending Task lists with repeated instructions, the Supervisor sees the shared text once alongside each task’s unique details, dependencies and acceptance criteria. Workers still receive their full assignments.
+
 The default Supervisor coordinates your projects and sessions in this Bamboo instance. Each execution session uses its own tools and permissions. Review pending approvals, ask for missing evidence and decide whether to accept the work.
 
 **[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
