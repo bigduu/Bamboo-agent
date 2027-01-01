@@ -318,6 +318,7 @@ impl OutputMode {
 
 #[derive(Default)]
 struct RunControl {
+    acp_parts: Vec<acp::input::Part>,
     artifact_root: Option<PathBuf>,
     // Isolated ACP keeps settings and session data in different private roots.
     settings_root: Option<PathBuf>,
@@ -1099,9 +1100,13 @@ async fn run_session(
                 );
             }
         }
+        let parts = acp::input::store_parts(&state, &session, &control.acp_parts).await?;
         let prompt = if via_inbox {
-            let envelope =
+            let mut envelope =
                 bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
+            if let bamboo_domain::SessionMessageBody::Content(content) = &mut envelope.body {
+                content.parts = parts;
+            }
             let prompt = envelope
                 .to_provider_message()
                 .error_context("prepare headless prompt")?;
@@ -1125,8 +1130,10 @@ async fn run_session(
                 .await
                 .error_context("admit headless prompt")?;
             prompt
-        } else {
+        } else if parts.is_empty() {
             Message::user(args.prompt.clone())
+        } else {
+            Message::user_with_parts(args.prompt.clone(), parts)
         };
         let message_id = prompt.id.clone();
         prompt_id = message_id.clone();

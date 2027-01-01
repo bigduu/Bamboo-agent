@@ -2,6 +2,8 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
+#[path = "acp_input.rs"]
+mod input;
 #[path = "acp_isolation.rs"]
 mod isolation;
 #[path = "acp_resume.rs"]

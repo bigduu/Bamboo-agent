@@ -304,6 +304,20 @@ async fn cursor(endpoint: &Endpoint, native: Uuid, root: &Path) -> Option<Cursor
     if saved.model_ref.as_ref() != Some(&endpoint.target) {
         return None;
     }
+    // Even a text follow-up can resend earlier attachments. A matching model
+    // ID alone is insufficient if Vision was withdrawn between connections.
+    if !endpoint.images
+        && saved.messages.iter().any(|message| {
+            message.role == bamboo_domain::Role::User
+                && message
+                    .content_parts
+                    .iter()
+                    .flatten()
+                    .any(|part| matches!(part, bamboo_domain::MessagePart::ImageUrl { .. }))
+        })
+    {
+        return None;
+    }
     Some(Cursor {
         last_message: saved.messages.last()?.id.clone(),
         target: endpoint.target.clone(),

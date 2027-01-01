@@ -11,8 +11,8 @@ use actix_web::web;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CancelRequestNotification, CloseSessionRequest,
-    ContentBlock, ContentChunk, Implementation, InitializeRequest, InitializeResponse,
-    ListSessionsRequest, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    ContentChunk, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
     RequestId, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
     SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionListCapabilities,
@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod diagnostics;
+pub(super) mod input;
 mod persistent;
 mod sessions;
 
@@ -133,6 +134,7 @@ struct Prompt {
     session: SessionId,
     turn_id: Uuid,
     args: HeadlessArgs,
+    parts: Vec<input::Part>,
     cancellation: CancellationToken,
 }
 
@@ -142,6 +144,7 @@ struct Endpoint {
     settings_root: Option<PathBuf>,
     args: AcpArgs,
     target: ProviderModelRef,
+    images: bool,
     sessions: Mutex<Sessions>,
     diagnostics: Diagnostics,
 }
@@ -256,7 +259,9 @@ pub async fn serve_with_data_binding(
         .await?;
     // One Host for the entire ACP connection, regardless of prompt count.
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
+    let images = input::accepts_images(&state, &target).await;
     let endpoint = Arc::new(Endpoint {
+        images,
         state: state.clone(),
         persistent,
         settings_root,
@@ -300,12 +305,20 @@ pub async fn serve_with_data_binding(
                         let result = responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1)
                                 .agent_capabilities(
-                                    AgentCapabilities::new().session_capabilities(
-                                        SessionCapabilities::new()
-                                            .list(SessionListCapabilities::new())
-                                            .resume(can_resume.then(SessionResumeCapabilities::new))
-                                            .close(SessionCloseCapabilities::new()),
-                                    ),
+                                    AgentCapabilities::new()
+                                        .prompt_capabilities(
+                                            PromptCapabilities::new()
+                                                .embedded_context(true)
+                                                .image(images),
+                                        )
+                                        .session_capabilities(
+                                            SessionCapabilities::new()
+                                                .list(SessionListCapabilities::new())
+                                                .resume(
+                                                    can_resume.then(SessionResumeCapabilities::new),
+                                                )
+                                                .close(SessionCloseCapabilities::new()),
+                                        ),
                                 )
                                 .agent_info(Implementation::new(
                                     "bamboo",
@@ -401,19 +414,21 @@ pub async fn serve_with_data_binding(
                 .on_receive_request(
                     async move |request: PromptRequest, responder, connection| {
                         let requested_session = request.session_id.clone();
-                        let prompt = match endpoint.admit_prompt(request, responder.id().clone()) {
-                            Ok(prompt) => prompt,
-                            Err(error) => {
-                                let known = endpoint.sessions.lock().known_id(&requested_session);
-                                endpoint.diagnostics.record(
-                                    Stage::PromptAdmission,
-                                    Outcome::Failed,
-                                    known.as_ref(),
-                                    None,
-                                );
-                                return responder.respond_with_error(error);
-                            }
-                        };
+                        let prompt =
+                            match endpoint.admit_prompt(request, responder.id().clone()).await {
+                                Ok(prompt) => prompt,
+                                Err(error) => {
+                                    let known =
+                                        endpoint.sessions.lock().known_id(&requested_session);
+                                    endpoint.diagnostics.record(
+                                        Stage::PromptAdmission,
+                                        Outcome::Failed,
+                                        known.as_ref(),
+                                        None,
+                                    );
+                                    return responder.respond_with_error(error);
+                                }
+                            };
                         let session = prompt.session.clone();
                         let turn = prompt.turn_id;
                         endpoint.diagnostics.record(
@@ -570,18 +585,19 @@ impl Endpoint {
         Ok(SetSessionConfigOptionResponse::new(self.config_options()))
     }
 
-    fn admit_prompt(&self, request: PromptRequest, request_id: RequestId) -> Result<Prompt, Error> {
-        let mut parts = Vec::new();
-        for part in request.prompt {
-            parts.push(match part {
-                ContentBlock::Text(text) => text.text,
-                ContentBlock::ResourceLink(link) => format!("{} ({})", link.name, link.uri),
-                _ => return Err(invalid("Bamboo ACP accepts text and resource links")),
-            });
-        }
-        let text = parts.join("\n");
-        if text.trim().is_empty() {
-            return Err(invalid("empty ACP prompt"));
+    async fn admit_prompt(
+        &self,
+        request: PromptRequest,
+        request_id: RequestId,
+    ) -> Result<Prompt, Error> {
+        self.sessions.lock().require(&request.session_id)?;
+        let (text, parts) = input::parse(request.prompt, self.images).await?;
+        // A text follow-up also carries history. Reconnect to renegotiate
+        // the route if Vision disappears during this connection.
+        if self.images && !input::accepts_images(&self.state, &self.target).await {
+            return Err(invalid(
+                "native image input is no longer available, reconnect to ACP",
+            ));
         }
         // Recovery and original protection have process-wide roots. Confinement
         // can also redirect disjoint directories to the same execution root.
@@ -616,6 +632,7 @@ impl Endpoint {
             recovery_roots: self.args.recovery_root.clone(),
         };
         Ok(Prompt {
+            parts,
             session: request.session_id,
             turn_id,
             args,
@@ -635,6 +652,7 @@ impl Endpoint {
         }
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
+            acp_parts: prompt.parts,
             events: Some(sender),
             artifact_root: self.args.artifacts_dir.clone(),
             settings_root: self.settings_root.clone(),
