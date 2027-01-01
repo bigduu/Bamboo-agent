@@ -402,6 +402,12 @@ where
         let RetryDecision::Retry(delay) = decision else {
             return (outcome.result, index.saturating_add(1));
         };
+        if let Some(diagnostics) = crate::provider::current_completion_diagnostics() {
+            diagnostics.record_retry(
+                outcome.status.map(|status| status.as_u16()),
+                outcome.headers_timeout.map(diagnostics::millis),
+            );
+        }
         if let Some(status) = outcome.status {
             connection_wait.clear();
             if let Some(observer) = &observer {
