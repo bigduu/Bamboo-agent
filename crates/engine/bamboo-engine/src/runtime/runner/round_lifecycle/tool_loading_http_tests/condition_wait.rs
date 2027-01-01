@@ -65,7 +65,8 @@ fn condition_wait_preserves_full_schema_without_an_automatic_discovery_route() {
     limited.run_budget.max_rounds = Some(1);
     check(&root, &catalog, StickyFallback, true, &auto, &limited);
     limited.run_budget.max_rounds = Some(4);
-    limited.run_budget.max_tool_calls = Some(1);
+    limited.tool_projection_usage = (1, 2);
+    limited.run_budget.max_tool_calls = Some(3);
     check(&root, &catalog, StickyFallback, true, &auto, &limited);
     limited.run_budget.max_tool_calls = None;
     limited.capability_observations.project_worker = true;
@@ -115,6 +116,35 @@ impl ToolExecutor for Catalog {
 
 #[tokio::test]
 async fn condition_wait_is_discovered_once_and_restored_on_the_actual_wire() {
+    let root = check_wait_wire("SubAgent", 5).await;
+    let resumed: Session = serde_json::from_slice(&serde_json::to_vec(&root).unwrap()).unwrap();
+    let catalog = Catalog.list_tools();
+    assert_eq!(
+        json!(projected(&resumed, &catalog)[0]),
+        json!(root_schema())
+    );
+    let revoked = projected(&resumed, &catalog[1..]);
+    assert!(!revoked.iter().any(|tool| tool.function.name == "SubAgent"));
+    let mut replacement = root_schema();
+    replacement.function.parameters["properties"]["until"] = json!({"type":"string"});
+    let changed = [replacement, schema("Glob")];
+    assert_eq!(json!(projected(&resumed, &changed)[0]), json!(changed[0]));
+}
+
+#[tokio::test]
+async fn condition_wait_last_tool_round_is_full_after_unrelated_discovery() {
+    // No BeforeRound hook or counted loop updates the Session's round here.
+    // An unrelated lookup must leave until directly usable on round two.
+    let root = check_wait_wire("Glob", 2).await;
+    let loaded =
+        crate::runtime::runner::loop_execution::validated_sticky_fallback_loaded_tool_names(
+            &root,
+            &Catalog.list_tools(),
+        );
+    assert_eq!(loaded, ["Glob"]);
+}
+
+async fn check_wait_wire(query: &'static str, max_rounds: u32) -> Session {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _env_lock = crate::runtime::tests::isolate_prompt_safe_env_cache().await;
@@ -125,7 +155,7 @@ async fn condition_wait_is_discovered_once_and_restored_on_the_actual_wire() {
         .respond_with(move |_: &wiremock::Request| {
             let (delta, finish) = match index.fetch_add(1, Ordering::SeqCst) {
                 0 => (json!({"tool_calls":[wire_tool_call(0, "lookup", DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
-                    r#"{"query":"SubAgent","limit":1}"#)]}), "tool_calls"),
+                    &json!({"query":query,"limit":1}).to_string())]}), "tool_calls"),
                 1 => (json!({"content":"The condition wait takes conditions and deadline_ms."}), "stop"),
                 _ => return ResponseTemplate::new(400),
             };
@@ -156,7 +186,7 @@ async fn condition_wait_is_discovered_once_and_restored_on_the_actual_wire() {
             model_name: Some(MODEL.into()),
             provider_type: Some("openai".into()),
             run_budget: bamboo_config::RunBudgetConfig {
-                max_rounds: Some(5),
+                max_rounds: Some(max_rounds),
                 ..Default::default()
             },
             ..Default::default()
@@ -194,13 +224,5 @@ async fn condition_wait_is_discovered_once_and_restored_on_the_actual_wire() {
     assert_eq!(agent(1), &full);
     assert_eq!(requests[1].to_string().matches("delivery_v3").count(), 1);
     assert_discovery_wire_tool_result(&root, "lookup", true);
-    let resumed: Session = serde_json::from_slice(&serde_json::to_vec(&root).unwrap()).unwrap();
-    let catalog = Catalog.list_tools();
-    assert_eq!(json!(projected(&resumed, &catalog)[0]), full);
-    let revoked = projected(&resumed, &catalog[1..]);
-    assert!(!revoked.iter().any(|tool| tool.function.name == "SubAgent"));
-    let mut replacement = root_schema();
-    replacement.function.parameters["properties"]["until"] = json!({"type":"string"});
-    let changed = [replacement, schema("Glob")];
-    assert_eq!(json!(projected(&resumed, &changed)[0]), json!(changed[0]));
+    root
 }

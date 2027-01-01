@@ -1170,6 +1170,9 @@ pub struct AgentLoopConfig {
     /// Current request only. Requires a Host-checked local Read assignment
     /// or an explicit dispatch-only parent. Never a grant or a history flag.
     pub(crate) compact_read_context: bool,
+    /// Zero-based round and calls already spent, captured by the live loop
+    /// for both tool budget projection and dispatch. Never checkpointed.
+    pub(crate) tool_projection_usage: (u32, u32),
     /// Advisory candidate for this round only. Revalidated at request construction.
     pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::TeamReview>,
     /// Optional Gold observe-only evaluator configuration.
@@ -1343,6 +1346,7 @@ impl Default for AgentLoopConfig {
             prior_team: Vec::new(),
             native_exec_guidance: false,
             compact_read_context: false,
+            tool_projection_usage: (0, 0),
             team_recheck: None,
             gold_config: None,
             guardian_config: None,

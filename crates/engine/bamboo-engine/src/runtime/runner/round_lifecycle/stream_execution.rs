@@ -1448,12 +1448,7 @@ fn has_recent_team_turn(messages: &[Message]) -> bool {
 
 pub(super) fn can_defer_condition_wait(session: &Session, config: &AgentLoopConfig) -> bool {
     // Leave room to use the discovered definition on a later tool round.
-    let (round, calls) = session
-        .agent_runtime_state
-        .as_ref()
-        .map_or((0, 0), |state| {
-            (state.round.current_round, state.round.total_tool_calls)
-        });
+    let (round, calls) = config.tool_projection_usage;
     config
         .run_budget
         .max_rounds
