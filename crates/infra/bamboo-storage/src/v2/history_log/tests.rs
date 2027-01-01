@@ -264,6 +264,57 @@ fn current_read_follows_retired_logs_but_rejects_broken_commits() -> io::Result<
 }
 
 #[test]
+fn provider_rows_preserve_nested_arrays_and_original_spacing() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let snapshot = br#"{"extra":[1],"provider_transcript":{"groups" : [
+  {"items":[{"text":"] , [ \"quoted\"","value":1e0}]},
+  {"items":[[],{"after":true}]}
+ ],"later":[0]},"messages":[ {"n":1} ],"last":[]}"#;
+    durable_atomic_write_blocking(&main, snapshot, |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&main, usize::MAX)?, snapshot);
+    let physical = fs::read_to_string(stream(&main, Stream::Provider))?;
+    assert_eq!(physical.lines().count(), 2);
+    assert_eq!(
+        serde_json::from_str::<String>(physical.lines().next().unwrap())?,
+        "\n  {\"items\":[{\"text\":\"] , [ \\\"quoted\\\"\",\"value\":1e0}]}"
+    );
+    Ok(())
+}
+
+#[test]
+fn preencoded_messages_and_provider_groups_round_trip_through_inline_append() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let initial = br#"{"messages":[],"provider_transcript":{"groups":[{"a":1}]}}"#;
+    let next = br#"{"messages":[],"provider_transcript":{"groups":[{"a":1},{"b":2}]}}"#;
+    let rows = b"{\"n\":1}\n".to_vec();
+    let first = prepare_against(&main, initial, Some(rows.clone()), true, None)?;
+    let update = prepare_against(&main, next, Some(rows), true, Some(&first.main))?;
+    let expected = br#"{"messages":[{"n":1}],"provider_transcript":{"groups":[{"a":1},{"b":2}]}}"#;
+    assert_eq!(hydrate(&main, update.main.clone(), usize::MAX)?, expected);
+    assert!(update.created.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_provider_groups_stay_inline_and_non_object_rows_are_rejected() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    for groups in ["[ ]", "null", "[]"] {
+        let snapshot = format!(r#"{{"provider_transcript":{{"groups":{groups}}}}}"#);
+        let result = prepare(&main, snapshot.as_bytes())?;
+        assert_eq!(result.main, snapshot.as_bytes());
+        assert!(result.created.is_empty());
+    }
+    for groups in ["{}", "[null]", r#"[{"first":1},[2]]"#, r#"["{}"]"#] {
+        let snapshot = format!(r#"{{"provider_transcript":{{"groups":{groups}}}}}"#);
+        assert!(prepare(&main, snapshot.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn both_streams_commit_together_and_rotate_on_edits() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.json");

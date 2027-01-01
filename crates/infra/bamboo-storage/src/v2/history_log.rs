@@ -80,17 +80,15 @@ impl Tail {
 }
 
 #[derive(Deserialize)]
-struct Payload<'a> {
+struct Payload<'a, Groups> {
     #[serde(borrow)]
     messages: Option<&'a RawValue>,
-    #[serde(borrow)]
-    provider_transcript: Option<Native<'a>>,
+    provider_transcript: Option<Native<Groups>>,
 }
 
 #[derive(Deserialize)]
-struct Native<'a> {
-    #[serde(borrow)]
-    groups: Option<&'a RawValue>,
+struct Native<Groups> {
+    groups: Option<Groups>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,7 +118,7 @@ pub(super) fn is_log(name: &str) -> bool {
 }
 
 fn fields(bytes: &[u8]) -> io::Result<Vec<(Stream, &RawValue)>> {
-    let payload: Payload<'_> = serde_json::from_slice(bytes)?;
+    let payload: Payload<'_, &RawValue> = serde_json::from_slice(bytes)?;
     let mut fields = Vec::with_capacity(2);
     if let Some(value) = payload.messages {
         fields.push((Stream::Messages, value));
@@ -196,11 +194,47 @@ pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
+struct WriteArray<'a> {
+    stream: Stream,
+    raw: &'a str,
+    items: Vec<&'a RawValue>,
+}
+
+// Reads can encounter a manifest in place of an array. On write the groups
+// are an array, so borrow its rows during the initial scan of Main.
+fn write_arrays(bytes: &[u8]) -> io::Result<Vec<WriteArray<'_>>> {
+    let payload: Payload<'_, Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+    let mut arrays = Vec::with_capacity(2);
+    if let Some(messages) = payload.messages {
+        arrays.push(WriteArray {
+            stream: Stream::Messages,
+            raw: messages.get(),
+            items: serde_json::from_str(messages.get())?,
+        });
+    }
+    if let Some(items) = payload.provider_transcript.and_then(|p| p.groups) {
+        // An empty array stays inline. For nonempty arrays Serde gives us
+        // the exact outer item spans, excluding the surrounding whitespace.
+        if let (Some(first), Some(last)) = (items.first(), items.last()) {
+            let begin = first.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            let end = last.get().as_ptr() as usize - bytes.as_ptr() as usize + last.get().len();
+            let left = memchr::memrchr(b'[', &bytes[..begin]).ok_or_else(invalid)?;
+            let right = end + memchr::memchr(b']', &bytes[end..]).ok_or_else(invalid)?;
+            arrays.push(WriteArray {
+                stream: Stream::Provider,
+                raw: std::str::from_utf8(&bytes[left..=right]).map_err(|_| invalid())?,
+                items,
+            });
+        }
+    }
+    arrays.sort_by_key(|array| array.raw.as_ptr());
+    Ok(arrays)
+}
+
 // Normal rows are literal JSON objects. Preserve the exact syntax of older
 // multiline entries and unknown fields for the byte-preserving Actor ports.
 // A string row quotes the original fragment including any surrounding space.
-fn lines(array: &str) -> io::Result<Vec<u8>> {
-    let items: Vec<&RawValue> = serde_json::from_str(array)?;
+fn lines(array: &str, items: &[&RawValue]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(array.len());
     let mut start = 1;
     for (index, item) in items.iter().enumerate() {
@@ -938,15 +972,16 @@ pub(super) fn prepare_against(
     }
     let mut start = 0;
     if !cold_main::is_archived(bytes) {
-        for (kind, value) in fields(bytes)? {
+        for array in write_arrays(bytes)? {
+            let kind = array.stream;
             let data = match kind {
                 Stream::Messages if rows.is_some() => {
-                    if value.get() != "[]" {
+                    if array.raw != "[]" {
                         return Err(invalid());
                     }
                     rows.take().ok_or_else(invalid)?
                 }
-                _ => lines(value.get())?,
+                _ => lines(array.raw, &array.items)?,
             };
             if data.is_empty() {
                 continue;
@@ -959,10 +994,10 @@ pub(super) fn prepare_against(
                     old.remove(i);
                 }
             }
-            let offset = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            let offset = array.raw.as_ptr() as usize - bytes.as_ptr() as usize;
             pending.main.extend_from_slice(&bytes[start..offset]);
             serde_json::to_writer(&mut pending.main, &prefix)?;
-            start = offset + value.get().len();
+            start = offset + array.raw.len();
         }
     }
     if rows.is_some() {
