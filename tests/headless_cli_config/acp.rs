@@ -12,6 +12,8 @@ mod isolation;
 mod models;
 #[path = "acp_resume.rs"]
 mod resume;
+#[path = "acp_roots.rs"]
+mod roots;
 #[path = "acp_sessions.rs"]
 mod sessions;
 #[path = "tool_status.rs"]

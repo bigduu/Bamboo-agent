@@ -192,6 +192,7 @@ async fn removing_runtime_models_revokes_even_a_configured_fast_model() {
     let target = ProviderModelRef::new("chat-a", "main-a");
     let fast = ProviderModelRef::new("chat-a", "cheap");
     let endpoint = Endpoint {
+        read_roots: Vec::new(),
         choices: choices(&state, &target, false, false).await,
         state: actix_web::web::Data::new(state),
         target,
@@ -205,7 +206,11 @@ async fn removing_runtime_models_revokes_even_a_configured_fast_model() {
     let id = endpoint
         .sessions
         .lock()
-        .create(dir.path().to_owned(), None, None)
+        .create(
+            crate::headless::acp::workspace::Workspace::new(dir.path().to_owned(), vec![], &[])
+                .unwrap(),
+            None,
+        )
         .unwrap();
     let choose = |model: &str| {
         serde_json::from_value(serde_json::json!({

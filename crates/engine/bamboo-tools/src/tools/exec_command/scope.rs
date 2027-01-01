@@ -17,6 +17,7 @@ struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     headless_root: Option<String>,
+    read_scope: Option<Arc<crate::tools::read::ReadScope>>,
     stop_rejected: bool,
     input_copy: Option<(String, PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
@@ -49,6 +50,21 @@ impl ExecCommandScope {
             headless_root: Some(root.to_owned()),
             ..State::default()
         }))
+    }
+
+    pub fn bind_read_scope(&self, scope: Arc<crate::tools::read::ReadScope>) {
+        recover_silently(self.0.lock())
+            .read_scope
+            .get_or_insert(scope);
+    }
+
+    pub(crate) fn read_scope(session: &str) -> Option<Arc<crate::tools::read::ReadScope>> {
+        let scope = Self::current()?;
+        let state = recover_silently(scope.0.lock());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state.read_scope.clone()
     }
 
     pub fn can_review(&self, session: &str) -> bool {

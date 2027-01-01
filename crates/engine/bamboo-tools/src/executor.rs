@@ -198,6 +198,13 @@ pub struct BuiltinToolExecutor {
 }
 
 impl BuiltinToolExecutor {
+    fn scoped_native_reads(&self) -> bool {
+        self.permission_checker
+            .as_ref()
+            .and_then(|checker| checker.permission_config())
+            .is_some_and(|policy| policy.scoped_native_reads_required())
+    }
+
     fn default_tool_event_publisher() -> Arc<dyn ToolEventPublisher> {
         Arc::new(NoopToolEventPublisher)
     }
@@ -541,13 +548,28 @@ impl BuiltinToolExecutor {
         };
         // Resolve the candidate only after the real executor's full permission
         // check. Keep the final byte comparison and tracker inside owned work.
-        let prepared = (execution_name == "Read"
-            && self.is_framework_builtin_instance("Read", &tool))
-        .then(|| crate::tools::read::PreparedRead::matching(call, &args, &ctx))
-        .flatten();
+        // Resolve before spawning owned work, which does not inherit task locals.
+        // Absence of an invocation grant never falls back to ambient Read.
+        let native_read =
+            execution_name == "Read" && self.is_framework_builtin_instance("Read", &tool);
+        let scoped = if native_read && self.scoped_native_reads() {
+            Some(
+                ctx.session_id
+                    .and_then(crate::tools::exec_command::ExecCommandScope::read_scope)
+                    .ok_or_else(|| ToolError::execution("Read requires an active session scope"))?,
+            )
+        } else {
+            None
+        };
+        let prepared = (native_read && scoped.is_none())
+            .then(|| crate::tools::read::PreparedRead::matching(call, &args, &ctx))
+            .flatten();
         let tool_ctx = ctx.to_tool_ctx();
         let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
         let invoke = async move {
+            if let Some(scope) = scoped {
+                return scope.invoke(args, tool_ctx).await;
+            }
             if let Some(prepared) = prepared {
                 if let Some(outcome) = prepared.finish().await {
                     return Ok(outcome);
@@ -1280,6 +1302,7 @@ impl ToolExecutor for BuiltinToolExecutor {
             return false;
         };
         call.function.name == "Read"
+            && !self.scoped_native_reads()
             && self.eligible_native_tool("Read")
             && !ctx.plan_read_only
             && (ctx.auto_approve_permissions || ctx.bypass_permissions)

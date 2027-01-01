@@ -38,6 +38,7 @@ pub(super) mod input;
 pub(super) mod models;
 mod persistent;
 mod sessions;
+pub(super) mod workspace;
 
 use sessions::Sessions;
 
@@ -97,6 +98,12 @@ pub struct AcpArgs {
         value_name = "ABSOLUTE_PRIVATE_DIR"
     )]
     session_dir: Option<PathBuf>,
+    /// Pin this client to an active Project. Every requested root must belong to it.
+    #[arg(long)]
+    project_id: Option<bamboo_domain::ProjectId>,
+    /// Restrict native Read to these approved directories. Repeat for cwd and optional extra roots.
+    #[arg(long, value_name = "DIR")]
+    read_root: Vec<PathBuf>,
     /// Trust this stdio client to append approved system instructions for individual sessions.
     #[arg(long)]
     allow_system_prompt: bool,
@@ -138,6 +145,7 @@ struct Prompt {
     turn_id: Uuid,
     args: HeadlessArgs,
     parts: Vec<input::Part>,
+    workspace: workspace::Workspace,
     instructions: Option<Arc<str>>,
     target: ProviderModelRef,
     previous: Option<ProviderModelRef>,
@@ -151,6 +159,7 @@ struct Endpoint {
     args: AcpArgs,
     target: ProviderModelRef,
     choices: Vec<ProviderModelRef>,
+    read_roots: Vec<bamboo_tools::tools::read::ReadRoot>,
     images: bool,
     sessions: Mutex<Sessions>,
     diagnostics: Diagnostics,
@@ -262,6 +271,8 @@ pub async fn serve_with_data_binding(
             })
             .error_context("workspace input protection")?;
     }
+    let read_roots = workspace::pin(&args.read_root, &state)?;
+    let allow_extra = read_roots.len() > 1;
     let target = diagnostics
         .track(Stage::ModelResolution, resolve_target(&args, &state))
         .await?;
@@ -269,6 +280,7 @@ pub async fn serve_with_data_binding(
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let images = input::accepts_images(&state, &target).await;
     let endpoint = Arc::new(Endpoint {
+        read_roots,
         choices: models::choices(&state, &target, args.model.is_some(), images).await,
         images,
         state: state.clone(),
@@ -322,6 +334,7 @@ pub async fn serve_with_data_binding(
                                         )
                                         .session_capabilities(
                                             SessionCapabilities::new()
+                                                .additional_directories(allow_extra.then(agent_client_protocol::v1::schema::SessionAdditionalDirectoriesCapabilities::new))
                                                 .system_prompt(
                                                     allow_system_prompt
                                                         .then(SessionSystemPromptCapabilities::new),
@@ -517,17 +530,15 @@ pub async fn serve_with_data_binding(
 
 impl Endpoint {
     async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
-        self.check_setup(
-            &request.cwd,
-            !request.mcp_servers.is_empty() || !request.additional_directories.is_empty(),
+        let workspace = self.check_setup(
+            request.cwd,
+            request.additional_directories,
+            !request.mcp_servers.is_empty(),
         )?;
         let instructions =
             input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
         let options = self.config_options(&self.target).await?;
-        let id =
-            self.sessions
-                .lock()
-                .create(request.cwd, self.persistent.as_ref(), instructions)?;
+        let id = self.sessions.lock().create(workspace, instructions)?;
         Ok(NewSessionResponse::new(id).config_options(options))
     }
 
@@ -539,32 +550,35 @@ impl Endpoint {
             .persistent
             .as_ref()
             .ok_or_else(Error::method_not_found)?;
-        self.check_setup(
-            &request.cwd,
-            !request.mcp_servers.is_empty() || !request.additional_directories.is_empty(),
+        let workspace = self.check_setup(
+            request.cwd,
+            request.additional_directories,
+            !request.mcp_servers.is_empty(),
         )?;
         let instructions =
             input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
-        let root = sessions::canonical_root(&request.cwd)?;
-        directory.check_workspace(&root)?;
-        let checkpoint = directory.load(self, &request.session_id, &root).await?;
+        let checkpoint = directory
+            .load(self, &request.session_id, &workspace)
+            .await?;
         let options = self.config_options(checkpoint.target()).await?;
         self.sessions
             .lock()
-            .resume(request.session_id, request.cwd, checkpoint, instructions)?;
+            .resume(request.session_id, workspace, checkpoint, instructions)?;
         Ok(ResumeSessionResponse::new().config_options(options))
     }
 
-    fn check_setup(&self, cwd: &Path, custom_scope: bool) -> Result<(), Error> {
-        if !cwd.is_absolute() || !cwd.is_dir() {
-            return Err(invalid(
-                "ACP session cwd must be an existing absolute directory",
-            ));
+    fn check_setup(
+        &self,
+        cwd: PathBuf,
+        extra: Vec<PathBuf>,
+        mcp: bool,
+    ) -> Result<workspace::Workspace, Error> {
+        if mcp {
+            return Err(invalid("Configure MCP in Bamboo"));
         }
-        if custom_scope {
-            return Err(invalid("Configure MCP and workspace scope in Bamboo"));
-        }
-        Ok(())
+        let workspace = workspace::Workspace::new(cwd, extra, &self.read_roots)?;
+        workspace.validate(self)?;
+        Ok(workspace)
     }
 
     async fn admit_prompt(
@@ -600,8 +614,8 @@ impl Endpoint {
             session: session.bamboo_session,
             model: Some(format!("{}:{}", target.provider, target.model)),
             provider: None,
-            workspace: Some(session.workspace),
-            project_id: None,
+            workspace: Some(session.workspace.execution.clone()),
+            project_id: self.args.project_id.as_ref().map(ToString::to_string),
             data_dir: self.state.app_data_dir.clone(),
             stream_json: false,
             permission_mode: self.args.permission_mode.clone(),
@@ -621,6 +635,7 @@ impl Endpoint {
             target,
             previous: session.previous,
             instructions: session.instructions,
+            workspace: session.workspace,
             parts,
             session: request.session_id,
             turn_id,
@@ -635,14 +650,41 @@ impl Endpoint {
         clean: &mut bool,
         mut notify: impl FnMut(SessionUpdate) -> Result<(), Error>,
     ) -> Result<PromptResponse, Error> {
-        let root = prompt.args.workspace.clone();
+        // A rejected recheck has no running task to drain. Keep an existing
+        // checkpoint intact until all current authority checks pass.
+        *clean = true;
+        prompt.workspace.validate(self)?;
+        if let Some(native) = prompt.args.session.as_deref() {
+            let saved = self
+                .state
+                .storage
+                .load_session(native)
+                .await
+                .ok()
+                .flatten()
+                .filter(|session| session.id == native)
+                .ok_or_else(|| invalid("ACP session unavailable"))?;
+            if !workspace::matches_saved(
+                &saved,
+                self.args.project_id.as_ref(),
+                &prompt.workspace.execution,
+            ) {
+                return Err(invalid("ACP workspace or Project binding changed"));
+            }
+        } else {
+            prompt.workspace.prepare_first_turn()?;
+        }
         if let Some(directory) = &self.persistent {
             directory.begin(&prompt.session)?;
         }
+        *clean = false;
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
             acp_previous_model: prompt.previous,
             acp_instructions: prompt.instructions,
+            acp_reads: prompt
+                .workspace
+                .read_scope(self, prompt.cancellation.clone()),
             acp_parts: prompt.parts,
             events: Some(sender),
             artifact_root: self.args.artifacts_dir.clone(),
@@ -725,7 +767,7 @@ impl Endpoint {
                     .save(
                         self,
                         &prompt.session,
-                        root.ok_or_else(Error::internal_error)?,
+                        &prompt.workspace,
                         terminal
                             .session_id
                             .as_deref()

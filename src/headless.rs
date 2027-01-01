@@ -321,6 +321,7 @@ struct RunControl {
     acp_parts: Vec<acp::input::Part>,
     acp_previous_model: Option<bamboo_domain::ProviderModelRef>,
     acp_instructions: Option<std::sync::Arc<str>>,
+    acp_reads: Option<std::sync::Arc<bamboo_tools::tools::read::ReadScope>>,
     artifact_root: Option<PathBuf>,
     // Isolated ACP keeps settings and session data in different private roots.
     settings_root: Option<PathBuf>,
@@ -1025,11 +1026,19 @@ async fn run_session(
     let prompt_id;
     // A live actor can consume the Inbox before handle_execute returns.
     // Install the trusted append before publishing its input.
-    let instructed_run = control.acp_instructions.as_ref().map(|text| {
-        state
-            .session_activation_router
-            .bind_headless_run_with_instructions(session_id.clone(), Some(text.clone()))
-    });
+    let instructed_run =
+        (control.acp_instructions.is_some() || control.acp_reads.is_some()).then(|| {
+            let run = state
+                .session_activation_router
+                .bind_headless_run_with_instructions(
+                    session_id.clone(),
+                    control.acp_instructions.clone(),
+                );
+            if let Some(scope) = &control.acp_reads {
+                run.bind_read_scope(scope.clone());
+            }
+            run
+        });
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -1049,6 +1058,14 @@ async fn run_session(
                 .error_context("load session")?
                 .ok_or_else(|| "session vanished".to_string())?,
         };
+        if output == OutputMode::Protocol
+            && args.session.is_some()
+            && !args.workspace.as_deref().is_some_and(|root| {
+                acp::workspace::matches_saved(&session, requested_project.as_ref(), root)
+            })
+        {
+            return Err("ACP workspace or Project binding changed".into());
+        }
         terminal.check_saved_approval(&session, output)?;
         if let Some(mode) = requested_permission_mode {
             state.permission_checker.set_permission_mode(mode);
