@@ -613,6 +613,8 @@ Give the default Worker its own responsibility and authorize specific subtasks w
 
 On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. Built-in roles such as `explorer` remain leaves. A [project or global coordinator](../config-reference.md#bounded-delegation-for-a-named-member) can opt into a single built-in inspection role with `delegate_to_builtin`. Start a fresh local assignment after configuring it.
 
+New local chat Workers and built-in members can answer in plain language. Ask a direct question, such as “What caused the pricing test to fail?” Only specify a reply format when the task needs one. A peer message grants no extra permissions.
+
 When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
 
 List each path explicitly when assigning a check to a built-in `explorer`. For a short answer after one batch of one to four successful full Read calls, the Host can show the count to the assigning Worker. Each path must match the current assignment, including on reuse. The count carries no file contents, grants no authority and leaves the conclusion unverified.
