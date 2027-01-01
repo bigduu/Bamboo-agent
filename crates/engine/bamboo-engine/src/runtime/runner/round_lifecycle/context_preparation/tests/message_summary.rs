@@ -1159,7 +1159,7 @@ async fn equivalent_size_task_edit_allows_a_new_summary_projection() {
         )
         .await
         .unwrap();
-        let block_tokens = build_compression_context_blocks(session, None)
+        let block_tokens = build_compression_context_blocks(session, None, None)
             .iter()
             .map(|block| counter.count_message(&block.render_runtime_context_message()))
             .sum();

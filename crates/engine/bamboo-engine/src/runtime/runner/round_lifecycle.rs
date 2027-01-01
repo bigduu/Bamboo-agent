@@ -724,7 +724,7 @@ async fn execute_observed_round(
     // Archive triggering still measures the entire active history. When no
     // evidence selector needs a preview, fit the transformed text against the
     // final provider envelope directly, including any refit after a rebase.
-    let preparation = context_preparation::RoundPreparation::for_request(
+    let mut preparation = context_preparation::RoundPreparation::for_request(
         config.context_management.strategy.archives_exact_history()
             && !context_preparation::selects_archived_evidence(config)
             && config.context_management.retrieval_window.fallback_strategy
@@ -742,9 +742,17 @@ async fn execute_observed_round(
                     && p.disconnect.is_none_or(|d| d.get().is_none())
             }),
     );
+    // Freeze a single display-only read for the cost projection, refits and send.
+    preparation.task_progress =
+        bamboo_orchestration::managed_session::board::task_progress::TaskProgress::read(
+            session,
+            config.storage.as_deref(),
+        )
+        .await;
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let projection =
-        stream_execution::RequestProjection::new(config, model_name, tool_schemas, llm);
+        stream_execution::RequestProjection::new(config, model_name, tool_schemas, llm)
+            .with_progress(&preparation);
     let prepared = boxed_for_debug(|| {
         context_preparation::prepare_dispatch_context(
             session,

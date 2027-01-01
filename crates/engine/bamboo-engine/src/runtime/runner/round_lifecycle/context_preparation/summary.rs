@@ -245,6 +245,7 @@ pub(super) async fn apply_summary_compression(
         model_name,
         tool_schemas,
         llm,
+        ..
     } = projection;
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
@@ -499,8 +500,19 @@ pub(super) async fn apply_summary_compression(
         return Ok(false);
     }
 
+    let fresh;
+    let progress = if let Some(snapshot) = projection.task_progress {
+        Some(snapshot)
+    } else {
+        fresh = bamboo_orchestration::managed_session::board::task_progress::TaskProgress::read(
+            session,
+            config.storage.as_deref(),
+        )
+        .await;
+        fresh.as_ref()
+    };
     let compression_context_blocks =
-        build_compression_context_blocks(session, config.app_data_dir.as_deref());
+        build_compression_context_blocks(session, progress, config.app_data_dir.as_deref());
     // Only synchronous automatic summary attempts use the bound projection
     // and its no-progress memo. Background adoption keeps its own validation.
 
