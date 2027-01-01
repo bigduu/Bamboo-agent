@@ -732,6 +732,20 @@ and tool calls. Use Bamboo settings for permissions, skills and MCP.
   records the model used for the last completed turn. Restart with that
   model still eligible to resume the conversation.
 
+- To let a trusted editor append session instructions, start
+  `bamboo acp --allow-system-prompt`. This grants the client on this
+  stdio connection permission to send system-level text. Enable it only
+  for a client that obtains approval for the exact instructions. Keep
+  text from files, model replies and ordinary user input in user messages.
+- Check for `agentCapabilities.sessionCapabilities.systemPrompt` before
+  sending `"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Use metric units."}]}`
+  in `session/new` or `session/resume`. Send 1 to 16 nonblank text blocks
+  totaling at most 8192 UTF-8 bytes including the joining newlines.
+  Overrides are unsupported. Bamboo retains its built-in and Project
+  instructions, workspace limits and tool permissions.
+- The append lasts for the live handle. Provide it again on resume.
+  Omitting it uses the normal instructions. The provider receives the
+  text on each request and the model may repeat it in replies.
 - Include unsaved editor text as a `resource` block in `session/prompt`.
   Bamboo accepts UTF-8 text with no MIME type, a `text/*` type or
   `application/json`. The selection stays in the user message in input

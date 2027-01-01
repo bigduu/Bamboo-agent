@@ -15,8 +15,9 @@ use agent_client_protocol::v1::schema::{
     NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
     RequestId, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
     SessionCloseCapabilities, SessionId, SessionListCapabilities, SessionNotification,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest, StopReason, ToolCall,
-    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    SessionResumeCapabilities, SessionSystemPromptCapabilities, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, ToolCall, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
@@ -96,6 +97,9 @@ pub struct AcpArgs {
         value_name = "ABSOLUTE_PRIVATE_DIR"
     )]
     session_dir: Option<PathBuf>,
+    /// Trust this stdio client to append approved system instructions for individual sessions.
+    #[arg(long)]
+    allow_system_prompt: bool,
     /// Pin all sessions to this model. Omit to allow compatible runtime_models on the selected provider.
     #[arg(long)]
     model: Option<String>,
@@ -134,6 +138,7 @@ struct Prompt {
     turn_id: Uuid,
     args: HeadlessArgs,
     parts: Vec<input::Part>,
+    instructions: Option<Arc<str>>,
     target: ProviderModelRef,
     previous: Option<ProviderModelRef>,
     cancellation: CancellationToken,
@@ -238,6 +243,7 @@ pub async fn serve_with_data_binding(
         .transpose()
         .error_context("open private ACP session directory")?;
     let can_resume = persistent.is_some();
+    let allow_system_prompt = args.allow_system_prompt;
     let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
     let (_runtime, state) = diagnostics
         .track(
@@ -316,6 +322,10 @@ pub async fn serve_with_data_binding(
                                         )
                                         .session_capabilities(
                                             SessionCapabilities::new()
+                                                .system_prompt(
+                                                    allow_system_prompt
+                                                        .then(SessionSystemPromptCapabilities::new),
+                                                )
                                                 .list(SessionListCapabilities::new())
                                                 .resume(
                                                     can_resume.then(SessionResumeCapabilities::new),
@@ -509,15 +519,15 @@ impl Endpoint {
     async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
         self.check_setup(
             &request.cwd,
-            !request.mcp_servers.is_empty()
-                || !request.additional_directories.is_empty()
-                || request.system_prompt.is_some(),
+            !request.mcp_servers.is_empty() || !request.additional_directories.is_empty(),
         )?;
+        let instructions =
+            input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
         let options = self.config_options(&self.target).await?;
-        let id = self
-            .sessions
-            .lock()
-            .create(request.cwd, self.persistent.as_ref())?;
+        let id =
+            self.sessions
+                .lock()
+                .create(request.cwd, self.persistent.as_ref(), instructions)?;
         Ok(NewSessionResponse::new(id).config_options(options))
     }
 
@@ -531,17 +541,17 @@ impl Endpoint {
             .ok_or_else(Error::method_not_found)?;
         self.check_setup(
             &request.cwd,
-            !request.mcp_servers.is_empty()
-                || !request.additional_directories.is_empty()
-                || request.system_prompt.is_some(),
+            !request.mcp_servers.is_empty() || !request.additional_directories.is_empty(),
         )?;
+        let instructions =
+            input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
         let root = sessions::canonical_root(&request.cwd)?;
         directory.check_workspace(&root)?;
         let checkpoint = directory.load(self, &request.session_id, &root).await?;
         let options = self.config_options(checkpoint.target()).await?;
         self.sessions
             .lock()
-            .resume(request.session_id, request.cwd, checkpoint)?;
+            .resume(request.session_id, request.cwd, checkpoint, instructions)?;
         Ok(ResumeSessionResponse::new().config_options(options))
     }
 
@@ -552,9 +562,7 @@ impl Endpoint {
             ));
         }
         if custom_scope {
-            return Err(invalid(
-                "Configure MCP, workspace scope and instructions in Bamboo",
-            ));
+            return Err(invalid("Configure MCP and workspace scope in Bamboo"));
         }
         Ok(())
     }
@@ -612,6 +620,7 @@ impl Endpoint {
         Ok(Prompt {
             target,
             previous: session.previous,
+            instructions: session.instructions,
             parts,
             session: request.session_id,
             turn_id,
@@ -633,6 +642,7 @@ impl Endpoint {
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
             acp_previous_model: prompt.previous,
+            acp_instructions: prompt.instructions,
             acp_parts: prompt.parts,
             events: Some(sender),
             artifact_root: self.args.artifacts_dir.clone(),

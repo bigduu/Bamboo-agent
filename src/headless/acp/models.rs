@@ -205,7 +205,7 @@ async fn removing_runtime_models_revokes_even_a_configured_fast_model() {
     let id = endpoint
         .sessions
         .lock()
-        .create(dir.path().to_owned(), None)
+        .create(dir.path().to_owned(), None, None)
         .unwrap();
     let choose = |model: &str| {
         serde_json::from_value(serde_json::json!({

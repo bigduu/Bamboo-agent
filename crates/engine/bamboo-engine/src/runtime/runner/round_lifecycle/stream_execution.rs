@@ -1892,6 +1892,28 @@ fn build_request_envelope_with_context_hashes<'a>(
     );
     let mut lane_system = head.system_text.clone();
     let mut system_blocks = head.blocks.clone();
+    // This client append participates in the request's cache identity, but
+    // never in the saved System message, tool guide or prefix drift dumps.
+    if let Some(text) = config
+        .session_update_router
+        .as_ref()
+        .and_then(|router| router.headless_instructions(&session.id))
+    {
+        if !lane_system.is_empty() {
+            lane_system.push_str("\n\n");
+        }
+        lane_system.push_str(&text);
+        if !system_blocks.is_empty() {
+            system_blocks.push(
+                bamboo_domain::PromptBlock::new(
+                    "client_instructions",
+                    ContextBlockType::InstructionOverlay,
+                    text.as_ref(),
+                )
+                .with_stability(ContextBlockStability::SessionStable),
+            );
+        }
+    }
     let stable_prefix_messages: Vec<_> = head.guide.iter().cloned().collect();
     let mut cache_plan = head.cache_plan();
 

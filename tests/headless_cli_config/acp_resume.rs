@@ -10,7 +10,7 @@ pub(super) fn private_dir(home: &Path) -> tempfile::TempDir {
     builder.tempdir_in(home).unwrap()
 }
 
-fn persistent(home: &Path, directory: &Path, server: &MockServer) -> Command {
+pub(super) fn persistent(home: &Path, directory: &Path, server: &MockServer) -> Command {
     let mut command = bamboo(home);
     gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
     command
