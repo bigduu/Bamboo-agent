@@ -13,7 +13,8 @@ use std::path::PathBuf;
 // Add only the trade-off suggested by these entries or the previous turn.
 const COST_ALLOCATION: &str = concat!(
     "Batch only your own independent Reads. ",
-    "For optional splits, weigh savings against handoff and recheck costs.",
+    "Weigh optional handoff and recheck costs. ",
+    "Verify each conclusion against this turn's evidence. Follow any requested format exactly.",
 );
 const SERIAL_ALLOCATION: &str = concat!(
     "[Work split] The previous checks used serial Reads. ",
