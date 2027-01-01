@@ -164,6 +164,30 @@ fn untargeted_chat(tools: &[ToolSchema]) -> bool {
     })
 }
 
+/// Test eligibility against the admitted catalog, independent of which
+/// definitions a provider has materialized so far. Actual calls still use
+/// the live request's exposure, permissions and budgets.
+pub(super) fn can_offer_assignment(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+) -> bool {
+    if config.run_budget.max_subagents == Some(0) || !untargeted_chat(eligible) {
+        return false;
+    }
+    let routes = RequestRoutes::new(
+        session,
+        config,
+        eligible,
+        eligible,
+        CapabilityLoadingMode::LegacyFullCatalog,
+    );
+    matches!(
+        routes.policy.role,
+        SessionRole::Root | SessionRole::Worker | SessionRole::Child
+    ) && routes.route("SubAgent", Some("chat")) == Callable
+}
+
 /// A conditional division of reading, never a claim that the user requested
 /// a team. A discoverable tool or a follow-up-only route is insufficient.
 pub(crate) fn input_ownership_advisory(

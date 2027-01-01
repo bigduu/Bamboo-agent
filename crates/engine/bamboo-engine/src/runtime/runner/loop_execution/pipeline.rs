@@ -4372,6 +4372,9 @@ async fn run_pipeline_inner(
         }
 
         state.runtime_state.round.current_round = turn_counter;
+        // Without hooks the Session checkpoint can still describe the prior
+        // round. Use the same live counters for every fit and retry.
+        config.tool_projection_usage = (turn_counter, state.runtime_state.round.total_tool_calls);
 
         let round_id = crate::runtime::runner::round_prelude::build_round_id(
             &state.session_id,
