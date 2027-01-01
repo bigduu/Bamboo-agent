@@ -15,6 +15,17 @@ the Supervisor. A participant may discover the tool on demand. No parent
 needs to relay the message. Creating a new Child still uses `SubAgent` and
 keeps the parent's existing wait, cancellation and budget responsibilities.
 
+An authorized member can ask an existing peer for a review even at its
+child creation limit. On the first decision of a verified assignment or
+direct parent follow-up, the member may see a short guide to the local
+directory. It performs no lookup or send. Use `list_targets` for a
+specific Session, including an idle one in another Project. Check the
+Project and full ID, then share only the question and evidence allowed
+by the assignment. If the identity is unclear, ask the owner. Never
+forward a private brief by default. Avoid polling or acknowledgment loops.
+Plan mode still blocks sending. The separate `session_coordination`
+directory below covers only authorized active runs.
+
 ### Initial assignment size
 
 A new named Child receives the complete `SubAgent` chat message as its task

@@ -150,6 +150,86 @@ async fn children_in_different_projects_can_exchange_threaded_messages_directly(
 }
 
 #[tokio::test]
+async fn cross_project_peer_review_replay_after_ack_does_not_wake_either_member_again() {
+    async fn exchange(
+        f: &Fixture,
+        from: &Session,
+        to: &mut Session,
+        args: Value,
+    ) -> bamboo_domain::SessionMessageEnvelope {
+        let tool = f.tool();
+        let receipt = result(tool.invoke(args.clone(), Fixture::ctx(from)).await.unwrap());
+        assert_eq!(receipt["activation"], "active_notified");
+        let claims = f.inbox.claim(&to.id, 2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        let incoming = &claims[0].envelope;
+        assert_eq!(receipt["message_id"], incoming.id.to_string());
+        assert_eq!(
+            incoming.source,
+            SessionMessageSource::Session {
+                session_id: from.id.clone()
+            }
+        );
+        assert_eq!(
+            incoming.body,
+            bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+                args["message"].as_str().unwrap()
+            ))
+        );
+        to.add_message(incoming.to_provider_message().unwrap());
+        f.store.save_session(to).await.unwrap();
+        f.inbox.ack(&to.id, &claims[0]).await.unwrap();
+        let replay = result(tool.invoke(args, Fixture::ctx(from)).await.unwrap());
+        assert_eq!(replay["message_id"], receipt["message_id"]);
+        assert_eq!(replay["inbox_generation"], receipt["inbox_generation"]);
+        assert!(f.inbox.claim(&to.id, 2).await.unwrap().is_empty());
+        incoming.clone()
+    }
+
+    let f = Fixture::new().await;
+    let mut requester = f.sender.clone();
+    let mut owner = Session::new("review-owner", "model");
+    owner.set_project_id_meta("project-b");
+    let mut reviewer = Session::new_child_of("reviewer", &owner, "model", "review");
+    reviewer.set_project_id_meta("project-b");
+    for session in [&owner, &reviewer] {
+        f.store.save_session(session).await.unwrap();
+    }
+    let mut ask = address(&f, &requester, &reviewer).await;
+    ask["message"] = json!("Can you verify the documented retry behavior?");
+    ask["delivery_intent"] = json!("trigger_turn");
+    let mut plan = Fixture::ctx(&requester);
+    plan.plan_read_only = true;
+    assert!(f.tool().invoke(ask.clone(), plan).await.is_err());
+    let mut stale = ask.clone();
+    stale["peer_ref"] = json!("wrong-address");
+    assert!(f
+        .tool()
+        .invoke(stale, Fixture::ctx(&requester))
+        .await
+        .is_err());
+    assert_eq!(f.inbox.inspect(&reviewer.id).await.unwrap().generation, 0);
+    assert!(f.activation.requests.lock().await.is_empty());
+
+    let question = exchange(&f, &requester, &mut reviewer, ask).await;
+    let reply = json!({
+        "scope":"current_user", "action":"reply", "target_session_id":requester.id,
+        "operation_id":"review-result", "reply_to":question.id,
+        "message":"The guide calls for an identical retry.", "delivery_intent":"trigger_turn"
+    });
+    let answer = exchange(&f, &reviewer, &mut requester, reply).await;
+    assert_eq!(answer.in_reply_to.as_ref(), Some(&question.id));
+    assert_eq!(answer.thread_id, question.thread_id);
+    assert_eq!(
+        *f.activation.requests.lock().await,
+        [(reviewer.id.clone(), 1), (requester.id.clone(), 1)]
+    );
+    for parent in [&owner, &f.root] {
+        assert_eq!(f.inbox.inspect(&parent.id).await.unwrap().generation, 0);
+    }
+}
+
+#[tokio::test]
 async fn current_user_message_fields_reject_before_delivery_and_allow_correction() {
     let f = Fixture::new().await;
     let tool = f.tool();

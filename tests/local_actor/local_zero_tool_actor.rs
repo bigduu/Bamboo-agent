@@ -3839,6 +3839,10 @@ async fn message_only_fixture(
     let binding: Value = serde_json::from_str(&before.metadata["child.named_profile.v1"]).unwrap();
     assert_eq!(binding["name"], "worker");
     assert_eq!(binding["source"], "project");
+    // A custom worker must retain all of its framed instructions, even
+    // when the caller sent nothing but a natural-language message.
+    assert!(!before.metadata.contains_key("child.chat_opening"));
+    assert!(!before.metadata["base_system_prompt"].contains("subagent-chat.v3"));
     assert_eq!(binding["project_id"], project.id.as_str());
     assert_eq!(binding["child_id"], id);
     assert_eq!(binding["parent_id"], "plain-root");

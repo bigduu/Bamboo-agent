@@ -168,3 +168,146 @@ fn followups_preserve_worker_role_depth_budget_and_wire_restrictions() {
     worker.cancel_child_launch_generation();
     assert!(!shown(&worker, &config(4), false));
 }
+
+fn contact_fixture() -> (Session, ToolSchema) {
+    let mut child = initial();
+    child.set_raw_metadata("spawned_by", "SubAgent");
+    child.set_raw_metadata("assignment_prompt", "PRIVATE request");
+    child.set_raw_metadata("responsibility", "PRIVATE role");
+    child.messages[1] = Message::user(crate::session_app::child_session::format_child_assignment(
+        &child.title,
+        "PRIVATE role",
+        "worker",
+        "PRIVATE request",
+    ));
+    (child, peer_reply_fixture().1)
+}
+
+#[test]
+fn peer_contact_follows_only_the_verified_first_request_and_parent_renewal() {
+    let (mut child, port) = contact_fixture();
+    let cfg = config(1);
+    let hint = |s: &Session, visible: Option<&Message>| {
+        peer_reply_advisory(
+            s,
+            &cfg,
+            visible,
+            std::slice::from_ref(&port),
+            &[bamboo_domain::discovery_control_fallback_schema()],
+            CapabilityLoadingMode::StickyFallback,
+        )
+    };
+    let contact = |s: &Session| hint(s, s.messages.last());
+    for _ in 0..2 {
+        let text = contact(&child).unwrap();
+        assert!(
+            text.contains("peer review") && text.contains("scope=current_user action=list_targets")
+        );
+        assert!(text.contains("discover_capabilities alone with query=session_message"));
+        assert!(!text.contains("PRIVATE") && text.len() <= 256);
+        assert!(hint(&child, None).is_none());
+        assert!(hint(&child, Some(&Message::user("different"))).is_none());
+        let edits: &[fn(&mut Session)] = &[
+            |s| {
+                s.metadata.remove("spawned_by");
+            },
+            |s| s.messages.last_mut().unwrap().content.push('!'),
+            |s| {
+                s.agent_runtime_state
+                    .get_or_insert_default()
+                    .round
+                    .current_round = 1
+            },
+            |s| s.cancel_child_launch_generation(),
+            |s| s.add_message(Message::user("another input")),
+        ];
+        for edit in edits {
+            let mut invalid = child.clone();
+            edit(&mut invalid);
+            assert!(contact(&invalid).is_none());
+        }
+        let mut other = child.clone();
+        renew(&mut other, |m| {
+            m.source = SessionMessageSource::Session {
+                session_id: "other".into(),
+            }
+        });
+        assert!(contact(&other).is_none());
+        renew(&mut child, |_| {});
+    }
+    *child.session_inbox_admission_mut() = Default::default();
+    assert!(contact(&child).is_none());
+}
+
+#[test]
+fn peer_contact_requires_a_live_local_port_but_no_creation_grant() {
+    use CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+    let (mut child, mut tool) = contact_fixture();
+    let mut cfg = config(1);
+    cfg.run_budget.max_subagents = Some(0);
+    let hint =
+        |s: &Session, cfg: &AgentLoopConfig, tool: &ToolSchema, wire: &[ToolSchema], mode| {
+            peer_reply_advisory(
+                s,
+                cfg,
+                s.messages.last(),
+                std::slice::from_ref(tool),
+                wire,
+                mode,
+            )
+        };
+    let show = |s: &Session, cfg: &AgentLoopConfig, tool: &ToolSchema| {
+        hint(s, cfg, tool, std::slice::from_ref(tool), LegacyFullCatalog)
+    };
+    assert!(show(&child, &cfg, &tool).is_some());
+    assert!(hint(&child, &cfg, &tool, &[], StickyFallback).is_none());
+    let mut remote = tool.clone();
+    remote.function.parameters["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scope");
+    assert!(show(&child, &cfg, &remote).is_none());
+    assert!(hint(&child, &cfg, &tool, &[remote], LegacyFullCatalog).is_none());
+    let mut gateway = bamboo_domain::discovery_control_fallback_schema();
+    gateway.function.parameters = json!({});
+    assert!(hint(&child, &cfg, &tool, &[gateway], StickyFallback).is_none());
+    cfg.run_budget.max_tool_calls = Some(1);
+    assert!(show(&child, &cfg, &tool).is_none());
+    cfg.run_budget.max_tool_calls = None;
+
+    child.set_subagent_type("explorer");
+    child.set_raw_metadata(NATIVE_LEAF_ROLE_HINT, "explorer");
+    let mut parent = Session::new("parent", "model");
+    parent.created_at = child.parent_created_at.unwrap();
+    let packet: bamboo_domain::ChildContextPacket = serde_json::from_value(json!({
+        "version":1, "objective":"check", "constraints":[], "acceptance":["report"],
+        "non_goals":[], "necessary_user_instructions":[], "recorded_decisions":[]
+    }))
+    .unwrap();
+    let resolved = packet.resolve(&parent, "PRIVATE request").unwrap();
+    let binding = bamboo_domain::ChildContextBinding::new(
+        &parent,
+        &child.id,
+        resolved.required_brief.clone(),
+        resolved,
+    )
+    .unwrap();
+    binding.install(&mut child).unwrap();
+    child.messages[1] = binding.assignment_message();
+    assert!(show(&child, &cfg, &tool).is_none());
+    crate::runtime::runner::session_setup::tool_schemas::restrict_peer_schema(&mut tool);
+    assert!(show(&child, &cfg, &tool).is_some());
+    assert!(hint(
+        &child,
+        &cfg,
+        &tool,
+        std::slice::from_ref(&tool),
+        Progressive
+    )
+    .is_some());
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(show(&child, &cfg, &tool).is_none());
+    cfg.permission_mode = None;
+    child.agent_runtime_state.get_or_insert_default().read_only = true;
+    assert!(show(&child, &cfg, &tool).is_none());
+}

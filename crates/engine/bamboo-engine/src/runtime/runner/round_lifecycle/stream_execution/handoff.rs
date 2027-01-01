@@ -1,6 +1,7 @@
 //! Decisions where Root can avoid retracing a delegated branch. Use the
-//! current transcript only. A chat receipt is not proof of ongoing work, and
-//! a report from a reused actor need not answer its latest assignment.
+//! visible transcript and its exact Host usage observation. A chat receipt
+//! is not proof of ongoing work. A report from a reused actor need not
+//! answer its latest assignment.
 use super::{
     ordinary_projection_root, team_outcome, team_timing, AgentLoopConfig, Message, PreparedContext,
     Role, Session, ToolSchema,
@@ -13,6 +14,7 @@ use crate::session_app::{
         team_review::{accepted_chat, completion_key},
     },
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment and your Read. Reopen only gaps, conflicts, changes or required checks. Never guess paths.";
@@ -35,7 +37,7 @@ fn turn<'a>(
     session: &'a Session,
     context: &PreparedContext,
     previous: bool,
-) -> Option<&'a [Message]> {
+) -> Option<(&'a Message, &'a [Message])> {
     let rows = &session.messages[session.messages.len().saturating_sub(WINDOW)..];
     let current = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
     let (start, end) = if previous {
@@ -71,7 +73,7 @@ fn turn<'a>(
     {
         return None;
     }
-    Some(&rows[start + 1..end])
+    Some((input, &rows[start + 1..end]))
 }
 
 struct ReadReview {
@@ -128,17 +130,126 @@ struct Handoff {
     follows_assignment: bool,
 }
 
+// This is a decision threshold, not a price. Ignore short prompt deltas
+// (several times the whole advisory) even when the cached prefix is huge.
+const MIN_MISSES: u32 = 512;
+
+fn slot(
+    session: &Session,
+    config: &AgentLoopConfig,
+) -> Option<crate::session_cache::SessionCacheEntry> {
+    let entry = config
+        .session_model_router
+        .as_ref()?
+        .sessions
+        .get(&session.id)?;
+    (entry.read().created_at == session.created_at).then_some(entry)
+}
+
+// Only hash bounded visible fields. No path, reply, or model identifiers
+// leave the turn. A new generation, replacement or edit invalidates the hit.
+fn fingerprint(
+    session: &Session,
+    input: &Message,
+    rows: &[Message],
+    id: &str,
+    answer: &str,
+) -> Option<[u8; 32]> {
+    if id.is_empty() || id.len() > 256 || answer.len() > 64 * 1024 {
+        return None;
+    }
+    let scope = bamboo_domain::DerivedSessionScope::for_session(session)?;
+    let mut hash = Sha256::new();
+    hash.update(scope.generation());
+    hash.update(serde_json::to_vec(&(&scope.session_id, id, answer)).ok()?);
+    let mut seen = HashSet::from([id]);
+    for row in std::iter::once(input).chain(rows) {
+        if row.id.is_empty() || row.id.len() > 256 || !seen.insert(row.id.as_str()) {
+            return None;
+        }
+        hash.update(
+            serde_json::to_vec(&(
+                &row.id,
+                row.created_at,
+                &row.role,
+                &row.content,
+                &row.tool_calls,
+                &row.tool_call_id,
+                row.tool_success,
+            ))
+            .ok()?,
+        );
+        if team_outcome(row) {
+            let meta = row.metadata.as_ref()?;
+            hash.update(completion_key(
+                meta,
+                meta["child_session_id"].as_str()?,
+                &session.id,
+            )?);
+        }
+    }
+    Some(hash.finalize().into())
+}
+
+// Only a visible, successful answer call after a delivered report and a
+// local Read can be relevant. Neither budget estimates nor session totals
+// establish this call's usage. Cache writes are not cache hits.
+pub(super) fn remember(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+    ir: &super::PromptIR,
+    output: &crate::runtime::stream::handler::StreamHandlingOutput,
+    usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+) -> Option<()> {
+    let usage = usage?;
+    let input_tokens = u32::try_from(usage.input_tokens?).ok()?;
+    let misses = input_tokens.checked_sub(u32::try_from(usage.cache_read_input_tokens?).ok()?)?;
+    let identity = output.visible_message.as_ref()?;
+    if misses < MIN_MISSES
+        || usage
+            .total_tokens
+            .is_some_and(|total| total < u64::from(input_tokens))
+        || usage
+            .cache_creation_input_tokens
+            .is_some_and(|created| created > u64::from(misses))
+        || session.messages.last()?.metadata_value("tool_name")? != "Read"
+        || !context.compressed_message_ids.is_empty()
+        || !eligible(session, config, context)
+    {
+        return None;
+    }
+    let entry = slot(session, config)?;
+    let (input, rows) = turn(session, context, false)?;
+    if !rows.iter().any(team_outcome) {
+        return None;
+    }
+    team_timing::measure(session, ir)?;
+    let key = fingerprint(session, input, rows, &identity.message_id, &output.content)?;
+    entry
+        .handoff_usage
+        .store(Some(std::sync::Arc::new((key, misses))));
+    Some(())
+}
+
+enum Prior {
+    Path,
+    Metered(u32),
+}
+
 // Feedback is about the Root's own behavior. Neither the earlier answer
 // nor the earlier member, its evidence or its scope carries over.
 fn previous_overlap(
     session: &Session,
+    config: &AgentLoopConfig,
     context: &PreparedContext,
     current: &Handoff,
-) -> Option<bool> {
+) -> Option<Prior> {
     if !context.compressed_message_ids.is_empty() {
         return None;
     }
-    let (answer, rows) = turn(session, context, true)?.split_last()?;
+    let (input, rows) = turn(session, context, true)?;
+    let (answer, rows) = rows.split_last()?;
     if answer.role != Role::Assistant
         || answer.content.trim().is_empty()
         || answer.has_tool_calls()
@@ -154,15 +265,34 @@ fn previous_overlap(
     let prior = observe(session, rows)?;
     if !prior.read_only
         || prior.owners.len() != 1
-        || prior.reports.values().next()? == current.reports.values().next()?
+        || current.reports.values().next() == Some(prior.reports.values().next()?)
+        || review_reads(rows, prior.owners.values().next()?)?
+            .first_overlap
+            .is_none()
     {
         return None;
     }
-    Some(
-        review_reads(rows, prior.owners.values().next()?)?
-            .first_overlap
-            .is_some(),
-    )
+    let metered = slot(session, config)
+        .and_then(|entry| entry.handoff_usage.load_full())
+        .filter(|usage| {
+            Some(usage.0) == fingerprint(session, input, rows, &answer.id, &answer.content)
+        });
+    Some(metered.map_or(Prior::Path, |usage| Prior::Metered(usage.1)))
+}
+
+fn eligible(session: &Session, config: &AgentLoopConfig, context: &PreparedContext) -> bool {
+    session.root_orchestration_prompt_enabled()
+        && session.task_list.is_none()
+        && !session.has_runtime_wait()
+        && !session.has_pending_question()
+        && !session.has_pending_injected_messages()
+        && config.active_goal().is_none()
+        && config.effective_counted_loop().is_none()
+        && config.paced_loop_turn.is_none()
+        && !context.truncation_occurred
+        && session.allows_model_tool_execution("Read")
+        && ordinary_projection_root(session, config)
+        && ordinary_root_writer(config, session).is_some()
 }
 
 pub(super) fn advice(
@@ -207,23 +337,12 @@ pub(super) fn advice(
             })
             .is_some_and(|m| m.role == Role::Tool || team_outcome(m));
     if !(team_outcome(last) || dispatched || progress)
-        || !session.root_orchestration_prompt_enabled()
-        || session.task_list.is_some()
-        || session.has_runtime_wait()
-        || session.has_pending_question()
-        || session.has_pending_injected_messages()
-        || config.active_goal().is_some()
-        || config.effective_counted_loop().is_some()
-        || config.paced_loop_turn.is_some()
-        || context.truncation_occurred
-        || !session.allows_model_tool_execution("Read")
         || !wire.iter().any(|tool| tool.function.name == "Read")
-        || !ordinary_projection_root(session, config)
+        || !eligible(session, config, context)
     {
         return None;
     }
-    ordinary_root_writer(config, session)?;
-    let rows = turn(session, context, false)?;
+    let (_, rows) = turn(session, context, false)?;
     let state = observe(session, rows)?;
     let single = state.owners.len() == 1;
     if team_outcome(last) {
@@ -234,13 +353,24 @@ pub(super) fn advice(
         }
         let (history, decision) = if !single || !state.read_only {
             ("", AFTER_LOCAL_READ)
-        } else if previous_overlap(session, context, &state) == Some(true) {
-            (PREVIOUS_READ, DECISION)
         } else {
-            ("", DECISION)
+            match previous_overlap(session, config, context, &state) {
+                Some(Prior::Metered(n)) => return Some(format!(
+                    "[Member findings] Last answer call: {n} input tokens missed cache. You read a path in that assignment. Match needs to this unverified reply. If covered, answer now. For gaps, conflicts, changes or required checks use only authorized user or Read paths. Never guess paths."
+                )),
+                Some(Prior::Path) => (PREVIOUS_READ, DECISION),
+                None => ("", DECISION),
+            }
         };
         Some(format!("[Member findings] {history}{decision}{CHECKS}"))
     } else if progress && single && state.reports.is_empty() && state.follows_assignment {
+        if state.read_only {
+            if let Some(Prior::Metered(n)) = previous_overlap(session, config, context, &state) {
+                return Some(format!(
+                    "[Owner pending] No reply yet. Last answer call: {n} input tokens missed cache after you read a path named in that assignment. Stay on your own inputs. If blocked, use only available waiting options. Reserve required checks."
+                ));
+            }
+        }
         Some(OWNER_PENDING.into())
     } else if progress && single && state.reports.len() == 1 {
         let review = review_reads(rows, state.owners.values().next()?)?;

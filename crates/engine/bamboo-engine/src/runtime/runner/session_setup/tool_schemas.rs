@@ -26,7 +26,7 @@ const PHYSICAL_SUBAGENT_TOOLS: [&str; 3] = ["ask_agent", "deploy_agent", "cluste
 
 /// Never advertise run control to a role that only gained a peer channel.
 /// Intersect the Host's actual schema, including list-only installations.
-fn restrict_peer_schema(schema: &mut ToolSchema) {
+pub(super) fn restrict_peer_schema(schema: &mut ToolSchema) {
     use serde_json::{json, Value};
 
     let params = &mut schema.function.parameters;

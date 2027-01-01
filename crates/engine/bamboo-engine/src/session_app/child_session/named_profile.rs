@@ -386,6 +386,12 @@ pub fn has_named_profile(session: &Session) -> bool {
 /// Host-generated packet for ordinary named assignments. Ticket creators
 /// and callers with explicit context use their own packets.
 pub(super) fn default_context() -> bamboo_domain::ChildContextPacket {
+    chat_context_v3()
+}
+
+// Frozen for v3 presentation and replay. Extend the default above, leaving
+// this packet unchanged so new fields require a complete assignment frame.
+pub(super) fn chat_context_v3() -> bamboo_domain::ChildContextPacket {
     bamboo_domain::ChildContextPacket {
                 version: 1,
                 objective: "Complete the task described in task_brief.".into(),
@@ -416,10 +422,12 @@ pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<
         return None;
     }
     let packet = bamboo_domain::ChildContextBinding::from_session(child).ok()??;
-    let resolved = default_context()
+    let context = default_context();
+    let resolved = context
         .resolve(parent, child.metadata.get("assignment_prompt")?)
         .ok()?;
-    let assignment = super::opening::reconstruct(child, &resolved.required_brief)?;
+    let assignment =
+        super::opening::reconstruct_assignment(child, &resolved.required_brief, Some(&context))?;
     let mut expected =
         bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
     expected.bind_host_budget(child).ok()?;
@@ -496,7 +504,7 @@ pub(crate) fn is_ticket_creator(session: &Session) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{test_coordinator, test_explorer};
+pub(crate) use tests::{builtin_profile, test_coordinator, test_explorer};
 
 #[cfg(test)]
 mod tests {
@@ -553,7 +561,7 @@ mod tests {
         child
     }
 
-    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
+    pub(crate) fn builtin_profile(parent: &Session, name: &str) -> ResolvedChildProfile {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
@@ -569,13 +577,12 @@ mod tests {
             .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
             .unwrap()
             .clone();
-        let profile = ResolvedChildProfile::from_catalog(
-            id.clone(),
-            catalog.get(&id).unwrap(),
-            parent,
-            "openai",
-        )
-        .unwrap();
+        ResolvedChildProfile::from_catalog(id.clone(), catalog.get(&id).unwrap(), parent, "openai")
+            .unwrap()
+    }
+
+    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
+        let profile = builtin_profile(parent, name);
         let mut child = bound(profile, parent);
         child.set_subagent_type(name);
         child
@@ -689,26 +696,46 @@ mod tests {
         child
             .metadata
             .insert("responsibility".into(), CHAT_RESPONSIBILITY.into());
-        Opening::Member.record(&mut child);
-        let data = default_context().resolve(&parent, task).unwrap();
-        let text = format!(
-            "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
-            data.required_brief
-        );
-        let mut binding =
-            bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
-                .unwrap();
-        binding.bind_host_budget(&child).unwrap();
-        binding.install(&mut child).unwrap();
-        child.add_message(binding.assignment_message());
-        assert_eq!(default_read_context(&parent, &child).unwrap(), text);
-        let mut changed = child.clone();
-        changed
-            .metadata
-            .insert("responsibility".into(), "unrelated".into());
-        assert!(default_read_context(&parent, &changed).is_none());
-        child.messages.last_mut().unwrap().content.push('!');
-        assert!(default_read_context(&parent, &child).is_none());
+        for version in ["v2", "v3"] {
+            let mut child = child.clone();
+            Opening::Member.record(&mut child);
+            let data = default_context().resolve(&parent, task).unwrap();
+            let text = if version == "v2" {
+                child
+                    .metadata
+                    .insert("child.chat_opening".into(), version.into());
+                format!(
+                    "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
+                    data.required_brief
+                )
+            } else {
+                task.to_owned()
+            };
+            let mut binding =
+                bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
+                    .unwrap();
+            binding.bind_host_budget(&child).unwrap();
+            binding.install(&mut child).unwrap();
+            child.add_message(binding.assignment_message());
+            assert_eq!(default_read_context(&parent, &child).unwrap(), text);
+            for (key, value) in [
+                ("responsibility", "unrelated"),
+                ("assignment_prompt", "Read ledger.log and more"),
+                (
+                    "child.chat_opening",
+                    if version == "v2" { "v3" } else { "v2" },
+                ),
+            ] {
+                let mut changed = child.clone();
+                changed.metadata.insert(key.into(), value.into());
+                assert!(
+                    default_read_context(&parent, &changed).is_none(),
+                    "{version}: {key}"
+                );
+            }
+            child.messages.last_mut().unwrap().content.push('!');
+            assert!(default_read_context(&parent, &child).is_none());
+        }
     }
 
     #[test]

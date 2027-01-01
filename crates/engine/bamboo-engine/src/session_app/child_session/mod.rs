@@ -33,6 +33,28 @@ pub mod ticket_creator;
 #[cfg(test)]
 mod tests;
 
+/// Compare a first-turn brief with the Host's assignment, independent of
+/// its presentation. A user row, title or prefix alone is not an assignment.
+pub(crate) fn matches_opening(child: &Session, input: &bamboo_domain::Message) -> bool {
+    match bamboo_domain::ChildContextBinding::from_session(child) {
+        Ok(Some(binding)) => {
+            // from_session validates the unique rendered row and the binding.
+            child.parent_session_id.as_ref() == Some(&binding.payload.parent_session_id)
+                && child.parent_created_at == Some(binding.payload.parent_created_at)
+                && input.content == binding.payload.required_assignment
+        }
+        Ok(None) => {
+            input.metadata.is_none()
+                && child
+                    .metadata
+                    .get("assignment_prompt")
+                    .and_then(|raw| opening::reconstruct(child, raw))
+                    .is_some_and(|text| text == input.content)
+        }
+        Err(_) => false,
+    }
+}
+
 fn parent_project_id(
     parent: &Session,
 ) -> Result<Option<bamboo_domain::ProjectId>, ChildSessionError> {
