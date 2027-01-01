@@ -109,17 +109,23 @@ fn child_creation_has_a_separate_depth_gate_in_both_thinking_modes() {
                 CapabilityLoadingMode::LegacyFullCatalog,
             )
         };
-        let allowed = view(&config(2));
+        let mut host = config(2);
+        host.capability_observations.ticket_mutation_enabled = true;
+        let allowed = view(&host);
         assert_eq!(facts(&allowed)["role"], "root");
         assert_eq!(facts(&allowed)["SubAgent.create"], "callable");
         assert!(allowed.project.unwrap().content.contains("ticket-creator"));
-        let at_limit = view(&config(0));
+        host.capability_observations.max_spawn_depth = Some(0);
+        let at_limit = view(&host);
         assert_eq!(
             facts(&at_limit)["SubAgent.create"]["blocked"],
             "depth_limit"
         );
         assert_eq!(facts(&at_limit)["SubAgent.wait"], "callable");
         assert!(at_limit.project.is_none());
+        let without_tickets = view(&config(2));
+        assert_eq!(facts(&without_tickets)["SubAgent.create"], "callable");
+        assert!(without_tickets.project.is_none());
     }
 }
 
@@ -417,7 +423,8 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
         schema("SubAgent", &["chat", "wait"]),
         schema("vendor::SubAgent", &["chat"]),
     ];
-    let config = config(3);
+    let mut config = config(3);
+    config.capability_observations.ticket_mutation_enabled = true;
     let native = guidance(
         &session,
         &config,
@@ -685,6 +692,85 @@ fn supervisor_mutation_and_new_start_are_distinct() {
             mutation && dispatch,
             "{routes}"
         );
+    }
+}
+
+#[tokio::test]
+async fn disabled_ticket_mutation_leaves_reads_and_session_collaboration_available() {
+    use crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode;
+    use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+    use CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let mut supervisor = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let tools = FixtureTools::new(&[
+        "work_inspect",
+        "work_dispatch",
+        "work_update",
+        "work_project_manager",
+        "SubAgent",
+        "session_control",
+    ]);
+    let settings = std::sync::Arc::new(tokio::sync::RwLock::new(bamboo_llm::Config::default()));
+    let mut config = AgentLoopConfig {
+        capability_settings: Some(settings.clone()),
+        ..Default::default()
+    };
+    for (enabled, dispatch) in [(false, false), (true, false), (true, true), (false, true)] {
+        settings.write().await.features.ticket_mutation = enabled;
+        settings.write().await.features.ticket_dispatch = dispatch;
+        let eligible = round_schemas(&mut supervisor, &mut config, tools.as_ref()).await;
+        let authorized =
+            super::super::tool_schemas::authorized_catalog(&config, tools.as_ref(), &supervisor);
+        let discoverable = super::super::tool_schemas::resolve_classified_tool_catalog_for_session(
+            &config,
+            tools.as_ref(),
+            &supervisor,
+        );
+        let offered = |name: &str| eligible.iter().any(|schema| schema.function.name == name);
+        for name in ["work_dispatch", "work_update"] {
+            // Host replay of an existing receipt still uses its original gate.
+            assert!(authorized
+                .iter()
+                .any(|entry| entry.execution_name() == name));
+            assert_eq!(
+                discoverable
+                    .iter()
+                    .any(|entry| entry.execution_name() == name),
+                enabled
+            );
+            assert_eq!(offered(name), enabled, "{name}");
+        }
+        for name in [
+            "work_inspect",
+            "work_project_manager",
+            "SubAgent",
+            "session_control",
+        ] {
+            assert!(offered(name), "{name}");
+        }
+        let guide = super::super::prompt_envelope::build_root_orchestration_context_block(
+            &supervisor,
+            false,
+            &eligible,
+            &config,
+        )
+        .unwrap()
+        .content;
+        assert_eq!(guide.contains("work_update"), enabled);
+        assert_eq!(guide.contains("work_dispatch"), enabled && dispatch);
+        assert!(guide.contains("work_project_manager"));
+        assert!(guide.contains("delegate the memory lookup"));
+        for mode in [LegacyFullCatalog, Progressive, StickyFallback] {
+            let wire = request_tool_schemas_for_loading_mode(&supervisor, &eligible, mode, true);
+            let view = guidance(&supervisor, &config, &eligible, &wire, mode);
+            let facts = facts(&view);
+            for name in ["work_update", "work_dispatch"] {
+                assert_eq!(facts["main_execution"].get(name).is_some(), enabled);
+            }
+        }
     }
 }
 

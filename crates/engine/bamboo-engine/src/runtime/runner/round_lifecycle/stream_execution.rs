@@ -1723,7 +1723,12 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut context_blocks = vec![build_session_identity_context_block(session)];
     let selected_ordinary_root =
         session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
-    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
+    let mut orchestration = build_root_orchestration_context_block(
+        session,
+        selected_ordinary_root,
+        tool_schemas,
+        config,
+    );
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())

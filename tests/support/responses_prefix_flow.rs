@@ -241,11 +241,13 @@ async fn ordinary_project_responses_preserves_exact_input() {
     let handle = provider.handle();
     actix_web::rt::spawn(provider);
 
+    // Keep the Project Tickets guide in the prefix before and after restart.
+    // Only ticket creation is required for this guide.
     std::fs::write(
         data.join("config.json"),
         serde_json::to_vec(&json!({
             "provider":"openai",
-            "features":{"provider_model_ref":true},
+            "features":{"provider_model_ref":true,"ticket_mutation":true,"ticket_dispatch":false},
             "providers":{"openai":{
                 "api_key":"synthetic-responses-prefix-key","base_url":provider_url,
                 "model":MODEL,"fast_model":FAST,"runtime_models":[MODEL,FAST],

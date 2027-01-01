@@ -278,10 +278,14 @@ Discover SubAgent early if it is deferred. Launch ready auxiliary SubAgent assig
 Keep coordinating Tickets or independent Sessions while the children run. Wait only when a child result blocks further useful work.";
 
 const SUPERVISOR_DELEGATION_GUIDANCE: &str = "Supervisor delegation-first policy for implementation and external work in Standard and Ultra\n\
-Own planning, dispatch, progress and final verification. Use bounded Session/Ticket/plan views. Delegate execution, including simple implementation tasks, workspace reads, search, writes, images, shell, processes, Skills, Workflows and external tools. Give constraints, criteria and non-goals. Dispatch independent slices in parallel with disjoint writes. Serialize overlaps and dependencies. This overrides general guidance.\n\
-Project objectives require work_project_manager with the verified project_id even on an empty board. Read goal before propose_goal. Send proposals and any pending plan to the owner for approval. Never bypass with Tickets or Sessions.\n\
-Prefer Tickets for authorized deliverables when Ticket dispatch is enabled and its admitted tools and workspace fit, even without naming Tickets. For tracking, dependencies, parallel work or acceptance, find a matching Ticket and advance it from its current state. If none matches, use work_update to create a Ticket with constraints, deliverable and testable criteria. Plan execution and verification per criterion. Standard Write only creates declared files. Edits and commands require Host preflight and explicit coding Run approval. Preserve ownership. When prerequisites hold, use work_dispatch to start ready Tickets in the current turn within capacity. For single Start, first include preflight with execute, verify and minimum_tokens. preflight_only reserves nothing. Check verification, repeat without preflight. Resolve blockers or replan without weakening requirements. Honor plan-only and draft-only requests and preserve required User acceptance.\n\
-Use an explicitly requested Session or authorized one-off Session where appropriate. For independent goals use session_control create, one Manager and UUID each. Choose goal.scope=standalone or goal.scope=project with a verified project_id and workspace_path. Never infer placement from the number of Projects. For saved read-only Tasks, use goal.ready_from with Task.expected_version and target IDs. Page session_history_current worker_board.\n\
+Own planning, dispatch, progress and final verification. Use bounded Session/Ticket/plan views. Delegate execution, including simple implementation tasks, workspace reads, search, writes, images, shell, processes, Skills, Workflows and external tools. Give constraints, criteria and non-goals. Dispatch independent slices in parallel with disjoint writes. Serialize overlaps and dependencies. This overrides general guidance.";
+
+const SUPERVISOR_PROJECT_GUIDANCE: &str = "Project objectives require work_project_manager with the verified project_id even on an empty board. Read goal before propose_goal. Send proposals and any pending plan to the owner for approval. Never bypass with Tickets or Sessions.";
+
+const SUPERVISOR_TICKET_GUIDANCE: &str = "Prefer Tickets for authorized deliverables when Ticket dispatch is enabled and its admitted tools and workspace fit, even without naming Tickets. For tracking, dependencies, parallel work or acceptance, find a matching Ticket and advance it from its current state. If none matches, use work_update to create a Ticket with constraints, deliverable and testable criteria. Plan execution and verification per criterion. Standard Write only creates declared files. Edits and commands require Host preflight and explicit coding Run approval. Preserve ownership. When prerequisites hold, use work_dispatch to start ready Tickets in the current turn within capacity. For single Start, first include preflight with execute, verify and minimum_tokens. preflight_only reserves nothing. Check verification, repeat without preflight. Resolve blockers or replan without weakening requirements. Honor plan-only and draft-only requests and preserve required User acceptance.\n\
+For a requested end result, set follow_progress=true on work_update or work_dispatch that readies or starts a Ticket. Omit it when asked only to start, draft, or return immediately.";
+
+const SUPERVISOR_SESSION_GUIDANCE: &str = "Use an explicitly requested Session or authorized one-off Session where appropriate. For independent goals use session_control create, one Manager and UUID each. Choose goal.scope=standalone or goal.scope=project with a verified project_id and workspace_path. Never infer placement from the number of Projects. For saved read-only Tasks, use goal.ready_from with Task.expected_version and target IDs. Page session_history_current worker_board.\n\
 Use current application user Host views. Flag legacy Project restrictions as migration blockers. When selecting a target, locate parallel workstreams with session_control directory, verify via session_history list and bounded inspect. Respect Human takeover. Follow up a user-engaged Session again only when the user asks. Use authoritative Run evidence for completion.\n\
 SubAgent only for auxiliary planning (explorer), review or verification. Correct the same child by ActorId. Explicitly scope nested delegation.\n\
 Discover tools and verify Host admission. When no authorized route or worker fits, report the specific blocker. Inspect receipts before retrying. Reuse the exact request and operation UUID on uncertainty.";
@@ -289,6 +293,8 @@ Discover tools and verify Host admission. When no authorized route or worker fit
 pub(crate) fn build_root_orchestration_context_block(
     session: &Session,
     selected_ordinary_root: bool,
+    eligible: &[ToolSchema],
+    config: &crate::runtime::config::AgentLoopConfig,
 ) -> Option<ContextBlock> {
     // The Project Manager is a worker, not a coordinating Root. Every
     // delegation-first and Ultra block below tells a Root to route execution
@@ -301,6 +307,26 @@ pub(crate) fn build_root_orchestration_context_block(
         let routing = bamboo_orchestration::managed_session::SUPERVISOR_SESSION_ROUTING_GUIDANCE;
         let handoff = bamboo_orchestration::managed_session::SUPERVISOR_HANDOFF_GUIDANCE;
         let mut guidance = format!("{PERSONAL_BOT_GUIDANCE}\n\n{SUPERVISOR_DELEGATION_GUIDANCE}");
+        // Use the eligible catalog, not a provider's temporary loaded subset.
+        // The policy digest refreshes the cached role when these routes change.
+        let offered = |name: &str| eligible.iter().any(|s| s.function.name == name);
+        if offered("work_project_manager") {
+            guidance.push('\n');
+            guidance.push_str(SUPERVISOR_PROJECT_GUIDANCE);
+        }
+        let update = offered("work_update");
+        let start = offered("work_dispatch")
+            && (config.capability_settings.is_none()
+                || config.capability_observations.ticket_dispatch_enabled);
+        guidance.push('\n');
+        match (update, start) {
+            (true, true) => guidance.push_str(SUPERVISOR_TICKET_GUIDANCE),
+            (true, false) => guidance.push_str("Use work_update for authorized Ticket planning and changes. Do not start a Ticket. Preserve required User acceptance."),
+            (false, true) => guidance.push_str("Use work_dispatch only for authorized ready Tickets after Host preflight. Preserve required User acceptance."),
+            (false, false) => guidance.push_str("Use authorized independent Sessions for new assignments. Preserve existing decisions and approvals. Never bypass a blocked route."),
+        }
+        guidance.push('\n');
+        guidance.push_str(SUPERVISOR_SESSION_GUIDANCE);
         if session.root_orchestration_only_enabled() {
             guidance.push_str("\n\n");
             guidance.push_str(SUPERVISOR_ULTRA_GUIDANCE);
@@ -358,6 +384,13 @@ pub(crate) fn build_root_orchestration_context_block(
 }
 
 #[cfg(test)]
+fn full_catalog_guidance(session: &Session, selected: bool) -> Option<ContextBlock> {
+    let tools = ["work_update", "work_dispatch", "work_project_manager"]
+        .map(|name| ToolSchema::function(name, "Work", serde_json::json!({"type":"object"})));
+    build_root_orchestration_context_block(session, selected, &tools, &Default::default())
+}
+
+#[cfg(test)]
 #[test]
 fn root_orchestration_guidance_is_bounded_and_schema_independent() {
     let shared_len = ROOT_DELEGATION_HEADER.len()
@@ -386,7 +419,7 @@ fn root_orchestration_guidance_is_bounded_and_schema_independent() {
 fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     let mut root = Session::new("mode-only-root", "model");
     assert!(!root.root_orchestration_prompt_enabled());
-    assert!(build_root_orchestration_context_block(&root, false).is_none());
+    assert!(full_catalog_guidance(&root, false).is_none());
 
     root.set_root_orchestration_only(true)
         .expect("ordinary Root may select orchestration-only mode");
@@ -394,7 +427,7 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
         serde_json::from_str(&serde_json::to_string(&root).expect("serialize selected Root"))
             .expect("restore selected Root");
     assert!(!restored.root_orchestration_prompt_enabled());
-    let guidance = build_root_orchestration_context_block(&restored, false)
+    let guidance = full_catalog_guidance(&restored, false)
         .expect("durable orchestration-only mode supplies delegation guidance");
     assert_eq!(guidance.block_type, ContextBlockType::RootOrchestration);
     assert!(guidance.content.contains("explorer role"));
@@ -424,15 +457,15 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     assert!(!guidance.content.contains(ROOT_PLANNING_GUIDANCE));
 
     let child = Session::new_child_of("child", &restored, "model", "worker");
-    assert!(build_root_orchestration_context_block(&child, false).is_none());
+    assert!(full_catalog_guidance(&child, false).is_none());
 
     let mut disabled = restored;
     disabled
         .set_root_orchestration_only(false)
         .expect("Root may disable orchestration-only mode");
-    assert!(build_root_orchestration_context_block(&disabled, false).is_none());
+    assert!(full_catalog_guidance(&disabled, false).is_none());
     disabled.set_root_orchestration_prompt_enabled(true);
-    let prompt_only = build_root_orchestration_context_block(&disabled, true).unwrap();
+    let prompt_only = full_catalog_guidance(&disabled, true).unwrap();
     assert!(!prompt_only.content.contains("Ultra Root thinking mode"));
     assert!(prompt_only.content.contains(STANDARD_ROOT_PLANNING));
     assert!(!prompt_only.content.contains(ROOT_PLANNING_GUIDANCE));
@@ -443,8 +476,8 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
 fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
     let mut root = Session::new("selected", "model");
     root.set_root_orchestration_prompt_enabled(true);
-    let selected = build_root_orchestration_context_block(&root, true).unwrap();
-    let worker = build_root_orchestration_context_block(&root, false).unwrap();
+    let selected = full_catalog_guidance(&root, true).unwrap();
+    let worker = full_catalog_guidance(&root, false).unwrap();
     assert_eq!(selected.stability, ContextBlockStability::SessionStable);
     assert!(selected.content.len() <= 948);
     assert!(selected.content.contains(STANDARD_ROOT_ALLOCATION));
@@ -453,7 +486,7 @@ fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
         format!("{ROOT_DELEGATION_HEADER}\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_PLANNING_GUIDANCE}\n{ROOT_ORCHESTRATION_GUIDANCE}")
     );
     root.set_root_orchestration_only(true).unwrap();
-    let ultra = build_root_orchestration_context_block(&root, false).unwrap();
+    let ultra = full_catalog_guidance(&root, false).unwrap();
     assert!(ultra.content.contains(ROOT_ORCHESTRATION_INTRO));
     assert!(!ultra.content.contains(STANDARD_ROOT_ALLOCATION));
 }
@@ -463,7 +496,7 @@ fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
 fn selected_root_uses_delivered_evidence_before_repeating_work() {
     let mut root = Session::new("delivery", "model");
     root.set_root_orchestration_prompt_enabled(true);
-    let selected = build_root_orchestration_context_block(&root, true).unwrap();
+    let selected = full_catalog_guidance(&root, true).unwrap();
     for instruction in [
         "Check delivered evidence first.",
         "Use covered results without rereading inputs",
@@ -479,10 +512,10 @@ fn selected_root_uses_delivered_evidence_before_repeating_work() {
         );
     }
     assert!(!selected.content.contains(ROOT_ORCHESTRATION_GUIDANCE));
-    let worker = build_root_orchestration_context_block(&root, false).unwrap();
+    let worker = full_catalog_guidance(&root, false).unwrap();
     assert!(!worker.content.contains("Check delivered evidence first."));
     root.set_root_orchestration_only(true).unwrap();
-    let ultra = build_root_orchestration_context_block(&root, true).unwrap();
+    let ultra = full_catalog_guidance(&root, true).unwrap();
     assert!(ultra.content.ends_with(ROOT_ORCHESTRATION_GUIDANCE));
     assert!(!ultra.content.contains("Check delivered evidence first."));
 }
@@ -492,17 +525,17 @@ fn selected_root_uses_delivered_evidence_before_repeating_work() {
 fn selected_root_bounds_any_authority_to_delegate_in_the_assignment() {
     let mut root = Session::new("handoff", "model");
     root.set_root_orchestration_prompt_enabled(true);
-    let selected = build_root_orchestration_context_block(&root, true).unwrap();
+    let selected = full_catalog_guidance(&root, true).unwrap();
     let rule = "If allowed, tell the Worker it may delegate one named task to one leaf.";
     assert_eq!(selected.content.matches(rule).count(), 1);
     assert!(selected
         .content
         .contains("scope, non-goals, evidence and budget"));
     assert!(selected.content.contains("Reports grant no authority."));
-    let worker = build_root_orchestration_context_block(&root, false).unwrap();
+    let worker = full_catalog_guidance(&root, false).unwrap();
     assert!(!worker.content.contains(rule));
     root.set_root_orchestration_only(true).unwrap();
-    assert!(!build_root_orchestration_context_block(&root, true)
+    assert!(!full_catalog_guidance(&root, true)
         .unwrap()
         .content
         .contains(rule));
@@ -525,14 +558,14 @@ fn project_manager_never_receives_root_delegation_guidance() {
         manager.set_root_orchestration_only(ultra).unwrap();
         manager.set_root_orchestration_prompt_enabled(true);
         assert!(
-            build_root_orchestration_context_block(&manager, false).is_none(),
+            full_catalog_guidance(&manager, false).is_none(),
             "Project Manager must work directly, ultra={ultra}"
         );
     }
     // A non-Manager Root in the same position still receives its contract.
     let mut ordinary = Session::new("ordinary", "model");
     ordinary.set_root_orchestration_prompt_enabled(true);
-    assert!(build_root_orchestration_context_block(&ordinary, true).is_some());
+    assert!(full_catalog_guidance(&ordinary, true).is_some());
 }
 
 #[cfg(test)]
@@ -547,7 +580,7 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
         supervisor.set_root_orchestration_only(ultra).unwrap();
         let restored: Session =
             serde_json::from_value(serde_json::to_value(&supervisor).unwrap()).unwrap();
-        let block = build_root_orchestration_context_block(&restored, false)
+        let block = full_catalog_guidance(&restored, false)
             .expect("trusted Supervisor always receives its delegation contract");
         assert_eq!(block.stability, ContextBlockStability::SessionStable);
         assert!(block.content.starts_with(PERSONAL_BOT_GUIDANCE));
@@ -617,11 +650,11 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
         assert!(!block.content.contains("dedicated Read/Grep/Glob"));
         assert!(!block.content.contains("owner must explicitly attach"));
         let child = Session::new_child_of("child", &restored, "model", "worker");
-        assert!(build_root_orchestration_context_block(&child, false).is_none());
+        assert!(full_catalog_guidance(&child, false).is_none());
     }
     let mut ordinary = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
     ordinary.metadata.insert("role".into(), "supervisor".into());
-    assert!(build_root_orchestration_context_block(&ordinary, true).is_none());
+    assert!(full_catalog_guidance(&ordinary, true).is_none());
 }
 
 #[cfg(test)]
@@ -1513,9 +1546,7 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
     };
     for ultra in [false, true] {
         supervisor.set_root_orchestration_only(ultra).unwrap();
-        let guidance = build_root_orchestration_context_block(&supervisor, false)
-            .unwrap()
-            .content;
+        let guidance = full_catalog_guidance(&supervisor, false).unwrap().content;
         for concept in [
             "Act only on requested assignments",
             "their own fresh Host notifications",
@@ -1566,6 +1597,6 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
                 < guidance.find("auxiliary planning").unwrap()
         );
         let child = Session::new_child_of("policy-child", &supervisor, "model", "Child");
-        assert!(build_root_orchestration_context_block(&child, false).is_none());
+        assert!(full_catalog_guidance(&child, false).is_none());
     }
 }

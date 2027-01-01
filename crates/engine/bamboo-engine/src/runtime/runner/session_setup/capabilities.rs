@@ -387,7 +387,10 @@ impl<'a> RequestRoutes<'a> {
         {
             return None;
         }
-        let hint = match self.route("SubAgent", Some("chat")) {
+        let creator = self
+            .policy
+            .ticket_action(self.route("SubAgent", Some("chat")), false);
+        let hint = match creator {
             Callable => "For work needing separate tracking, later follow-up, or handoff, call SubAgent with role=ticket-creator and wait for its Ticket receipt.",
             Discoverable if self.fallback => "For work needing separate tracking, later follow-up, or handoff, call discover_capabilities with query=SubAgent to load it, then use SubAgent with role=ticket-creator and wait for its Ticket receipt.",
             Discoverable => "For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Ticket receipt.",
@@ -471,11 +474,18 @@ impl<'a> RequestRoutes<'a> {
                 "session_control.create": self.route("session_control", Some("create")),
                 "session_control.followup": self.route("session_control", Some("followup")),
                 "session_message.send": self.route("session_message", Some("send")),
-                "work_dispatch": self.route("work_dispatch", None),
-                "work_update": self.route("work_update", None),
-                "work_review": self.route("work_review", None),
-                "work_project_manager": self.route("work_project_manager", None),
             });
+            for name in [
+                "work_dispatch",
+                "work_update",
+                "work_review",
+                "work_project_manager",
+            ] {
+                let route = self.route(name, None);
+                if route != Unavailable {
+                    facts["main_execution"][name] = json!(route);
+                }
+            }
             // An absent dispatch tool already rules out every action on it.
             let dispatch = self.exposure("work_dispatch", None);
             if dispatch != Unavailable {
