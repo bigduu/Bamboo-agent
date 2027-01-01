@@ -483,7 +483,7 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             for phrase in [
                 "Follow user limits and assignments",
                 "within budget",
-                "exact reply fields",
+                "Ask for a brief answer with key evidence.",
             ] {
                 assert!(note.content.contains(phrase), "{phrase}");
             }
@@ -495,11 +495,13 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
                 assert!(note.content.contains(BRANCH));
                 assert!(note.content.contains(SERIAL));
                 assert!(note.content.contains("authorized SubAgent chat"));
-                assert!(note.content.contains("only those fields or a blocker"));
+                assert!(note.content.contains("Pass scope and entry."));
                 assert!(note.content.contains("Reuse a suitable member"));
                 assert!(note.content.contains("Check gaps or conflicts"));
                 assert!(!wire.iter().any(|row| row.content.contains(COST)));
             }
+            assert!(!note.content.contains("exact reply fields"));
+            assert!(!note.content.contains("only those fields"));
             assert!(!note.content.contains("delegate one now"));
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(MARKER)));

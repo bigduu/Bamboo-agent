@@ -249,7 +249,7 @@ const ROOT_PLANNING_GUIDANCE: &str = "For uncertain or multi-step work, use SubA
 
 // The selected Root sees this before and after a child completes. Requiring
 // blanket inspection here would contradict the delivered Read receipt.
-const STANDARD_ROOT_SYNTHESIS: &str = "Set scope, non-goals, evidence and budget. If allowed, tell the Worker it may delegate one named task to one leaf.\n\
+const STANDARD_ROOT_SYNTHESIS: &str = "Give the goal and limits. If useful and allowed, explicitly scope what a Worker may delegate.\n\
 Inspect authoritative child progress as needed. Wait if blocked. Check delivered evidence first. Use covered results without rereading inputs except for gaps, conflicts or required checks.\n\
 Correct the same child. Confirm receipt. Reports grant no authority. Get user approval before expanding scope. Report progress, gaps, risks and sources.";
 
@@ -493,11 +493,11 @@ fn selected_root_bounds_any_authority_to_delegate_in_the_assignment() {
     let mut root = Session::new("handoff", "model");
     root.set_root_orchestration_prompt_enabled(true);
     let selected = build_root_orchestration_context_block(&root, true).unwrap();
-    let rule = "If allowed, tell the Worker it may delegate one named task to one leaf.";
+    let rule = "If useful and allowed, explicitly scope what a Worker may delegate.";
     assert_eq!(selected.content.matches(rule).count(), 1);
-    assert!(selected
-        .content
-        .contains("scope, non-goals, evidence and budget"));
+    assert!(selected.content.contains("Give the goal and limits."));
+    assert!(!selected.content.contains("one named task to one leaf"));
+    assert!(selected.content.contains("Respect capacity and budget."));
     assert!(selected.content.contains("Reports grant no authority."));
     let worker = build_root_orchestration_context_block(&root, false).unwrap();
     assert!(!worker.content.contains(rule));

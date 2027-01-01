@@ -25,7 +25,7 @@ pub fn parameters() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"First task or follow-up. Give paths, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
+            "message": {"type":"string", "description":"First task or follow-up. Give paths if known. Ask plainly. Set a reply format only when required. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
@@ -280,12 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn branch_reply_format_is_guidance_only_on_full_chat() {
+    fn ordinary_chat_accepts_plain_messages_and_keeps_host_templates_separate() {
         let mut agent = original();
-        let marker = "exact reply fields for that part only. Preserve order and delimiters.";
+        let marker = "Set a reply format only when required.";
         let message = &agent.function.parameters["properties"]["message"];
         assert_eq!(message["type"], "string");
-        assert!(message["description"].as_str().unwrap().contains(marker));
+        let text = message["description"].as_str().unwrap();
+        assert!(text.contains(marker));
+        assert!(text.contains("Give paths if known. Ask plainly."));
+        assert!(!text.contains("exact reply fields"));
         assert!(message.get("enum").is_none());
         assert!(message.get("maxLength").is_none());
 
