@@ -13,6 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::runtime::config::AgentLoopConfig;
 
+mod condition_wait;
 mod peer_reply;
 
 const MODEL: &str = "fixture-model";

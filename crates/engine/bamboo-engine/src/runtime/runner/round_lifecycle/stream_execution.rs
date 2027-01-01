@@ -62,7 +62,7 @@ use sha2::{Digest, Sha256};
 
 use super::context_preparation::{ProviderPreparedTokenCounter, RoundPreparation};
 use super::{
-    request_tool_policy, request_tool_schemas_for_loading_mode, select_request_tool_schemas,
+    project_request_tools, request_tool_policy, select_request_tool_schemas,
     PromptMemoryExposureFrame, RoundRecoveryPolicy, RoundToolDispatch,
 };
 
@@ -1145,11 +1145,12 @@ impl<'a> RequestProjection<'a> {
             request_tool_policy(llm.as_ref(), model, required_tool).await?;
         let effective_tool_schemas =
             select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
-        let wire_schemas = request_tool_schemas_for_loading_mode(
+        let wire_schemas = project_request_tools(
             &shadow,
             effective_tool_schemas.as_ref(),
             loading_mode,
             true,
+            Some((config, &selection)),
         );
         let (envelope, history) = build_request_envelope_with_context_hashes(
             &mut shadow,
@@ -1443,6 +1444,27 @@ fn has_recent_team_turn(messages: &[Message]) -> bool {
             Role::User => team_outcome(msg),
             _ => false,
         })
+}
+
+pub(super) fn can_defer_condition_wait(session: &Session, config: &AgentLoopConfig) -> bool {
+    // Leave room to use the discovered definition on a later tool round.
+    let (round, calls) = session
+        .agent_runtime_state
+        .as_ref()
+        .map_or((0, 0), |state| {
+            (state.round.current_round, state.round.total_tool_calls)
+        });
+    config
+        .run_budget
+        .max_rounds
+        .is_none_or(|n| round.saturating_add(1) < n)
+        && config
+            .run_budget
+            .max_tool_calls
+            .is_none_or(|n| calls.saturating_add(1) < n)
+        && session.allows_model_tool_execution("SubAgent")
+        && crate::session_app::child_session::shared_brief::ordinary_root(session)
+        && ordinary_projection_root(session, config)
 }
 
 fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
@@ -3061,11 +3083,12 @@ async fn execute_prepared_stream(
         let tool_schemas = effective_schemas.as_ref();
         // Keep only the winning projection across refits. A borrowed view
         // means the dispatch catalog itself is the exact wire representation.
-        let projected = match request_tool_schemas_for_loading_mode(
+        let projected = match project_request_tools(
             session,
             tool_schemas,
             loading_mode,
             task_split.is_none(),
+            Some((config, &selection)),
         ) {
             Cow::Borrowed(_) => None,
             Cow::Owned(schemas) => Some(schemas),
