@@ -12,6 +12,8 @@ pub(super) struct Revision {
     pub(super) number: u32,
     inputs: BTreeMap<usize, u32>,
     pub(super) needs_review: bool,
+    // Reconstructed only from an authenticated, replayable Host write.
+    pub(super) host_verified: bool,
 }
 
 pub(super) struct Refresh {
@@ -95,6 +97,11 @@ impl Wave<'_> {
                 invalid.insert(i);
             }
         }
+        self.include_dependents(&mut invalid);
+        Some(invalid)
+    }
+
+    pub(super) fn include_dependents(&self, invalid: &mut BTreeSet<usize>) {
         loop {
             let before = invalid.len();
             for (&i, row) in &self.results {
@@ -103,7 +110,7 @@ impl Wave<'_> {
                 }
             }
             if before == invalid.len() {
-                return Some(invalid);
+                return;
             }
         }
     }
@@ -194,6 +201,7 @@ impl Wave<'_> {
             number,
             inputs,
             needs_review: amendment || invalid.contains(&index),
+            host_verified: false,
         };
         self.results.insert(index, result);
         Some(())

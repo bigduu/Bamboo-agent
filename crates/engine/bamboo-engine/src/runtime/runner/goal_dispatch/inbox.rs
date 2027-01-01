@@ -316,14 +316,19 @@ pub(super) fn fold_history<'a>(
             continue;
         }
         let calls = intent.tool_calls.as_deref()?;
-        // Only a single successful, replayable Host status write can end
-        // the review. Any additional input gives control back to the Manager.
-        if let ([call], [receipt]) = (calls, tail) {
+        // Only the latest write can publish. Earlier partial writes may
+        // precede a targeted correction and carry their verified revisions.
+        if let ([call], [receipt, more @ ..]) = (calls, tail) {
             if call.function.name == "Task" {
-                let check = verification::check(session, &wave, true)?;
-                return check
-                    .confirmed(session, call, receipt)
-                    .then_some(State::Provisional(wave, check));
+                if more.is_empty() && review.is_none() {
+                    let check = verification::check(session, &wave, true)?;
+                    return check
+                        .confirmed(session, call, receipt)
+                        .then_some(State::Provisional(wave, check));
+                }
+                verification::replay_partial(session, &mut wave, call, receipt)?;
+                history = more;
+                continue;
             }
         }
         let expected = wave.ready()?;

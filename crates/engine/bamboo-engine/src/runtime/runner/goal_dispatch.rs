@@ -578,7 +578,9 @@ pub(super) async fn next(
     }
     let wave = match fold(session)? {
         State::Ready(wave) => wave,
-        State::Provisional(wave, check) if native_task(session, executor, schemas) => {
+        State::Provisional(wave, check)
+            if check.report.is_some() && native_task(session, executor, schemas) =>
+        {
             wave.verify_latest(config, session).await?;
             return Some(Next::Verified(check.publish(session, config).await?));
         }
@@ -810,6 +812,35 @@ mod tests {
     }
 
     #[test]
+    fn partial_review_excludes_correct_sums_of_unverified_inputs() {
+        for first in ["exact=4", "manual review"] {
+            let root = assigned_with_rules(true, [first, "exact=3", "sum_i64"]);
+            let call = snapshot_call(&root).unwrap();
+            let args = serde_json::from_str(&call.function.arguments).unwrap();
+            let plan = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
+            let mut wave = Wave {
+                plan: &plan,
+                dispatch: Dispatch {
+                    mode: "ready".into(),
+                    rework: vec![],
+                },
+                key: "job".into(),
+                results: BTreeMap::new(),
+            };
+            wave.accept(0, result("child-a", "2", false)).unwrap();
+            wave.accept(1, result("child-b", "3", false)).unwrap();
+            wave.accept(2, result("child-c", "5", false)).unwrap();
+            let check = verification::check(&root, &wave, false).unwrap();
+            assert!(check.report.is_none());
+            let args: Value = serde_json::from_str(&check.update.function.arguments).unwrap();
+            assert_eq!(args["updates"].as_array().unwrap().len(), 1);
+            assert_eq!(args["updates"][0]["id"], plan.items[1].id);
+            wave.results.get_mut(&1).unwrap().text = "4".into();
+            assert!(verification::check(&root, &wave, false).is_none());
+        }
+    }
+
+    #[test]
     fn verification_needs_explicit_intent_current_inputs_and_a_confirmed_task_write() {
         let manager = |verify| {
             let root = assigned_with_verification(verify);
@@ -835,7 +866,7 @@ mod tests {
         assert!(verification::check(&manager(false).0, &wave, false).is_none());
         assert!(verification::check(&root, &wave, true).is_none());
         let verified = verification::check(&root, &wave, false).unwrap();
-        let report: Value = serde_json::from_str(&verified.report).unwrap();
+        let report: Value = serde_json::from_str(verified.report.as_deref().unwrap()).unwrap();
         assert_eq!(report["target_results"], json!({"sum":"5"}));
         assert_eq!(report["host_verified_tasks"], 3);
 
@@ -890,7 +921,10 @@ mod tests {
         assert!(verification::check(&root, &wave, false).is_none());
         wave.plan = &plan;
         wave.results.get_mut(&2).unwrap().text = "6".into();
-        assert!(verification::check(&root, &wave, false).is_none());
+        assert!(verification::check(&root, &wave, false)
+            .unwrap()
+            .report
+            .is_none());
         wave.results.get_mut(&2).unwrap().text = "5".into();
         wave.amend(0, result("child-a", "2", true)).unwrap();
         assert!(verification::check(&root, &wave, false).is_none());
@@ -992,7 +1026,7 @@ mod tests {
         let replay = verified();
         assert_eq!(
             verified().publish(&root, &config).await.unwrap(),
-            replay.report
+            replay.report.as_deref().unwrap()
         );
         // Interleave a second committed result with the two Host checks.
         let current = store.load_session(&workers[0].id).await.unwrap().unwrap();
