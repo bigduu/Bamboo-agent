@@ -83,14 +83,18 @@ async fn eof_signals_disconnect_independently_of_the_response_stream() {
 
 #[derive(clap::Args)]
 pub struct AcpArgs {
-    /// Bamboo settings directory. Also stores sessions unless --isolated is set.
+    /// Bamboo settings directory. Also stores sessions unless --isolated or --session-dir is set.
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
     /// Keep sessions separate from the selected Bamboo settings. Temporary unless --session-dir is set.
     #[arg(long, conflicts_with = "protect_workspace_originals")]
     isolated: bool,
-    /// Retain isolated sessions for session/resume. Supply an empty private directory on first use.
-    #[arg(long, requires = "isolated", value_name = "ABSOLUTE_PRIVATE_DIR")]
+    /// Persist sessions for session/resume. Implies --isolated. Use an empty private directory on first use.
+    #[arg(
+        long,
+        conflicts_with = "protect_workspace_originals",
+        value_name = "ABSOLUTE_PRIVATE_DIR"
+    )]
     session_dir: Option<PathBuf>,
     /// Model ID, optionally prefixed with its Bamboo provider and a colon.
     #[arg(long)]
@@ -215,10 +219,12 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
 /// The CLI binds the environment inherited by child processes before Host
 /// startup. Keep the directory alive through shutdown.
 pub async fn serve_with_data_binding(
-    args: AcpArgs,
+    mut args: AcpArgs,
     data_dir: PathBuf,
     bind: fn(&Path),
 ) -> Result<(), String> {
+    // Both spellings must use the same directory checks and settings exclusions.
+    args.isolated |= args.session_dir.is_some();
     let settings_root = args.isolated.then(|| data_dir.clone());
     let persistent = args
         .session_dir
