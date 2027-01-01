@@ -12,6 +12,7 @@ use bamboo_domain::{
 use bamboo_orchestration::session_capabilities::{
     Availability::Callable, SessionCapabilities, SessionRole,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
 

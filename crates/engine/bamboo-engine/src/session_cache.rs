@@ -187,19 +187,25 @@ impl BoardFinding {
 }
 
 impl SessionCacheEntry {
-    pub fn unseen_finding(self, worker: &Session, revision: u64) -> Option<BoardFinding> {
+    pub fn acknowledged_finding(&self, worker: &Session) -> Option<u64> {
         let scope = bamboo_domain::DerivedSessionScope::for_session(worker)?;
-        let generation = *scope.generation();
-        if revision == 0
-            || bamboo_domain::DerivedSessionScope::for_session(&self.read())? != scope
-            || self
-                .board_finding
-                .load()
-                .as_deref()
-                .is_some_and(|(g, r)| *g == generation && *r >= revision)
-        {
+        if bamboo_domain::DerivedSessionScope::for_session(&self.read())? != scope {
             return None;
         }
+        Some(
+            self.board_finding
+                .load()
+                .as_deref()
+                .filter(|(generation, _)| generation == scope.generation())
+                .map_or(0, |(_, revision)| *revision),
+        )
+    }
+
+    pub fn unseen_finding(self, worker: &Session, revision: u64) -> Option<BoardFinding> {
+        if revision <= self.acknowledged_finding(worker)? {
+            return None;
+        }
+        let generation = *bamboo_domain::DerivedSessionScope::for_session(worker)?.generation();
         Some(BoardFinding {
             entry: self,
             generation,

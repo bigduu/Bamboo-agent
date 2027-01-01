@@ -1,6 +1,7 @@
 //! Small current-state board for one durable task tree. It never grants work,
 //! tools or approval. Writes serialize with ancestry changes and preserve a
 //! bounded audit trail without copying board text into Session snapshots.
+mod finding_index;
 mod lifecycle;
 use super::*;
 use bamboo_domain::{ActorSession, SessionCallerReference};
@@ -115,6 +116,9 @@ struct Scope {
 
 #[derive(Serialize, Deserialize)]
 struct Board {
+    // Keep first for the bounded optional probe. Never trust an old projection on writes.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    finding_index: Option<finding_index::FindingIndex>,
     scope: Scope,
     revision: u64,
     current: BTreeMap<String, Note>,
@@ -400,6 +404,7 @@ impl SessionStoreV2 {
             let mut board = loaded
                 .filter(|b| b.scope == scope)
                 .unwrap_or_else(|| Board {
+                    finding_index: None,
                     scope,
                     revision: 0,
                     current: BTreeMap::new(),
@@ -408,6 +413,7 @@ impl SessionStoreV2 {
                 });
             let result = apply(&mut board)?;
             if write {
+                board.finding_index = finding_index::FindingIndex::project(&board);
                 durable_atomic_write_blocking(&path, &serde_json::to_vec(&board)?, |_| Ok(()))?;
             }
             Ok(result)

@@ -2,6 +2,8 @@ use super::*;
 use bamboo_domain::{PermissionMode, SessionMessageBody, SessionMessageContent, SessionMessageId};
 use serde_json::json;
 
+mod wire;
+
 fn worker() -> Session {
     let parent = Session::new("parent", "model");
     let mut worker = Session::new_child_of("worker", &parent, "model", "Worker");
@@ -21,9 +23,8 @@ fn worker() -> Session {
     worker
 }
 
-#[test]
-fn board_notice_only_with_usable_search_and_a_constant_size_revision_hint() {
-    let mut tool = ToolSchema::function(
+fn board_schema() -> ToolSchema {
+    ToolSchema::function(
         TOOL,
         "",
         json!({
@@ -34,7 +35,12 @@ fn board_notice_only_with_usable_search_and_a_constant_size_revision_hint() {
                 "after":{"type":"integer","minimum":0}
             }
         }),
-    );
+    )
+}
+
+#[test]
+fn board_notice_only_with_usable_search_and_a_constant_size_revision_hint() {
+    let mut tool = board_schema();
     assert!(searchable(std::slice::from_ref(&tool)));
     assert!(!searchable(&[]));
     assert!(!searchable(&[tool.clone(), tool.clone()]));
