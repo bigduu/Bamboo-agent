@@ -40,6 +40,8 @@ For project work, you can ask the same conversation to coordinate separate sessi
 
 The default Supervisor coordinates your projects and sessions in this Bamboo instance. Each execution session uses its own tools and permissions. Review pending approvals, ask for missing evidence and decide whether to accept the work.
 
+For a saved read-only Goal with `goal.ready_from.verify_results=true`, the Host can deliver verified values such as `PASS total=42` directly from Inbox receipts. This skips a Supervisor model call when the turn contains only eligible results. A mismatch still needs review. A passing check grants no approval.
+
 **[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
 
 [Open the default Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [Read session history](./docs/guides/supervisor-current-user-history.md) · [Two-project recovery test](./docs/testing/test-groups.md#two-project-recovery)

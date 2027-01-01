@@ -430,6 +430,7 @@ pub(crate) async fn request_tool_schemas_for_session(
     request_tool_schemas_for_loading_mode(session, eligible.as_ref(), mode, true).into_owned()
 }
 
+#[derive(Default)]
 pub(super) struct RoundToolDispatch {
     /// Chosen by this activation, never derived from a provider call ID.
     pub host_tool_origin: Option<&'static str>,
@@ -442,6 +443,30 @@ pub(super) struct RoundToolDispatch {
     /// Request-local projection. Never carried into a later provider round.
     pub peer_reply: Option<super::session_setup::capabilities::PeerReplyOffer>,
     pub selection: RequestToolSelection,
+}
+
+impl RoundLlmExecutionOutput {
+    /// A local decision still passes the same suspension and terminal gates.
+    /// No provider request or provider usage was created.
+    pub(super) fn host(
+        stream_output: StreamHandlingOutput,
+        tool_dispatch: RoundToolDispatch,
+    ) -> Self {
+        Self {
+            stream_output,
+            tool_dispatch,
+            restore: Default::default(),
+            standalone_supervisor_spawn: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            attempt_usage: Default::default(),
+            terminal_validation_error: None,
+            output_limit_recovery: None,
+            can_resume_truncated_messages: false,
+            output_truncated: false,
+            host_gold_attempt: None,
+        }
+    }
 }
 
 pub(crate) struct RoundLlmExecutionOutput {

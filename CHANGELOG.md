@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Deliver verified read-only Goal results directly from the Supervisor Inbox
+  when a turn contains only eligible receipts (#5579).
 - Run `bamboo acp --isolated` for scheduled jobs that need existing provider
   settings and a fresh session history for each connection (#5560).
 - Let owners opt a project goal into time-limited, read-only monitoring

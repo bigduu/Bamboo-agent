@@ -517,3 +517,47 @@ fn mixed_visible_delivery_survives_restart_without_resending_the_goal() {
         .push_str(" changed");
     assert_eq!(read(&restarted).pending_goal_reports(&restarted).len(), 1);
 }
+
+#[test]
+fn only_fresh_admitted_verified_goals_can_skip_supervisor_inference() {
+    use crate::runtime::runner::loop_execution::{
+        delivery_for_replay, direct_goal_for_replay as direct,
+    };
+    let mut s = parent();
+    let mut event = dispatch(&mut s, 1);
+    let call = &mut s.messages[1].tool_calls.as_mut().unwrap()[0];
+    let mut args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+    args["goal"] = json!({"scope":"standalone","ready_from":{"task_version":1,"targets":["J"],"verify_results":true}});
+    call.function.arguments = args.to_string();
+    let payload = json!({"host_verified_tasks":10,"target_results":{"J":"707"}});
+    let SessionMessageBody::RuntimeInstruction(ref mut instruction) = event.body else {
+        unreachable!()
+    };
+    let reference =
+        RootFinalMessageReference::capture(&Message::assistant(payload.to_string(), None)).unwrap();
+    instruction.data.as_mut().unwrap()["final_message"] = json!(reference);
+    instruction.provider_message = Some(bamboo_domain::SessionProviderMessage {
+        content: instruction.content.clone().unwrap(),
+        metadata: serde_json::Map::from_iter([("verified_goal_result_v1".into(), payload)]),
+        never_compress: false,
+    });
+    let mut stale = s.clone();
+    let mut wrong = event.clone();
+    if let SessionMessageBody::RuntimeInstruction(body) = &mut wrong.body {
+        body.data.as_mut().unwrap()["inputs"][0]["generation"] = json!(2);
+    }
+    let stale_batch = admit(&mut stale, vec![wrong]);
+    assert!(direct(&stale, &stale_batch).is_none());
+    let notices = admit(&mut s, vec![event]);
+    assert_eq!(direct(&s, &notices).as_deref(), Some("PASS J=707"));
+    let mut mixed = notices.clone();
+    mixed.push(Message::user("Stop and inspect."));
+    assert!(direct(&s, &mixed).is_none());
+    let display = delivery_for_replay(&s, &notices);
+    assert_eq!(display.content, "PASS J=707");
+    s.add_message(display);
+    assert!(direct(&s, &notices).is_none());
+    assert!(WorkerBoard::read(&s, s.messages.len())
+        .pending_goal_reports(&s)
+        .is_empty());
+}

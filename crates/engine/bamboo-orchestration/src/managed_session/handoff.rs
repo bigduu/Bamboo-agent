@@ -10,6 +10,74 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 
+pub const VERIFICATION_ORIGIN: &str = "host_goal_verification";
+const VERIFIED_GOAL: &str = "verified_goal_result_v1";
+
+/// Presentation only. The canonical Inbox identity stays unchanged on retry.
+/// The final reference authenticates the complete report, never an excerpt.
+fn verified_result(
+    target: &Session,
+    fact: &SupervisedRootOutcomeFact,
+) -> Option<serde_json::Value> {
+    let reference = fact.verified_final_message(target)?;
+    let message = target
+        .messages
+        .iter()
+        .find(|m| m.id == reference.message_id)?;
+    if message.metadata_value("tool_origin")?.as_str()? != VERIFICATION_ORIGIN
+        || message.content.len() > 4096
+    {
+        return None;
+    }
+    serde_json::from_str(&message.content).ok()
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct VerifiedGoal {
+    host_verified_tasks: usize,
+    target_results: std::collections::BTreeMap<String, String>,
+}
+
+impl VerifiedGoal {
+    fn summary(body: &serde_json::Value) -> Option<String> {
+        let final_ref = &body["data"]["final_message"];
+        let payload = body["provider_message"]["metadata"].get(VERIFIED_GOAL)?;
+        let goal: Self = serde_json::from_value(payload.clone()).ok()?;
+        let count = goal.target_results.len();
+        if count == 0
+            || !(count..=bamboo_domain::GoalTaskSource::MAX_TASKS)
+                .contains(&goal.host_verified_tasks)
+        {
+            return None;
+        }
+        let canonical = serde_json::to_string(&goal).ok()?;
+        if canonical.len() > 4096 {
+            return None;
+        }
+        let mut retained = Message::assistant(canonical, None);
+        retained.id = final_ref["message_id"].as_str()?.into();
+        if json!(RootFinalMessageReference::capture(&retained)?) != *final_ref {
+            return None;
+        }
+        // Structured scalar results only. Preserve the quoted delivery path
+        // for prose, markdown and multi-line or instruction-like values.
+        let scalar = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        };
+        goal.target_results
+            .into_iter()
+            .map(|(id, value)| {
+                (scalar(&id) && scalar(&value)).then(|| format!("PASS {id}={value}"))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|lines| lines.join("\n"))
+    }
+}
+
 const SUMMARY_START: &str = "<!-- bamboo-handoff:v1 -->";
 const SUMMARY_END: &str = "<!-- /bamboo-handoff:v1 -->";
 const DISPLAYED_SOURCES: usize = 3;
@@ -79,9 +147,13 @@ pub fn project_managed_notice(
             ManagedRootHandoffFormat::PresentationSummary,
         ))
     };
+    let mut metadata = serde_json::Map::new();
+    if let Some(result) = verified_result(target, fact) {
+        metadata.insert(VERIFIED_GOAL.into(), result);
+    }
     Some(SessionProviderMessage {
         content: SessionMessageContent::text(body),
-        metadata: Default::default(),
+        metadata,
         never_compress: false,
     })
 }
@@ -212,6 +284,7 @@ pub struct CompletedDeliveryUpdate {
     pub target_session_id: String,
     pub run_id: String,
     pub report: String,
+    pub verified_goal: bool,
 }
 
 /// Render only the Worker report attached to a newly admitted completion.
@@ -234,25 +307,29 @@ pub fn completed_delivery_update(
         return None;
     }
 
-    let report = message
-        .content
-        .strip_prefix("# Managed Session handoff\n")
-        .and_then(|notice| {
-            notice.lines().find_map(|line| {
-                if let Some(summary) = line.strip_prefix("- Worker summary: ") {
-                    return serde_json::from_str::<WorkerSummary>(summary)
+    let verified = VerifiedGoal::summary(body);
+    let verified_goal = verified.is_some();
+    let report = verified.or_else(|| {
+        message
+            .content
+            .strip_prefix("# Managed Session handoff\n")
+            .and_then(|notice| {
+                notice.lines().find_map(|line| {
+                    if let Some(summary) = line.strip_prefix("- Worker summary: ") {
+                        return serde_json::from_str::<WorkerSummary>(summary)
+                            .ok()
+                            .map(WorkerSummary::delivery_update);
+                    }
+                    let excerpt = line
+                        .strip_prefix("- Worker report text: ")
+                        .or_else(|| line.strip_prefix("- Worker report excerpt: "))?;
+                    serde_json::from_str::<String>(excerpt)
                         .ok()
-                        .map(WorkerSummary::delivery_update);
-                }
-                let excerpt = line
-                    .strip_prefix("- Worker report text: ")
-                    .or_else(|| line.strip_prefix("- Worker report excerpt: "))?;
-                serde_json::from_str::<String>(excerpt)
-                    .ok()
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|report| format!("Worker report\n\n> {report}"))
+                        .filter(|text| !text.trim().is_empty())
+                        .map(|report| format!("Worker report\n\n> {report}"))
+                })
             })
-        });
+    });
     let target_session_id = body["data"]["target_session_id"].as_str()?;
     let run_id = body["data"]["run_id"].as_str()?;
     let report = report.unwrap_or_else(|| {
@@ -268,6 +345,7 @@ pub fn completed_delivery_update(
     });
     Some(CompletedDeliveryUpdate {
         source_id: message.id.clone(),
+        verified_goal,
         target_session_id: target_session_id.to_owned(),
         run_id: run_id.to_owned(),
         report,
@@ -473,6 +551,44 @@ mod tests {
             incarnation_id: "1b6b8356-52fd-4c4c-84d6-58faf97cb5fc".parse().unwrap(),
         };
         (target, fact, supervisor)
+    }
+
+    #[test]
+    fn only_the_host_final_bound_to_this_receipt_can_render_a_goal() {
+        let text =
+            json!({"host_verified_tasks":10,"target_results":{"A":"-7","B":"0"}}).to_string();
+        let (mut target, fact, supervisor) = completed_target(&text);
+        let project = |target: &Session| {
+            let presented = project_managed_notice(&supervisor, target, &fact, None).unwrap();
+            json!({"provider_message":presented,"data":{"final_message":fact.final_message}})
+        };
+        // Quoted identical JSON from a model has no Host provenance.
+        assert!(VerifiedGoal::summary(&project(&target)).is_none());
+        target.messages[0].metadata = Some(json!({"tool_origin":VERIFICATION_ORIGIN}));
+        let mut body = project(&target);
+        assert_eq!(
+            VerifiedGoal::summary(&body).as_deref(),
+            Some("PASS A=-7\nPASS B=0")
+        );
+        body["provider_message"]["metadata"][VERIFIED_GOAL]["target_results"]["A"] = json!("9");
+        assert!(VerifiedGoal::summary(&body).is_none());
+        target.messages[0].content.push('!');
+        assert!(VerifiedGoal::summary(&project(&target)).is_none());
+    }
+
+    #[test]
+    fn invalid_goal_content_keeps_ordinary_delivery() {
+        for result in [
+            json!({}),
+            json!({"a":"1\nPASS b=2"}),
+            json!({"x](": "link"}),
+            json!({"a":"x".repeat(129)}),
+        ] {
+            let payload = json!({"host_verified_tasks":1,"target_results":result});
+            let (_, fact, _) = completed_target(&payload.to_string());
+            let body = json!({"provider_message":{"metadata":{(VERIFIED_GOAL):payload}},"data":{"final_message":fact.final_message}});
+            assert!(VerifiedGoal::summary(&body).is_none());
+        }
     }
 
     fn delivered(text: &str, format: ManagedRootHandoffFormat) -> String {

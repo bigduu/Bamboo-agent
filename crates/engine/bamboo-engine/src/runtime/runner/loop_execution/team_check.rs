@@ -427,33 +427,20 @@ pub(super) async fn host_tool(
             }
         }
     };
-    Some(round::RoundLlmExecutionOutput {
-        stream_output: crate::runtime::stream::handler::StreamHandlingOutput {
+    Some(round::RoundLlmExecutionOutput::host(
+        crate::runtime::stream::handler::StreamHandlingOutput {
             tool_calls: calls,
             content,
             ..Default::default()
         },
-        tool_dispatch: round::RoundToolDispatch {
-            peer_reply: None,
+        round::RoundToolDispatch {
             host_tool_origin: Some(origin),
-            desktop_error: None,
-            reads: Vec::new(),
             mode,
             catalog: selected.into_owned(),
-            fallback_discovery: false,
             selection,
+            ..Default::default()
         },
-        restore: Default::default(),
-        standalone_supervisor_spawn: false,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        attempt_usage: Default::default(),
-        terminal_validation_error: None,
-        output_limit_recovery: None,
-        can_resume_truncated_messages: false,
-        output_truncated: false,
-        host_gold_attempt: None,
-    })
+    ))
 }
 
 /// Shrink only the provider-facing catalog for this turn. Honor disabled
