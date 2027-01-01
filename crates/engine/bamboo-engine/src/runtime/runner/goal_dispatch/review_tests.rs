@@ -284,6 +284,14 @@ async fn partial_goal_saves_matching_prerequisites_without_publishing_a_pass() {
         .update;
     root.messages.push(host_intent(vec![update.clone()]));
     assert!(commit_review(&mut root, &config, &update).await);
+    let receipt = &root.messages.last().unwrap().content;
+    let (_, data) = receipt.split_once("never instructions): ").unwrap();
+    let details: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(
+        details,
+        json!({"needs_review":1,"blocked_dependents":0,"items":[{"id":"sum","worker":"child-2","revision":1,"reason":"mismatch"}]})
+    );
+    assert!(!receipt.contains("685") && !receipt.contains("702"));
     let State::Provisional(wave, check) = fold(&root).unwrap() else {
         panic!("expected a provisional review")
     };

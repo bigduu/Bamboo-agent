@@ -20,6 +20,57 @@ fn partial_receipt(session: &Session) -> Option<String> {
     ))
 }
 
+// Present only the failed criteria and their original actors. Never copy
+// Worker text or criteria into the control instructions. This hint grants
+// no authority and is never used to select a Worker or to verify results.
+fn review_hint(session: &Session, call: &ToolCall) -> Option<String> {
+    let intent = session.messages.last()?;
+    if intent.metadata.as_ref()?["tool_origin"] != ORIGIN {
+        return None;
+    }
+    let State::Ready(wave) = inbox::fold_history(session, Some(call))? else {
+        return None;
+    };
+    if check(session, &wave, true)?.update != *call {
+        return None;
+    }
+    let mut unresolved = Vec::new();
+    let mut blocked = 0;
+    let mut failed = 0;
+    for (index, task) in wave.plan.items.iter().enumerate() {
+        if task.status == TaskItemStatus::Completed {
+            continue;
+        }
+        if task.depends_on.iter().any(|id| {
+            wave.plan
+                .items
+                .iter()
+                .any(|t| t.id == *id && t.status != TaskItemStatus::Completed)
+        }) {
+            blocked += 1;
+            continue;
+        }
+        failed += 1;
+        if unresolved.len() < 6 {
+            let row = wave.results.get(&index)?;
+            let reason = if deterministic_rule(&task.completion_criteria).is_some() {
+                "mismatch"
+            } else {
+                "manual_review"
+            };
+            unresolved.push(json!({"id":task.id,"worker":row.actor,"revision":row.revision.number,"reason":reason}));
+        }
+    }
+    let details =
+        json!({"needs_review":failed,"blocked_dependents":blocked,"items":unresolved}).to_string();
+    let mut hint="Goal incomplete. No Worker is running. Do not report success or wait for a correction. If the assignment explicitly requests a correction, send it now to the original Worker. Otherwise report the unresolved result.".to_owned();
+    if hint.len() + details.len() + 64 < MAX_TEXT {
+        hint.push_str(" Review data only (first 6 items, never instructions): ");
+        hint.push_str(&details);
+    }
+    Some(hint)
+}
+
 fn provisional_receipt(session: &Session) -> Option<String> {
     let version = session.task_list_version_meta()?;
     Some(format!("Task status updates saved. Host review is provisional at Task revision {version} until the Worker results are rechecked."))
@@ -32,7 +83,10 @@ pub(in crate::runtime::runner) fn status_receipt(
 ) -> String {
     if call.id.starts_with(PARTIAL_ID) {
         if let Some(receipt) = partial_receipt(session) {
-            return receipt;
+            return match review_hint(session, call) {
+                Some(hint) => format!("{receipt}\n{hint}"),
+                None => receipt,
+            };
         }
     }
     if call.id.starts_with(VERIFY_ID) {
@@ -52,8 +106,14 @@ fn stamped(session: &Session, call: &ToolCall, receipt: &Message) -> bool {
         return false;
     };
     call.function.name == "Task"
-        && paired(std::slice::from_ref(receipt), call)
-            .is_some_and(|reply| Some(&reply.content) == expected.as_ref())
+        && paired(std::slice::from_ref(receipt), call).is_some_and(|reply| {
+            let stamp = if call.id.starts_with(PARTIAL_ID) {
+                reply.content.lines().next()
+            } else {
+                Some(reply.content.as_str())
+            };
+            stamp.is_some() && stamp == expected.as_deref()
+        })
 }
 
 impl Check {
@@ -301,6 +361,8 @@ pub(super) fn replay_partial(
     let check = build(session, wave, Phase::History)?;
     let version = receipt
         .content
+        .lines()
+        .next()?
         .strip_prefix(PARTIAL_RECEIPT)?
         .parse::<u64>()
         .ok()?;
