@@ -22,7 +22,7 @@ pub(super) use revisions::reopen_changed_results;
 use revisions::Revision;
 pub(super) use verification::{retract_unreported, status_receipt, validate_review};
 
-pub(crate) const VERIFICATION_ORIGIN: &str = "host_goal_verification";
+pub(crate) use bamboo_orchestration::managed_session::VERIFICATION_ORIGIN;
 pub(crate) const ORIGIN: &str = "host_goal_dispatch";
 // Emitted only by Task validation, before any list or execution is committed.
 pub(super) const INVALID_PLAN: &str = "Ready dispatch requires a new managed read-only plan. Send Task alone, with 1-64 flat pending tasks with explicit IDs, exact dependsOn, and at most one rework per known ID. Otherwise use normal Task and SubAgent calls.";

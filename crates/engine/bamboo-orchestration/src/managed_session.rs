@@ -17,7 +17,7 @@ pub use git_delivery::GitDeliveryClaim;
 pub use handoff::{
     completed_delivery_update, is_internal_handoff, project_handoff_notice, project_managed_notice,
     worker_handoff_context, CompletedDeliveryUpdate, DISPATCH_CONFIRMATION,
-    SUPERVISOR_HANDOFF_GUIDANCE,
+    SUPERVISOR_HANDOFF_GUIDANCE, VERIFICATION_ORIGIN,
 };
 
 /// Compatibility fallback for creation without an executing Supervisor observation.

@@ -6,6 +6,7 @@ use serde_json::Value;
 #[derive(Default)]
 pub(super) struct DeliveryReplies {
     pub(super) private_reply: bool,
+    pub(super) direct: bool,
     reports: Vec<DeliveryReport>,
 }
 
@@ -17,6 +18,63 @@ struct DeliveryReport {
 impl DeliveryReplies {
     pub(super) fn pending(&self) -> bool {
         !self.reports.is_empty()
+    }
+
+    /// Only a fresh, entirely verified Inbox batch can replace inference.
+    /// Rebuild the board to bind each input, Manager birth and run, and to
+    /// exclude deliveries already acknowledged by the visible writer.
+    pub(super) fn host_summary(
+        &self,
+        session: &Session,
+        admitted: &[Message],
+    ) -> Option<super::super::round_lifecycle::RoundLlmExecutionOutput> {
+        use super::super::round_lifecycle::{RoundLlmExecutionOutput, RoundToolDispatch};
+        use bamboo_orchestration::managed_session::board::WorkerBoard;
+        if !self.private_reply
+            || admitted.is_empty()
+            || self.reports.len() != admitted.len()
+            || self.reports.iter().any(|r| !r.update.verified_goal)
+        {
+            return None;
+        }
+        let pending =
+            WorkerBoard::read(session, session.messages.len()).pending_goal_reports(session);
+        if pending.len() != admitted.len() {
+            return None;
+        }
+        for (row, report) in admitted.iter().zip(&self.reports) {
+            let update = &report.update;
+            if row.id != update.source_id
+                || !pending.iter().any(|p| {
+                    p.verified_goal
+                        && p.source_id == row.id
+                        && p.target_session_id == update.target_session_id
+                        && p.run_id == update.run_id
+                        && p.report == update.report
+                })
+            {
+                return None;
+            }
+        }
+        let content = self
+            .reports
+            .iter()
+            .map(|r| r.update.report.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if content.len() > 4096 {
+            return None;
+        }
+        Some(RoundLlmExecutionOutput::host(
+            crate::runtime::stream::handler::StreamHandlingOutput {
+                content,
+                ..Default::default()
+            },
+            RoundToolDispatch {
+                host_tool_origin: Some("host_goal_delivery"),
+                ..Default::default()
+            },
+        ))
     }
 
     pub(super) fn observe_admission(
@@ -142,6 +200,10 @@ impl DeliveryReplies {
             .map(|r| r.update.source_id.clone())
             .collect();
         let mut metadata = serde_json::json!({(DELIVERY_SOURCES):sources});
+        if self.direct && self.private_reply && self.reports.iter().all(|r| r.update.verified_goal)
+        {
+            metadata["tool_origin"] = serde_json::json!("host_goal_delivery");
+        }
         if self.reports.iter().any(|r| r.git_verification.is_some()) {
             let checks: Vec<_> = self.reports.iter().map(|r| r.git_verification).collect();
             metadata[DELIVERY_CHECKS] = serde_json::json!(checks);

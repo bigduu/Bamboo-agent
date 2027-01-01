@@ -4472,6 +4472,29 @@ async fn run_pipeline_inner(
         // A completion or other new input may have resolved the dependency.
         let child_batch_wait =
             tool_policy_guard.take_child_batch_advice() && admitted_messages.is_empty();
+        let mut direct_summary = if delivery_opening
+            && !resumed_progress_question
+            && !session.has_pending_question()
+            && !standalone_discovery
+            && split_request.is_none()
+            && !budget_summary_used
+            && !max_rounds_summary_used
+            && config.paced_loop_turn.is_none()
+            && config.effective_counted_loop().is_none()
+            && !config.goal_loop_active()
+            && !state.runtime_state.has_background_wait()
+            && state.runtime_state.plan_mode.is_none()
+            && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
+            && !session.metadata.contains_key("selected_skill_ids")
+            && !session
+                .metadata
+                .contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+            && super::super::round_lifecycle::required_tool_for_session(session).is_none()
+        {
+            delivery.host_summary(session, &admitted_messages)
+        } else {
+            None
+        };
         for message in admitted_messages {
             let Some(handle) =
                 tool_policy_guard.observe_background_exec_completion(&session.id, &message)
@@ -4909,31 +4932,40 @@ async fn run_pipeline_inner(
                 }
                 None => tool_schemas.as_slice(),
             };
-            let llm_output = match boxed_for_debug(|| super::session_model::execute(
-                session, state, config, &mut llm, event_tx, cancel_token,
-                request_tools,
-                (ordinary && pending_observation.is_none()
-                    && report_retry.is_none() && !cancel_token.is_cancelled()
-                    && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
-                            && !buffer_acceptance && !delivery.pending()
-                            && super::super::goal_dispatch::host_candidate(session))
-                        || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
-                        || (direct_dispatch && pending_review.is_some() && !fresh_human_input
-                            && !resumed_progress_question)))
-                    .then_some(&tools),
-                observation_progress_hint.as_deref(),
-                Some(
-                    crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
-                        round_id: &round_id,
-                        provenance: &prompt_memory_exposure,
-                    },
-                ),
-                Some(recovery_policy),
-                desktop,
-            ))
-            .await
-            {
-                Ok(output) => output,
+            let inference = if let Some(output) = direct_summary.take() {
+                if cancel_token.is_cancelled() {
+                    return Ok(RoundExit::Failed(AgentError::Cancelled));
+                }
+                Ok(output)
+            } else {
+                boxed_for_debug(|| super::session_model::execute(
+                    session, state, config, &mut llm, event_tx, cancel_token,
+                    request_tools,
+                    (ordinary && pending_observation.is_none()
+                        && report_retry.is_none() && !cancel_token.is_cancelled()
+                        && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
+                                && !buffer_acceptance && !delivery.pending()
+                                && super::super::goal_dispatch::host_candidate(session))
+                            || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                            || (direct_dispatch && pending_review.is_some() && !fresh_human_input
+                                && !resumed_progress_question)))
+                        .then_some(&tools),
+                    observation_progress_hint.as_deref(),
+                    Some(
+                        crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
+                            round_id: &round_id,
+                            provenance: &prompt_memory_exposure,
+                        },
+                    ),
+                    Some(recovery_policy),
+                    desktop,
+                )).await
+            };
+            let llm_output = match inference {
+                Ok(output) => {
+                    delivery.direct = output.tool_dispatch.host_tool_origin == Some("host_goal_delivery");
+                    output
+                },
                 Err(AgentError::Cancelled) if interrupted_for_update.load(Ordering::Relaxed) => break,
                 Err(error) if reporting_only || output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
                     return Ok(RoundExit::Failed(error));

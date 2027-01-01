@@ -38,6 +38,8 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 默认 Supervisor 可以协调当前用户在本实例中的项目和会话。执行会话各自使用自己的工具和权限。你可以查看待审批项，追问缺失的证据，再决定是否验收。
 
+已保存的只读 Goal 开启 `goal.ready_from.verify_results=true` 后，如果本轮只收到符合条件的验收回执，Host 可直接从 Inbox 生成 `PASS total=42` 这样的摘要，省去一次个人助理的模型调用。结果不符仍需复核，核验通过也不会授予审批权限。会话历史中，直接生成的摘要带有 `tool_origin=host_goal_delivery`，可通过 `worker_delivery_sources_v1` 追溯原始回执。
+
 **[动手体验分工与审批](https://bigduu.github.io/Pavilion/tour/?lang=zh)** · 在浏览器模拟环境中分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。
 
 [打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)

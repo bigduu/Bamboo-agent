@@ -967,6 +967,18 @@ mod hook_tests {
 mod self_control_tests;
 
 #[cfg(test)]
+pub(super) fn direct_goal_for_replay(
+    parent: &Session,
+    admitted: &[bamboo_domain::Message],
+) -> Option<String> {
+    let mut replies = delivery_reply::DeliveryReplies::default();
+    replies.observe_admission(parent, true, admitted);
+    let output = replies.host_summary(parent, admitted)?;
+    assert_eq!(output.prompt_tokens + output.completion_tokens, 0);
+    Some(output.stream_output.content)
+}
+
+#[cfg(test)]
 pub(super) fn delivery_for_replay(
     parent: &Session,
     admitted: &[bamboo_domain::Message],
