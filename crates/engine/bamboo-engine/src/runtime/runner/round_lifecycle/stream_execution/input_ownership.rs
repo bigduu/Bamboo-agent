@@ -9,18 +9,15 @@ use crate::session_app::child_session::result_projection::unique_json;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-// Entry points describe the work. They say nothing about independence,
-// handoff cost, or permission to act.
+// The selected Root already has the user's constraints and delegation policy.
+// Add only the trade-off suggested by these entries or the previous turn.
 const COST_ALLOCATION: &str = concat!(
-    "Follow user limits and assignments. Batch independent Reads locally. ",
-    "Use authorized delegation within budget when requested or when savings exceed handoff and recheck costs. ",
-    "Give the owner the scope and exact reply fields.",
+    "Batch only your own independent Reads. ",
+    "For optional splits, weigh savings against handoff and recheck costs.",
 );
 const SERIAL_ALLOCATION: &str = concat!(
-    "[Work split] The previous checks used serial Reads. Follow user limits and assignments. ",
-    "If independent work justifies the cost, use authorized SubAgent chat within budget. ",
-    "Reuse a suitable member. Pass scope, entry and exact reply fields. Request only those fields or a blocker. ",
-    "Work on a separate chain. Check gaps or conflicts.",
+    "[Work split] The previous checks used serial Reads. ",
+    "If these checks are independent, consider SubAgent chat for one while you trace another.",
 );
 
 pub(super) fn advisory(
