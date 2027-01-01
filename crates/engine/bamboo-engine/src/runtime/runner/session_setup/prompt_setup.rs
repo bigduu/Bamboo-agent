@@ -304,6 +304,36 @@ impl StablePromptFrame {
     }
 }
 
+// Keep the cacheable prefix independent of user text and discovery order.
+// Active workflows and specialized roles have their own runtime guidance.
+fn operating_directives(
+    session: &Session,
+    config: &AgentLoopConfig,
+    catalog: &[ToolSchema],
+) -> String {
+    let has = |name: &str| {
+        catalog.iter().any(|tool| tool.function.name == name)
+            && session.allows_model_tool_execution(name)
+    };
+    let mut text = crate::runtime::context::CORE_AGENT_DIRECTIVES.to_owned();
+    if has("workflow_run") {
+        text.push_str("\nStart matching executable Workflows via `workflow_run` at the advertised revision when permitted.");
+    }
+    if has("skills_list") || has("skills_read") || has("load_skill") {
+        text.push_str("\nOutside active Workflows, discover a Skill only when useful, permitted and offered by current tools.");
+    }
+    if has("Task") {
+        text.push_str("\nOutside active Workflows, for dependent stages, joins or cross-turn checkpoints, record or resume a matching plan before implementation. Discover Task as needed and build a DAG from the goal and applicable Skill instructions with stable IDs, real dependencies and testable outcomes.");
+    }
+    if super::capabilities::can_offer_assignment(session, config, catalog) {
+        text.push_str("\nWhen useful, delegate independent work by message. Within capacity, send ready assignments together while advancing your own work. Give the goal and needed context. Authorize scoped nested delegation when needed. Verify the child results that affect acceptance.");
+    }
+    if has("exec_command") || has("write_stdin") {
+        text.push_str("\nStart long jobs once. Reuse handles and results. Wait for meaningful changes. If checks yield nothing new, change checks or advance other work.");
+    }
+    text
+}
+
 pub(crate) fn build_stable_prompt_frame<'a>(
     session: &Session,
     config: &AgentLoopConfig,
@@ -314,7 +344,7 @@ pub(crate) fn build_stable_prompt_frame<'a>(
     let raw_base = resolve_base_prompt_for_language(config, session);
     StablePromptFrame {
         base: normalize_base_prompt(raw_base),
-        core_directives: crate::runtime::context::CORE_AGENT_DIRECTIVES.to_owned(),
+        core_directives: operating_directives(session, config, tool_schemas),
         tool_guide: build_tool_guide_context(
             config,
             tool_schemas,

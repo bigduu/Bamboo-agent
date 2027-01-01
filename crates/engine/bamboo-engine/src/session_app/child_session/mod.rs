@@ -23,6 +23,7 @@ mod opening;
 pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
+pub mod root_dispatch_schema;
 pub mod shared_brief;
 mod shared_workspace;
 pub(crate) mod team_review;

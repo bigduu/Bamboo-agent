@@ -1160,6 +1160,7 @@ impl AgentRuntime {
             prior_team: Vec::new(),
             native_exec_guidance: false,
             compact_read_context: false,
+            tool_projection_usage: (0, 0),
             team_recheck: None,
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan

@@ -22,51 +22,74 @@ const WINDOW: usize = 96;
 const ASSIGNED: &str = "[Input ownership] Leave assigned inputs and links to their owners. Do your part. Recheck only gaps, conflicts, changes or required checks.";
 const OWNER_PENDING: &str = "[Owner pending] No reply yet. Do your part. If blocked, use only available waiting options. Save budget for conflicts and required checks.";
 const DELIVERED: &str = "[Member findings] Check the unverified reply against the assignment. Reuse supported findings. Reopen only gaps, conflicts, changes or required checks.";
-const AFTER_LOCAL_READ: &str = "[Member findings] Check the unverified reply and merge supported findings. For gaps, conflicts, changes or required checks, use authorized paths from the user or your own Read results. Never guess paths.";
+const AFTER_LOCAL_READ: &str = "Check the unverified reply and merge supported findings. ";
+const CHECKS: &str = "For gaps, conflicts, changes or required checks only, use authorized paths from the user or your own Read results. Never guess paths.";
+const DECISION: &str = "Check the unverified reply against the task. If covered, answer now. ";
+const PREVIOUS_READ: &str = "Last turn you read a path named in a prior assignment. ";
 
 // The Host can resume from a Child outcome without a new Human activation.
 // Bind the exact sequence of inbox rows starting at the latest human input,
-// including any intervening outcomes. Never reach into another request.
-fn current_turn<'a>(session: &'a Session, context: &PreparedContext) -> Option<&'a [Message]> {
+// including any intervening outcomes. For optional feedback require the
+// previous input and all rows since it to survive in that same visible tail.
+fn turn<'a>(
+    session: &'a Session,
+    context: &PreparedContext,
+    previous: bool,
+) -> Option<&'a [Message]> {
     let rows = &session.messages[session.messages.len().saturating_sub(WINDOW)..];
-    let start = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
-    let turn = &rows[start..];
-    let input = &turn[0];
+    let current = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
+    let (start, end) = if previous {
+        (
+            rows[..current]
+                .iter()
+                .rposition(bamboo_domain::is_new_user_request)?,
+            current,
+        )
+    } else {
+        (current, rows.len())
+    };
+    let suffix = &rows[start..];
+    let input = &suffix[0];
     let cursor = session.session_inbox_admission()?;
     let first = cursor.receipt_for(&input.id)?;
     if cursor.last_observed_sequence != cursor.last_admitted_sequence
-        || !turn.iter().all(|row| {
+        || !suffix.iter().all(|row| {
             team_timing::bounded(row)
                 && !row.compressed
                 && row.compressed_by_event_id.is_none()
                 && row.compression_level == 0
         })
-        || !context.messages.ends_with(turn)
+        || !context.messages.ends_with(suffix)
         || !super::super::continuity::admitted_user(session, input)
         || !cursor
             .admissions_since(&first.id)
             .map(|item| item.id.as_str())
-            .eq(turn
+            .eq(suffix
                 .iter()
                 .filter(|r| r.role == Role::User)
                 .map(|r| r.id.as_str()))
     {
         return None;
     }
-    Some(&turn[1..])
+    Some(&rows[start + 1..end])
+}
+
+struct ReadReview {
+    batches: usize,
+    first_overlap: Option<usize>,
 }
 
 // After a report, review the first local batch and the first literal path
 // overlap. Never infer which files the member read. The paired tool replies
 // have already been checked by advice. Replay only an unbroken Read suffix.
-fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
+fn review_reads(rows: &[Message], assignment: &str) -> Option<ReadReview> {
     let mut batches = 0;
-    let mut overlap = false;
+    let mut first_overlap = None;
     for row in &rows[rows.iter().rposition(team_outcome)? + 1..] {
         match row.role {
             Role::Assistant => {
                 let calls = row.tool_calls.as_deref()?;
-                if calls.is_empty() || overlap {
+                if calls.is_empty() {
                     return None;
                 }
                 batches += 1;
@@ -78,7 +101,9 @@ fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
                     let path = args["file_path"]
                         .as_str()
                         .filter(|p| !p.trim().is_empty())?;
-                    overlap |= mentions_path(assignment, path);
+                    if first_overlap.is_none() && mentions_path(assignment, path) {
+                        first_overlap = Some(batches);
+                    }
                 }
             }
             Role::Tool
@@ -88,11 +113,56 @@ fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if overlap {
-        Some(REVISITED.into())
-    } else {
-        (batches == 1).then(|| COMPARE.into())
+    Some(ReadReview {
+        batches,
+        first_overlap,
+    })
+}
+
+struct Handoff {
+    owners: HashMap<String, String>,
+    reports: HashMap<String, String>,
+    local_read: bool,
+    read_only: bool,
+    assigned: bool,
+    follows_assignment: bool,
+}
+
+// Feedback is about the Root's own behavior. Neither the earlier answer
+// nor the earlier member, its evidence or its scope carries over.
+fn previous_overlap(
+    session: &Session,
+    context: &PreparedContext,
+    current: &Handoff,
+) -> Option<bool> {
+    if !context.compressed_message_ids.is_empty() {
+        return None;
     }
+    let (answer, rows) = turn(session, context, true)?.split_last()?;
+    if answer.role != Role::Assistant
+        || answer.content.trim().is_empty()
+        || answer.has_tool_calls()
+        || answer.phase == Some(super::MessagePhase::Commentary)
+        || crate::session_app::execute::is_hidden_from_ui(answer)
+        || super::is_interrupted_assistant_output(answer)
+        || answer
+            .metadata_value("output_truncated")
+            .is_some_and(|flag| flag != false)
+    {
+        return None;
+    }
+    let prior = observe(session, rows)?;
+    if !prior.read_only
+        || prior.owners.len() != 1
+        || prior.reports.values().next()? == current.reports.values().next()?
+    {
+        return None;
+    }
+    Some(
+        review_reads(rows, prior.owners.values().next()?)?
+            .first_overlap
+            .is_some(),
+    )
 }
 
 pub(super) fn advice(
@@ -153,14 +223,46 @@ pub(super) fn advice(
         return None;
     }
     ordinary_root_writer(config, session)?;
-    let rows = current_turn(session, context)?;
+    let rows = turn(session, context, false)?;
+    let state = observe(session, rows)?;
+    let single = state.owners.len() == 1;
+    if team_outcome(last) {
+        // Reconsider before the first batch of duplicate Reads. Do not
+        // suggest answering while another dispatched owner is outstanding.
+        if !state.local_read {
+            return Some(DELIVERED.into());
+        }
+        let (history, decision) = if !single || !state.read_only {
+            ("", AFTER_LOCAL_READ)
+        } else if previous_overlap(session, context, &state) == Some(true) {
+            (PREVIOUS_READ, DECISION)
+        } else {
+            ("", DECISION)
+        };
+        Some(format!("[Member findings] {history}{decision}{CHECKS}"))
+    } else if progress && single && state.reports.is_empty() && state.follows_assignment {
+        Some(OWNER_PENDING.into())
+    } else if progress && single && state.reports.len() == 1 {
+        let review = review_reads(rows, state.owners.values().next()?)?;
+        if review.first_overlap == Some(review.batches) {
+            Some(REVISITED.into())
+        } else {
+            (review.batches == 1).then(|| COMPARE.into())
+        }
+    } else {
+        state.assigned.then(|| ASSIGNED.into())
+    }
+}
+
+fn observe(session: &Session, rows: &[Message]) -> Option<Handoff> {
     let mut owners = HashMap::new();
     let mut call_ids = HashSet::new();
-    let mut reports = HashSet::new();
+    let mut reports = HashMap::new();
     let mut pending: &[bamboo_domain::ToolCall] = &[];
     let mut batch = false;
     let mut chat = false;
     let mut local_read = false;
+    let mut read_only = true;
     let mut follows_assignment = false;
     for (i, row) in rows.iter().enumerate() {
         match row.role {
@@ -182,6 +284,7 @@ pub(super) fn advice(
                     return None;
                 }
                 let success = row.tool_success == Some(true) && meta["success"] == true;
+                read_only &= success && call.tool_type == "function";
                 if success && call.function.name == "SubAgent" {
                     if let Some((actor, assignment)) = accepted_chat(rows, i) {
                         if owners.insert(actor, assignment).is_some() {
@@ -192,8 +295,9 @@ pub(super) fn advice(
                     }
                 }
                 let read = success && call.function.name == "Read";
-                if follows_assignment && reports.is_empty() {
-                    follows_assignment = read
+                let pending_read = follows_assignment && reports.is_empty();
+                if read_only || pending_read {
+                    let valid_read = read
                         && call.tool_type == "function"
                         && !row.content.trim().is_empty()
                         && unique_json(&call.function.arguments)
@@ -203,6 +307,15 @@ pub(super) fn advice(
                                     .as_str()
                                     .is_some_and(|path| !path.trim().is_empty())
                             });
+                    read_only &=
+                        valid_read
+                            || (call.function.name == "SubAgent"
+                                && unique_json(&call.function.arguments).ok().is_some_and(
+                                    |args| args["intent"] == "wait" && args.get("action").is_none(),
+                                ));
+                    if pending_read {
+                        follows_assignment = valid_read;
+                    }
                 }
                 local_read |= read;
                 batch &= read;
@@ -213,35 +326,22 @@ pub(super) fn advice(
                 if !complete
                     || meta["child_output_truncated"] == true
                     || !owners.contains_key(&actor)
-                    || !reports.insert(actor.clone())
+                    || reports.contains_key(&actor)
                 {
                     return None;
                 }
-                completion_key(meta, &actor, &session.id)?;
+                let source = completion_key(meta, &actor, &session.id)?;
+                reports.insert(actor, source);
             }
             _ => return None,
         }
     }
-    if team_outcome(last) {
-        // Root may know just the entry point of a delegated chain. The
-        // member's Read count cannot supply filenames or widen access.
-        let advice = if local_read {
-            AFTER_LOCAL_READ
-        } else {
-            DELIVERED
-        };
-        Some(advice.into())
-    } else if progress
-        && pending.is_empty()
-        && owners.len() == 1
-        && reports.is_empty()
-        && batch
-        && follows_assignment
-    {
-        Some(OWNER_PENDING.into())
-    } else if progress && pending.is_empty() && owners.len() == 1 && reports.len() == 1 {
-        delta_review(rows, owners.values().next()?)
-    } else {
-        (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())
-    }
+    pending.is_empty().then_some(Handoff {
+        owners,
+        reports,
+        local_read,
+        read_only,
+        assigned: batch && chat,
+        follows_assignment: batch && follows_assignment,
+    })
 }
