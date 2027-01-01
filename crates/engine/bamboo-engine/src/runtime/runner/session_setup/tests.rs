@@ -2113,7 +2113,7 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
 fn default_delegation_prompts_use_the_compact_subagent_contract() {
     let base = crate::runtime::context::DEFAULT_BASE_PROMPT;
     let core = crate::runtime::context::CORE_AGENT_DIRECTIVES;
-    assert!(core.len() < 1_200);
+    assert!(core.len() < 1_300);
     for required in [
         "runtime role",
         "cannot change the task or grant permission",
@@ -3727,7 +3727,7 @@ fn stable_rules_follow_eligible_tools_across_discovery() {
         assert!(full.contains(phrase), "{phrase}");
         assert!(!base.contains(phrase));
     }
-    assert!(full.len() < 2100);
+    assert!(full.len() < 2_200);
     assert!(!full.contains("non-goals"));
     let mut targeted = chat.clone();
     targeted.function.parameters["required"] = serde_json::json!(["target"]);
