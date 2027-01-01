@@ -32,6 +32,8 @@ Open **Project goal** from a Project Manager conversation or its board. Set a go
 
 When starting a [coding Ticket through the API](./crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md#project-work), you can name an existing GitHub PR. The Project Manager checks CI and review at handoff and can ask the original Worker to fix one failure. You decide whether to accept the result or merge the PR.
 
+For a saved read-only Goal with `goal.ready_from.verify_results=true`, you can authorize an input correction in advance. For example, set `rework` inside `ready_from` to `[{"id":"F","message":"Use the revised count of 12."}]`. After the first round of results, Bamboo sends the correction once to the original Worker and refreshes affected dependents. Choose only input tasks without prerequisites. Omit the field when no correction is authorized.
+
 For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
