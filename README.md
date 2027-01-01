@@ -167,7 +167,7 @@ When `bamboo serve` asks for tool approval, open the waiting session to answer. 
 | --- | --- |
 | Start a chat over HTTP and stream events | Run `bamboo serve`. See the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) and [API and SSE reference](./docs/guides/API.md). Builds with a frontend also serve browser chat at [localhost:9562](http://127.0.0.1:9562). |
 | Connect an ACP editor or evaluation harness | Run `bamboo acp` for [ACP v1 over stdio](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor). |
-| Keep scheduled ACP jobs out of personal history | Start one [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job) process per job. It reuses your provider settings and keeps sessions in temporary storage. |
+| Keep scheduled ACP jobs out of personal history | Start [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job) with your provider settings. Storage is temporary by default. Add [`--session-dir`](./docs/guides/GETTING_STARTED.md#resume-a-private-acp-session-after-restart) to resume a private session after restart. |
 | Embed the runtime in a Rust process | Start with the [Rust SDK example](./examples/sdk_quickstart.rs). |
 | Connect to a running server | Use the [Python, JavaScript, TypeScript, Go or Java clients](./sdk/). Subscribe to [Ledger changes](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
 | Receive messages and trace requests | Connect Telegram or Feishu with [Magpie](./docs/guides/CONNECT.md). Trace requests with [OpenTelemetry](./docs/guides/OPENTELEMETRY.md). |
