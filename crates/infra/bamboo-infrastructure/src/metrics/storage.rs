@@ -2072,29 +2072,8 @@ impl MetricsStorage for SqliteMetricsStorage {
 
     async fn session_detail(&self, session_id: &str) -> MetricsResult<Option<SessionDetail>> {
         let session_id = session_id.to_string();
-        self.with_connection(move |connection| {
-            let mut session = {
-                let mut stmt =
-                    connection.prepare(&format!("{SESSION_SELECT} WHERE session_id = ?1"))?;
-                let mut rows = stmt.query(params![session_id])?;
-                let Some(row) = rows.next()? else {
-                    return Ok(None);
-                };
-                session_from_row(row, None)?
-            };
-            let session_id = &session.session_id;
-            session.tool_breakdown = load_tool_breakdown(connection, session_id)?;
-            let rounds = load_rounds(connection, session_id)?;
-            let prefix_cache_usage = load_session_prefix_cache(connection, session_id)?;
-            let command_poll_usage = load_session_command_polls(connection, session_id)?;
-            Ok(Some(SessionDetail {
-                session,
-                rounds,
-                prefix_cache_usage,
-                command_poll_usage,
-            }))
-        })
-        .await
+        self.with_connection(move |connection| load_session_detail(connection, &session_id))
+            .await
     }
 
     async fn increment_execute_sync_mismatch(
@@ -3252,6 +3231,36 @@ fn load_session_token_aggregate(
     Ok(aggregate)
 }
 
+/// Read the session, rounds and related metrics at one point in time.
+fn load_session_detail(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<Option<SessionDetail>> {
+    // The first SELECT pins a WAL snapshot. A deferred transaction lets
+    // writers finish while we read decisions, tool outcomes and totals.
+    let snapshot = connection.unchecked_transaction()?;
+    let mut session = {
+        let mut stmt = snapshot.prepare(&format!("{SESSION_SELECT} WHERE session_id = ?1"))?;
+        let mut rows = stmt.query(params![session_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        session_from_row(row, None)?
+    };
+    let session_id = &session.session_id;
+    session.tool_breakdown = load_tool_breakdown(&snapshot, session_id)?;
+    let rounds = load_rounds(&snapshot, session_id)?;
+    let prefix_cache_usage = load_session_prefix_cache(&snapshot, session_id)?;
+    let command_poll_usage = load_session_command_polls(&snapshot, session_id)?;
+    snapshot.commit()?;
+    Ok(Some(SessionDetail {
+        session,
+        rounds,
+        prefix_cache_usage,
+        command_poll_usage,
+    }))
+}
+
 /// Loads tool call breakdown (tool_name -> count) for a session.
 ///
 /// Retrieves the count of tool invocations grouped by tool name
@@ -3449,6 +3458,8 @@ fn session_tool_decisions(
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
     let mut stmt = connection.prepare(LOAD_ROUNDS_SQL)?;
     let mut decisions = session_tool_decisions(connection, session_id)?;
+    #[cfg(test)]
+    batch_probe::after_decision_read(connection);
     let mut rows = stmt.query(params![session_id])?;
     let mut rounds = Vec::new();
 
