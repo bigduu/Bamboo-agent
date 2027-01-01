@@ -4,8 +4,35 @@
 /// Result alias used throughout this crate.
 pub type PluginResult<T> = Result<T, PluginError>;
 
+/// Expected pre-activation refusals. Only fixed text is safe for HTTP clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NovaMigrationBlock {
+    #[error("Use the official @bigduu/nova npm package to upgrade the legacy Nova integration.")]
+    OfficialSourceRequired,
+    #[error("Bamboo cannot verify the original Nova registration. Back up MCP settings and presets, then remove the integration and reinstall from @bigduu/nova on npm.")]
+    UnverifiedRegistration,
+    #[error("Nova MCP settings changed. Back up custom settings, move any active DevTools server to a separate installation and restore the original MCP defaults before upgrading.")]
+    ModifiedServers,
+    #[error("The Nova desktop preset changed. Save your edits and restore the original preset before upgrading.")]
+    ModifiedPreset,
+}
+
+impl NovaMigrationBlock {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::OfficialSourceRequired => "nova_official_source_required",
+            Self::UnverifiedRegistration => "nova_registration_unverified",
+            Self::ModifiedServers => "nova_mcp_modified",
+            Self::ModifiedPreset => "nova_preset_modified",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
+    #[error(transparent)]
+    NovaMigration(#[from] NovaMigrationBlock),
+
     /// `plugin.json` failed structural validation (see
     /// [`crate::manifest::PluginManifest::validate`]) — includes bad ids,
     /// bad semver shape, path-traversal attempts, duplicate ids, etc.

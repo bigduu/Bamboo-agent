@@ -781,11 +781,24 @@ async fn exercise_nova_upgrade(retire: bool) {
     if retire {
         manifest.provides.mcp_servers.pop();
         // A matching pair of names in a local install is not a reviewed receipt.
-        assert!(installer
-            .bind_official(&release)
-            .explicit_nova_migration(Some(&original), &manifest)
-            .await
-            .is_err());
+        use bamboo_plugin::error::NovaMigrationBlock;
+        assert!(matches!(
+            installer
+                .explicit_nova_migration(Some(&original), &manifest)
+                .await,
+            Err(PluginError::NovaMigration(
+                NovaMigrationBlock::OfficialSourceRequired
+            ))
+        ));
+        assert!(matches!(
+            installer
+                .bind_official(&release)
+                .explicit_nova_migration(Some(&original), &manifest)
+                .await,
+            Err(PluginError::NovaMigration(
+                NovaMigrationBlock::UnverifiedRegistration
+            ))
+        ));
 
         // An edit after planning cannot be lost in the generic drop-diff.
         for enable in [true, false] {
@@ -796,6 +809,13 @@ async fn exercise_nova_upgrade(retire: bool) {
                 edited[1].denied_tools.push("custom".into());
             }
             state.config.write().await.mcp.servers = edited.clone();
+            assert!(matches!(
+                auto.check_nova_defaults(auto.nova_registration.as_ref().unwrap())
+                    .await,
+                Err(PluginError::NovaMigration(
+                    NovaMigrationBlock::ModifiedServers
+                ))
+            ));
             let failure = auto
                 .install(
                     &manifest,

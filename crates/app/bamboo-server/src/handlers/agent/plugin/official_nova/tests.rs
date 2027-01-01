@@ -333,6 +333,68 @@ async fn migration_accepts_a_verified_legacy_npm_install_but_not_a_relabeled_cli
 
 #[cfg(unix)]
 #[actix_web::test]
+async fn legacy_migration_guidance_tracks_registration_without_changing_app_status() {
+    let (_dir, state, catalog, entry) = fixture("exit 1").await;
+    let path = state.app_data_dir.join("prompt-presets.json");
+    let inspect = || async {
+        inspect_locked(&state, mac(), &catalog)
+            .await
+            .unwrap()
+            .report
+            .connector
+    };
+    // Missing storage must not turn a failed read into a claim of customization.
+    assert_eq!(inspect().await.migration_block, None);
+    let original = legacy_registration_for(&state, &entry, &catalog, "macos", "0.3.9")
+        .await
+        .unwrap();
+    let defaults = serde_json::to_vec(&serde_json::json!({"prompts": original.prompts})).unwrap();
+    tokio::fs::write(&path, &defaults).await.unwrap();
+    let eligible = inspect().await;
+    assert_eq!(eligible.state, "verified");
+    assert_eq!(eligible.migration_block, None);
+
+    state.config.write().await.mcp.servers[1]
+        .denied_tools
+        .push("user edit".into());
+    let edited = inspect().await;
+    assert_eq!(edited.state, "verified");
+    assert_eq!(edited.migration_block, Some("nova_mcp_modified"));
+    assert_eq!(
+        state.config.read().await.mcp.servers[1].denied_tools,
+        ["user edit"]
+    );
+    state.config.write().await.mcp.servers = original.servers;
+    tokio::fs::write(&path, br#"{"prompts":[]}"#).await.unwrap();
+    assert_eq!(
+        inspect().await.migration_block,
+        Some("nova_preset_modified")
+    );
+    tokio::fs::write(&path, defaults).await.unwrap();
+    assert_eq!(inspect().await.migration_block, None);
+
+    let mut url = installed_with(
+        "0.3.8",
+        "4f67e7c7aec515191b6e5de63db2ed3067d50537f18e620eae2f90b06e422ba4",
+    );
+    url.registered = entry.registered;
+    save(&state, url.clone()).await;
+    let blocked = inspect().await;
+    assert_eq!(blocked.state, "unverified");
+    assert_eq!(
+        blocked.migration_block,
+        Some("nova_registration_unverified")
+    );
+    url.registered.mcp_server_ids.pop();
+    save(&state, url).await;
+    assert!(serde_json::to_value(inspect().await)
+        .unwrap()
+        .get("migration_block")
+        .is_none());
+}
+
+#[cfg(unix)]
+#[actix_web::test]
 async fn automatic_upgrade_requires_a_verified_older_connector_and_unchanged_mcp() {
     use super::super::OfficialRelease;
 

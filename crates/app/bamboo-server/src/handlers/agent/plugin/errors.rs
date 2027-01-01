@@ -14,6 +14,7 @@
 //!
 //! | `PluginError` variant         | HTTP status |
 //! |-------------------------------|-------------|
+//! | `NovaMigration`               | 409 |
 //! | `Conflict`                    | 409 |
 //! | `AlreadyInstalled`            | 409 |
 //! | `UnsupportedPlatform`         | 422 |
@@ -74,6 +75,12 @@ pub fn plugin_error_response(error: &PluginError) -> HttpResponse {
     // than what the caller already supplied (a plugin id/manifest field), so
     // it's returned to the client as-is.
     let actionable_status = match error {
+        PluginError::NovaMigration(reason) => {
+            return HttpResponse::Conflict().json(crate::error::api_error_body!(
+                reason.code(),
+                reason.to_string()
+            ));
+        }
         PluginError::Conflict { .. } => Some(actix_web::http::StatusCode::CONFLICT),
         PluginError::AlreadyInstalled(_) => Some(actix_web::http::StatusCode::CONFLICT),
         PluginError::UnsupportedPlatform { .. } => {
@@ -233,6 +240,37 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[actix_web::test]
+    async fn nova_preflight_conflicts_are_actionable_and_coded() {
+        use bamboo_plugin::error::NovaMigrationBlock::*;
+        for (reason, code, action) in [
+            (
+                UnverifiedRegistration,
+                "nova_registration_unverified",
+                "reinstall",
+            ),
+            (
+                OfficialSourceRequired,
+                "nova_official_source_required",
+                "@bigduu/nova",
+            ),
+            (ModifiedServers, "nova_mcp_modified", "restore"),
+            (ModifiedPreset, "nova_preset_modified", "restore"),
+        ] {
+            let response = plugin_error_response(&reason.into());
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json,
+                crate::error::api_error_body!(code, reason.to_string())
+            );
+            assert!(reason.to_string().contains(action));
+        }
     }
 
     /// The four variants mapped to 500 (`Registration`/`NotImplemented`/`Io`/
