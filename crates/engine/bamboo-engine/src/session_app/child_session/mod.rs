@@ -452,6 +452,15 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Read-only observation of a current peer revision. Never activates a Worker.
+    async fn latest_peer_finding(
+        &self,
+        _worker: &Session,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::session_cache::BoardFinding> {
+        None
+    }
+
     /// Optional ranking hints scoped to this Parent's team. No note bodies.
     async fn worker_contributions(
         &self,

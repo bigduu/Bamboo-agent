@@ -184,6 +184,82 @@ fn contact_fixture() -> (Session, ToolSchema) {
 }
 
 #[test]
+fn active_sibling_workers_only_on_bound_new_assignments() {
+    let (mut child, message) = contact_fixture();
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [
+        chat,
+        schema("team_board", &["search", "post", "receive"]),
+        message,
+        schema("session_coordination", &["list_running", "send"]),
+        schema("spawn_session", &[]),
+    ];
+    let mut cfg = config(4);
+    let mode = CapabilityLoadingMode::StickyFallback;
+    let render = |s: &Session, cfg: &AgentLoopConfig, visible: bool| {
+        let wire = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+            s, &catalog, mode, true,
+        );
+        let view = guidance(
+            s,
+            cfg,
+            &catalog,
+            if visible { wire.as_ref() } else { &[] },
+            mode,
+        );
+        let text = view.routes.unwrap().content;
+        assert!(
+            text.len() <= 768
+                && !text.contains("PRIVATE")
+                && !text.contains("bad")
+                && !text.contains(", \"child\""),
+            "{text}"
+        );
+        text
+    };
+    const MARKER: &str = "Active sibling workers";
+    for _ in 0..2 {
+        assert!(!render(&child, &cfg, true).contains(MARKER));
+        cfg.active_workers = Some(ActiveWorkers {
+            caller: SessionCallerReference::from(&child),
+            project: child.project_id_meta(),
+            generation: child.child_launch_generation(),
+            input: child.messages.last().unwrap().id.clone(),
+            ids: vec!["worker-b".into(), "bad\nid".into(), child.id.clone()],
+        });
+        let text = render(&child, &cfg, true);
+        assert!(
+            text.contains(MARKER) && text.contains("\"worker-b\""),
+            "{text}"
+        );
+        assert!(!render(&child, &cfg, false).contains(MARKER));
+        cfg.permission_mode = Some(PermissionMode::Plan);
+        assert!(!render(&child, &cfg, true).contains(MARKER));
+        cfg.permission_mode = None;
+        let edits: &[fn(&mut Session)] = &[
+            |s| {
+                s.agent_runtime_state
+                    .get_or_insert_default()
+                    .round
+                    .current_round = 1
+            },
+            |s| s.created_at += chrono::Duration::seconds(1),
+            |s| s.set_project_id_meta("other"),
+            |s| s.set_subagent_type("explorer"),
+            |s| s.cancel_child_launch_generation(),
+            |s| s.messages.last_mut().unwrap().content.push('!'),
+        ];
+        for edit in edits {
+            let mut invalid = child.clone();
+            edit(&mut invalid);
+            assert!(!render(&invalid, &cfg, true).contains(MARKER));
+        }
+        renew(&mut child, |_| {});
+    }
+}
+
+#[test]
 fn peer_contact_follows_only_the_verified_first_request_and_parent_renewal() {
     let (mut child, port) = contact_fixture();
     let cfg = config(1);

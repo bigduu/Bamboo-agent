@@ -1158,6 +1158,7 @@ impl AgentRuntime {
             capability_observations: Default::default(),
             team_observer: self.team_observer.get().cloned(),
             prior_team: Vec::new(),
+            active_workers: None,
             native_exec_guidance: false,
             compact_read_context: false,
             tool_projection_usage: (0, 0),
