@@ -34,22 +34,43 @@ impl TaskWrite {
     fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
         let args: TaskArgsRaw =
             serde_path_to_error::deserialize(args).map_err(invalid_task_args)?;
-        if let Some(edit) = args.replan {
-            if args.tasks.is_some() || args.updates.is_some() {
-                return Err(invalid_task_args("replan must be used alone"));
+        match (args.tasks, args.updates, args.replan) {
+            (None, None, Some(edit)) => Ok(Self::Revise(edit)),
+            (Some(tasks), None, None) if !tasks.is_empty() => Ok(Self::Replace(tasks)),
+            (None, Some(updates), None) if !updates.is_empty() => Ok(Self::Update(updates)),
+            (Some(_), None, None) => {
+                Err(invalid_task_args("Task requires a non-empty `tasks` array"))
             }
-            return Ok(Self::Revise(edit));
-        }
-        match (args.tasks, args.updates) {
-            (Some(tasks), None) if !tasks.is_empty() => Ok(Self::Replace(tasks)),
-            (None, Some(updates)) if !updates.is_empty() => Ok(Self::Update(updates)),
-            (Some(_), None) => Err(invalid_task_args("Task requires a non-empty `tasks` array")),
-            (None, Some(_)) => Err(invalid_task_args(
+            (None, Some(_), None) => Err(invalid_task_args(
                 "Task requires a non-empty `updates` array",
             )),
-            _ => Err(invalid_task_args(
-                "send exactly one of `tasks`, `updates`, or `replan`",
+            (None, None, None) => Err(invalid_task_args(
+                "no operation supplied. Send exactly one of `tasks`, `updates`, or `replan`",
             )),
+            (tasks, updates, replan) => {
+                let mut supplied = Vec::new();
+                if let Some(items) = tasks {
+                    supplied.push(if items.is_empty() {
+                        "`tasks` (empty)"
+                    } else {
+                        "`tasks`"
+                    });
+                }
+                if let Some(items) = updates {
+                    supplied.push(if items.is_empty() {
+                        "`updates` (empty)"
+                    } else {
+                        "`updates`"
+                    });
+                }
+                if replan.is_some() {
+                    supplied.push("`replan`");
+                }
+                Err(invalid_task_args(format!(
+                    "received {}. Send exactly one operation and omit the other fields, including empty arrays",
+                    supplied.join(", ")
+                )))
+            }
         }
     }
 }
@@ -646,6 +667,65 @@ impl Tool for TaskTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn task_operation_feedback_distinguishes_missing_and_conflicting_inputs() {
+        let task = TaskTool::new();
+        let error = |args| async {
+            let Err(ToolError::InvalidArguments(message)) =
+                task.invoke(args, ToolCtx::none("choose")).await
+            else {
+                panic!("expected invalid Task arguments");
+            };
+            message.lines().next().unwrap().to_owned()
+        };
+        let missing = error(json!({})).await;
+        assert!(missing.contains("no operation supplied"), "{missing}");
+        assert_eq!(missing, error(json!({"updates":null})).await);
+
+        let tasks = json!([{"content":"Check output","status":"pending"}]);
+        let updates = json!([{"id":"step1","status":"pending"}]);
+        let replan = json!({"expected_version":1,"reason":"Change method",
+            "changes":[{"id":"step1","approach":"Inspect output"}]});
+        for (args, fields) in [
+            (
+                json!({"tasks":[],"updates":updates}),
+                "`tasks` (empty), `updates`",
+            ),
+            (
+                json!({"tasks":tasks,"updates":[]}),
+                "`tasks`, `updates` (empty)",
+            ),
+            (
+                json!({"replan":replan,"updates":updates}),
+                "`updates`, `replan`",
+            ),
+            (json!({"replan":replan,"tasks":tasks}), "`tasks`, `replan`"),
+            (
+                json!({"tasks":tasks,"updates":updates,"replan":replan}),
+                "`tasks`, `updates`, `replan`",
+            ),
+        ] {
+            let message = error(args).await;
+            assert!(
+                message.contains(&format!("received {fields}.")),
+                "{message}"
+            );
+            assert!(
+                message.contains("exactly one") && message.contains("omit"),
+                "{message}"
+            );
+        }
+        for corrected in [
+            json!({"updates":updates}),
+            json!({"tasks":tasks, "updates":null}),
+            json!({"replan":replan}),
+        ] {
+            task.invoke(corrected, ToolCtx::none("retry"))
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn parallel_input_ownership_is_visible_before_the_first_plan_update() {
