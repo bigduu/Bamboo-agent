@@ -90,15 +90,19 @@ fn graph_error(
 
 impl Revision {
     pub(super) fn apply(self, existing: Option<&TaskList>) -> Result<TaskList, ToolError> {
-        let mut plan = existing
-            .ok_or_else(|| error("create a plan first"))?
-            .clone();
+        let before = existing.ok_or_else(|| error("create a plan first"))?;
+        let mut plan = before.clone();
         if let Some(problem) = text_problem(&self.reason) {
             return Err(error(&format!("replan.reason {problem}")));
         }
         if !(1..=32).contains(&self.changes.len()) {
             return Err(error("replan.changes must contain 1 to 32 changes"));
         }
+        let by_id: HashMap<_, _> = before
+            .items
+            .iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
         let mut sources = HashMap::new();
         for (index, change) in self.changes.into_iter().enumerate() {
             let id = change.id;
@@ -194,7 +198,16 @@ impl Revision {
                 });
                 plan.items.last_mut().expect("inserted")
             };
-            if let Some(dependencies) = change.dependencies {
+            if let Some(mut dependencies) = change.dependencies {
+                // Match full-list trimming before comparing blockers. Keep exact
+                // saved IDs and all slots so graph errors retain their indices.
+                for dependency in &mut dependencies {
+                    let trimmed = dependency.trim();
+                    if trimmed.len() != dependency.len() && !by_id.contains_key(dependency.as_str())
+                    {
+                        *dependency = trimmed.to_owned();
+                    }
+                }
                 if item.depends_on != dependencies {
                     let had_blockers = !item.blockers.is_empty();
                     item.blockers
@@ -229,12 +242,6 @@ impl Revision {
         graph
             .validate_detailed()
             .map_err(|problem| graph_error(problem, &sources))?;
-        let before = existing.expect("checked above");
-        let by_id: HashMap<_, _> = before
-            .items
-            .iter()
-            .map(|task| (task.id.as_str(), task))
-            .collect();
         // A child insertion or a group edit can indirectly move a running
         // step. Protect those paths, including completed descendants.
         let mut protected = HashSet::new();
@@ -467,6 +474,80 @@ mod tests {
             .to_string();
             assert!(message.contains(hint), "{message}");
         }
+    }
+
+    #[test]
+    fn replan_matches_full_list_prerequisites_before_updating_blockers() {
+        use bamboo_domain::{TaskBlocker, TaskBlockerKind};
+
+        let mut plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"first","status":"pending"},
+                {"id":"b","content":"second","status":"blocked","dependsOn":[" a\t"]}
+            ]}),
+            "s",
+        )
+        .unwrap();
+        assert_eq!(plan.items[1].depends_on, ["a"]);
+        plan.items[1].blockers.push(TaskBlocker {
+            kind: TaskBlockerKind::Dependency,
+            summary: "waiting".into(),
+            waiting_on: Some("a".into()),
+        });
+        let revised = TaskTool::task_list_from_args_with_existing(
+            &json!({"replan":{"expected_version":1,"reason":"review order","changes":[
+                {"id":"b","dependsOn":[" a\t"],"approach":"review"},
+                {"id":"next","content":"publish","dependsOn":["\u{3000}final check "]},
+                {"id":"final check","content":"verify"}
+            ]}}),
+            "s",
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        let blocked = &revised.items[1];
+        assert_eq!(blocked.depends_on, ["a"]);
+        assert_eq!(blocked.status, TaskItemStatus::Blocked);
+        assert_eq!(blocked.blockers, plan.items[1].blockers);
+        assert_eq!(blocked.active_form.as_deref(), Some("review"));
+        assert_eq!(revised.items[2].depends_on, ["final check"]);
+    }
+
+    #[test]
+    fn replan_preserves_exact_saved_ids_and_dependency_error_positions() {
+        let mut plan = editable_plan();
+        let mut legacy = plan.items[0].clone();
+        legacy.id = " a ".into();
+        plan.items.push(legacy);
+        let apply = |ids| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":1,"reason":"order","changes":[
+                    {"id":"b","dependsOn":ids}
+                ]}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let revised = apply(json!(["a", " a "])).unwrap();
+        assert_eq!(revised.items[1].depends_on, ["a", " a "]);
+        for (ids, reason) in [
+            (json!(["a", "a\t"]), "duplicate prerequisite"),
+            (json!(["a", " "]), "missing prerequisite"),
+            (json!(["a", " absent "]), "missing prerequisite"),
+        ] {
+            let message = apply(ids).unwrap_err().to_string();
+            assert!(
+                message.contains("replan.changes[0].dependsOn[1]"),
+                "{message}"
+            );
+            assert!(message.contains(reason), "{message}");
+        }
+        assert!(apply(json!([" b "]))
+            .unwrap_err()
+            .to_string()
+            .contains("cycle"));
+        assert!(plan.items[1].depends_on.is_empty());
     }
 
     #[test]
