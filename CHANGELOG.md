@@ -87,6 +87,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Preserve reasoning effort during output-limit recovery. If Chat Completions
+  cuts off one private client function's JSON arguments, discard the fragment
+  and ask once for a smaller, complete step within budget (#5718).
 - Explain blocked Nova integration upgrades and preserve the old installation
   when the previous registration or its settings cannot be verified (#5351).
 - Keep session metrics consistent when a round finishes while its tool
