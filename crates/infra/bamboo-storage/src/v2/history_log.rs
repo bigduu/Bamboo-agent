@@ -162,6 +162,10 @@ pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(all(test, unix))]
+    if !append && is_main(path) {
+        tests::replace_open_main(path, false)?;
+    }
     let file = options.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             invalid()
@@ -169,6 +173,10 @@ pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
             e
         }
     })?;
+    #[cfg(all(test, unix))]
+    if !append && is_main(path) {
+        tests::replace_open_main(path, true)?;
+    }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(invalid());
@@ -494,6 +502,9 @@ pub(super) fn hydrate_current(main: &Path, bytes: Vec<u8>, limit: usize) -> io::
 /// The range, if present, is the logical top-level messages array produced
 /// by this read. It never describes an inline field or the provider stream.
 pub(super) struct Hydrated {
+    /// Original manifest when hydration replaced references with rows. When
+    /// there were no substitutions, bytes itself is the manifest.
+    pub(super) manifest: Option<Vec<u8>>,
     pub(super) bytes: Vec<u8>,
     pub(super) messages: Option<(Uuid, std::ops::Range<usize>)>,
 }
@@ -706,6 +717,7 @@ fn hydrate_inner(
     };
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
         return Ok(Hydrated {
+            manifest: None,
             bytes,
             messages: None,
         });
@@ -747,6 +759,7 @@ fn hydrate_inner(
     }
     if start == 0 {
         return Ok(Hydrated {
+            manifest: None,
             bytes,
             messages: None,
         });
@@ -756,6 +769,7 @@ fn hydrate_inner(
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok(Hydrated {
+        manifest: Some(bytes),
         bytes: result,
         messages,
     })

@@ -330,7 +330,7 @@ impl SessionStoreV2 {
                     RECENT_HISTORY.put(&path, None);
                     return Ok(None);
                 }
-                if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main).await? {
+                if let Some(runtime) = self.read_checked_runtime_sidecar(id, &main, None).await? {
                     if committed_version(&path).await == version {
                         drop((writer, task, lifecycle));
                         return cached.window(runtime).map(Some);
@@ -369,7 +369,12 @@ impl SessionStoreV2 {
             let main = projected.session;
             let authority = authority.or_else(|| CompactMainAuthority::from_session(&main).ok());
             let Some((session, projection)) = self
-                .finish_session_read_with(id, main, Some((projected.visible_count, authority)))
+                .finish_session_read_with(
+                    id,
+                    main,
+                    Some((projected.visible_count, authority)),
+                    None,
+                )
                 .await?
             else {
                 RECENT_HISTORY.put(&path, None);
