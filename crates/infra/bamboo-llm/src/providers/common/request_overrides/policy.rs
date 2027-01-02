@@ -12,7 +12,7 @@ use super::{
 };
 use crate::provider::{
     current_completion_diagnostics, CompletionDiagnostics, LLMError, OutputLimitRecoveryControls,
-    Result, OUTPUT_LIMIT_CONVERGENCE_HINT,
+    Result, OUTPUT_LIMIT_CONVERGENCE_HINT, OUTPUT_LIMIT_TRUNCATED_TOOL_HINT,
 };
 
 /// Inspect the final wire controls after masking and operator body patches.
@@ -62,14 +62,13 @@ pub(crate) fn mask_and_prepare_agent_request(
     diagnostics.observe_prompt_lines(&body[prompt_key]);
     validate_declared_tools(body, endpoint)?;
     let masking = &masking.config;
-    let (effort_path, limit_path, low) = match endpoint {
-        ENDPOINT_CHAT_COMPLETIONS => ("/reasoning_effort", "/max_completion_tokens", "low"),
-        ENDPOINT_RESPONSES => ("/reasoning/effort", "/max_output_tokens", "low"),
-        ENDPOINT_MESSAGES => ("/output_config/effort", "/max_tokens", "low"),
+    let (effort_path, limit_path) = match endpoint {
+        ENDPOINT_CHAT_COMPLETIONS => ("/reasoning_effort", "/max_completion_tokens"),
+        ENDPOINT_RESPONSES => ("/reasoning/effort", "/max_output_tokens"),
+        ENDPOINT_MESSAGES => ("/output_config/effort", "/max_tokens"),
         ENDPOINT_STREAM_GENERATE_CONTENT => (
             "/generationConfig/thinkingConfig/thinkingLevel",
             "/generationConfig/maxOutputTokens",
-            "LOW",
         ),
         _ => return Ok(()),
     };
@@ -116,52 +115,46 @@ pub(crate) fn mask_and_prepare_agent_request(
         && ["background", "store"]
             .iter()
             .all(|key| body.get(key).is_none_or(|v| v == false));
-    let candidate =
-        (client_only && single_candidate && !crate::retry::work_request_budget_active())
-            .then_some(limit)
-            .and_then(|output_limit| {
-                let mut control_is_pinned = false;
-                let mut prompt_or_model_patched = false;
-                if let Some(config) = overrides {
-                    let effort_segments = parse_path(effort_path);
-                    for patch in resolve_scope(config, endpoint, Some(model)).body_patch {
-                        let path = parse_path(&patch.path);
-                        control_is_pinned |= patches_reasoning_control(endpoint, &path)
-                            && !(effort == Some(ReasoningEffort::Low) && path == effort_segments);
-                        prompt_or_model_patched |= path
-                            .first()
-                            .and_then(PathSegment::key)
-                            .is_none_or(|key| key == prompt_key || key == "model");
-                    }
-                }
-                // Altering effort and resuming unfinished work have separate
-                // prerequisites. A custom gateway can keep reasoning even when the
-                // operator removes, pins or replaces its reasoning controls.
-                let lowerable_effort = effort.filter(|effort| {
-                    native_control
-                        && !control_is_pinned
-                        && (*effort == ReasoningEffort::Low || masking.apply_masking(low) == low)
-                });
-                if !compatible_messages && lowerable_effort.is_none() {
-                    return None;
-                }
-                let allows_convergence = !prompt_or_model_patched
-                    && masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT)
-                        == OUTPUT_LIMIT_CONVERGENCE_HINT;
-                Some(OutputLimitRecoveryControls {
-                    endpoint,
-                    lowerable_effort,
-                    output_limit,
-                    allows_convergence,
-                    compatible_messages,
-                })
-            });
-    if diagnostics.observe_agent_round_request(endpoint, limit, candidate, private_request)? {
-        *body
-            .pointer_mut(effort_path)
-            .expect("validated wire effort field") = Value::String(low.into());
-    }
-    Ok(())
+    let candidate = (client_only
+        && single_candidate
+        && !crate::retry::work_request_budget_active())
+    .then_some(limit)
+    .and_then(|output_limit| {
+        let mut custom_reasoning = false;
+        let mut prompt_or_model_patched = false;
+        if let Some(config) = overrides {
+            let effort_segments = parse_path(effort_path);
+            for patch in resolve_scope(config, endpoint, Some(model)).body_patch {
+                let path = parse_path(&patch.path);
+                custom_reasoning |=
+                    patches_reasoning_control(endpoint, &path) && path != effort_segments;
+                prompt_or_model_patched |= path
+                    .first()
+                    .and_then(PathSegment::key)
+                    .is_none_or(|key| key == prompt_key || key == "model");
+            }
+        }
+        // Preserve the final wire effort, including an operator's direct
+        // override. Compatible Messages gateways may hide reasoning.
+        if !compatible_messages && (!native_control || custom_reasoning || effort.is_none()) {
+            return None;
+        }
+        if prompt_or_model_patched
+            || masking.apply_masking(OUTPUT_LIMIT_CONVERGENCE_HINT) != OUTPUT_LIMIT_CONVERGENCE_HINT
+            || (matches!(endpoint, ENDPOINT_CHAT_COMPLETIONS | ENDPOINT_RESPONSES)
+                && masking.apply_masking(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT)
+                    != OUTPUT_LIMIT_TRUNCATED_TOOL_HINT)
+        {
+            return None;
+        }
+        Some(OutputLimitRecoveryControls {
+            endpoint,
+            effort,
+            output_limit,
+            compatible_messages,
+        })
+    });
+    diagnostics.observe_agent_round_request(endpoint, limit, candidate, private_request)
 }
 
 fn client_search_only(endpoint: &str, body: &Value) -> bool {

@@ -10,6 +10,49 @@ use serde_json::Value;
 pub(super) struct ReplayState {
     blocked: Option<&'static str>,
     disconnected: bool,
+    chat_tool: ChatToolStream,
+}
+
+/// Track one client call before normalization can drop an unnamed second
+/// index. A usage trailer has no choices and cannot declare a cutoff.
+#[derive(Debug, Default)]
+enum ChatToolStream {
+    #[default]
+    Empty,
+    Receiving(u64),
+    Truncated,
+    Ineligible,
+}
+
+impl ChatToolStream {
+    fn observe(&mut self, frame: &Value) {
+        let Some(choice) = frame["choices"].get(0) else {
+            return;
+        };
+        if matches!(self, Self::Truncated | Self::Ineligible) {
+            *self = Self::Ineligible;
+            return;
+        }
+        if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+            for call in calls {
+                match (call["index"].as_u64(), &*self) {
+                    (Some(index), Self::Empty) => *self = Self::Receiving(index),
+                    (Some(index), Self::Receiving(first)) if index == *first => {}
+                    _ => {
+                        *self = Self::Ineligible;
+                        return;
+                    }
+                }
+            }
+        }
+        if !choice["finish_reason"].is_null() {
+            *self = if choice["finish_reason"] == "length" && matches!(self, Self::Receiving(_)) {
+                Self::Truncated
+            } else {
+                Self::Ineligible
+            };
+        }
+    }
 }
 
 enum Replay {
@@ -19,6 +62,10 @@ enum Replay {
 }
 
 impl ReplayState {
+    pub(super) fn private_chat_tool(&self) -> bool {
+        matches!(self.chat_tool, ChatToolStream::Truncated) && self.blocked.is_none()
+    }
+
     pub(super) fn block(&mut self, reason: &'static str) {
         self.blocked.get_or_insert(reason);
     }
@@ -56,10 +103,17 @@ impl CompletionDiagnostics {
     }
 
     pub(super) fn observe_replay_event(&self, event: &str, value: &Value) {
-        if !self.observes_replay() {
+        if !self.is_agent_round() {
             return;
         }
         let mut state = self.state();
+        // Chat has no final snapshot of provider work. Use the same raw
+        // frame checks for a length cutoff even without disconnect retries.
+        let chat_recovery =
+            state.endpoint == Some(ENDPOINT_CHAT_COMPLETIONS) && state.recovery_controls.is_some();
+        if !self.observes_replay() && !chat_recovery {
+            return;
+        }
         state.replay.disconnected = false;
         // Once blocked, only a Chat error envelope needs another inspection.
         // Use the same strict wire classifier as before the first answer.
@@ -69,8 +123,12 @@ impl CompletionDiagnostics {
             return;
         }
         match frames::observe(state.endpoint, event, value) {
+            Replay::Private if chat_recovery => state.replay.chat_tool.observe(value),
             Replay::Private => {}
-            Replay::Disconnected => state.replay.disconnected = true,
+            Replay::Disconnected => {
+                state.replay.chat_tool = ChatToolStream::Ineligible;
+                state.replay.disconnected = self.observes_replay();
+            }
             Replay::Blocked(reason) => state.replay.block(reason),
         }
     }

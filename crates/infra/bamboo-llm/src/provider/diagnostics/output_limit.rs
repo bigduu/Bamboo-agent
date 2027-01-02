@@ -1,11 +1,15 @@
 use super::{current_completion_diagnostics, CompletionDiagnostics, Mode};
 use crate::provider::{LLMError, LLMProvider, Result};
+use crate::providers::common::request_overrides::{ENDPOINT_CHAT_COMPLETIONS, ENDPOINT_RESPONSES};
 use bamboo_domain::ReasoningEffort;
 
 pub const OUTPUT_LIMIT_CONVERGENCE_HINT: &str =
     "Bamboo runtime recovery: use the work already completed. Keep this step small. \
      If you can answer now, give the concise answer. If more work is needed, make only the \
      single next useful tool call. Otherwise, report confirmed progress and what remains.";
+
+pub const OUTPUT_LIMIT_TRUNCATED_TOOL_HINT: &str =
+    "Bamboo discarded an incomplete tool call before execution. Use the results already +     available and do not repeat completed actions. If more work is needed, make one +     smaller, complete tool call. Split long writes into separate steps. Otherwise +     answer concisely from the available evidence.";
 
 /// An attempt authorized by a completed request's wire controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,18 +20,16 @@ pub struct OutputLimitRecovery {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputLimitStep {
-    LowerEffort,
     RetryTruncatedClientTool,
     Converge,
-    Split { lower_effort: bool },
+    Split,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputLimitRecoveryControls {
     pub(crate) endpoint: &'static str,
-    pub(crate) lowerable_effort: Option<ReasoningEffort>,
+    pub(crate) effort: Option<ReasoningEffort>,
     pub(crate) output_limit: Option<u64>,
-    pub(crate) allows_convergence: bool,
     pub(crate) compatible_messages: bool,
 }
 
@@ -38,6 +40,16 @@ impl OutputLimitRecovery {
 
     pub fn is_truncated_client_tool_retry(self) -> bool {
         self.step == OutputLimitStep::RetryTruncatedClientTool
+    }
+
+    /// Only the recovery request gets this instruction. Task splits supply
+    /// their own stage-specific instructions.
+    pub fn advisory(self) -> Option<&'static str> {
+        match self.step {
+            OutputLimitStep::Converge => Some(OUTPUT_LIMIT_CONVERGENCE_HINT),
+            OutputLimitStep::RetryTruncatedClientTool => Some(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT),
+            OutputLimitStep::Split => None,
+        }
     }
 
     pub fn output_limit(self) -> Option<u64> {
@@ -53,7 +65,7 @@ impl OutputLimitRecovery {
     }
 
     pub fn allows_task_split(self) -> bool {
-        self.controls.allows_convergence
+        self.is_convergence()
     }
 
     pub fn prefers_task_split(self) -> bool {
@@ -62,23 +74,9 @@ impl OutputLimitRecovery {
 
     pub fn for_task_split(self) -> Self {
         Self {
-            step: OutputLimitStep::Split {
-                lower_effort: self.is_convergence() && !self.controls.compatible_messages,
-            },
+            step: OutputLimitStep::Split,
             ..self
         }
-    }
-
-    fn lowers_effort(self) -> bool {
-        self.controls
-            .lowerable_effort
-            .is_some_and(|effort| effort != ReasoningEffort::Low)
-            && !matches!(
-                self.step,
-                OutputLimitStep::Split {
-                    lower_effort: false
-                }
-            )
     }
 }
 
@@ -150,14 +148,13 @@ impl CompletionDiagnostics {
 
     pub(crate) fn is_task_split(&self) -> bool {
         self.requested_recovery()
-            .is_some_and(|retry| matches!(retry.step, OutputLimitStep::Split { .. }))
+            .is_some_and(|retry| retry.step == OutputLimitStep::Split)
     }
 
     /// A recovery step needs a confirmed successful protocol boundary.
     pub fn has_recovery_completion(&self) -> bool {
         use crate::providers::common::request_overrides::{
-            ENDPOINT_CHAT_COMPLETIONS, ENDPOINT_MESSAGES, ENDPOINT_RESPONSES,
-            ENDPOINT_STREAM_GENERATE_CONTENT,
+            ENDPOINT_MESSAGES, ENDPOINT_STREAM_GENERATE_CONTENT,
         };
         let state = self.state();
         !state.provider_tool_seen
@@ -180,28 +177,67 @@ impl CompletionDiagnostics {
     }
 
     pub fn output_limit_recovery(&self) -> Option<OutputLimitRecovery> {
-        self.state().next_recovery
+        if self.is_output_limit_recovery() {
+            return None;
+        }
+        Some(OutputLimitRecovery {
+            controls: self.state().recovery_controls?,
+            step: OutputLimitStep::Converge,
+        })
     }
 
-    /// Authorize one lower-effort retry of an incomplete Responses client tool
-    /// call. The caller confirms that the tool arguments were truncated.
+    /// Responses-only entry point for callers that already verified JSON EOF.
     pub fn truncated_responses_client_tool_retry(&self) -> Option<OutputLimitRecovery> {
-        use crate::providers::common::request_overrides::ENDPOINT_RESPONSES;
+        self.client_tool_retry_candidate(None)
+    }
 
+    /// Authorize one fresh request at the original effort before dispatch. A token
+    /// limit by itself does not establish that a function was cut short.
+    pub fn truncated_client_tool_retry(
+        &self,
+        calls: &[bamboo_domain::ToolCall],
+    ) -> Option<OutputLimitRecovery> {
+        let retry = self.client_tool_retry_candidate(match calls {
+            [call] => Some(call),
+            _ => None,
+        })?;
+        calls
+            .iter()
+            .any(|call| {
+                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                    .is_err_and(|error| error.is_eof())
+            })
+            .then_some(retry)
+    }
+
+    fn client_tool_retry_candidate(
+        &self,
+        single_chat_call: Option<&bamboo_domain::ToolCall>,
+    ) -> Option<OutputLimitRecovery> {
         let state = self.state();
-        state
-            .next_recovery
-            .filter(|retry| {
-                retry.step == OutputLimitStep::LowerEffort
-                    && state.endpoint == Some(ENDPOINT_RESPONSES)
-                    && state.finish_reason == Some("max_output_tokens")
-                    && state.responses_incomplete_with_client_items_only
-                    && !state.provider_tool_seen
-            })
-            .map(|retry| OutputLimitRecovery {
-                step: OutputLimitStep::RetryTruncatedClientTool,
-                ..retry
-            })
+        let controls = state.recovery_controls?;
+        if state.provider_tool_seen {
+            return None;
+        }
+        match (state.endpoint?, state.finish_reason?) {
+            (ENDPOINT_RESPONSES, "max_output_tokens")
+                if state.responses_incomplete_with_client_items_only => {}
+            (ENDPOINT_CHAT_COMPLETIONS, "length") if state.replay.private_chat_tool() => {
+                // Chat has no terminal output snapshot. Require a single
+                // unfinished object as well as private raw function deltas.
+                let call = single_chat_call?;
+                if call.tool_type != "function"
+                    || !call.function.arguments.trim_start().starts_with('{')
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(OutputLimitRecovery {
+            step: OutputLimitStep::RetryTruncatedClientTool,
+            controls,
+        })
     }
 
     pub(crate) fn observe_agent_round_request(
@@ -210,7 +246,7 @@ impl CompletionDiagnostics {
         output_limit: Option<u64>,
         candidate: Option<OutputLimitRecoveryControls>,
         private_request: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let mut state = self.state();
         let requested = self.requested_recovery();
         if requested.is_some() && state.endpoint.is_some() {
@@ -226,43 +262,23 @@ impl CompletionDiagnostics {
         state.endpoint = Some(endpoint);
         // Only report an effort backed by the actual request controls.
         if let Some(trace) = &mut state.attribution {
-            trace.effort = candidate.and_then(|controls| controls.lowerable_effort);
+            trace.effort = candidate.and_then(|controls| controls.effort);
         }
         if let Some(expected) = requested {
-            if candidate != Some(expected.controls) || state.changed_protocol {
+            let lost_private_chat = expected.is_truncated_client_tool_retry()
+                && endpoint == ENDPOINT_CHAT_COMPLETIONS
+                && !private_request;
+            if candidate != Some(expected.controls) || state.changed_protocol || lost_private_chat {
                 return Err(LLMError::RequestFailed(
                     "Output-limit recovery no longer matches the original request controls".into(),
                 ));
             }
-            state.next_recovery = (expected.step == OutputLimitStep::LowerEffort
-                && expected.controls.allows_convergence)
-                .then_some(OutputLimitRecovery {
-                    step: OutputLimitStep::Converge,
-                    ..expected
-                });
-            if expected.lowers_effort() {
-                if let Some(trace) = &mut state.attribution {
-                    trace.effort = Some(ReasoningEffort::Low);
-                }
-            }
-            return Ok(expected.lowers_effort());
         }
-        if !state.changed_protocol {
-            state.next_recovery = candidate.and_then(|controls| {
-                let step = if controls
-                    .lowerable_effort
-                    .is_none_or(|effort| effort == ReasoningEffort::Low)
-                {
-                    OutputLimitStep::Converge
-                } else {
-                    OutputLimitStep::LowerEffort
-                };
-                (step != OutputLimitStep::Converge || controls.allows_convergence)
-                    .then_some(OutputLimitRecovery { controls, step })
-            });
-        } else {
-            state.next_recovery = None;
-        }
-        Ok(false)
+        // A first attempt or a reasoning-only retry may end midway through
+        // a tool call. A replacement tool call and a split are already bounded.
+        state.recovery_controls = candidate.filter(|_| {
+            !state.changed_protocol && requested.is_none_or(OutputLimitRecovery::is_convergence)
+        });
+        Ok(())
     }
 }

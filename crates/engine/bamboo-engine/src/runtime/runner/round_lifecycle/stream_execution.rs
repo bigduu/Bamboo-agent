@@ -52,7 +52,7 @@ use bamboo_domain::{
 use bamboo_llm::cache::AnthropicHistoryCache;
 use bamboo_llm::provider::{
     native_transcript_protocol_for, CompletionDiagnostics, RequestToolSelection,
-    ResponsesRequestOptions, OUTPUT_LIMIT_CONVERGENCE_HINT, REASONING_REPETITION_FINISH_REASON,
+    ResponsesRequestOptions, REASONING_REPETITION_FINISH_REASON,
 };
 use bamboo_llm::{
     CacheTtl, Continuation, LLMProvider, LLMRequestOptions, PromptIR, ProviderVisibleToolFootprint,
@@ -3081,11 +3081,9 @@ async fn execute_prepared_stream(
     )
     };
     let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
-    let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
-        recovery
-            .is_some_and(|retry| retry.is_convergence())
-            .then_some(OUTPUT_LIMIT_CONVERGENCE_HINT)
-    });
+    let convergence_hint = task_split
+        .map(|split| split.advisory)
+        .or_else(|| recovery.and_then(|retry| retry.advisory()));
     let private_plan = task_split.is_some_and(|split| split.private_plan);
     let (
         mut prepared_envelope,

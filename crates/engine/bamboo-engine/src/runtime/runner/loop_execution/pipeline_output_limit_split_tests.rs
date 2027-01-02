@@ -6,6 +6,7 @@ use bamboo_agent_core::tools::{ToolCall, ToolError, ToolExecutor, ToolResult, To
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session};
 use bamboo_domain::session::runtime_state::RoundRuntimeState;
 use bamboo_domain::ReasoningEffort;
+use bamboo_llm::provider::{OUTPUT_LIMIT_CONVERGENCE_HINT, OUTPUT_LIMIT_TRUNCATED_TOOL_HINT};
 use bamboo_llm::LLMProvider;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -218,6 +219,7 @@ async fn run(
         replies,
         budget,
         Arc::new(SplitExecutor::default()),
+        None,
     )
     .await
 }
@@ -228,6 +230,7 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     replies: Vec<ResponseTemplate>,
     budget: bamboo_config::RunBudgetConfig,
     tools: Arc<T>,
+    output_limit: Option<u64>,
 ) -> Run<T> {
     let count = replies.len();
     let server = MockServer::start().await;
@@ -239,12 +242,13 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     config.reasoning_effort = effort;
     config.upstream_retry = bamboo_llm::retry::UpstreamRetry::UntilCancelled;
     config.run_budget = budget;
-    if matches!(
-        protocol,
-        Protocol::Messages { compatible: true } | Protocol::BodhiMessages
-    ) {
+    let output_limit = match protocol {
+        Protocol::Messages { compatible: true } | Protocol::BodhiMessages => Some(64_000),
+        _ => output_limit,
+    };
+    if let Some(limit) = output_limit {
         config.legacy_model_limits = Some(json!([{
-            "model_pattern":"model","max_context_tokens":1_000_000,"max_output_tokens":64_000
+            "model_pattern":"model","max_context_tokens":1_000_000,"max_output_tokens":limit
         }]));
     }
     let mut session = Session::new("task-split", "model");
@@ -343,6 +347,7 @@ async fn pipeline_output_limit_split_checks_the_exec_command_exit_code() {
             replies,
             Default::default(),
             Arc::new(BuiltinToolExecutor::with_registry(registry)),
+            None,
         )
         .await;
         let result = run
@@ -886,6 +891,166 @@ async fn pipeline_keeps_a_provider_tool_stream_open_until_it_settles() {
     assert_eq!(run.usage.total_completion_tokens, 97);
 }
 
+fn chat_tool(id: &str, arguments: &str, finish: &str, tokens: u64) -> ResponseTemplate {
+    mock_completion_sse(&[
+        json!({"type":"chunk","choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":id,"type":"function","function":{"name":"Read","arguments":""}
+        }]}}]}),
+        json!({"type":"chunk","choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"function":{"arguments":arguments}
+        }]}}]}),
+        json!({"type":"chunk","choices":[{"index":0,"delta":{},"finish_reason":finish}],
+            "usage":{"prompt_tokens":31,"completion_tokens":tokens}}),
+    ])
+}
+
+const PARTIAL_CHAT_ARGS: &str = r#"{"file_path":"fixture-cut-argument"#;
+
+fn chat_verified() -> ResponseTemplate {
+    mock_completion_sse(&[json!({"type":"chunk","choices":[{
+        "index":0,"delta":{"content":"Verified."},"finish_reason":"stop"
+    }],"usage":{"prompt_tokens":31,"completion_tokens":7}})])
+}
+
+fn assert_cut_call_discarded(session: &Session) {
+    assert!(session.messages.iter().all(|message| {
+        message
+            .tool_calls
+            .iter()
+            .flatten()
+            .all(|call| call.id != "call_cut")
+    }));
+}
+
+fn assert_chat_recovery_requests(requests: &[Value], effort: &str, hints: &[Option<&str>]) {
+    assert_eq!(requests.len(), hints.len());
+    for (body, expected) in requests.iter().zip(hints) {
+        assert_eq!(body["reasoning_effort"], effort);
+        assert_eq!(body["max_completion_tokens"], CAP);
+        assert!(body.get("max_tokens").is_none());
+        let messages = body["messages"].to_string();
+        for hint in [
+            OUTPUT_LIMIT_CONVERGENCE_HINT,
+            OUTPUT_LIMIT_TRUNCATED_TOOL_HINT,
+        ] {
+            assert_eq!(messages.contains(hint), *expected == Some(hint));
+        }
+        assert!(messages.contains("Verified prerequisite."));
+        assert!(!messages.contains("call_cut"));
+        assert!(!messages.contains("fixture-cut-argument"));
+        assert!(!messages.contains("Unfinished reasoning"));
+    }
+}
+
+#[tokio::test]
+async fn pipeline_truncated_chat_tool_retries_once_without_changing_effort() {
+    let run = run_with_executor(
+        Protocol::Chat,
+        Some(ReasoningEffort::High),
+        vec![
+            chat_tool("call_cut", PARTIAL_CHAT_ARGS, "length", CAP),
+            chat_tool(
+                "call_retry",
+                r#"{"file_path":"fixture.txt"}"#,
+                "tool_calls",
+                9,
+            ),
+            chat_verified(),
+        ],
+        Default::default(),
+        Arc::new(SplitExecutor::default()),
+        Some(CAP),
+    )
+    .await;
+    assert!(run.result.unwrap());
+    assert_chat_recovery_requests(
+        &run.requests,
+        "high",
+        &[None, Some(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT), None],
+    );
+    assert!(run.requests[2]["messages"]
+        .to_string()
+        .contains("confirmed result for call_retry"));
+    assert_eq!(run.tools.call_count(), 1);
+    assert_cut_call_discarded(&run.session);
+    assert_eq!(run.usage.total_prompt_tokens, 3 * 31);
+    assert_eq!(run.usage.total_completion_tokens, CAP + 9 + 7);
+}
+
+#[tokio::test]
+async fn pipeline_truncated_chat_tool_retries_after_reasoning_convergence_at_max_effort() {
+    let run = run_with_executor(
+        Protocol::Chat,
+        Some(ReasoningEffort::Max),
+        vec![
+            mock_completion_sse(&[json!({"type":"chunk","choices":[{
+                "index":0,"delta":{"reasoning_content":"Unfinished reasoning"},"finish_reason":"length"
+            }],"usage":{"prompt_tokens":31,"completion_tokens":CAP,
+                "completion_tokens_details":{"reasoning_tokens":CAP}}})]),
+            chat_tool("call_cut", PARTIAL_CHAT_ARGS, "length", CAP),
+            chat_verified(),
+        ],
+        Default::default(),
+        Arc::new(SplitExecutor::default()),
+        Some(CAP),
+    )
+    .await;
+    assert!(run.result.unwrap());
+    assert_chat_recovery_requests(
+        &run.requests,
+        "max",
+        &[
+            None,
+            Some(OUTPUT_LIMIT_CONVERGENCE_HINT),
+            Some(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT),
+        ],
+    );
+    assert_eq!(run.tools.call_count(), 0);
+    assert_eq!(run.session.messages.last().unwrap().content, "Verified.");
+    assert_cut_call_discarded(&run.session);
+    assert_eq!(run.usage.total_prompt_tokens, 3 * 31);
+    assert_eq!(run.usage.total_completion_tokens, 2 * CAP + 7);
+}
+
+#[tokio::test]
+async fn pipeline_truncated_chat_tool_respects_retry_boundaries() {
+    use ReasoningEffort::{High, Low};
+    for (effort, args, budget, attempts) in [
+        (High, PARTIAL_CHAT_ARGS, None, 2),
+        (Low, PARTIAL_CHAT_ARGS, None, 2),
+        (High, PARTIAL_CHAT_ARGS, Some(2 * CAP), 1),
+        (High, r#"{"file_path":]}"#, None, 1),
+        (High, "{}", None, 1),
+    ] {
+        let run = run_with_executor(
+            Protocol::Chat,
+            Some(effort),
+            vec![chat_tool("call_cut", args, "length", CAP); attempts],
+            bamboo_config::RunBudgetConfig {
+                max_total_tokens: budget,
+                ..Default::default()
+            },
+            Arc::new(SplitExecutor::default()),
+            Some(CAP),
+        )
+        .await;
+        assert!(matches!(
+            run.result,
+            Err(AgentError::OutputTokenLimit { .. })
+        ));
+        assert_eq!(run.tools.call_count(), 0);
+        assert_eq!(run.usage.total_completion_tokens, attempts as u64 * CAP);
+        assert_cut_call_discarded(&run.session);
+        if attempts == 2 {
+            assert_chat_recovery_requests(
+                &run.requests,
+                effort.as_str(),
+                &[None, Some(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT)],
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn pipeline_recovers_truncated_responses_client_tool_arguments() {
     let partial = r#"{"file_path":"fixture.txt"#;
@@ -929,13 +1094,7 @@ async fn pipeline_recovers_truncated_responses_client_tool_arguments() {
         )
         .await;
         assert_eq!(run.tools.call_count(), 0);
-        assert!(run.session.messages.iter().all(|message| {
-            message
-                .tool_calls
-                .iter()
-                .flatten()
-                .all(|call| call.id != "call_cut")
-        }));
+        assert_cut_call_discarded(&run.session);
         if provider_work {
             assert!(matches!(
                 run.result,
@@ -945,8 +1104,13 @@ async fn pipeline_recovers_truncated_responses_client_tool_arguments() {
         } else {
             assert!(run.result.unwrap());
             assert_eq!(run.requests.len(), 2);
-            assert_eq!(run.requests[0]["reasoning"]["effort"], "high");
-            assert_eq!(run.requests[1]["reasoning"]["effort"], "low");
+            for (index, body) in run.requests.iter().enumerate() {
+                assert_eq!(body["reasoning"]["effort"], "high");
+                let input = body["input"].to_string();
+                assert_eq!(input.contains(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT), index == 1);
+                assert!(!input.contains(OUTPUT_LIMIT_CONVERGENCE_HINT));
+                assert!(!input.contains("call_cut"));
+            }
             assert_eq!(
                 run.requests[0]["max_output_tokens"],
                 run.requests[1]["max_output_tokens"]
@@ -1748,12 +1912,13 @@ async fn pipeline_output_limit_split_rejects_tools_when_reported_usage_exceeds_b
 
 #[tokio::test]
 async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols() {
-    for (protocol, prompt, cap, effort_path, wire_effort) in [
+    for (protocol, prompt, cap, effort_path, effort, wire_effort) in [
         (
             Protocol::Chat,
             "messages",
             "/max_completion_tokens",
             "/reasoning_effort",
+            ReasoningEffort::Low,
             "low",
         ),
         (
@@ -1761,14 +1926,24 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             "input",
             "/max_output_tokens",
             "/reasoning/effort",
-            "low",
+            ReasoningEffort::Max,
+            "max",
         ),
         (
             Protocol::Gemini,
             "contents",
             "/generationConfig/maxOutputTokens",
             "/generationConfig/thinkingConfig/thinkingLevel",
+            ReasoningEffort::Low,
             "LOW",
+        ),
+        (
+            Protocol::Gemini,
+            "contents",
+            "/generationConfig/maxOutputTokens",
+            "/generationConfig/thinkingConfig/thinkingLevel",
+            ReasoningEffort::Max,
+            "MAX",
         ),
     ] {
         let reply = |id: &str, content: Option<&str>| {
@@ -1815,13 +1990,8 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             mock_completion_sse(&[event])
         };
         let (log, _guard) = request_log();
-        let responses = matches!(protocol, Protocol::Responses);
-        let mut replies = vec![reply("initial", None)];
-        if responses {
-            replies.push(reply("lower", None));
-        }
-        let convergence = replies.len();
-        replies.extend([
+        let replies = vec![
+            reply("initial", None),
             reply("convergence", None),
             reply("plan", Some(r#"["Check the verified prerequisite"]"#)),
             reply(
@@ -1829,18 +1999,8 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
                 Some("CHECKPOINT: The prior tool result verified the prerequisite."),
             ),
             reply("report", Some("The prerequisite is verified.")),
-        ]);
-        let run = run(
-            protocol,
-            Some(if responses {
-                ReasoningEffort::Max
-            } else {
-                ReasoningEffort::Low
-            }),
-            replies,
-            Default::default(),
-        )
-        .await;
+        ];
+        let run = run(protocol, Some(effort), replies, Default::default()).await;
         assert!(run.result.unwrap());
         assert_eq!(
             run.session.messages.last().unwrap().content,
@@ -1861,6 +2021,7 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             .collect();
         assert_eq!(attempts.len(), run.requests.len(), "{log}");
         for (line, body) in attempts.iter().zip(&run.requests) {
+            assert_eq!(body.pointer(effort_path), Some(&json!(wire_effort)));
             assert_eq!(
                 field(line, "logical_request_id="),
                 field(attempts[0], "logical_request_id=")
@@ -1874,12 +2035,8 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
                     .to_ascii_lowercase()
             );
         }
-        assert_eq!(
-            field(attempts[convergence], "recovery_stage="),
-            "convergence"
-        );
-        if responses {
-            assert_eq!(field(attempts[1], "recovery_stage="), "lower_effort");
+        assert_eq!(field(attempts[1], "recovery_stage="), "convergence");
+        if matches!(protocol, Protocol::Responses) {
             let tiers: Vec<_> = log
                 .lines()
                 .filter(|line| line.contains("service_tier="))
@@ -1896,23 +2053,18 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
                     assert_eq!(field(line, "service_tier="), "unknown");
                 }
             }
-            let mut before = run.requests[0].clone();
-            before["reasoning"]["effort"] = json!("low");
-            assert_eq!(run.requests[1], before);
         }
-        assert!(run.requests[convergence][prompt]
-            .to_string()
-            .contains(bamboo_llm::provider::OUTPUT_LIMIT_CONVERGENCE_HINT));
         let original_cap = run.requests[0].pointer(cap);
         assert!(original_cap.is_none());
-        for body in &run.requests[convergence..] {
+        for (index, body) in run.requests.iter().enumerate().skip(1) {
             assert_eq!(body.pointer(cap), original_cap);
-            assert_eq!(body.pointer(effort_path), Some(&json!(wire_effort)));
             assert!(body.get("previous_response_id").is_none());
             let input = body[prompt].to_string();
+            assert_eq!(input.contains(OUTPUT_LIMIT_CONVERGENCE_HINT), index == 1);
+            assert!(!input.contains(OUTPUT_LIMIT_TRUNCATED_TOOL_HINT));
             assert!(input.contains("Verified prerequisite."));
             assert!(!input.contains("Unfinished reasoning"));
-            assert!(!input.contains("rs_initial") && !input.contains("rs_lower"));
+            assert!(!input.contains("rs_initial") && !input.contains("rs_convergence"));
         }
     }
 }

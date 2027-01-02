@@ -130,6 +130,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 
 - **继续对话，随时补充要求。** 用 `bamboo -s SESSION_ID -p "再查一下失败的测试。"` 接续已保存的会话。运行中可[追加指令](./docs/session-guidance.md)，在下一次模型调用前或本次运行结束后处理。长对话中，默认上下文策略允许智能体从[本地历史](./docs/architecture.zh-CN.md#会话保存与恢复)查回早先的原文。
 - **追踪模型重试。** 设置 `RUST_LOG=bamboo_llm::request=info`，按 `logical_request_id` 汇总日志。HTTP 重试时，同一 `provider_call_id` 下的 `attempt` 递增。恢复调用沿用逻辑请求编号，并记录阶段和原因。`reasoning_effort` 表示请求的推理档位，`service_tier` 来自上游回复。字段缺失或值为未知时，无法据此判断是否降级。
+- **恢复被截断的工具调用。** 如果 Chat Completions 在生成一个本地工具的 JSON 参数时达到[输出上限](./docs/config-reference.md#model-limits-model_limitsjson)，班布会丢弃残缺的参数。若回复中只有推理和这一次客户端工具调用，且预算允许，班布会请模型把下一步拆小，重新生成一次完整的调用。因输出受限而重试或拆分任务时，班布保留原推理档位。每次请求都计入用量。
 - **管理待办和重复任务。** 在 [Ledger](./docs/guides/API.md#ledger-todos) 确认建议的待办、修改到期时间、推迟提醒或标记完成。用[定时任务](./docs/config-reference.md#schedules-schedulesjson)安排周期性工作，用[工作流](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md)复用操作步骤。
 - **记住项目决定。** 让[简牍](#本地记忆)保存项目约定，以后换个会话也能检索。项目记忆需要绑定项目，自动召回可按需开启。
 

@@ -24,7 +24,7 @@ pub(crate) use diagnostics::{
 pub use diagnostics::{
     is_output_token_limit, scope_completion_diagnostics, ChatInput, CompletionDiagnostics,
     OutputLimitRecovery, RequestStage, OUTPUT_LIMIT_CONVERGENCE_HINT,
-    REASONING_REPETITION_FINISH_REASON,
+    OUTPUT_LIMIT_TRUNCATED_TOOL_HINT, REASONING_REPETITION_FINISH_REASON,
 };
 pub use queued::{
     fixed_injected_provider_with_identity, fixed_provider_with_identity,
