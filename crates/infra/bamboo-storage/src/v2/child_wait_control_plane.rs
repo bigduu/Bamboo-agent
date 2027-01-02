@@ -582,7 +582,6 @@ impl SessionStoreV2 {
         let receipt = committed.receipt();
         let mut state = runtime(&latest);
         if !latest.has_ordinary_root_authority()
-            || latest.metadata.contains_key("ticket.runtime.dispatch.v1")
             || latest.has_pending_question()
             || latest
                 .metadata

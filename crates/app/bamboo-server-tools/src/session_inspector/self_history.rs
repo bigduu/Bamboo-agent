@@ -330,7 +330,6 @@ pub(super) fn command_arguments<'a>(
             .is_some_and(|caller| caller.is_ordinary_root() && caller.matches_session(session))
         || session.supervisor_management.is_some()
         || session.root_orchestration_only
-        || session.is_project_manager_session()
         || !session.allows_model_tool_execution(SESSION_HISTORY_CURRENT_TOOL_NAME)
     {
         return vec![];

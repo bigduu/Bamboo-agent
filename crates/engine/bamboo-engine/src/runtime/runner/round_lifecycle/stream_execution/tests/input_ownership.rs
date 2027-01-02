@@ -328,7 +328,6 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
     ];
     match case {
         "ultra" => root.set_root_orchestration_only(true).unwrap(),
-        "worker" => config.capability_observations.project_worker = true,
         "plan_mode" => config.permission_mode = Some(bamboo_domain::PermissionMode::Plan),
         "depth" => config.capability_observations.max_spawn_depth = Some(0),
         "mismatch" => root.messages[0].content.push('!'),
@@ -696,7 +695,6 @@ async fn skip_when_input_or_routes_are_ineligible() {
     for case in [
         "off",
         "ultra",
-        "worker",
         "plan_mode",
         "depth",
         "mismatch",

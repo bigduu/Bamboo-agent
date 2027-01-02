@@ -21,7 +21,6 @@ const WAIT: Duration = Duration::from_secs(15);
 mod nested_wait;
 #[cfg(unix)]
 mod owned_bash_publication;
-mod writer_lifecycle;
 
 #[tokio::test]
 async fn planned_update_waits_for_child_preparation_and_actual_finalization() {

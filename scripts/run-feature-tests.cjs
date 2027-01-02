@@ -735,7 +735,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // same test-utils gates and additive feature cases.
 // #5691 keeps the actor claim helper and response fault injection behind
 // their existing test-utils gates. Heartbeat regressions run in default Engine.
-const FEATURE_SOURCE_SHA256 = "23b77a0c6739ca25493321398de9cab904046070be00179562f615ea226aaf0a";
+const FEATURE_SOURCE_SHA256 = "a8aef76fd337fc3aa96fcde1244b04067946419c1d7085c7caf20eeebf5b9985";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -753,22 +753,6 @@ const FEATURE_CONTEXTS = [
         "unavailable_collector_never_backpressures_spans_and_shutdown_is_bounded", "zero_sample_ratio_exports_no_roots"]
         .map((name) => "telemetry::tests::otlp::" + name)] },
     { name: "test_utils_api", kind: "test", added: ["legacy_command_environment_helpers_remain_available_at_all_public_paths"] }] },
-  { package: "bamboo-tickets", features: ["test-utils"], targets: [
-    { name: "workspace_files", kind: "test", added: [
-      "file_changed_but_receipt_publication_failed_never_repeats_effect",
-      "explicit_observed_file_ack_requires_stop_and_releases_only_without_retry_or_acceptance",
-      "changed_file_stale_plan_and_one_of_two_effects_never_release_unresolved_claims",
-      "metadata_failure_replays_frozen_observation_receipt_and_schema_three_remains_quarantined",
-      "offline_observation_uncertain_head_keeps_readonly_until_verified_reopen"] }] },
-  { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
-    { name: "ticket_runtime_publication", kind: "test", added: [
-      "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
-      "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
-      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
-      "completion_inspect_reports_408_without_retry_or_payload",
-      "command_scope_reports_failure_without_retry_or_payload"] },
-    { name: "ticket_runtime_files", kind: "test", added: [
-      "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] },
   { package: "bamboo-litellm-llms-types", features: ["schema"], targets: [
     { name: "bamboo_litellm_llms_types", kind: "lib", added: [
       "formats::messages::request::tests::content_block_type_schema_remains_a_string",
@@ -791,10 +775,6 @@ const FEATURE_SHARDS = ["agent-core", "agent-tests-0", "agent-tests-1", "agent-t
   ...SERVER_LIB_SHARDS, "server-tests-0", "server-tests-1",
   "packages-0", "packages-1", "packages-2", "packages-3", "packages-4"];
 const AGENT_INTEGRATION_OVERRIDES = new Map([
-  // The additive Ticket owner needs both default catalogs in the same job.
-  ["ticket_runtime_publication", 0],
-  ["ticket_runtime_files", 0],
-  ["ticket_runtime", 3],
   ["actor_recovery", 1],
   // Run the long Actor harnesses in parallel with native Shell verification.
   ["local_actor", 1],
@@ -803,7 +783,7 @@ const AGENT_INTEGRATION_OVERRIDES = new Map([
 function packageShard(name) {
   if (name === "bamboo-agent") return "agent";
   if (name === "bamboo-server") return "server";
-  // Keep the MCP build and its tests off the larger Storage and Tickets shard.
+  // Keep the MCP build and its tests off the larger Storage shard.
   if (name === "bamboo-mcp") return "packages-2";
   return "packages-" + createHash("sha256").update(name).digest().readUInt32BE(0) % 5;
 }

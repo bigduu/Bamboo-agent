@@ -149,6 +149,7 @@ pub struct AcpArgs {
 }
 
 struct Prompt {
+    followups: bool,
     session: SessionId,
     turn_id: Uuid,
     args: HeadlessArgs,
@@ -187,9 +188,11 @@ async fn startup(
     if let Some(directory) = persistent {
         let runtime = directory.runtime();
         bind(&runtime);
-        let state = AppState::new_for_persistent_acp(data_dir, &runtime)
-            .await
-            .error_context("boot private ACP state")?;
+        let state = match args.project_id.clone() {
+            Some(id) => AppState::new_for_project_acp(data_dir, &runtime, true, id).await,
+            None => AppState::new_for_persistent_acp(data_dir, &runtime).await,
+        }
+        .error_context("boot private ACP state")?;
         Ok((None, web::Data::new(state)))
     } else if args.isolated {
         let mut builder = tempfile::Builder::new();
@@ -200,9 +203,11 @@ async fn startup(
             .tempdir()
             .error_context("create isolated ACP storage")?;
         bind(runtime.path());
-        let state = AppState::new_for_isolated_acp(data_dir, &runtime)
-            .await
-            .error_context("boot app state")?;
+        let state = match args.project_id.clone() {
+            Some(id) => AppState::new_for_project_acp(data_dir, runtime.path(), false, id).await,
+            None => AppState::new_for_isolated_acp(data_dir, &runtime).await,
+        }
+        .error_context("boot app state")?;
         Ok((Some(runtime), web::Data::new(state)))
     } else {
         bind(&data_dir);
@@ -262,6 +267,7 @@ pub async fn serve_with_data_binding(
         .error_context("open private ACP session directory")?;
     let mcp = mcp::load(args.mcp_allowlist.as_deref())?;
     let can_resume = persistent.is_some();
+    let isolated = args.isolated;
     let allow_system_prompt = args.allow_system_prompt;
     let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
     let (_runtime, state) = diagnostics
@@ -338,6 +344,9 @@ pub async fn serve_with_data_binding(
                             InitializeResponse::new(ProtocolVersion::V1)
                                 .agent_capabilities(
                                     AgentCapabilities::new()
+                                        .meta(isolated.then(|| serde_json::Map::from_iter([
+                                            ("dubhive".into(), json!({"nativeProject":"optional"})),
+                                        ])))
                                         .prompt_capabilities(
                                             PromptCapabilities::new()
                                                 .embedded_context(true)
@@ -535,7 +544,28 @@ pub async fn serve_with_data_binding(
 }
 
 impl Endpoint {
+    // Metadata is a cross-check, never authority to open another Project.
+    // Only a local launcher may select the manifest for this ACP process.
+    fn project_receipt(
+        &self,
+        meta: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Error> {
+        let Some(binding) = meta.as_ref().and_then(|m| m.get("dubhive")) else {
+            return Ok(None);
+        };
+        let selected = self.args.project_id.as_ref().map(|id| id.as_str());
+        let requested = binding.get("projectId").and_then(|v| v.as_str());
+        if !self.args.isolated || requested.is_none() || requested != selected {
+            return Err(invalid("ACP Project does not match local authorization"));
+        }
+        Ok(Some(serde_json::Map::from_iter([(
+            "dubhive".into(),
+            json!({"projectId": selected}),
+        )])))
+    }
+
     async fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
+        let receipt = self.project_receipt(request.meta)?;
         let workspace = self.check_setup(
             request.cwd,
             request.additional_directories,
@@ -545,7 +575,9 @@ impl Endpoint {
             input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
         let options = self.config_options(&self.target).await?;
         let id = self.sessions.lock().create(workspace, instructions)?;
-        Ok(NewSessionResponse::new(id).config_options(options))
+        Ok(NewSessionResponse::new(id)
+            .config_options(options)
+            .meta(receipt))
     }
 
     async fn resume_session(
@@ -556,6 +588,7 @@ impl Endpoint {
             .persistent
             .as_ref()
             .ok_or_else(Error::method_not_found)?;
+        let receipt = self.project_receipt(request.meta)?;
         let workspace = self.check_setup(
             request.cwd,
             request.additional_directories,
@@ -570,7 +603,9 @@ impl Endpoint {
         self.sessions
             .lock()
             .resume(request.session_id, workspace, checkpoint, instructions)?;
-        Ok(ResumeSessionResponse::new().config_options(options))
+        Ok(ResumeSessionResponse::new()
+            .config_options(options)
+            .meta(receipt))
     }
 
     fn check_setup(
@@ -636,6 +671,12 @@ impl Endpoint {
             recovery_roots: self.args.recovery_root.clone(),
         };
         Ok(Prompt {
+            followups: self.args.isolated
+                && request
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("dubhive"))
+                    .is_some_and(|v| v["followups"] == true),
             target,
             previous: session.previous,
             instructions: session.instructions,
@@ -689,6 +730,7 @@ impl Endpoint {
         };
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
+            followups: prompt.followups.then(Default::default),
             acp_mcp,
             acp_previous_model: prompt.previous,
             acp_instructions: prompt.instructions,
@@ -808,7 +850,16 @@ impl Endpoint {
                     .await?;
             }
         }
-        Ok(prompt_response(stop, session_usage, terminal.usage))
+        let mut response = prompt_response(stop, session_usage, terminal.usage);
+        if stop == StopReason::EndTurn {
+            if let Some(rows) = &control.followups {
+                response
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .insert("dubhive".into(), json!({"followups":rows.receipt()}));
+            }
+        }
+        Ok(response)
     }
 }
 

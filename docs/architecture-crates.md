@@ -174,89 +174,12 @@ Future moves this sets up: **L2** sink handler orchestration into
 `engine::session_app` use-cases; **L5** lift the whole `schedule_app` slice
 (incl. its tool) into a `bamboo-schedule` crate.
 
-### Project Manager independent Session creation
+### External tickets
 
-A Project Manager's `project_manager_work.create_session` uses the current
-Project's working directory. The Host resolves the canonical Manager binding
-and does not accept a model-supplied Project, directory, permission mode,
-or Ticket. It starts a Standard ordinary Root with default permissions and
-reuses the same durable Root creation claim, account event, and first-input
-Inbox admission as the other independent creation paths. The operation UUID
-and complete payload must be reused after an uncertain result. Existing
-Ticket dispatch (`start`) and Session discovery/history remain separate.
-
-SessionStore checks the caller and reserved Root under its canonical locks.
-The Host reads the canonical manifest under a separate Project admission fence.
-Storage retains that fence through the physical job without depending on the
-Projects crate or minting a generic Host grant. Project readers can keep using
-their existing lock; competing manifest writers fail with a retryable result
-instead of blocking on an async Session commit. The fence is not held while
-resolving paths, refreshing prompts, or activating the worker.
-
-### Continuing independent Project Workers
-
-The Project Manager can use `project_manager_work` to coordinate up to eight
-existing Workers per call. Use `inspect_sessions` with the selected
-`session_ids` for an ordered progress check. Each accessible row includes a
-bounded excerpt of the latest visible message. The message may predate the
-current run. Use `read_session` for more dialogue and verify the actual
-deliverable separately.
-
-`list_sessions`, `inspect_sessions` and `read_session` return a
-`followup_ref` for an eligible independent Worker. An unavailable Worker has
-a blocker instead. A newly created Worker must checkpoint its first input
-before it accepts followups. For `first_input_pending`, check the original
-creation receipt and use the unchanged `create_session` request and operation
-ID to retry if delivery or activation is uncertain. The Manager can send
-different instructions to eligible Workers in one call.
-
-```json
-{
-  "action": "followup_sessions",
-  "instructions": [
-    {
-      "session_id": "<first Worker ID>",
-      "target_ref": "<first Worker followup_ref>",
-      "operation_id": "0e0ee7d5-73f2-467b-b1b0-42b869136810",
-      "message": "Continue the API checks from your previous report."
-    },
-    {
-      "session_id": "<second Worker ID>",
-      "target_ref": "<second Worker followup_ref>",
-      "expected_run_id": "<second Worker running_run_id>",
-      "operation_id": "487ea38c-94b0-4f97-b708-d01386c9cc36",
-      "message": "Use the corrected fixture for this run."
-    }
-  ]
-}
-```
-
-A conversation followup can activate the same Session. A correction with
-`expected_run_id` requires that exact active run and cannot start a successor.
-Both use attributed peer text with the Worker's existing permissions. The
-Host checks the active Manager binding, Project workspace, Worker origin and
-observed conversation under the final Inbox guards. Refresh the selection
-when a Worker enters or exits Plan mode. Progress within the same plan does
-not invalidate the selection. Human questions, tracked Work, user chats,
-other Projects and Plan-mode mutations remain out of scope.
-
-The permission gate evaluates one batch request before publishing any item.
-Peer send and legacy followup restrictions apply to every valid target.
-Run-bound corrections also honor peer steering restrictions. A Deny blocks
-the batch and an Ask requires approval for the original call. Queued and
-claimed interactive input blocks new Manager instructions. An exact retry
-can still recover a committed receipt while the Worker awaits a human answer
-or after the selection becomes stale. Retrieval requires current authority
-and a match on the original operation, message, intent and Worker lifetime.
-A stale selection cannot publish new input or reactivate the Worker.
-A receipt marked `pending_activation_deferred` remains queued until the block
-clears. Keep its original UUID when retrying.
-
-After authorization, inspect `results` by index. A failed entry leaves independent entries free to
-proceed. Duplicate Session IDs in the same batch are rejected. For an unknown
-outcome or `activation_retry_required`, retry just that instruction with all
-fields unchanged, including its UUID. An admitted message has a durable Inbox
-receipt. Consumption and successful task completion require separate evidence.
+[Dubhive owns project tickets and review](./architecture.md#dubhive-and-execution-sessions).
+The paired Client calls Bamboo over ACP. Session tools and permission
+checks operate within Bamboo. The Host does not open a local ticket ledger
+or start a dispatch loop when legacy settings are present.
 
 ### Orchestration V2
 
@@ -352,8 +275,7 @@ outcome, evidence, acceptance criteria and per-task commitments intact.
 To revise a step, leave it pending or blocked. Refresh a stale version
 before retrying. A plan with registered delivery commitments requires
 incremental edits. A full rewrite must also retain any unfinished task
-with criteria and preserve its outcome and required checks. A Ticket
-Worker's private plan keeps its own writer.
+with criteria and preserve its outcome and required checks.
 
 For the current session, `GET /sessions/{id}/orchestration` includes a
 bounded `process_v1` projection of up to 32 steps. On explicit request,
@@ -447,17 +369,6 @@ review. Rule totals alone cannot fulfill `review_passed` for a specific
 commit. The Inspector explains this limitation. No automatic merge, approval
 or deployment is involved.
 
-For scoped Ticket delivery omit repository, checkout, head and base. Set the
-condition target to the Ticket ID and specify a source such as
-`{"provider":"ticket","submission":"current-submission-id"}`. Use
-`ticket_accepted` for an acceptance requirement. `artifact_verified` additionally
-requires the managed file SHA-256 in `source.sha256`. `report_passed` requires
-the owner-verified digest plus `source.report` with an exact `head` and a list
-of required test names in `tests`. The managed JSON file must be at most
-1 MiB, for example `{"head":"0123456789abcdef0123456789abcdef01234567","tests":[{"name":"login","passed":true}]}`.
-Every listed result must pass and each required name must appear exactly once.
-The ledger retains exclusive authority over acceptance.
-
 Background observers use the Session index only for discovery. A change in
 partial results can update an idle Inspector without waking the parent or
 moving the original deadline. Each result
@@ -468,23 +379,6 @@ idle Session the Host can provide an opaque `delivery_refresh_v3` reference.
 Send only that reference to `POST /sessions/{session_id}/orchestration/recheck`
 to request one observation. The Host compares the reference again under
 the Session lock before saving. Stale requests must refresh the snapshot.
-
-#### Ticket actions
-
-The Inspector reads `scoped_actions_v2.items` on the selected Manager's
-orchestration snapshot. The Project board reads `scoped_actions_v2` keyed by
-Ticket ID. Each entry names the responsible role, availability and reason.
-Navigation references expire after two minutes. Re-read the live snapshot
-and compare the Project, Session lifetime, target and reference before
-opening the selected Worker or Ticket. The Host checks authority again
-on each command. Existing owner actions continue to carry the selected
-Ticket revision and authority epoch.
-
-Manager, owner, Project scan and Ready scheduling share admission and
-receipt checks in `bamboo-orchestration`. Each initiator retains its own
-scope and limits. Context adoption, readiness and start publish in one
-Ticket transaction. On an uncertain outcome, recover with the original
-operation ID and command.
 
 ### Adding an external agent
 

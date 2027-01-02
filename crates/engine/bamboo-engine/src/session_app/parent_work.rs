@@ -123,7 +123,6 @@ pub(crate) fn explicit_pair_wait(
             .is_some_and(|id| !id.is_empty())
         && parent.parent_session_id.is_none()
         && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
-        && !crate::ticket_runtime::is_managed_work_root(parent)
         && runtime.plan_mode.is_none()
         && parent.task_list.is_none()
         && !parent.has_pending_question()

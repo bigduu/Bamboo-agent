@@ -1,4 +1,4 @@
-//! Boundaries shared by private Personal Bot and Project Manager checks.
+//! Boundaries for private Personal Bot checks.
 //! Neither an on-disk file nor a tool call can authorize a new Host to send.
 use bamboo_agent_core::Message;
 use bamboo_domain::Session;
@@ -83,16 +83,10 @@ pub(super) fn route(
     try_resolve_primary_model(config, registry, &target).map_err(|_| ())
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Purpose {
-    Personal,
-    Project,
-}
-
 pub(super) async fn answer(
     config: &RwLock<Config>,
     route: &ResolvedPrimaryModel,
-    purpose: Purpose,
+
     instructions: &str,
     context: String,
     admit: work_text::Admission,
@@ -113,10 +107,7 @@ pub(super) async fn answer(
         remaining: Duration::from_secs(60),
     };
     let provider = route.provider.as_ref();
-    let (reply, observed) = match purpose {
-        Purpose::Personal => work_text::personal_followup(&client, provider, request, admit).await,
-        Purpose::Project => work_text::project_goal(&client, provider, request, admit).await,
-    };
+    let (reply, observed) = work_text::personal_followup(&client, provider, request, admit).await;
     if matches!(reply, WorkTextReply::NotSent) {
         return Ok(None);
     }

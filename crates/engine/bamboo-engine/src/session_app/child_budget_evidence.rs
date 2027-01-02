@@ -167,16 +167,12 @@ fn short_evidence(receipt: &Value, original: &Value, answer: &str) -> Value {
 
 fn ordinary_parent(parent: &Session) -> bool {
     parent.authority_identity.is_ordinary()
-        && !parent.is_project_manager_session()
         && parent.supervisor_management.is_none()
         && parent
             .runtime_metadata
             .as_ref()
             .is_none_or(|m| m.supervised_root_outcomes.is_none())
         && !parent.root_orchestration_only_enabled()
-        && !parent
-            .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
         && !parent
             .metadata
             .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)

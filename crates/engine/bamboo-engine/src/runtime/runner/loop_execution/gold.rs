@@ -1303,7 +1303,7 @@ mod tests {
             confidence: "high",
         });
         let mut receipt = serde_json::json!({
-            "request":{"delivery":true, "conditions":[{"kind":"ticket_accepted","target":"a"}],"deadline_ms":5000},
+            "request":{"delivery":true, "conditions":[{"kind":"process_succeeded","target":"a"}],"deadline_ms":5000},
             "observations":[], "observed_at":chrono::Utc::now(),"timed_out":false,"satisfied":true
         });
         session

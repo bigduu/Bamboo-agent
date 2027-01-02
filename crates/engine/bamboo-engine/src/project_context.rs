@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::Session;
-use bamboo_domain::project::WorkContextWorkspace;
+
 use bamboo_domain::{ProjectId, ProjectResourceKind, ProjectResourceSummary, WorkspaceBinding};
 use bamboo_domain::{SessionCallerReference, SessionKind};
-use bamboo_orchestration::session_capabilities::ManagerScope;
+
 use serde::{Deserialize, Serialize};
 
 pub const PROJECT_ID_METADATA_KEY: &str = "project_id";
@@ -207,21 +207,6 @@ pub trait ProjectContextSource: Send + Sync {
         project_id: &ProjectId,
     ) -> Result<Option<ProjectDescriptor>, ProjectContextError>;
 
-    /// Bounded, read-only observation for the current model request. A Project
-    /// descriptor alone supplies no evidence of Manager ownership.
-    async fn manager_scope(&self, _id: &ProjectId, _session: &Session) -> Option<ManagerScope> {
-        None
-    }
-
-    /// Return at most one Manager, verified against the Worker's own Project.
-    async fn worker_manager(
-        &self,
-        _id: &ProjectId,
-        _worker: &Session,
-    ) -> Option<bamboo_domain::SessionCallerReference> {
-        None
-    }
-
     async fn find_session_project(
         &self,
         project_id: &ProjectId,
@@ -269,7 +254,6 @@ pub trait ProjectContextSource: Send + Sync {
 pub struct ProjectContextResolver {
     source: Arc<dyn ProjectContextSource>,
     workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
-    work_execution: Option<Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,40 +264,11 @@ pub enum SessionProjectIdentity {
 }
 
 impl ProjectContextResolver {
-    pub(crate) async fn manager_scope(&self, session: &Session) -> Option<ManagerScope> {
-        if !session.is_project_manager_session()
-            || session.parent_session_id.is_some()
-            || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
-        {
-            return None;
-        }
-        let SessionProjectIdentity::Assigned(id) = Self::session_project_identity(session) else {
-            return None;
-        };
-        if session
-            .metadata
-            .get(PROJECT_ID_METADATA_KEY)
-            .is_some_and(|legacy| legacy.trim() != id.as_str())
-        {
-            return None;
-        }
-        self.source.manager_scope(&id, session).await
-    }
-
-    pub(crate) async fn worker_manager(
-        &self,
-        project: &ProjectId,
-        worker: &Session,
-    ) -> Option<bamboo_domain::SessionCallerReference> {
-        self.source.worker_manager(project, worker).await
-    }
-
     pub fn new(source: Arc<dyn ProjectContextSource>) -> Self {
         Self {
             source,
             workspace_resolver:
                 bamboo_agent_core::workspace_state::WorkspaceResolver::from_process_globals(),
-            work_execution: None,
         }
     }
 
@@ -329,72 +284,7 @@ impl ProjectContextResolver {
         Self {
             source,
             workspace_resolver,
-            work_execution: None,
         }
-    }
-
-    pub(crate) fn for_work_execution(
-        &self,
-        plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
-    ) -> Self {
-        let mut scoped = self.clone();
-        scoped.work_execution = Some(plan);
-        scoped
-    }
-
-    async fn validate_work_workspace(
-        &self,
-        session: &Session,
-        workspace: Option<&Path>,
-    ) -> Result<bool, ProjectContextError> {
-        let Some(plan) = &self.work_execution else {
-            return Ok(false);
-        };
-        let Some(context) = plan
-            .workspace_project_context(session, workspace)
-            .map_err(|error| ProjectContextError::Source(error.to_string()))?
-        else {
-            return Ok(false);
-        };
-        let workspace = workspace
-            .ok_or_else(|| ProjectContextError::Source("Work workspace missing".into()))?;
-        let facts = self
-            .source
-            .workspace_facts(&context.project_id, workspace)
-            .await?
-            .ok_or_else(|| ProjectContextError::ProjectUnavailable {
-                project_id: context.project_id.clone(),
-            })?;
-        let adopted = context
-            .workspace_binding
-            .match_work_context(facts.project_path.as_deref(), &facts.workspace_bindings);
-        if facts.project_id != context.project_id
-            || facts.status != bamboo_domain::ProjectStatus::Active
-            || facts.resource_revision != context.resource_revision
-            || adopted.is_none()
-            || (adopted == Some(WorkContextWorkspace::Descendant)
-                && (facts.owner.as_ref() != Some(&context.project_id)
-                    || workspace != Path::new(&context.workspace_binding.path)))
-            || facts
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner != &context.project_id)
-        {
-            return Err(ProjectContextError::Source(
-                "Work Project workspace facts changed".into(),
-            ));
-        }
-        if plan
-            .workspace_project_context(session, Some(workspace))
-            .map_err(|error| ProjectContextError::Source(error.to_string()))?
-            .as_ref()
-            != Some(&context)
-        {
-            return Err(ProjectContextError::Source(
-                "Work execution changed while reading Project facts".into(),
-            ));
-        }
-        Ok(true)
     }
 
     /// Return the stable, opaque Project id persisted on the session.
@@ -572,14 +462,6 @@ impl ProjectContextResolver {
             return Ok(context);
         }
         let workspace = self.resolve_workspace_candidate_for_instance(session, workspace)?;
-        if self
-            .validate_work_workspace(session, workspace.as_deref())
-            .await?
-        {
-            // Keep the Session Unassigned. Only the exact Work workspace
-            // is admitted; no adopted-Project resources are projected.
-            return Ok(None);
-        }
         if let Some(candidate) = workspace.as_deref() {
             if let Some(owner_project_id) = self.source.find_workspace_owner(candidate).await? {
                 return Err(ProjectContextError::UnassignedWorkspaceConflict {
@@ -1128,10 +1010,6 @@ fn nearest_git_boundary(start: &Path) -> Option<PathBuf> {
         })
         .map(Path::to_path_buf)
 }
-
-#[cfg(test)]
-#[path = "project_context/work_execution_tests.rs"]
-mod work_execution_tests;
 
 #[cfg(test)]
 mod tests {

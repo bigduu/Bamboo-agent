@@ -39,7 +39,7 @@ struct Probe {
 #[async_trait::async_trait]
 impl Tool for Probe {
     fn name(&self) -> &str {
-        "work_inspect"
+        "supervisor_log_monitor"
     }
     fn description(&self) -> &str {
         "Observe the executing lifetime"
@@ -90,7 +90,7 @@ impl Tool for Probe {
 fn call(id: &str, pause: bool, queue: bool) -> ToolCall {
     ToolCall::function(
         id,
-        "work_inspect",
+        "supervisor_log_monitor",
         serde_json::json!({"pause":pause,"queue":queue}).to_string(),
     )
 }

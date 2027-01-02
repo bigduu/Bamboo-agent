@@ -155,7 +155,6 @@ pub fn model_default_reference_paths(defaults: &DefaultsConfig, instance_id: &st
         planning,
         search,
         code_review,
-        work_review,
         sub_agent,
         subagent_models,
     } = defaults;
@@ -168,7 +167,6 @@ pub fn model_default_reference_paths(defaults: &DefaultsConfig, instance_id: &st
         ("planning", planning.as_ref()),
         ("search", search.as_ref()),
         ("code_review", code_review.as_ref()),
-        ("work_review", work_review.as_ref()),
         ("sub_agent", sub_agent.as_ref()),
     ]
     .into_iter()
@@ -238,15 +236,6 @@ fn configured_models_from_inputs(
             {
                 models.insert(reference.model.trim().to_string());
             }
-        }
-        // Work Review resolves the exact saved account. Provider type aliases
-        // must not seed admission under a different account.
-        if let Some(reference) = defaults.work_review.as_ref().filter(|reference| {
-            reference.provider == id
-                && !reference.model.is_empty()
-                && reference.model.trim() == reference.model
-        }) {
-            models.insert(reference.model.clone());
         }
     }
     models.into_iter().collect()
@@ -547,35 +536,16 @@ mod tests {
     }
 
     #[test]
-    fn work_review_seeds_admission_only_on_its_exact_provider_account() {
-        let mut config = config();
-        config.default_provider_instance = Some("relay".into());
-        config.provider_instances.insert(
-            "other-relay".into(),
-            serde_json::from_value(json!({"provider_type":"openai"})).unwrap(),
-        );
-        let work_model = "private/work-review";
-        config.defaults.as_mut().unwrap().work_review =
-            Some(bamboo_domain::ProviderModelRef::new("openai", work_model));
-        for account in ["relay", "other-relay"] {
-            assert!(!provider_runtime_models(&config, account)
-                .unwrap()
-                .iter()
-                .any(|model| model == work_model));
-        }
-
-        config.defaults.as_mut().unwrap().work_review = Some(bamboo_domain::ProviderModelRef::new(
-            "other-relay",
-            work_model,
-        ));
-        assert_eq!(
-            provider_runtime_models(&config, "other-relay").unwrap(),
-            [work_model]
-        );
-        assert!(!provider_runtime_models(&config, "relay")
+    fn retired_review_settings_are_not_model_references() {
+        let defaults: crate::DefaultsConfig = serde_json::from_value(serde_json::json!({
+            "chat":{"provider":"local","model":"live"},
+            "work_review":{"provider":"retired","model":"unused"}
+        }))
+        .unwrap();
+        assert!(serde_json::to_value(defaults)
             .unwrap()
-            .iter()
-            .any(|model| model == work_model));
+            .get("work_review")
+            .is_none());
     }
 
     #[test]

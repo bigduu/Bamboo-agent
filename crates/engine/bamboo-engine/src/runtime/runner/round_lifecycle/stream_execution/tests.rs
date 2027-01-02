@@ -37,7 +37,6 @@ mod input_ownership;
 mod lesson_exposure;
 mod peer_reply;
 mod selected_root_prefix;
-mod supervisor_fanout;
 mod task_snapshot_position;
 mod team_timing;
 
@@ -4465,11 +4464,9 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(wire
         .iter()
         .any(|message| message.content == "Check its progress."));
-    let mut policies = wire.iter().filter(|message| {
-        message
-            .content
-            .contains("Supervisor delegation-first policy")
-    });
+    let mut policies = wire
+        .iter()
+        .filter(|message| message.content.contains("Dubhive manages tickets"));
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
     assert!(policy.content.contains("Personal Bot"));
@@ -4478,10 +4475,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
         .contains("Keep personal requests here by default"));
     assert!(policy
         .content
-        .contains("Do not poll the same assignment across tool rounds or turns"));
+        .contains("Never run a parallel board, poll agents"));
     assert!(policy
         .content
-        .contains("end the turn quietly without recapping unchanged progress"));
+        .contains("Only the designated reviewer or user can accept delivery"));
     let anthropic = bamboo_llm::providers::anthropic::build_anthropic_request_with_cache(
         &wire,
         &[],
@@ -4494,7 +4491,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     );
     assert!(anthropic["messages"]
         .to_string()
-        .contains("Prefer Tickets for authorized deliverables"));
+        .contains("use ticket_create once"));
     assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
@@ -6647,7 +6644,7 @@ fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
 }
 
 #[test]
-fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
+fn nested_session_capabilities_on_the_wire_follow_the_live_depth_limit() {
     use crate::session_app::child_session::{append_subagent_delegation_contract, dispatch_schema};
     use bamboo_domain::CapabilityLoadingMode::StickyFallback;
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
@@ -6670,7 +6667,8 @@ fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
         dispatch_schema::description(),
         dispatch_schema::parameters(),
     )];
-    let marker = "Honor named roles.";
+    let marker = r#""SubAgent.create":"callable""#;
+    let blocked = r#""SubAgent.create":{"blocked":"depth_limit"}"#;
     for (depth, expected) in [(2, 1), (1, 0), (2, 1)] {
         config.capability_observations.max_spawn_depth = Some(depth);
         let envelope = super::build_request_envelope_reconciled_for_loading_mode(
@@ -6692,6 +6690,13 @@ fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
                 .filter(|m| m.content.contains(marker))
                 .count(),
             expected
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.contains(blocked))
+                .count(),
+            1 - expected
         );
         assert!(messages
             .iter()
@@ -6940,7 +6945,6 @@ fn only_client_deferred_definition_changes_can_reuse_the_prefix() {
             false,
             None,
             None,
-            None,
         )
         .0
         .prefix_epoch
@@ -6999,7 +7003,6 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
             Some(ProviderProtocol::OpenAiResponsesV1),
             client,
             false,
-            None,
             None,
             None,
         );

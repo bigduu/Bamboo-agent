@@ -497,8 +497,7 @@ pub(crate) fn worker_timeout_usage(
     {
         return None;
     }
-    let is_work =
-        crate::ticket_runtime::is_managed_work_root(session) && config.ticket_worker_plan.is_some();
+    let is_work = false;
     let is_subscribed = session.supervised_root_outcomes().is_some_and(|outcomes| {
         outcomes.facts.last().is_some_and(|fact| {
             fact.run_id == owner.fence.run_id
@@ -1103,8 +1102,6 @@ fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjectio
 /// current, compacted, and post-boundary versions of the same request.
 #[derive(Clone, Copy)]
 pub(super) struct RequestProjection<'a> {
-    pub(super) task_progress:
-        Option<&'a bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     pub(super) config: &'a AgentLoopConfig,
     pub(super) model_name: &'a str,
     pub(super) tool_schemas: &'a [ToolSchema],
@@ -1123,13 +1120,7 @@ impl<'a> RequestProjection<'a> {
             model_name,
             tool_schemas,
             llm,
-            task_progress: None,
         }
-    }
-
-    pub(super) fn with_progress(mut self, round: &'a RoundPreparation) -> Self {
-        self.task_progress = round.task_progress.as_ref();
-        self
     }
 
     /// Project the exact PromptIR message input after ledger reconciliation without
@@ -1147,7 +1138,6 @@ impl<'a> RequestProjection<'a> {
             model_name: model,
             tool_schemas,
             llm,
-            task_progress,
         } = self;
         let mut shadow = session.clone();
         let required_tool = required_tool_for_session(&shadow);
@@ -1175,7 +1165,6 @@ impl<'a> RequestProjection<'a> {
                 && llm.uses_client_tool_search().await,
             false,
             None,
-            task_progress,
             context_hashes.as_deref_mut(),
         );
         // Use exactly the replacements applied to this IR. Re-querying a live
@@ -1304,7 +1293,6 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         standalone_discovery,
         request_advisories,
         None,
-        None,
     )
     .0
 }
@@ -1381,12 +1369,10 @@ fn project_child_notices(
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
     if session.session_inbox_admission().is_none()
         || session.supervisor_management.is_some()
-        || crate::ticket_runtime::is_managed_work_root(session)
         || session.spawn_depth != 0
         || session.parent_session_id.is_some()
         || session.parent_created_at.is_some()
         || session.root_session_id != session.id
-        || session.is_project_manager_session()
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
     {
         return;
@@ -1406,8 +1392,6 @@ fn project_child_notices(
         session,
         config.capability_observations,
         config.permission_mode.unwrap_or_default(),
-        config.guidance_active_run_id.as_deref(),
-        config.ticket_worker_plan.is_some(),
         false,
     );
     if observed.role != SessionRole::Root {
@@ -1477,8 +1461,6 @@ pub(super) fn can_defer_condition_wait(session: &Session, config: &AgentLoopConf
 fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
     if session.root_orchestration_only_enabled()
-        || session.is_project_manager_session()
-        || crate::ticket_runtime::is_managed_work_root(session)
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
     {
         return false;
@@ -1487,8 +1469,6 @@ fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool
         session,
         config.capability_observations,
         config.permission_mode.unwrap_or_default(),
-        config.guidance_active_run_id.as_deref(),
-        config.ticket_worker_plan.is_some(),
         false,
     );
     policy.role == SessionRole::Root
@@ -1614,9 +1594,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     client_search: bool,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
-    task_progress: Option<
-        &bamboo_orchestration::managed_session::board::task_progress::TaskProgress,
-    >,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> (
     PreparedRequestEnvelope,
@@ -1637,29 +1614,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     {
         project_child_notices(&mut history, session, config, &prepared_context.messages);
     }
-    use bamboo_orchestration::managed_session::board::WorkerBoard;
-    if !standalone_discovery
-        && WorkerBoard::available(session)
-        && history_actions_callable(
-            session,
-            wire_tool_schemas,
-            &["read_slice", "search_current"],
-        )
-    {
-        let paged = history_actions_callable(session, wire_tool_schemas, &["worker_board"]);
-        history.board = WorkerBoard::read(session, session.messages.len()).projection(
-            session,
-            &prepared_context.messages,
-            paged,
-        );
-    }
     if let Some(hashes) = context_hashes.as_deref_mut() {
-        if let Some(board) = &history.board {
-            hash_projection_part(&mut hashes.live, board.text.as_bytes());
-            for id in &board.omit {
-                hash_projection_part(&mut hashes.live, id.as_bytes());
-            }
-        }
         for (id, (_, projected)) in &history.child_notices {
             hash_projection_part(&mut hashes.live, b"child-read-notice");
             hash_projection_part(&mut hashes.live, id.as_bytes());
@@ -1762,15 +1717,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         .map(bamboo_domain::model_context_block_sha256);
     // Work creation receipts cover the first input. Attach review guidance to
     // the model context of the bound Worker without rewriting that input.
-    let handoff = if config.ticket_worker_plan.is_some() {
-        Some(ContextBlock::new(
-            ContextBlockType::RootOrchestration,
-            ContextBlockPriority::High,
-            ContextBlockStability::RoundDynamic,
-            "Work Delivery Evidence",
-            bamboo_orchestration::managed_work::WORK_HANDOFF_GUIDANCE,
-        ))
-    } else {
+    let handoff = {
         bamboo_orchestration::managed_session::worker_handoff_context(
             session,
             config.guidance_active_run_id.as_deref(),
@@ -1840,7 +1787,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let workflow_is_active = active_workflow.is_some();
     context_blocks.extend(active_workflow);
     context_blocks.extend(build_project_resources_context_block(session));
-    context_blocks.extend(build_task_list_context_block(session, task_progress));
+    context_blocks.extend(build_task_list_context_block(session));
     // Session goal rides the volatile tail (built directly from the active goal),
     // NOT injected into the system message — so a goal change never invalidates
     // the cached system prefix (goal-leak fix).
@@ -2132,7 +2079,6 @@ fn build_request_envelope_with_context_hashes<'a>(
         let live_root = requested_family == Some(ProviderFamily::OpenAi)
             && super::uses_sticky_fallback(loading_mode)
             && session.authority_identity.is_ordinary()
-            && !session.is_project_manager_session()
             && (guidance.root_task_visible
                 || (guidance.team_chat_callable && has_team_history(session)));
         if live_root
@@ -2223,7 +2169,6 @@ fn build_request_envelope_with_context_hashes<'a>(
         } else {
             tool_guidance.extend(coordination);
         }
-        tool_guidance.extend(guidance.project);
     }
     if let Some(hashes) = context_hashes.as_deref_mut() {
         if let Some(fixed) = hashes.fixed.as_mut() {
@@ -2547,9 +2492,6 @@ fn build_request_envelope_with_context_hashes<'a>(
                     .messages
                     .insert(index, guide.render_runtime_context_message());
             }
-        }
-        if let Some(board) = &history.board {
-            board.apply(&mut transcript.messages);
         }
     }
 
@@ -2969,7 +2911,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
         prepared = Box::pin(super::context_preparation::prepare_dispatch_context(
             session,
-            RequestProjection::new(config, frame.model, tool_schemas, llm).with_progress(round),
+            RequestProjection::new(config, frame.model, tool_schemas, llm),
             frame.session_id,
             Some((frame.event_tx, frame.cancel_token)),
             Some(round),
@@ -3261,7 +3203,6 @@ async fn execute_prepared_stream(
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
-            round.task_progress.as_ref(),
             None,
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
@@ -3339,9 +3280,6 @@ async fn execute_prepared_stream(
             tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
                 refit_pass, "Budget checked against the outgoing request");
         }
-        // Stateful continuation would retain the old board and all prior
-        // receipts upstream. Send a complete replacement on projected turns.
-        let previous_response_id = previous_response_id.filter(|_| history.board.is_none());
         drop(history);
         let output_plan = super::token_budget::RoundOutputPlan::resolve(
             &budget,
@@ -3508,8 +3446,7 @@ async fn execute_prepared_stream(
                     } else {
                         effective_schemas.as_ref()
                     };
-                    let projection =
-                        RequestProjection::new(config, model, schemas, llm).with_progress(round);
+                    let projection = RequestProjection::new(config, model, schemas, llm);
                     // Changed input invalidates both text fitting and paid descriptions.
                     if change == RequestChange::Transcript {
                         if recovery.is_some() {
@@ -3754,14 +3691,8 @@ async fn execute_prepared_stream(
             .persistence
             .as_deref()
             .filter(|persistence| {
-                let managed_child = session.kind == bamboo_domain::SessionKind::Child
-                    && (config.ticket_worker_plan.is_some()
-                        || session
-                            .metadata
-                            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY));
-                persistence.records_model_call_usage()
-                    && !crate::ticket_runtime::is_managed_work_root(session)
-                    && !managed_child
+                let managed_child = false;
+                persistence.records_model_call_usage() && !managed_child
             })
             .map(|persistence| ModelUsageWriter {
                 persistence,

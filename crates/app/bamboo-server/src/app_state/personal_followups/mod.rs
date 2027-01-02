@@ -15,7 +15,6 @@ mod tests;
 pub(crate) use book::Edit;
 pub(crate) use tool::PersonalFollowupTool;
 
-use super::ticket_application::TicketApplication;
 use bamboo_domain::sha256_hex as digest;
 use bamboo_domain::{
     Session, SessionCallerReference, SessionConversationFence, Storage, SupervisorReference,
@@ -40,7 +39,6 @@ pub(crate) use super::proactive::Error;
 #[serde(tag = "kind", rename_all = "snake_case", from = "InputSource")]
 pub(crate) enum Source {
     Agenda,
-    Ticket { ticket_id: String },
     Inbox,
 }
 
@@ -49,7 +47,6 @@ pub(crate) enum Source {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum InputSource {
     Agenda {},
-    Ticket { ticket_id: String },
     Inbox {},
 }
 
@@ -57,24 +54,8 @@ impl From<InputSource> for Source {
     fn from(value: InputSource) -> Self {
         match value {
             InputSource::Agenda {} => Self::Agenda,
-            InputSource::Ticket { ticket_id } => Self::Ticket { ticket_id },
             InputSource::Inbox {} => Self::Inbox,
         }
-    }
-}
-
-impl Source {
-    fn validate(&self) -> Result<(), Error> {
-        if let Self::Ticket { ticket_id } = self {
-            if ticket_id.trim() != ticket_id
-                || ticket_id.is_empty()
-                || ticket_id.len() > 256
-                || ticket_id.chars().any(char::is_control)
-            {
-                return Err(Error::Invalid);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -105,7 +86,6 @@ pub(crate) struct PersonalFollowups {
     registry: Arc<ProviderRegistry>,
     router: Arc<SessionActivationRouter>,
     ledger: LedgerStore,
-    tickets: Arc<TicketApplication>,
     shutdown: CancellationToken,
 }
 
@@ -118,7 +98,6 @@ impl PersonalFollowups {
         registry: Arc<ProviderRegistry>,
         router: Arc<SessionActivationRouter>,
         account: &Arc<AccountEventSink>,
-        tickets: Arc<TicketApplication>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -128,7 +107,6 @@ impl PersonalFollowups {
             registry,
             router,
             ledger: account.ledger_store(data_dir.to_path_buf()),
-            tickets,
             shutdown: shutdown.child_token(),
         })
     }
@@ -170,10 +148,7 @@ impl PersonalFollowups {
             .iter()
             .filter_map(|raw| {
                 bamboo_domain::resolve_disabled_tool_reference_name(raw.trim(), |n| {
-                    matches!(
-                        n,
-                        "personal_followup" | "ledger" | "personal_ledger" | "work_inspect"
-                    )
+                    matches!(n, "personal_followup" | "ledger" | "personal_ledger")
                 })
             })
             .collect::<std::collections::BTreeSet<_>>();
@@ -182,7 +157,6 @@ impl PersonalFollowups {
                 Some(Source::Agenda) => {
                     disabled.contains("ledger") || disabled.contains("personal_ledger")
                 }
-                Some(Source::Ticket { .. }) => disabled.contains("work_inspect"),
                 _ => false,
             }
         {
@@ -250,13 +224,7 @@ impl PersonalFollowups {
             _ => None,
         };
         if let Some(source) = source {
-            source.validate()?;
             self.allowed(&session, Some(&source)).await?;
-            if matches!(source, Source::Ticket { .. }) {
-                evidence::observe(&self.ledger, &self.tickets, &source, Utc::now())
-                    .await
-                    .map_err(|_| Error::Invalid)?;
-            }
         }
         if !next.apply(edit, Utc::now())? {
             return Ok(guard.as_ref().ok_or(Error::Unavailable)?.book.snapshot());
@@ -281,12 +249,6 @@ impl PersonalFollowups {
     ) -> Result<Value, Error> {
         let (guard, session) = self.access(Some(caller)).await?;
         self.allowed(&session, Some(&source)).await?;
-        source.validate()?;
-        if matches!(source, Source::Ticket { .. }) {
-            evidence::observe(&self.ledger, &self.tickets, &source, Utc::now())
-                .await
-                .map_err(|_| Error::Invalid)?;
-        }
         let mut next = guard.as_ref().ok_or(Error::Unavailable)?.book.clone();
         let key = request_id;
         let replay = next.proposal_keys.iter().any(|(k, _)| *k == key);

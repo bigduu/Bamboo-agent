@@ -161,7 +161,7 @@ fn invalid(message: &'static str) -> ToolError {
 }
 
 // Never reveal whether a target exists or which Project it belongs to.
-pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Project Managers use project_manager_work followup_sessions for independent Workers. Supervisors use work_project_manager send to reach the Manager. Use the Ticket for tracked work.";
+pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Use Dubhive for tickets and assignments.";
 pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 pub(super) use child_session::dispatch_schema::description;
@@ -1258,13 +1258,11 @@ fn wait_rejection_hint(detail: &str) -> &'static str {
 /// output, so only known bounded diagnostics pass and everything else keeps the
 /// generic chat guidance below.
 fn bounded_chat_reason(detail: &str) -> bool {
-    const BOUNDED_PREFIXES: [&str; 7] = [
+    const BOUNDED_PREFIXES: [&str; 5] = [
         "spawn depth limit (",
         "shared_parent_workspace_unavailable",
         "named_profile_requires_fresh_local_child",
         "required_child_context_unsupported",
-        "Ticket Creator requires a writable Project Session",
-        "invalid_ticket_creator_context",
         "invalid_child_context_packet",
     ];
     BOUNDED_PREFIXES

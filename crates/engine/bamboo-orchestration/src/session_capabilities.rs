@@ -7,10 +7,9 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum SessionRole {
     Supervisor,
-    ProjectManager,
+
     Root,
-    Worker,
-    TicketWorker,
+
     Child,
     RestrictedChild,
 }
@@ -35,26 +34,12 @@ pub enum Blocker {
     HostScope,
     ProjectWorkspace,
     SuspensionDisabled,
-    TicketMutationDisabled,
-    TicketDispatchDisabled,
-}
-
-/// Availability of the Project's own Manager actions. This is a read model,
-/// never a grant or an instruction to create a workspace.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManagerScope {
-    BoardOnly,
-    BoundWorkspaces,
-    Workspace,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostObservations {
-    pub manager_scope: Option<ManagerScope>,
     pub suspension_disabled: bool,
-    pub ticket_mutation_enabled: bool,
-    pub ticket_dispatch_enabled: bool,
-    pub project_worker: bool,
+
     pub has_creation_permit: bool,
     pub max_spawn_depth: Option<u32>,
 }
@@ -85,8 +70,7 @@ impl SessionCapabilities {
         session: &Session,
         host: HostObservations,
         configured: PermissionMode,
-        active_run: Option<&str>,
-        ticket_execution: bool,
+
         native_leaf: bool,
     ) -> Self {
         let runtime = session.agent_runtime_state.as_ref();
@@ -99,18 +83,12 @@ impl SessionCapabilities {
                 .effective;
         let role = if session.supervisor_incarnation_id().is_some() {
             SessionRole::Supervisor
-        } else if ticket_execution {
-            SessionRole::TicketWorker
         } else if session.kind == SessionKind::Child {
             if native_leaf {
                 SessionRole::RestrictedChild
             } else {
                 SessionRole::Child
             }
-        } else if session.is_project_manager_session() && host.manager_scope.is_some() {
-            SessionRole::ProjectManager
-        } else if host.project_worker || active_worker(session, active_run) {
-            SessionRole::Worker
         } else {
             SessionRole::Root
         };
@@ -162,42 +140,6 @@ impl SessionCapabilities {
         route
     }
 
-    pub fn ticket_action(&self, exposure: Availability, start: bool) -> Availability {
-        let route = self.delegation(exposure);
-        if !matches!(route, Availability::Callable | Availability::Discoverable) {
-            return route;
-        }
-        if !self.host.ticket_mutation_enabled {
-            return Availability::Blocked(Blocker::TicketMutationDisabled);
-        }
-        if start && !self.host.ticket_dispatch_enabled {
-            return Availability::Blocked(Blocker::TicketDispatchDisabled);
-        }
-        route
-    }
-
-    pub fn manager_action(&self, exposure: Availability, action: &str) -> Availability {
-        let route = self.delegation(exposure);
-        if !matches!(route, Availability::Callable | Availability::Discoverable) {
-            return route;
-        }
-        match action {
-            "manage" | "replan" => self.ticket_action(exposure, false),
-            "start" if !self.host.ticket_mutation_enabled || !self.host.ticket_dispatch_enabled => {
-                self.ticket_action(exposure, true)
-            }
-            "start" if self.host.manager_scope == Some(ManagerScope::BoardOnly) => {
-                Availability::Blocked(Blocker::ProjectWorkspace)
-            }
-            "create_session" | "followup_sessions"
-                if self.host.manager_scope != Some(ManagerScope::Workspace) =>
-            {
-                Availability::Blocked(Blocker::ProjectWorkspace)
-            }
-            _ => route,
-        }
-    }
-
     /// Call only after the facade has exposed wait on this turn. The Host
     /// still checks ownership of every individual target.
     pub fn wait_targets(&self) -> &'static [&'static str] {
@@ -209,29 +151,12 @@ impl SessionCapabilities {
             Supervisor => &[
                 "direct_child",
                 "own_task",
-                "ticket_changed",
-                "ticket_accepted",
                 "approval_resolved",
                 "question_answered",
             ],
-            ProjectManager if self.host.manager_scope == Some(ManagerScope::Workspace) => &[
-                "direct_child",
-                "ticket_changed",
-                "ticket_accepted",
-                "approval_resolved",
-                "question_answered",
-                "worker_changed",
-            ],
-            ProjectManager => &[
-                "direct_child",
-                "ticket_changed",
-                "ticket_accepted",
-                "approval_resolved",
-                "question_answered",
-            ],
-            Root | Worker => &["direct_child", "own_task", "workspace_delivery"],
+            Root => &["direct_child", "own_task", "workspace_delivery"],
             Child => &["direct_child"],
-            TicketWorker | RestrictedChild => &[],
+            RestrictedChild => &[],
         }
     }
 
@@ -299,30 +224,10 @@ impl SessionCapabilities {
 
 // The Worker relationship is for this run only. A resume can carry the
 // original managed input through an approval or background wait.
-fn active_worker(session: &Session, run: Option<&str>) -> bool {
-    let Some(history) = session.supervised_root_outcomes() else {
-        return false;
-    };
-    history.root_session_id == session.id
-        && history.root_created_at == session.created_at
-        && history.facts.last().is_some_and(|fact| {
-            Some(fact.run_id.as_str()) == run
-                && fact.result.is_none()
-                && (fact
-                    .inputs
-                    .iter()
-                    .any(|input| input.supervisor_origin.is_some())
-                    || history.material_inputs(fact).next().is_some())
-        })
-}
 
 #[cfg(test)]
 mod role_tests {
     use super::*;
-    use bamboo_domain::{
-        ProjectId, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID,
-        PROJECT_MANAGER_SESSION_HINT,
-    };
 
     #[test]
     fn bounded_delegation_preserves_the_role_and_separates_wait_from_depth() {
@@ -338,8 +243,6 @@ mod role_tests {
                     ..Default::default()
                 },
                 permission,
-                None,
-                false,
                 true,
             )
         };
@@ -385,14 +288,8 @@ mod role_tests {
         let root = Session::new("root", "model");
         let mut child = Session::new_child_of("member", &root, "model", "review");
         let other = Session::new_child_of("other", &root, "model", "review");
-        let policy = SessionCapabilities::observe(
-            &child,
-            Default::default(),
-            Default::default(),
-            None,
-            false,
-            false,
-        );
+        let policy =
+            SessionCapabilities::observe(&child, Default::default(), Default::default(), false);
         assert_eq!(policy.ask_parent(&child, Callable), Callable);
         for key in [
             bamboo_domain::PARENT_QUESTION_REQUEST_KEY,
@@ -413,76 +310,6 @@ mod role_tests {
             let blocked = Blocked(Blocker::ReadOnly);
             assert_eq!(policy.ask_parent(&child, blocked), blocked);
             child.metadata.remove(key);
-        }
-    }
-
-    #[test]
-    fn seven_roles_distinguish_waiting_from_creation_and_delivery() {
-        use SessionRole::*;
-        let mut supervisor = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
-        supervisor.authority_identity = SessionAuthorityIdentity::Supervisor {
-            incarnation_id: "bf22cd08-2a09-45dc-b6b7-6fb92c2a6de0".parse().unwrap(),
-        };
-        let root = Session::new("root", "model");
-        let mut pm = Session::new("manager", "model");
-        pm.set_project_id_meta(ProjectId::new().to_string());
-        pm.metadata
-            .insert(PROJECT_MANAGER_SESSION_HINT.into(), pm.id.clone());
-        let child = Session::new_child_of("child", &root, "model", "goal");
-        for (session, role) in [
-            (&supervisor, Supervisor),
-            (&pm, ProjectManager),
-            (&root, Root),
-            (&root, Worker),
-            (&root, TicketWorker),
-            (&child, Child),
-            (&child, RestrictedChild),
-        ] {
-            let host = HostObservations {
-                manager_scope: (role == ProjectManager).then_some(ManagerScope::Workspace),
-                project_worker: matches!(role, Worker | TicketWorker),
-                max_spawn_depth: Some(child.spawn_depth),
-                ..Default::default()
-            };
-            let policy = SessionCapabilities::observe(
-                session,
-                host,
-                Default::default(),
-                None,
-                role == TicketWorker,
-                role == RestrictedChild,
-            );
-            assert_eq!(policy.role, role);
-            for route in [
-                Availability::Callable,
-                Availability::Discoverable,
-                Availability::Unavailable,
-            ] {
-                assert_eq!(policy.writable(route), route);
-            }
-            if role == RestrictedChild {
-                assert_eq!(
-                    policy.delegation(Availability::Callable),
-                    Availability::Blocked(Blocker::RoleLimit)
-                );
-            }
-            let targets = policy.wait_targets();
-            assert_eq!(targets.contains(&"worker_changed"), role == ProjectManager);
-            assert_eq!(
-                targets.contains(&"approval_resolved"),
-                matches!(role, ProjectManager | Supervisor)
-            );
-            assert_eq!(
-                targets.is_empty(),
-                matches!(role, TicketWorker | RestrictedChild)
-            );
-            if role == Child {
-                assert_eq!(
-                    policy.create_child(Availability::Callable),
-                    Availability::Blocked(Blocker::DepthLimit)
-                );
-                assert_eq!(targets, ["direct_child"]);
-            }
         }
     }
 }

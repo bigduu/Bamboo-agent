@@ -37,10 +37,8 @@ pub(crate) fn unique_index(rows: &[Message], row: &Message) -> Option<usize> {
 fn ordinary(session: &Session) -> bool {
     bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
         && session.supervisor_management.is_none()
-        && !session.is_project_manager_session()
         && !session.root_orchestration_only_enabled()
         && session.parent_created_at.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(session)
 }
 
 impl UntrustedExecutionInputs {
@@ -153,8 +151,6 @@ pub(crate) fn boundary<'a>(
             session,
             config.capability_observations,
             config.permission_mode.unwrap_or_default(),
-            config.guidance_active_run_id.as_deref(),
-            config.ticket_worker_plan.is_some(),
             false,
         )
         .role

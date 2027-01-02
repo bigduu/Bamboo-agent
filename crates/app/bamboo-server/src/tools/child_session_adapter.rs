@@ -422,10 +422,7 @@ impl ChildSessionAdapter {
                 child_session_id,
                 |child| {
                     if steering.is_some_and(|record| {
-                        child
-                            .metadata
-                            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-                            || child.created_at != record.key.child_created_at
+                        child.created_at != record.key.child_created_at
                             || child.child_launch_generation() != record.predecessor_generation
                             || child.parent_session_id.as_deref()
                                 != Some(record.key.parent_id.as_str())
@@ -750,12 +747,7 @@ impl ChildSessionAdapter {
             // Ticket recovery must query its immutable key and current writer
             // permission before enqueueing. The generic legacy boot pass cannot
             // supply that proof or resurrect an old Assignment.
-            if child
-                .metadata
-                .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-            {
-                continue;
-            }
+
             let Some(parent_id) = child.parent_session_id.as_deref() else {
                 continue;
             };
@@ -1388,11 +1380,6 @@ impl ChildSessionPort for ChildSessionAdapter {
         ChildSessionError,
     > {
         use bamboo_skills::named_agents::{NamedAgentProfileStatus, ScopedNamedAgentCatalogStatus};
-        if name == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE
-            && !self.config.read().await.features.ticket_mutation
-        {
-            return Err(Execution("Project Ticket creation is disabled".into()));
-        }
         let invalid = || Execution("named_profile_catalog_unavailable".into());
         // Reuse this adapter's actual data home and durable authority. A worker
         // embedding without ProjectStore has no supported profile producer.

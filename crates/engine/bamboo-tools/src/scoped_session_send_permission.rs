@@ -9,11 +9,8 @@ use serde_json::Value;
 pub const SCOPED_SESSION_SEND_EXECUTION_CONTRACT: &str = "bamboo.session_message.scoped_send.v1";
 pub const SESSION_COORDINATION_EXECUTION_CONTRACT: &str = "bamboo.session_coordination.send.v1";
 
-pub const PROJECT_WORKER_SEND_CONTRACT: &str = "bamboo.project_manager_work.followup_sessions.v1";
-
 pub fn is_framework_send(execution_name: &str, action: Option<&str>) -> bool {
     match execution_name {
-        "project_manager_work" => action == Some("followup_sessions"),
         "session_message" | "session_coordination" => action == Some("send"),
         _ => false,
     }
@@ -30,7 +27,6 @@ pub fn requires_framework_send_check(execution_name: &str, args: &Value) -> bool
 
 pub fn framework_session_send_contract(execution_name: &str) -> Option<&'static str> {
     match execution_name {
-        "project_manager_work" => Some(PROJECT_WORKER_SEND_CONTRACT),
         "session_message" => Some(SCOPED_SESSION_SEND_EXECUTION_CONTRACT),
         "session_coordination" => Some(SESSION_COORDINATION_EXECUTION_CONTRACT),
         _ => None,
@@ -64,8 +60,7 @@ where
 {
     let Some(
         contract @ (SCOPED_SESSION_SEND_EXECUTION_CONTRACT
-        | SESSION_COORDINATION_EXECUTION_CONTRACT
-        | PROJECT_WORKER_SEND_CONTRACT),
+        | SESSION_COORDINATION_EXECUTION_CONTRACT),
     ) = selected_contract
     else {
         return Err(ToolError::execution(

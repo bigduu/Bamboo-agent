@@ -761,9 +761,7 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
         assert!(!calls[0].is_empty());
         assert!(calls[0].iter().any(|name| name == "memory"), "{calls:?}");
         assert!(
-            calls[0]
-                .iter()
-                .all(|name| !bamboo_domain::supervisor_work_tool(name)),
+            calls[0].iter().all(|name| !name.starts_with("work_")),
             "{calls:?}"
         );
     }

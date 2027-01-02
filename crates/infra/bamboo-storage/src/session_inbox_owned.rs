@@ -28,38 +28,14 @@ pub(super) enum InputFilter {
     Ordinary,
     ScopedControl,
     Interjection,
-    WorkDispatch(SessionMessageId),
-    WorkPeer(String),
 }
 
 impl InputFilter {
-    fn accepts(
-        &self,
-        envelope: &SessionMessageEnvelope,
-        body: &serde_json::Value,
-        intent: Option<&SessionInboxActivationIntent>,
-    ) -> bool {
+    fn accepts(&self, envelope: &SessionMessageEnvelope) -> bool {
         match self {
             Self::Ordinary => !bamboo_domain::is_scoped_loop_control(envelope),
             Self::ScopedControl => bamboo_domain::is_scoped_loop_control(envelope),
             Self::Interjection => envelope.is_round_guidance(),
-            Self::WorkDispatch(expected) => {
-                &envelope.id == expected
-                    && intent
-                        .and_then(SessionInboxActivationIntent::supervised_root_origin)
-                        .is_some_and(|origin| origin.matches_input_envelope(envelope))
-            }
-            Self::WorkPeer(binding) => {
-                envelope.kind == bamboo_domain::SessionMessageKind::PeerMessage
-                    && envelope.thread_id.is_some()
-                    && intent.is_some_and(|intent| {
-                        intent.is_queue_only() && intent.expected_run_id().is_none()
-                    })
-                    && body
-                        .get(WORK_PEER_BINDING)
-                        .and_then(serde_json::Value::as_str)
-                        == Some(binding.as_str())
-            }
         }
     }
 }
@@ -68,7 +44,6 @@ pub(crate) struct LockedInput {
     pub(crate) envelope: SessionMessageEnvelope,
     pub(crate) intent: Option<SessionInboxActivationIntent>,
     pub(crate) message_policy: Option<SessionActivationPolicy>,
-    pub(crate) work_peer_binding: Option<String>,
 }
 
 pub(super) enum LeaseTiming<'a> {
@@ -285,9 +260,7 @@ pub(crate) enum InboxAuthority {
         // than the other variants and would otherwise size every enum value.
         _guard: Box<crate::v2::host_session_scope::HostScopedDeliveryGuards>,
     },
-    ProjectNotice {
-        _guard: Box<crate::v2::ProjectPeerDeliveryGuard>,
-    },
+
     ProjectPeer {
         _guard: Box<crate::v2::ProjectPeerDeliveryGuard>,
     },
@@ -489,35 +462,6 @@ impl OwnedFilesystem {
             },
         )
         .await
-    }
-
-    pub(super) async fn read_worker_file(
-        &self,
-        path: &Path,
-        limit: usize,
-    ) -> std::io::Result<Vec<u8>> {
-        self.job("worker-receipt-read", path, move |filesystem, path| {
-            filesystem
-                .anchor()
-                .read_existing(path, limit)?
-                .ok_or_else(|| ErrorKind::NotFound.into())
-        })
-        .await
-    }
-
-    pub(super) async fn worker_generation(&self, dir: &Path) -> Result<u64, SessionInboxError> {
-        // A decimal u64 fits in 20 bytes. Bound the read even if the file
-        // grows after stat and hold the original Inbox anchor throughout.
-        match self.read_worker_file(&dir.join(GENERATION_FILE), 64).await {
-            Ok(bytes) => std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u64>().ok())
-                .ok_or_else(|| {
-                    SessionInboxError::Storage("Invalid Worker Inbox generation".into())
-                }),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(SessionInboxError::Storage(error.to_string())),
-        }
     }
 
     pub(super) async fn read_legacy_ack(&self, path: &Path) -> std::io::Result<Vec<u8>> {
@@ -950,9 +894,7 @@ impl FileSessionInbox {
             InboxAuthority::ObserverRootOutcomeRead { inbox_dir, .. } => Ok(inbox_dir.clone()),
             InboxAuthority::ObserverSupervisorReceipt { inbox_dir, .. } => Ok(inbox_dir.clone()),
             InboxAuthority::HostScoped { _guard } => Ok(_guard.inbox_dir.clone()),
-            InboxAuthority::ProjectNotice { _guard } | InboxAuthority::ProjectPeer { _guard } => {
-                Ok(_guard.inbox_dir.clone())
-            }
+            InboxAuthority::ProjectPeer { _guard } => Ok(_guard.inbox_dir.clone()),
             InboxAuthority::HostCreation { _guard } => Ok(_guard.inbox_dir.clone()),
             InboxAuthority::Unscoped { _guard } => Ok(_guard.inbox_dir.clone()),
             InboxAuthority::CurrentSupervisor { _guard } => Ok(_guard.inbox_dir.clone()),
@@ -1240,7 +1182,7 @@ impl FileSessionInbox {
                 continue;
             }
             let envelope = Self::owned_envelope(wrapper.body.clone(), &session.id)?;
-            if !InputFilter::Ordinary.accepts(&envelope, &wrapper.body, intent.as_ref())
+            if !InputFilter::Ordinary.accepts(&envelope)
                 || envelope.waits_for_successor_of_run(run)
                 || Enqueue.admitted(&dir, &envelope).await?.is_some()
             {
@@ -1771,7 +1713,7 @@ impl FileSessionInbox {
             {
                 continue;
             }
-            if !filter.accepts(&envelope, &wrapper.body, intent.as_ref()) {
+            if !filter.accepts(&envelope) {
                 continue;
             }
             // Receipt publication is terminal even if a process stopped before
@@ -2014,16 +1956,7 @@ impl FileSessionInbox {
         if stored.token.expires_at <= now {
             return Err(SessionInboxError::OwnedLeaseExpired);
         }
-        let work_peer_binding = wrapper
-            .body
-            .get(WORK_PEER_BINDING)
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid_claim("invalid Work peer binding"))
-            })
-            .transpose()?;
+
         let envelope = Self::claim_envelope(wrapper, target)?;
         invalid_claim_if(envelope != claim.claim.envelope, "Inbox claim mismatch")?;
         match std::fs::symlink_metadata(Self::admitted_path(dir, &envelope.id)) {
@@ -2038,7 +1971,6 @@ impl FileSessionInbox {
             envelope,
             intent,
             message_policy,
-            work_peer_binding,
         })
     }
 

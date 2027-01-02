@@ -78,46 +78,7 @@ pub(crate) fn validate(w: &ConditionWait, spec: &DeliveryRequirement) -> Result<
             }
             return Ok(());
         }
-        DeliverySource::Ticket {
-            submission,
-            sha256,
-            report,
-        } => {
-            if w.repository.is_some()
-                || w.checkout.is_some()
-                || w.base.is_some()
-                || w.head.is_some()
-                || !component(id)
-                || id.len() > 128
-                || id == "unbound"
-                || submission.len() > 128
-                || !component(submission)
-                || !kinds.iter().all(|k| {
-                    matches!(
-                        k,
-                        Kind::TicketAccepted | Kind::ArtifactVerified | Kind::ReportPassed
-                    )
-                })
-                || (kinds.contains(&Kind::ArtifactVerified) || kinds.contains(&Kind::ReportPassed))
-                    != sha256.is_some()
-                || sha256.as_deref().is_some_and(|s| !hex(s, 64))
-                || kinds.contains(&Kind::ReportPassed) != report.is_some()
-                || report.as_ref().is_some_and(|r| {
-                    !hex(&r.head, 40)
-                        || r.tests.is_empty()
-                        || r.tests.len() > 64
-                        || r.tests.iter().collect::<HashSet<_>>().len() != r.tests.len()
-                        || r.tests.iter().any(|t| {
-                            t.trim().is_empty() || t.len() > 120 || t.chars().any(char::is_control)
-                        })
-                })
-            {
-                return Err(
-                    "Bind current Ticket submission and required artifact digest or test suite",
-                );
-            }
-            return Ok(());
-        }
+        DeliverySource::Retired { .. } => return Err("Retired delivery source"),
         DeliverySource::Gitlab {
             instance,
             project_id,
@@ -193,17 +154,8 @@ pub(crate) fn retains(old: &ConditionWait, next: &ConditionWait) -> bool {
     if old == next {
         return true;
     }
-    let same_source = match (&a.source, &b.source) {
-        (DeliverySource::Ticket { report: x, .. }, DeliverySource::Ticket { report: y, .. }) => {
-            x.as_ref().is_none_or(|before| {
-                y.as_ref()
-                    .is_some_and(|after| before.tests.iter().all(|test| after.tests.contains(test)))
-            })
-        }
-        (a, b) => a == b,
-    };
     a.revision.checked_add(1) == Some(b.revision)
-        && same_source
+        && a.source == b.source
         && old.repository == next.repository
         && old.base == next.base
         && old.checkout == next.checkout
@@ -248,84 +200,4 @@ pub fn origin_matches(raw: &str, w: &ConditionWait) -> bool {
     let path = parsed.path().trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     format!("{host}{port}{path}") == format!("{instance}/{expected}")
-}
-
-/// Only content returned by the scoped managed-artifact reader is admissible.
-/// A valid digest of a report is not by itself evidence of passing tests.
-pub fn report_status(
-    requirement: &bamboo_domain::ReportRequirement,
-    bytes: &[u8],
-) -> bamboo_domain::Observation {
-    use bamboo_domain::Observation::*;
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Report {
-        head: String,
-        tests: Vec<Case>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Case {
-        name: String,
-        passed: bool,
-    }
-    let Ok(report) = serde_json::from_slice::<Report>(bytes) else {
-        return Unavailable;
-    };
-    if report.head != requirement.head {
-        return RevisionChanged;
-    }
-    let mut names = HashSet::new();
-    for case in &report.tests {
-        if !case.passed || !names.insert(case.name.as_str()) {
-            return Failed;
-        }
-    }
-    if names.is_empty()
-        || requirement
-            .tests
-            .iter()
-            .any(|t| !names.contains(t.as_str()))
-    {
-        return Failed;
-    }
-    Satisfied
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bamboo_domain::Observation::*;
-    #[test]
-    fn report_needs_the_current_revision_and_every_test() {
-        let r = bamboo_domain::ReportRequirement {
-            head: "abc".into(),
-            tests: vec!["login".into()],
-        };
-        let check = |cases: serde_json::Value| {
-            report_status(
-                &r,
-                serde_json::json!({"head":"abc","tests":cases})
-                    .to_string()
-                    .as_bytes(),
-            )
-        };
-        let pass = serde_json::json!({"name":"login","passed":true});
-        assert_eq!(check(serde_json::json!([pass])), Satisfied);
-        assert_eq!(check(serde_json::json!([pass, pass])), Failed);
-        assert_eq!(check(serde_json::json!([])), Failed);
-        assert_eq!(
-            check(serde_json::json!([{"name":"other","passed":true}])),
-            Failed
-        );
-        assert_eq!(
-            check(serde_json::json!([{"name":"login","passed":false}])),
-            Failed
-        );
-        assert_eq!(
-            report_status(&r, br#"{"head":"old","tests":[]}"#),
-            RevisionChanged
-        );
-        assert_eq!(report_status(&r, b"passed"), Unavailable);
-    }
 }

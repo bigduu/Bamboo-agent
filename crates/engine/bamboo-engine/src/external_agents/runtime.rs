@@ -104,7 +104,7 @@ impl CompositeExternalChildRunner {
                 .supervisor_observer_activation(session)
                 .await
                 .map_err(|error| error.to_string())?
-                && !self.supports_native_ticket_budget()
+                && !self.supports_native_task_execution()
             {
                 return Err(
                     "registered Observers require the supported native-only backend".into(),
@@ -186,7 +186,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         run_id: &str,
         child_birth: chrono::DateTime<chrono::Utc>,
     ) -> bool {
-        self.supports_native_ticket_budget()
+        self.supports_native_task_execution()
             && self.runners[0]
                 .owns_current_native_work(session_id, run_id, child_birth)
                 .await
@@ -198,7 +198,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         run_id: &str,
         child_birth: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::execution::spawn::NativeTaskStart> {
-        if !self.supports_native_ticket_budget() {
+        if !self.supports_native_task_execution() {
             return None;
         }
         self.runners[0].native_task_start(session_id, run_id, child_birth)
@@ -210,7 +210,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         run_id: &str,
         child_birth: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::execution::spawn::NativeTaskLiveness> {
-        if !self.supports_native_ticket_budget() {
+        if !self.supports_native_task_execution() {
             return None;
         }
         self.runners[0].native_task_liveness(session_id, run_id, child_birth)
@@ -239,10 +239,10 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
             .find_map(|runner| runner.shell_wait_activity_at(session_id, run_id, child_birth, now))
     }
 
-    fn supports_native_ticket_budget(&self) -> bool {
+    fn supports_native_task_execution(&self) -> bool {
         // Deliberately conservative for this native-only first slice. Mixed
         // process/remote routers retain their existing explicit dispatch path.
-        self.native_only() && self.runners[0].supports_native_ticket_budget()
+        self.native_only() && self.runners[0].supports_native_task_execution()
     }
 
     fn try_hold_native_children_for_update(
@@ -365,12 +365,6 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
             Ok(())
         } else {
             Err(failures.join("; "))
-        }
-    }
-
-    fn set_ticket_service(&self, service: Option<Arc<bamboo_tickets::TicketService>>) {
-        for runner in &self.runners {
-            runner.set_ticket_service(service.clone());
         }
     }
 

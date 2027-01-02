@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_state::AppState;
 
 pub(crate) mod category_suggestion;
+pub(crate) mod dubhive;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateProjectRequest {
@@ -572,18 +573,11 @@ fn project_read_response() -> HttpResponseBuilder {
 struct ProjectReadView {
     #[serde(flatten)]
     project: ProjectManifest,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    project_manager_session_id: Option<uuid::Uuid>,
 }
 
 impl ProjectReadView {
-    fn new(project: ProjectManifest, owner_read: bool) -> Self {
+    fn new(project: ProjectManifest, _owner_read: bool) -> Self {
         Self {
-            project_manager_session_id: project
-                .project_manager
-                .as_ref()
-                .filter(|_| owner_read)
-                .map(|manager| manager.session_id),
             project: project.into_public_view(),
         }
     }

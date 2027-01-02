@@ -554,11 +554,7 @@ async fn handle_chat(
             // A cold Root can still accept ordinary input without a writer.
             // Goal startup needs the same owned checkpoint on its first run
             // as it does after an earlier activation.
-            if crate::skill_runtime::registered_main(&session)
-                && !session
-                    .metadata
-                    .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-            {
+            if crate::skill_runtime::registered_main(&session) {
                 return Box::pin(goal_kickoff::admit(
                     &state,
                     &session,

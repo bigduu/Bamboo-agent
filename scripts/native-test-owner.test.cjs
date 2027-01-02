@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const test = require("node:test");
-const { ACTOR_TOOLCHAIN, TLS, FRONTEND, TICKET, recipes, childEnvironment, fileIdentity,
+const { ACTOR_TOOLCHAIN, TLS, FRONTEND, recipes, childEnvironment, fileIdentity,
   selectedCases, assertRuntime, cargoArguments, observeArtifacts, assertActorCounts, runNativeOwner } = require("./native-test-owner.cjs");
 
 const actorSource = fs.readFileSync(path.join(__dirname, "actor-windows-native.ps1"), "utf8");
@@ -60,7 +60,7 @@ function cases(recipe, platform) {
   ];
   const required = recipe.unwind ? [TLS + "macos_test_link_keeps_dwarf_backtraces"]
     : recipe.recorder ? ["native_recorder_lifecycle_is_bounded_and_generation_safe", "boot_reconcile_restarts_the_installed_native_recorder"]
-      : recipe.id === "ticket-default" ? [TICKET] : [];
+      : [];
   return [...required, ...Array.from({ length: recipe.count - required.length }, (_, index) => (recipe.filters[0] || FRONTEND) + "fixture_" + index)];
 }
 
@@ -336,7 +336,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 175], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 174], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });

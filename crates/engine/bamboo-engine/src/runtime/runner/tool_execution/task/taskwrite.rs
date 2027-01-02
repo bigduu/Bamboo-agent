@@ -20,26 +20,6 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         return None;
     }
 
-    if session
-        .metadata
-        .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-    {
-        // TicketService already committed the exact private LocalPlan. Publish
-        // that snapshot without starting ordinary tool-count status tracking.
-        *task_context = None;
-        if let Some(task_list) = session.task_list.clone() {
-            let _ = event_tx
-                .send(AgentEvent::TaskListUpdated {
-                    task_list,
-                    version: session
-                        .task_list_version_meta()
-                        .and_then(|v| v.parse().ok()),
-                })
-                .await;
-        }
-        return None;
-    }
-
     let args = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments).ok()?;
     let revision = args["replan"].is_object();
     if revision {
@@ -100,10 +80,12 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
     };
-    use crate::runtime::runner::goal_dispatch;
     use bamboo_orchestration::managed_session::goal;
-    if !goal_dispatch::validate(session, &args, &task_list, tool_call) {
-        return Some(ToolResult::text(false, goal_dispatch::INVALID_PLAN));
+    if args.get("dispatch").is_some() {
+        return Some(ToolResult::text(
+            false,
+            "Task only updates this session’s plan. Use Dubhive for shared tickets.",
+        ));
     }
     let reopened = match (
         args["updates"].as_array(),
@@ -118,13 +100,6 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         return Some(ToolResult::text(false, error));
     }
     if status_update {
-        if !revision {
-            if let Err(error) =
-                goal_dispatch::validate_review(session, config, tool_call, &task_list).await
-            {
-                return Some(ToolResult::text(false, error));
-            }
-        }
         let outcome = apply_status_updates(
             config,
             session,
@@ -145,7 +120,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
                 "Task updates saved. Recheck invalidated dependents before accepting them. {}",
                 serde_json::json!(reopened)
             ),
-            Ok(total) => goal_dispatch::status_receipt(session, tool_call, total),
+            Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
             Err(message) => message,
         };
         return Some(resolved);
@@ -212,12 +187,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     }
     // A saved list may have generated or reused IDs. Return its actual references.
     let plan = session.task_list.as_ref()?;
-    let receipt = goal_dispatch::creation_receipt(
-        tool_call,
-        plan,
-        feedback.receipt(plan),
-        args.get("dispatch").is_some() && config.persistence.is_some(),
-    )?;
+    let receipt = feedback.receipt(plan)?;
     let mut resolved = result.clone();
     resolved.result = format!("{}\n{receipt}", resolved.result);
     Some(resolved)

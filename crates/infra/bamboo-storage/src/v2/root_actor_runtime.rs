@@ -242,7 +242,6 @@ fn validate_missing_child_wait_startup(
         || observed.host_run_id() != current.host_run_id()
         || [
             "runtime.suspend_reason",
-            "ticket.runtime.dispatch.v1",
             bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY,
         ]
         .iter()

@@ -26,23 +26,15 @@ CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Bo
 
 Personal Bot can save the task in your personal Ledger and schedule a reminder. You can ask to move the reminder, mark the task done or cancel it. Recording who owes you a reply does not start inbox monitoring or send the draft.
 
-For ongoing checks, open **Briefs & follow-ups**. You can set morning and evening briefings or ask “Watch the Windows acceptance ticket until it’s ready for review.” Check the proposed goal and source, then choose **Allow and start**. [Follow-ups](./docs/supervisor-identity.md#briefs-and-follow-ups) stop when Bamboo exits. Choose **Resume checks** after relaunch. Missed briefings are skipped.
+For ongoing checks, open **Briefs & follow-ups**. You can set morning and evening briefings or ask “Tell me when a personal item is overdue.” Check the proposed goal and source, then choose **Allow and start**. [Follow-ups](./docs/supervisor-identity.md#briefs-and-follow-ups) stop when Bamboo exits. Choose **Resume checks** after relaunch. Missed briefings are skipped.
 
-Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly. On a standalone server you can [allow read-only checks to resume](./docs/guides/API.md#project-manager-goals) for a specific goal until a deadline.
+## Dubhive
 
-When starting a [coding Ticket through the API](./crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md#project-work), you can name an existing GitHub PR. The Project Manager checks CI and review at handoff and can ask the original Worker to fix one failure. You decide whether to accept the result or merge the PR.
+Open **Dubhive** in Lotus Web. The embedded workspace opens without a separate login. You can also connect remote instances. Bind each Bamboo project to its destination instance and project. Existing local ticket files are ignored.
 
-For project work, you can ask the same conversation to coordinate separate sessions.
+Dubhive handles assignments and review. Select Bamboo ACP as the executor in the paired Client. Bamboo runs each assignment in a session in the bound project. Review the result or request another revision in Dubhive.
 
-> Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
-
-![Example workflow. Supervisor assigns two checks and brings back a build log and a missing setup step for review.](docs/demos/supervisor-en.svg)
-
-The default Supervisor coordinates your projects and sessions in this Bamboo instance. Each execution session uses its own tools and permissions. Review pending approvals, ask for missing evidence and decide whether to accept the work.
-
-**[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
-
-[Open the default Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [Read session history](./docs/guides/supervisor-current-user-history.md) · [Two-project recovery test](./docs/testing/test-groups.md#two-project-recovery)
+[Open the default Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [Read session history](./docs/guides/supervisor-current-user-history.md)
 
 <details>
 <summary>Try this with your local Supervisor</summary>
@@ -131,7 +123,7 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 | --- | --- |
 | A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. Send one complete message to start a member. Use the returned `actor_id` as `target` to continue with that member. |
 | Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on your work while each session keeps its own history. |
-| Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
+| Delivery with dependencies | [Use Dubhive to dispatch work and review results](#dubhive). |
 
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
 
@@ -224,7 +216,7 @@ Bamboo 2026.12.33 ran each input once per mode. Across the nine pairs with compl
 
 In a local pilot, [two Terminal-Bench 4.1 tasks and four FrontierHarness v1.1 tasks](./docs/benchmarks/deepseek-2026-12-24/public.csv) passed independent checks. Each selected task ran once, with a shorter time limit for WAL. Results apply only to the listed tasks.
 
-[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### Historical and component results
 

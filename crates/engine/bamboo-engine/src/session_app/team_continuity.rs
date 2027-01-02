@@ -24,7 +24,6 @@ fn request_input<'a>(parent: &Session, messages: &'a [Message]) -> Option<&'a Me
     if !bamboo_domain::is_new_user_request(msg)
         || msg.compressed
         || !SessionCallerReference::from(parent).is_ordinary_root()
-        || parent.is_project_manager_session()
         || parent.session_inbox_admission().is_none()
     {
         return None;
@@ -84,8 +83,7 @@ fn first_plan<'a>(
         // successful call's shape, never the rendered receipt or Task text.
         let args: serde_json::Value = serde_json::from_str(&call.function.arguments).ok()?;
         let rows = args["tasks"].as_array()?;
-        if crate::ticket_runtime::is_managed_work_root(parent)
-            || !args["updates"].is_null()
+        if !args["updates"].is_null()
             || !args["replan"].is_null()
             || rows.len() != list.items.len()
             || rows
@@ -767,7 +765,7 @@ mod tests {
             "updates",
             "replan",
             "stale",
-            "managed",
+            "retired_metadata",
             "mixed",
             "later",
             "busy",
@@ -797,11 +795,9 @@ mod tests {
                         .arguments
                         .replace("in_progress", "completed")
                 }
-                "managed" => {
-                    p.metadata.insert(
-                        crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                        "bound".into(),
-                    );
+                "retired_metadata" => {
+                    p.metadata
+                        .insert("ticket.runtime.dispatch.v1".into(), "bound".into());
                 }
                 "mixed" => calls.push(call("other", "worker")),
                 "later" => p.add_message(Message::user("another request")),
@@ -819,7 +815,7 @@ mod tests {
                 resolve_prior_chat(&port, &parent, target, "next", "chat")
                     .await
                     .is_some(),
-                case == "current",
+                matches!(case, "current" | "retired_metadata"),
                 "{case}"
             );
         }

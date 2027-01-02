@@ -27,17 +27,15 @@ pub async fn orchestration(
     else {
         return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
-    let mut view = bamboo_engine::session_app::delivery::snapshot_with_host(
-        &session,
-        Some(state.tickets.as_ref()),
-    )
-    .await;
+    use bamboo_engine::BashResumeHook;
+    let host = state.child_completion_coordinator.condition_host();
+    let mut view =
+        bamboo_engine::session_app::delivery::snapshot_with_host(&session, host.as_deref()).await;
     if query.review_outline {
         if let Some(outline) = bamboo_orchestration::process::review_outline(&session) {
             view["review_outline"] = outline;
         }
     }
-    state.tickets.scoped_progress(&session, &mut view).await;
     let slots = bamboo_orchestration::delivery_targets::refreshable(&session, chrono::Utc::now());
     if !slots.is_empty() {
         view["delivery_refresh_v3"]=serde_json::json!(slots.into_iter().map(|(reference,w)|serde_json::json!({
@@ -54,14 +52,13 @@ pub struct Refresh {
 }
 
 /// Only re-observe an existing authorized target. A refresh cannot supply a
-/// new repository, relax a requirement, wake a Session or accept a Ticket.
+/// new repository, relax a requirement, wake a Session.
 pub async fn refresh_delivery(
     state: web::Data<AppState>,
     session_id: web::Path<String>,
     request: web::Json<Refresh>,
 ) -> Result<HttpResponse> {
     use bamboo_domain::{Observation, Storage, WaitReceipt};
-    use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
     use bamboo_orchestration::delivery_targets::{record, refreshable};
     let id = session_id.into_inner();
     let conflict = || json_error(StatusCode::CONFLICT, "Delivery target changed or is busy");
@@ -93,11 +90,14 @@ pub async fn refresh_delivery(
                 true,
             )
             .await;
-        } else {
-            state
-                .tickets
-                .observe(&session, &plan, &mut observations, &mut evidence)
-                .await;
+        } else if plan.conditions.iter().any(|c| c.kind.forge()) {
+            crate::handlers::agent::worktrees::delivery::observe(
+                &session,
+                &plan,
+                &mut observations,
+                &mut evidence,
+            )
+            .await;
         }
     })
     .await
@@ -151,51 +151,25 @@ pub async fn refresh_delivery(
     Ok(HttpResponse::Ok().json(serde_json::json!({"observed_at":observed_at})))
 }
 
+// Historical Supervisor snapshots can contain an execution session's list.
+fn visible_task_list(session_id: &str, list: &bamboo_domain::TaskList) -> bool {
+    session_id != bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID || list.session_id == session_id
+}
+
 /// Get task list for a session.
 pub async fn get_task_list(
     state: web::Data<AppState>,
     session_id: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
-    // Only the Supervisor needs its own dispatch receipts. Other Sessions
-    // retain the scoped Task read without loading history or directory locks.
-    if session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID {
-        use bamboo_orchestration::managed_session::board::task_progress::TaskProgress;
-        let cached = state.sessions.get(&session_id).map(|entry| entry.read());
-        let cold;
-        let session = if let Some(snapshot) = cached.as_deref() {
-            snapshot
-        } else {
-            cold = state.session_repo.load(&session_id).await;
-            let Some(snapshot) = cold.as_ref() else {
-                return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
-            };
-            snapshot
-        };
-        let version = session
-            .task_list_version_meta()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let progress = TaskProgress::read(session, Some(state.session_store.as_ref())).await;
-        let mut list = session.own_task_list().cloned();
-        let mut unavailable = Vec::new();
-        if let Some(progress) = progress {
-            list = list.map(|list| progress.display(list));
-            unavailable = progress
-                .unavailable()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-        }
-        let mut response = to_task_list_response(session_id, list, version);
-        response.unavailable_task_ids = unavailable;
-        return Ok(crate::handlers::no_store_json(response));
-    }
     let Some((task_list, version)) = state.session_repo.load_task_list(&session_id).await else {
         return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
 
-    Ok(HttpResponse::Ok().json(to_task_list_response(session_id, task_list, version)))
+    let task_list = task_list.filter(|list| visible_task_list(&session_id, list));
+    Ok(crate::handlers::no_store_json(to_task_list_response(
+        session_id, task_list, version,
+    )))
 }
 
 /// Check if a session has a task list.
@@ -209,7 +183,7 @@ pub async fn has_task_list(
     };
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
-        "has_task_list": task_list.is_some(),
+        "has_task_list": task_list.as_ref().is_some_and(|list| visible_task_list(&session_id, list)),
         "session_id": session_id
     })))
 }
@@ -225,7 +199,7 @@ mod http_tests {
     use crate::AppState;
 
     #[actix_web::test]
-    async fn supervisor_task_route_rereads_execution_even_when_edit_version_is_unchanged() {
+    async fn supervisor_task_route_ignores_legacy_delegation_receipts() {
         use bamboo_domain::{
             host_root_first_input_identity, host_session_create_identity, FunctionCall, Message,
             Session, SessionCallerReference, SupervisorCurrentUserTarget, TaskItem, TaskItemStatus,
@@ -279,7 +253,7 @@ mod http_tests {
         let app = crate::test_http::app(state.clone(), configure_routes).await;
         let uri = format!("/api/v1/sessions/{id}/task");
         let missing: Value = test::read_body_json(app.get(&uri).await).await;
-        assert_eq!(missing["unavailable_task_ids"], json!(["A"]));
+        assert!(missing.get("unavailable_task_ids").is_none());
         let mut done = item;
         done.status = TaskItemStatus::Completed;
         root.set_task_list(TaskList::at(
@@ -293,8 +267,8 @@ mod http_tests {
         let response = app.get(&uri).await;
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
         let current: Value = test::read_body_json(response).await;
-        assert_eq!(current["items"][0]["status"], "completed");
-        assert_eq!(current["progress"]["completed"], 1);
+        assert_eq!(current["items"][0]["status"], "pending");
+        assert_eq!(current["progress"]["completed"], 0);
         assert_eq!(current["version"], 5);
         assert!(current.get("unavailable_task_ids").is_none());
         assert_eq!(
@@ -309,6 +283,14 @@ mod http_tests {
                 .status,
             TaskItemStatus::Pending
         );
+
+        let mut stale = state.storage.load_session(id).await.unwrap().unwrap();
+        stale.set_task_list(root.own_task_list().unwrap().clone());
+        state.sessions.publish(stale);
+        let stale: Value = test::read_body_json(app.get(&uri).await).await;
+        assert_eq!(stale["items"], json!([]));
+        let exists: Value = test::read_body_json(app.get(&format!("{uri}/exists")).await).await;
+        assert_eq!(exists["has_task_list"], false);
     }
 
     #[actix_web::test]

@@ -10,8 +10,7 @@ Tracking issue #2000, related #1997 and #1968.
 
 Use `session_message` with `scope=current_user` for direct collaboration
 across Projects and trees in the same local Bamboo user store (#5402).
-This includes independent Roots, children, Project Managers, Workers and
-the Supervisor. A participant may discover the tool on demand. No parent
+This includes independent Roots, children and the Supervisor. A participant may discover the tool on demand. No parent
 needs to relay the message. Creating a new Child still uses `SubAgent` and
 keeps the parent's existing wait, cancellation and budget responsibilities.
 
@@ -108,7 +107,7 @@ must specify `scope=current_user` for local peer sends and replies.
 
 An ordinary final answer goes to the existing result channel. To answer a
 peer, use `reply` with the routing fields above. Check the tools available
-on this request. A local Worker or named Child using fallback discovery
+on this request. A local or named Child using fallback discovery
 may already see `session_message` when the latest visible input is a verified
 peer message. In that case the Child can reply immediately, without a
 separate discovery call. The offer applies only to that response. It does
@@ -195,7 +194,7 @@ the existing `session_message` surface.
 
 ## Managed Git deliverables
 
-A Worker reporting integrated Git work records the full submitted commit ID and
+A session reporting integrated Git work records the full submitted commit ID and
 one to eight literal repository-relative file paths in its final result.
 
 ```text
@@ -215,8 +214,8 @@ files in the submitted commit's tree using the repository's local objects.
 checks. `paths_missing` lists which files are absent from that commit. Report
 any retained worktree test evidence and request the remaining integration step
 as appropriate. File membership is one acceptance check. Keep execution and
-test evidence in the Worker report. `unavailable` means the exact result, claim,
-workspace or revision could not be verified. Ask the Worker for the missing
+test evidence in the session report. `unavailable` means the exact result, claim,
+workspace or revision could not be verified. Ask the session for the missing
 evidence when needed.
 
 ## Receipt boundaries

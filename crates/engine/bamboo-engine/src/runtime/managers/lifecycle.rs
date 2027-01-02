@@ -246,7 +246,6 @@ pub(crate) fn ordinary_root_writer(
         || session.root_session_id != session.id
         || session.parent_session_id.is_some()
         || session.spawn_depth != 0
-        || crate::ticket_runtime::is_managed_work_root(session)
         || ToolExecutionSessionFlags::from_session_and_configured_mode(
             session,
             config.permission_mode.unwrap_or_default(),

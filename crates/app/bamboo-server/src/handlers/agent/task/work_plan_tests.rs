@@ -1,9 +1,8 @@
 use crate::test_http::TestApp as _;
 use actix_web::{http::StatusCode, test as http_test};
 use bamboo_domain::{Session, TaskItem, TaskItemStatus, TaskList};
-use bamboo_engine::{
-    ticket_runtime::TICKET_DISPATCH_KEY, ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
-};
+const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
+const TICKET_LOCAL_PLAN_KEY: &str = "ticket.local_plan.v1";
 use serde_json::Value;
 
 fn plan(session_id: &str, item_id: &str) -> TaskList {

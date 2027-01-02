@@ -127,28 +127,7 @@ async fn checked_binding(
         // the output later may retire the handle. Task ownership and the
         // bounded receipt lifetime are checked in delivery_targets::checked.
         Some(DeliverySource::Host {}) => Binding::Current,
-        Some(DeliverySource::Ticket { .. }) => {
-            let Some(host) = host else {
-                return Binding::Unavailable;
-            };
-            let mut values = vec![Observation::Unavailable; plan.conditions.len()];
-            host.observe(session, plan, &mut values, &mut Default::default())
-                .await;
-            // Keep a still-valid report visible while owner acceptance is
-            // pending. A formerly satisfied condition must still be satisfied.
-            if values.len() == receipt.observations.len()
-                && values.iter().zip(&receipt.observations).all(|(v, prior)| {
-                    *v == Observation::Satisfied
-                        || (*v == Observation::Pending && *prior == Observation::Pending)
-                })
-            {
-                Binding::Current
-            } else if values.contains(&Observation::RevisionChanged) {
-                Binding::Changed
-            } else {
-                Binding::Unavailable
-            }
-        }
+        Some(DeliverySource::Retired { .. }) => Binding::Unavailable,
         Some(DeliverySource::Gitlab { .. }) => {
             let Some(host) = host else {
                 return Binding::Unavailable;

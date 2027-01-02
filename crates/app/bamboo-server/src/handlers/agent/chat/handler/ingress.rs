@@ -3,7 +3,7 @@ use crate::error::ResponseResult;
 use bamboo_domain::JsonFields;
 
 use super::{ChatRequest, SessionCreateOperationRecord};
-use crate::{app_state::AppState, handlers::agent::tickets, handlers::owner_access::require_owner};
+use crate::{app_state::AppState, handlers::owner_access::require_owner};
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
     RootChatModePrecondition, Session, SessionActivationPolicy, SessionInboxError,
@@ -11,9 +11,6 @@ use bamboo_domain::{
 };
 use bamboo_engine::execution::{
     reserve_session_execution, SessionExecutionReservation, SessionExecutionReserveOutcome,
-};
-use bamboo_engine::ticket_worker_plan::tickets::{
-    HumanIngressRecord, Principal, VerifiedUserIngress,
 };
 use bamboo_engine::{SessionMessengerAdmission, SessionMessengerError};
 use chrono::{DateTime, Utc};
@@ -268,6 +265,10 @@ pub(super) async fn queue_task_retry(
     }
 }
 
+// Inbox replay checks the original activation intent as well as the message ID.
+const REFERENCED_CHAT_POLICY: SessionActivationPolicy =
+    SessionActivationPolicy::InterruptSpecificWait;
+
 pub(super) async fn replay_team_input(
     state: &AppState,
     session: &Session,
@@ -304,7 +305,7 @@ pub(super) async fn replay_team_input(
     let admission = admit_chat_input(
         state,
         envelope,
-        SessionActivationPolicy::InterruptSpecificWait,
+        REFERENCED_CHAT_POLICY,
         request.expected_root_mode.as_ref(),
     )
     .await
@@ -321,76 +322,10 @@ pub(super) async fn queue(
     first_chat: Option<&mut SessionCreateOperationRecord>,
     queued_delegation: Option<bool>,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
-    let bound_work_scope = state.tickets.is_chat_ingress_target(&session.id).await;
-    // Work authority is narrower than the Supervisor's Session-management
-    // role. An opened Work store must not make a plain Standard turn require
-    // Ultra. Stable message_id is delivery identity, not a Work reference.
-    let plain_standard = if bound_work_scope
-        && [
-            &request.thread_id,
-            &request.in_reply_to,
-            &request.correlation_id,
-        ]
-        .into_iter()
-        .all(Option::is_none)
-    {
-        let current = state
-            .storage
-            .load_root_authority(&session.id)
-            .await
-            .map_err(|_| {
-                error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Canonical Supervisor authority unavailable",
-                )
-            })?;
-        if request.expected_root_mode.as_ref().is_some_and(|mode| {
-            current
-                .as_ref()
-                .is_none_or(|root| !mode.matches_session(root))
-        }) {
-            return Err(root_chat_mode_conflict(&session.id).into());
-        }
-        let current = current.ok_or_else(|| {
-            error(
-                StatusCode::CONFLICT,
-                "Supervisor disappeared before chat admission",
-            )
-        })?;
-        if let Some(response) =
-            crate::handlers::agent::sessions::SessionSummary::execution_conflict(&current)
-        {
-            return Err(response.into());
-        }
-        if current.created_at != session.created_at
-            || current.authority_identity != session.authority_identity
-            || current.root_tool_authority_revision != session.root_tool_authority_revision
-            || current.root_mode_transition_epoch != session.root_mode_transition_epoch
-            || current.root_orchestration_only_enabled()
-                != session.root_orchestration_only_enabled()
-        {
-            return Err(error(
-                StatusCode::CONFLICT,
-                "Supervisor control state changed before chat admission",
-            )
-            .into());
-        }
-        current.supervisor_incarnation_id().is_some() && !current.root_orchestration_only_enabled()
-    } else {
-        false
-    };
-    let ticket = bound_work_scope && !plain_standard;
-    if ticket && request.expected_root_mode.is_some() {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Expected Root mode is supported for ordinary chat input",
-        )
-        .into());
-    }
-    if !ticket && !plain_standard && !has_input_references(request) {
+    if !has_input_references(request) {
         return Ok(None);
     }
-    let owner = require_owner(state, http)
+    require_owner(state, http)
         .await
         .map_err(|e| e.error_response())?;
     if [
@@ -412,16 +347,7 @@ pub(super) async fn queue(
         )
         .into());
     }
-    if ticket && (request.message.is_empty() || request.message.len() > 32768) {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Ticket Human input requires 1..32768 UTF-8 bytes",
-        )
-        .into());
-    }
-    if queued_delegation.is_some()
-        && (bound_work_scope || !session.accepts_queued_root_delegation())
-    {
+    if queued_delegation.is_some() && !session.accepts_queued_root_delegation() {
         return Err(root_chat_mode_conflict(&session.id).into());
     }
     let mut envelope = construct_user_envelope(
@@ -456,64 +382,15 @@ pub(super) async fn queue(
             .await
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
-    if ticket {
-        let principal = tickets::owner_principal(owner);
-        let Principal::User { user_id } = &principal else {
-            unreachable!("verified owner")
-        };
-        let (service, authority) = state
-            .tickets
-            .authority(principal.clone())
-            .await
-            .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
-        let snapshot = service
-            .published()
-            .map_err(|e| tickets::TicketHttpError::from(e).error_response())?
-            .1;
-        // The session persistence guard serializes authenticated HTTP ingress.
-        // Ticket ingress order and Inbox delivery generation are independent
-        // axes. Persist the Human intent first, so an Inbox/Host crash cannot
-        // discard its source or let a later message overtake an unrecorded one.
-        let source_ingress_seq = snapshot
-            .resolutions
-            .get(envelope.id.as_str())
-            .and_then(|r| r.ingress.as_ref())
-            .map(|r| r.source_ingress_seq)
-            .unwrap_or_else(|| {
-                snapshot
-                    .resolutions
-                    .values()
-                    .filter_map(|r| r.ingress.as_ref())
-                    .map(|r| r.source_ingress_seq)
-                    .max()
-                    .unwrap_or(0)
-                    + 1
-            });
-        let ingress = VerifiedUserIngress::from_verified_host(
-            envelope.id.to_string(),
-            HumanIngressRecord {
-                user_id: user_id.clone(),
-                source_ingress_seq,
-                text: request.message.clone(),
-                thread_id: envelope.thread_id.clone(),
-                in_reply_to: envelope.in_reply_to.as_ref().map(ToString::to_string),
-                correlation_id: envelope.correlation_id.clone(),
-            },
-        )
-        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
-        service
-            .register_user_ingress(&authority, &ingress)
-            .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
-    }
-    let policy = if plain_standard {
-        SessionActivationPolicy::RespectSpecificWait
-    } else {
-        SessionActivationPolicy::InterruptSpecificWait
-    };
-    let receipt = admit_chat_input(state, envelope, policy, request.expected_root_mode.as_ref())
-        .await
-        .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?
-        .delivery;
+    let receipt = admit_chat_input(
+        state,
+        envelope,
+        REFERENCED_CHAT_POLICY,
+        request.expected_root_mode.as_ref(),
+    )
+    .await
+    .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?
+    .delivery;
     #[cfg(test)]
     if request.expected_root_mode.is_some() {
         wait_native_post_save(&session.id).await;

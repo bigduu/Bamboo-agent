@@ -170,6 +170,7 @@ fn default_csp(extra_sources: &[String]) -> String {
             "base-uri 'self'; ",
             "object-src 'none'; ",
             "frame-ancestors 'none'; ",
+            "frame-src 'self' http://127.0.0.1:* http://localhost:*; ",
             "script-src 'self'; ",
             "style-src 'self' 'unsafe-inline'; ",
             "img-src 'self' data: blob: https:; ",

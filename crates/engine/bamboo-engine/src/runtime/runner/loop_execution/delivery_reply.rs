@@ -1,6 +1,6 @@
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_domain::{session::history::is_hidden_from_ui, MessagePhase};
-use bamboo_orchestration::managed_session::board::{PublishedDelivery, WorkerBoard};
+use bamboo_orchestration::managed_session::delivery::{PublishedDeliveries, PublishedDelivery};
 use bamboo_orchestration::managed_session::{completed_delivery_update, CompletedDeliveryUpdate};
 use serde_json::Value;
 
@@ -50,23 +50,6 @@ impl DeliveryReplies {
         }
     }
 
-    /// Reconcile at the normal final writer, including runs opened by a
-    /// different message. Leave the user's answer and privacy mode alone.
-    pub(super) fn recover_goals(&mut self, session: &Session) {
-        if session.supervisor_incarnation_id().is_some()
-            && session.messages.iter().any(|row| {
-                row.role == Role::Assistant
-                    && row.tool_calls.iter().flatten().any(|c| {
-                        c.function.name == "session_control"
-                            && c.function.arguments.contains("\"goal\"")
-                    })
-            })
-        {
-            let board = WorkerBoard::read(session, session.messages.len());
-            self.extend(board.pending_goal_reports(session), &board);
-        }
-    }
-
     fn extend_admitted(
         &mut self,
         session: &Session,
@@ -76,17 +59,17 @@ impl DeliveryReplies {
         if updates.peek().is_none() {
             return;
         }
-        let board = WorkerBoard::read(session, session.messages.len());
-        self.extend(updates, &board);
+        let published = PublishedDeliveries::read(session);
+        self.extend(updates, &published);
     }
 
     fn extend(
         &mut self,
         updates: impl IntoIterator<Item = CompletedDeliveryUpdate>,
-        board: &WorkerBoard,
+        copies: &PublishedDeliveries,
     ) {
         for update in updates {
-            let published = board.published_delivery(&update.source_id);
+            let published = copies.published_delivery(&update.source_id);
             if let Some(previous) = self.reports.iter_mut().find(|r| {
                 r.update.same_evidence(&update)
                     || (r.update.same_completion(&update) && r.update.available != update.available)
@@ -145,7 +128,7 @@ impl DeliveryReplies {
             {
                 continue;
             }
-            use bamboo_orchestration::managed_session::board::{
+            use bamboo_orchestration::managed_session::delivery::{
                 GIT_UNAVAILABLE, PATHS_MISSING, PATHS_VERIFIED,
             };
             report.git_verification = match receipt["status"].as_str() {
@@ -169,8 +152,8 @@ impl DeliveryReplies {
             return None;
         }
         // The display copy is durable. An authenticated source list allows
-        // request projection to suppress exactly these duplicated reports.
-        use bamboo_orchestration::managed_session::board::{DELIVERY_CHECKS, DELIVERY_SOURCES};
+        // later turns to recognize reports already shown to the user.
+        use bamboo_orchestration::managed_session::delivery::{DELIVERY_CHECKS, DELIVERY_SOURCES};
         let sources: Vec<_> = self
             .reports
             .iter()

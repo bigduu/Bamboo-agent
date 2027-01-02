@@ -1,6 +1,6 @@
 //! A bounded provider-boundary consumer for ordinary Root inputs.
 use super::*;
-use bamboo_domain::session::inbox::WorkRootInput;
+
 use bamboo_domain::{
     ActorActivation, ActorActivationStatus, RootActorRuntimeWrite, RootInboxAdmission,
     SessionActivationPolicy, SessionInboxConsumerId, SessionInboxError, SessionInboxLeaseRequest,
@@ -90,10 +90,9 @@ enum InputAdmission {
     New(Box<bamboo_domain::Message>),
 }
 
-pub(super) enum Admission<'a> {
+pub(super) enum Admission {
     Initial,
     Continuing,
-    Work(&'a bamboo_domain::SessionMessageId),
 }
 
 #[derive(Clone, Copy)]
@@ -101,8 +100,7 @@ enum RootInputSelection<'a> {
     Any,
     Interjections,
     Bound(&'a RootInboxSelection),
-    Work(&'a bamboo_domain::SessionMessageId),
-    WorkPeer(&'a str),
+
     Runtime(&'a SessionInboxReceipt),
 }
 
@@ -111,49 +109,9 @@ impl RootInputSelection<'_> {
         match self {
             Self::Bound(selection) => Some(selection.receipt()),
             Self::Runtime(receipt) => Some(receipt),
-            Self::Any | Self::Interjections | Self::Work(_) | Self::WorkPeer(_) => None,
+            Self::Any | Self::Interjections => None,
         }
     }
-}
-
-/// Only the already-admitted, running Work owner may consume peer notes.
-/// ManagedWorkRun installs the local plan after proving the dispatch ACK.
-fn work_peer_binding(session: &Session, run_id: &str) -> Option<(String, usize)> {
-    use crate::ticket_worker_plan::{TICKET_LOCAL_PLAN_KEY, TICKET_QUESTION_YIELD_KEY};
-    let dispatch = crate::ticket_runtime::read_dispatch(session).ok()??;
-    if session.agent_runtime_state.as_ref()?.run_id != run_id
-        || session.metadata.get(TICKET_LOCAL_PLAN_KEY)? != &dispatch.assignment_id
-        || session.session_inbox_admission().is_none()
-        || session.has_runtime_wait()
-        || session.metadata.contains_key(TICKET_QUESTION_YIELD_KEY)
-        || session
-            .metadata
-            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
-    {
-        return None;
-    }
-    let fact = session
-        .runtime_metadata
-        .as_ref()?
-        .supervised_root_outcomes
-        .as_ref()?
-        .facts
-        .last()?;
-    if fact.run_id != run_id
-        || fact.result.is_some()
-        || !fact
-            .inputs
-            .iter()
-            .any(|input| input.supervisor_origin.is_some())
-    {
-        return None;
-    }
-    let remaining = bamboo_domain::session::MAX_SUPERVISED_ROOT_OUTCOME_INPUTS
-        .saturating_sub(fact.inputs.len());
-    let binding = session
-        .metadata
-        .get(crate::ticket_runtime::TICKET_DISPATCH_KEY)?;
-    (remaining > 0).then(|| (binding.clone(), remaining))
 }
 
 impl SessionRepository {
@@ -164,38 +122,13 @@ impl SessionRepository {
         session: &mut Session,
         inbox: Arc<dyn SessionInboxPort>,
         active_run_id: Option<&str>,
-        boundary: Admission<'_>,
+        boundary: Admission,
     ) -> io::Result<Option<RootInboxAdmission>> {
-        let peer_binding = if !matches!(boundary, Admission::Work(_))
-            && crate::ticket_runtime::is_managed_work_root(session)
-        {
-            let Some(binding) = active_run_id
-                .filter(|_| {
-                    matches!(boundary, Admission::Continuing)
-                        && self.root_actor_owner.is_some()
-                        && self.root_inbox_receipt.is_none()
-                })
-                .and_then(|run| work_peer_binding(session, run))
-            else {
-                return Ok(Some(RootInboxAdmission::default()));
-            };
-            Some(binding)
-        } else {
-            None
-        };
         let Some((_, owner)) = &self.root_actor_owner else {
             return Ok(None);
         };
-        let expected_work_input = match boundary {
-            Admission::Work(id) => Some(id),
-            _ => None,
-        };
         if session.id != owner.fence.actor_id
             || active_run_id.is_some_and(|id| id != owner.fence.run_id)
-            || expected_work_input.is_some() && active_run_id != Some(owner.fence.run_id.as_str())
-            || expected_work_input
-                .zip(self.root_inbox_receipt.as_ref())
-                .is_some_and(|(expected, selection)| expected != &selection.receipt().id)
         {
             return Err(io::Error::other("Root Inbox execution target mismatch"));
         }
@@ -203,10 +136,10 @@ impl SessionRepository {
         let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
         let consumer = SessionInboxConsumerId::new();
         let mut admission = RootInboxAdmission::default();
-        let selection = match (self.root_inbox_receipt.as_ref(), expected_work_input) {
+        let selection = match self.root_inbox_receipt.as_ref() {
             // The startup receipt still scopes tool authority. Only the
             // Inbox read changes once this exact iteration has started.
-            (Some(RootInboxSelection::PacedLoop(receipt)), None)
+            Some(RootInboxSelection::PacedLoop(receipt))
                 if matches!(boundary, Admission::Continuing)
                     && active_run_id == Some(owner.fence.run_id.as_str())
                     && crate::runtime::paced_loop_wakeup::admitted_paced_loop(
@@ -217,26 +150,17 @@ impl SessionRepository {
             {
                 RootInputSelection::Interjections
             }
-            (Some(selection), _) => RootInputSelection::Bound(selection),
-            (None, Some(id)) => RootInputSelection::Work(id),
-            (None, None) => peer_binding
-                .as_ref()
-                .map_or(RootInputSelection::Any, |(binding, _)| {
-                    RootInputSelection::WorkPeer(binding)
-                }),
+            Some(selection) => RootInputSelection::Bound(selection),
+            None => RootInputSelection::Any,
         };
         let admits_batch = matches!(
             selection,
-            RootInputSelection::Any
-                | RootInputSelection::Interjections
-                | RootInputSelection::WorkPeer(_)
+            RootInputSelection::Any | RootInputSelection::Interjections
         );
         let mut outcome_budget =
             admits_batch.then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
         let mut confirmed_input = false;
-        let limit = if let Some((_, remaining)) = &peer_binding {
-            Self::ROOT_INBOX_BATCH.min(*remaining)
-        } else if admits_batch {
+        let limit = if admits_batch {
             Self::ROOT_INBOX_BATCH
         } else {
             1
@@ -304,7 +228,6 @@ impl SessionRepository {
             .await?
             .ok_or_else(|| io::Error::other("Runtime Inbox startup target disappeared"))?;
         if latest.created_at != owner.created_at
-            || crate::ticket_runtime::is_managed_work_root(&latest)
             || session.check_conversation_generation(&latest).is_err()
             || latest.has_pending_question()
             || latest
@@ -369,26 +292,6 @@ impl SessionRepository {
         let run_id = &owner.fence.run_id;
         let receipt = selection.receipt();
         let mut claim = match selection {
-            RootInputSelection::Work(id) => {
-                inbox
-                    .claim_work_root_input(
-                        &session.id,
-                        run_id,
-                        WorkRootInput::Dispatch(id),
-                        consumer,
-                    )
-                    .await
-            }
-            RootInputSelection::WorkPeer(binding) => {
-                inbox
-                    .claim_work_root_input(
-                        &session.id,
-                        run_id,
-                        WorkRootInput::Peer { binding },
-                        consumer,
-                    )
-                    .await
-            }
             RootInputSelection::Interjections => {
                 inbox
                     .claim_root_interjection(&session.id, run_id, consumer)
@@ -421,19 +324,6 @@ impl SessionRepository {
             RootInputSelection::Interjections if !envelope.is_round_guidance() => {
                 return Err(io::Error::other(
                     "Expected an after-round user interjection",
-                ));
-            }
-            RootInputSelection::WorkPeer(_)
-                if envelope.kind != bamboo_domain::SessionMessageKind::PeerMessage
-                    || envelope.thread_id.is_none()
-                    || claim.claim.activation_policy
-                        != SessionActivationPolicy::RespectSpecificWait =>
-            {
-                return Err(io::Error::other("Expected a queued Work peer message"));
-            }
-            RootInputSelection::Work(expected) if &envelope.id != expected => {
-                return Err(io::Error::other(
-                    "Root input differs from the reserved Work dispatch",
                 ));
             }
             RootInputSelection::Bound(RootInboxSelection::Human(_))

@@ -11,13 +11,9 @@ fn denied() -> ChildSessionError {
 
 fn ordinary(session: &Session) -> bool {
     session.authority_identity.is_ordinary()
-        && !session.is_project_manager_session()
         && session.supervisor_management.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(session)
         && ![
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
             bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY,
             super::NATIVE_LEAF_ROLE_HINT,
             "lifecycle",

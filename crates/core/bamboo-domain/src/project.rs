@@ -231,14 +231,6 @@ pub struct ProjectSidebarSectionBinding {
     pub root_birth_token: String,
 }
 
-/// Host-owned binding to the independent Project Manager Root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectManagerBinding {
-    pub session_id: uuid::Uuid,
-    pub created_at: DateTime<Utc>,
-}
-
 /// Authoritative `${BAMBOO_DATA_DIR}/projects/<id>/project.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -259,8 +251,7 @@ pub struct ProjectManifest {
     /// Root IDs mapped to the lifetimes authorized by the sidebar CAS.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sidebar_section_bindings: BTreeMap<String, ProjectSidebarSectionBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_manager: Option<ProjectManagerBinding>,
+
     #[serde(default)]
     pub status: ProjectStatus,
     /// Canonical user source/work folder used when an assigned session has no
@@ -343,7 +334,7 @@ impl ProjectManifest {
             section: None,
             sidebar: None,
             sidebar_section_bindings: BTreeMap::new(),
-            project_manager: None,
+
             status: ProjectStatus::Active,
             project_path: None,
             project_path_status: ProjectPathStatus::NeedsConfiguration,
@@ -378,7 +369,7 @@ impl ProjectManifest {
     /// Keep the public Project representation free of server-owned bindings.
     pub fn into_public_view(mut self) -> Self {
         self.sidebar_section_bindings.clear();
-        self.project_manager = None;
+
         self
     }
 }
@@ -540,6 +531,19 @@ mod tests {
         for invalid in ["", ".", "..", "../escape", "a/b", r"a\b", "with space"] {
             assert!(invalid.parse::<ProjectId>().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn old_manager_binding_is_ignored_and_not_written_back() {
+        let project = ProjectManifest::new(ProjectId::new(), "Legacy", None, Utc::now());
+        let mut stored = serde_json::to_value(&project).unwrap();
+        stored["project_manager"] = serde_json::json!({"session_id": "removed"});
+        let decoded: ProjectManifest = serde_json::from_value(stored).unwrap();
+        assert_eq!(decoded, project);
+        assert!(serde_json::to_value(&decoded)
+            .unwrap()
+            .get("project_manager")
+            .is_none());
     }
 
     #[test]

@@ -18,9 +18,6 @@ pub use goal_tasks::{GoalTaskSnapshot, GoalTaskSource};
 
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
-/// A managed Ticket owns admission even after the Worker has stopped.
-pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
-
 /// A precondition, never a grant. Only the Host can supply this observation
 /// alongside an approved task action. It cannot be decoded from a chat envelope.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,7 +39,6 @@ impl TaskRequestGuard {
         };
         let runtime = session.agent_runtime_state.as_ref().or(legacy.as_ref());
         if !session.has_ordinary_root_authority() || session.parent_session_id.is_some()
-            || session.metadata.contains_key(TICKET_DISPATCH_KEY)
             // Exact activation rejects a legacy queued input, even when
             // its runner has terminated. Avoid admitting a second input.
             || session.metadata.contains_key(super::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY)
@@ -107,13 +103,6 @@ impl TaskRequestGuard {
     }
 }
 
-/// Host-only delivery intent. A model follow-up cannot select the initial
-/// Ticket input, including when the owner bound an existing ordinary Root.
-pub enum SupervisorInput<'a> {
-    Followup { notify_on_material_event: bool },
-    BoundTicket { expected_dispatch: &'a str },
-}
-
 pub const PACED_LOOP_SUBSYSTEM: &str = "paced_session_loop";
 pub const PACED_LOOP_INSTRUCTION: &str = "paced_session_loop_iteration_v1";
 const MCP_TASK_SUBSYSTEM: &str = "mcp_tasks";
@@ -148,14 +137,6 @@ pub fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
     // deterministic fallback makes the helper total and preserves the prior
     // stable-id contract if serde_json ever introduces a fallible value.
     serde_json::to_vec(&canonicalize(value)).unwrap_or_else(|_| b"null".to_vec())
-}
-
-/// Separate the supervisor's one reserved input from inert peer notes
-/// observed at a running Work Root's provider boundary.
-#[derive(Clone, Copy)]
-pub enum WorkRootInput<'a> {
-    Dispatch(&'a SessionMessageId),
-    Peer { binding: &'a str },
 }
 
 /// Maximum number of recently admitted ids retained in the session checkpoint.
@@ -1498,76 +1479,6 @@ pub struct SessionInboxBackgroundChatReceipt {
     pub replayed_legacy_delivery: bool,
 }
 
-/// Shared decoding for the permission projection and the actual Root delivery.
-/// Invalid rows cannot initiate a Worker delivery.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectWorkerInstruction {
-    pub session_id: String,
-    pub target_ref: String,
-    pub operation_id: uuid::Uuid,
-    pub message: String,
-    pub expected_run_id: Option<String>,
-}
-
-pub const MAX_PROJECT_WORKER_FOLLOWUPS: usize = 8;
-
-impl ProjectWorkerInstruction {
-    pub fn parse(raw: serde_json::Value) -> Option<Self> {
-        // The duplicate scan and tool schema address fields by name. Serde
-        // also accepts positional sequences for a derived struct.
-        raw.as_object()?;
-        let item: Self = serde_json::from_value(raw).ok()?;
-        crate::validate_supervisor_target_id(&item.session_id).ok()?;
-        (!item.operation_id.is_nil()
-            && !item.message.trim().is_empty()
-            && !item.message.contains('\0')
-            && item.message.len() <= crate::MAX_SESSION_PEER_MESSAGE_BYTES
-            && item
-                .expected_run_id
-                .as_deref()
-                .is_none_or(crate::valid_session_run_id))
-        .then_some(item)
-    }
-
-    /// Temporary blocks still allow an authorized lookup of a prior receipt.
-    pub fn admission_blocker(worker: &Session) -> Option<&'static str> {
-        if worker.has_pending_question()
-            || worker.last_run_status().as_deref() == Some("awaiting_response")
-        {
-            Some("awaiting_response")
-        } else if worker.is_parked_for_planned_update() {
-            Some("parked_for_update")
-        } else {
-            None
-        }
-    }
-}
-
-/// A run correction can only notify the selected owner. A continuation may
-/// request activation while its delivery is pending.
-pub enum ProjectWorkerDelivery {
-    /// The original instruction remains pending behind a temporary block.
-    Deferred(SessionInboxReceipt),
-    Continuation(SessionInboxDeliveryReceipt),
-    Correction(SessionInboxSteerReceipt),
-}
-
-/// Retain the canonical Project Manager binding and recheck the observed
-/// Worker under the final writer's Session locks. A creation permit and a
-/// same-Project listing grant no continuation authority.
-pub trait ProjectWorkerFollowupProof: Send + Sync {
-    /// A stale selection can still recover a matching receipt, but cannot
-    /// publish new input or request activation.
-    fn receipt_only(&self) -> bool;
-
-    fn retain(
-        &self,
-        manager: &super::Session,
-        worker: &super::Session,
-    ) -> std::io::Result<Box<dyn Send + Sync>>;
-}
-
 /// New explicit steer admission; accepted does not imply context consumption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInboxSteerReceipt {
@@ -2279,20 +2190,6 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
-    /// Filter before leasing. A neighboring message must neither block
-    /// dispatch nor become a second source of Work instructions.
-    async fn claim_work_root_input(
-        &self,
-        _target_session_id: &str,
-        _active_run_id: &str,
-        _selection: WorkRootInput<'_>,
-        _consumer: &SessionInboxConsumerId,
-    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "Work Root input claims unsupported".into(),
-        ))
-    }
-
     /// Claim only after-round user guidance under the bound Root writer.
     /// Never lease a different message while searching for an interjection.
     async fn claim_root_interjection(
@@ -2651,7 +2548,6 @@ pub trait SessionInboxPort: Send + Sync {
     /// across Projects and Session trees. A target snapshot is only a selector.
     /// Revalidate both endpoints, scope absence and any reply proof under
     /// retained writer guards. This confers no control or history access.
-    /// A Ticket-bound recipient accepts only QueueOnly at a safe point.
     async fn deliver_current_user_peer_message(
         &self,
         _envelope: &SessionMessageEnvelope,
@@ -2740,20 +2636,6 @@ pub trait SessionInboxPort: Send + Sync {
         Err(SessionRunConflict::unsupported(expected_run_id).into())
     }
 
-    /// Project Manager followup for an independent Worker. The optional run
-    /// fence must never degrade to an ordinary continuation.
-    async fn deliver_project_worker_followup(
-        &self,
-        _proof: &dyn ProjectWorkerFollowupProof,
-        _caller: &crate::SessionCallerReference,
-        _envelope: &SessionMessageEnvelope,
-        _run: Option<(&str, std::sync::Arc<dyn SessionActivationPort>)>,
-    ) -> Result<ProjectWorkerDelivery, SessionInboxError> {
-        Err(SessionInboxError::Storage(
-            "Project Worker followup is unsupported".into(),
-        ))
-    }
-
     /// First input for one exact creation permit and reserved independent Root.
     /// This never borrows SendPeer, inspect or Supervisor management authority.
     /// The concrete writer must retain the current scope, original caller and
@@ -2769,20 +2651,6 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "Host create-purpose first-input admission is unsupported".into(),
-        ))
-    }
-
-    /// First input for a canonical Project Manager's reserved Project Root.
-    async fn deliver_project_manager_root_first_input(
-        &self,
-        _proof: &dyn crate::ProjectManagerRootProof,
-        _caller: &crate::SessionCallerReference,
-        _operation_id: uuid::Uuid,
-        _reserved_root: &super::Session,
-        _envelope: &SessionMessageEnvelope,
-    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
-        Err(SessionInboxError::Storage(
-            "Project Manager first-input admission is unsupported".into(),
         ))
     }
 
@@ -2889,34 +2757,6 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
-    /// Retain the original Ticket binding under the same physical locks as
-    /// delivery. Older adapters only implement ordinary follow-up.
-    async fn deliver_supervisor_input(
-        &self,
-        caller: &crate::SessionCallerReference,
-        supervisor: &super::SupervisorReference,
-        target: &crate::SupervisorCurrentUserTarget,
-        envelope: &SessionMessageEnvelope,
-        input: SupervisorInput<'_>,
-    ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        let SupervisorInput::Followup {
-            notify_on_material_event,
-        } = input
-        else {
-            return Err(SessionInboxError::Storage(
-                "bound Ticket input is unsupported".into(),
-            ));
-        };
-        self.deliver_supervisor_followup_with_material_notifications(
-            caller,
-            supervisor,
-            target,
-            envelope,
-            notify_on_material_event,
-        )
-        .await
-    }
-
     async fn deliver_supervisor_followup_with_material_notifications(
         &self,
         caller: &crate::SessionCallerReference,
@@ -2947,21 +2787,6 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "Supervisor followup admission is unsupported".into(),
-        ))
-    }
-
-    /// Host-only staged Patrol decision item. Retain the canonical Supervisor
-    /// incarnation and orchestration revision through durable publication.
-    /// This grants no activation, changes no wait and starts no model call.
-    async fn stage_supervisor_patrol_notice(
-        &self,
-        _supervisor: &super::SupervisorReference,
-        _orchestration_revision: u64,
-        _envelope: &SessionMessageEnvelope,
-        _gate: &super::AdmissionGate,
-    ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::Storage(
-            "Supervisor patrol notice admission is unsupported".into(),
         ))
     }
 

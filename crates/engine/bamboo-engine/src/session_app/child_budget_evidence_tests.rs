@@ -164,11 +164,21 @@ mod budget_evidence {
         let completion = finish(&mut child, &text);
         let (base, gap) = fallback(&root, &child, &completion);
         assert_eq!(gap["available"], false);
+        let project = |parent: &Session| {
+            let mut envelope = base.clone();
+            child_budget_evidence::supplement(
+                &mut envelope, Some(&gap), parent, &child, &completion, 0, 8192,
+            );
+            serde_json::to_value(envelope).unwrap()
+        };
+        let mut legacy = root.clone();
+        legacy.metadata.insert("ticket.runtime.dispatch.v1".into(), "managed".into());
+        assert_eq!(project(&root), project(&legacy));
+
         for case in [
             "cancel",
             "output_limit",
             "ultra",
-            "ticket",
             "planner",
             "resident",
             "missing_seal",
@@ -196,12 +206,6 @@ mod budget_evidence {
                     );
                     completion = typed_test_completion(&child);
                     envelope = fallback(&parent, &child, &completion).0;
-                }
-                "ticket" => {
-                    parent.metadata.insert(
-                        crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                        "managed".into(),
-                    );
                 }
                 "ultra" => {
                     parent.set_root_orchestration_only(true).unwrap();

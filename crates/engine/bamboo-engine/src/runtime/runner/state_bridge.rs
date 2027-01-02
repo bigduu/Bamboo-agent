@@ -965,12 +965,8 @@ pub(crate) fn stage_inbox_admission(
         .session_inbox_admission_mut()
         .record(envelope.id.clone(), generation);
     if let SessionMessageBody::RuntimeInstruction(body) = &envelope.body {
-        use bamboo_orchestration::managed_session::project_worker::watch;
         if body.instruction == bamboo_orchestration::delivery_targets::NOTICE {
             bamboo_orchestration::delivery_targets::accept_notice(session, envelope);
-        }
-        if body.instruction == watch::NOTICE {
-            watch::acknowledge_admission(session, &envelope.id);
         }
     }
     session.updated_at = chrono::Utc::now();
@@ -1051,7 +1047,7 @@ async fn admit_session_inbox(
                 ..Default::default()
             };
         }
-        Ok(None) if crate::ticket_runtime::is_managed_work_root(session) => {
+        Ok(None) if false => {
             return InboxAdmission::default();
         }
         Ok(None) => {}
@@ -1542,29 +1538,8 @@ async fn refresh_turn_boundary_inner(
 
     let disk_permission_mode = adopt_turn_controls(session, latest.as_ref());
 
-    // Work has an exclusive initial dispatch. Never migrate older injected
-    // instructions, nor fall back to direct legacy input in this mode.
-    let work = crate::ticket_runtime::is_managed_work_root(session);
-    if work
-        && (inbox.is_none()
-            || !matches!(boundary, InboxAdmissionBoundary::ProviderTurn)
-            || latest.as_ref().is_none_or(|current| {
-                current.has_runtime_wait()
-                    || current
-                        .metadata
-                        .get(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-                        != session
-                            .metadata
-                            .get(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-            }))
-    {
-        return TurnBoundaryRefresh {
-            disk_permission_mode,
-            ..Default::default()
-        };
-    }
     if let (Some(inbox), Some(messages)) = (
-        inbox.filter(|_| !work),
+        inbox,
         latest
             .as_ref()
             .and_then(|latest| latest.pending_injected_messages()),

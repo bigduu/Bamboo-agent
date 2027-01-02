@@ -47,27 +47,13 @@ or replaced. Unverifiable authority returns HTTP 503. Verified owner access is
 required, including on an otherwise open remote instance; Worker run
 credentials cannot create or open this authority.
 
-This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
-does not change either flag or attach/import a Ticket scope. Session-list GETs
+Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
 Show Personal Bot conversation starters only with verified owner access and
 the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
 support for the conversation tool. Current session policy and permissions
 still apply. Older hosts can continue to open the same conversation.
-
-### Ticket ingress from chat
-
-When `GET /api/v1/bootstrap` advertises `tickets.default_supervisor_ingress.v1`,
-only `bamboo-default-supervisor` can create a new Ticket ingress record from
-chat. Clients may skip `GET /api/v1/tickets/scope` for ordinary chat in other
-sessions. Keep scope negotiation for the default Supervisor, explicit Work
-views, and pending Work replies or retries. Preserve existing message IDs and
-references. On older servers without this capability, retain scope negotiation.
-
-The capability describes routing. It grants no permissions and does not imply
-that a Ticket scope exists or allows writes. The Host still checks owner
-access, the published binding and the canonical Supervisor identity.
 
 ### Personal follow-ups
 
@@ -83,15 +69,14 @@ must never be cached. Older servers can still serve the normal conversation.
 | `POST /api/v1/personal/followups/actions` | Apply one owner decision and return the new snapshot. |
 
 Pass the snapshot's `expected_revision` as a string on every POST. For example,
-to follow a single existing Work ticket, replace both identifiers with the
-values for this owner.
+to follow inbox updates, use the current revision for this owner.
 
 ```json
 {
   "action": "start",
   "expected_revision": "1ab498fb-e029-4f69-a74c-29849a7e3976",
   "goal": "Tell me when the Windows build is ready for review.",
-  "source": { "kind": "ticket", "ticket_id": "work-17" },
+  "source": { "kind": "inbox" },
   "timezone": "Asia/Shanghai",
   "language": "en"
 }
@@ -102,7 +87,7 @@ values for this owner.
   Enable one or both briefs outside quiet hours. Use null for both quiet
   bounds to disable the quiet period. Both briefing times may also be null.
 - `start` accepts a goal of 1–500 characters and exactly one source. Use
-  `{"kind":"agenda"}`, `{"kind":"ticket","ticket_id":"…"}` or
+  `{"kind":"agenda"}` or
   `{"kind":"inbox"}`. On the first start or resume, supply the device time
   zone and language if settings are absent. Defaults are UTC and `auto`.
 - `pause`, `resume` and `remove` take a watch `id`. Resume starts a reviewed
@@ -121,87 +106,6 @@ On 409 reload and review the new state. A 403 may deny a specific source
 while owner reads, pause and removal remain available. On uncertain delivery
 refresh the snapshot before deciding whether to act again. Never automatically
 retry a write. See [check scope, limits and lifetime](../supervisor-identity.md#briefs-and-follow-ups).
-
-### Project Manager goals
-
-Check for `projects.manager_goals.v1` in bootstrap. All routes require a
-local or authenticated owner. Run credentials are denied. Responses use
-`Cache-Control: private, no-store`. Never replay an uncertain write.
-
-| Method and path under `/api/v1` | Result |
-| --- | --- |
-| `GET /projects/{project_id}/goals` | Active project's `project_id`, `revision`, `activity`, `monitoring`, `dispatch_enabled`, nullable `goal` and recent `reports` |
-| `POST /projects/{project_id}/goals/actions` | Apply one owner action and return the project snapshot |
-| `GET /personal/project-reports/status` | Only the aggregate `unread` count |
-| `GET /personal/project-reports` | Owner's `revision` and recent reports from active projects |
-| `POST /personal/project-reports/actions` | Acknowledge visible reports and return the updated list |
-
-Use each resource's latest opaque `revision` as `expected_revision` on POST.
-The project comes from the URL. To monitor two Tickets, submit a body like
-this to the project's actions endpoint.
-
-```json
-{
-  "action": "start",
-  "expected_revision": "copy-from-current-project-snapshot",
-  "objective": "Prepare the Windows release",
-  "acceptance": "The owner accepts the install and upgrade checks",
-  "ticket_ids": ["install", "upgrade"],
-  "mode": "observe",
-  "language": "en"
-}
-```
-
-The objective is 1–500 characters. Acceptance is 1–1000 characters. Supply
-at most 12 unique Ticket IDs. An empty list follows the entire project,
-including future Tickets. Only `manage` grants permission to start eligible
-Ready work. Hide the delegation choice when `dispatch_enabled` is false.
-Keep the default `observe` unless the owner explicitly opts in.
-
-| Action | Additional fields and behavior |
-| --- | --- |
-| `approve` | Proposal `id`, `language` and explicitly selected `mode`. A proposal alone is inert. |
-| `pause`, `resume` | Goal `id`. Resume an individual pause, blocker, review or failure. Renew an expired authorization explicitly. |
-| `stop` | End or discard this goal by `id`. Already dispatched Workers keep running. |
-| `complete` | Confirm a goal in review by `id`. The Host checks the original acceptance evidence again. No Ticket is accepted by this action. |
-| `pause_activity`, `resume_activity` | No additional fields. Control this project's automatic Manager activity. |
-| `allow_monitoring_resume` | Current running goal `id` and a future RFC 3339 `expires_at` no later than the goal's own deadline. |
-| `revoke_monitoring_resume` | Goal `id`. Cancel any recovered check and disable future recovery. An independently started manual run continues. |
-| `ack` | Array of visible report `ids`. Supported by both actions endpoints. |
-
-`activity` exposes `paused`, `needs_resume` and the separate `scan_enabled`
-switch. After restart a previously active goal can still have status
-`active` while `activity.paused` is true. Checks require manual resume by
-default. Paused goals stay paused. A goal includes `steps`, `progress`,
-`blocker`, `last_check_at`, `next_check_at`, `next_reason` and `expires_at`.
-When present, `last_check_result` describes the attempt at `last_check_at`.
-Values are `checking`, `checked`, `deferred`, `blocked` and `interrupted`.
-An active goal with `reason: "changes"` and a null `next_check_at` is watching
-for relevant evidence changes. No periodic inference runs during this wait.
-The project pause switch still takes precedence.
-
-For a standalone `bamboo serve` restart, `monitoring.expires_at` and
-`monitoring.state` describe the separate read-only permission. States are
-`manual` (default), `armed` (next restart), `resumed` (checking in observe
-mode), `held` (requires owner attention) and `expired`. During `resumed`,
-`activity.needs_resume` stays true for ordinary Manager activity. Even a
-`manage` goal cannot dispatch, resume a Worker, approve a plan or start a
-scan this way. Pending Manager work, unresolved assignments, lost permission
-or an incomplete update handoff prevent recovery. The Host keeps a completion
-receipt for each confirmed update so later updates or deleted sessions do
-not invalidate it. If an older update has neither a receipt nor verifiable
-completion evidence, resume manually. Existing cooldowns and daily limits
-still apply. Read a fresh snapshot on reconnect. Never repeat
-an uncertain action with an old revision.
-
-Treat model output as
-untrusted text. A report has an `origin` of `manager`
-or `host`. Optional `evidence` on reports and goals contains Host counts,
-pending and attention flags and a timestamp. Timestamps use RFC 3339.
-
-Handle 400 for invalid input, 403 for denied access, 409 for a stale view
-or invalid transition and 503 for unavailable storage or Host. Read the
-current view after a conflict. See [scope, limits and lifetime](../supervisor-identity.md#project-manager-goals).
 
 ### Ledger todos
 
@@ -1778,18 +1682,6 @@ keeps the first 64 tokens including special tokens. At most four batches
 may be running or queued. Additional requests return HTTP 429. Loading or
 encoding failures return HTTP 503.
 
-### Patrol attempt limits
-
-The owner-only `POST /api/v1/tickets/patrol/status` read returns a saved
-incident under `checkpoint.incident` when one exists. Its `attempts` count
-tracks diagnostic attempts. The current Host policy supplies
-`diagnostic_attempt_limit`. The separate `escalation.deliveries` count has its
-own `escalation.delivery_limit`.
-
-Treat missing limits on older Hosts as unknown. Saved counts can exceed
-today's limits. A count alone cannot establish that another attempt will run,
-that an escalation arrived, or that the Work recovered.
-
 ## Typical Workflow
 
 ### 1. Create a Chat Session
@@ -1971,19 +1863,6 @@ An owner can check a lost response with
 returns `{"instance_id":"…","present":true}`. A value of `present: false` indicates the provider
 was removed. A `null` result means the Host has no committed receipt at the time of
 the read. Retry the original payload with the same operation ID if the write is still needed.
-
-### Work review in Config Share
-
-Add `work_review` to `selection.scenarios` in
-`POST /api/v1/bamboo/config/share/export` to include the saved Work review
-model. Use the existing preview and apply steps to confirm the destination
-provider account. An explicit `reasoning_effort` of `"none"` is preserved.
-
-Bundles retain the `BAMBOO-SHARE:1:` format. A bundle containing `work_review`
-requires an updated reader. Earlier Bamboo readers reject that scenario.
-Bundles using the previous scenario set remain compatible with earlier
-readers. Importing a bundle that omits `work_review` preserves the destination's
-saved Work review model.
 
 ---
 

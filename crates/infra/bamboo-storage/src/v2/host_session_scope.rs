@@ -89,7 +89,6 @@ pub(crate) struct HostScopedSessionGuards {
     _task: RuntimeTaskTransactionReadGuard,
     _lifecycle: LifecycleGuard,
     _scope: Option<HostSessionScopeUse>,
-    pub(super) uninstalled_scope: Option<HostSessionScopeAbsence>,
 }
 
 impl HostScopedSessionGuards {
@@ -123,7 +122,7 @@ pub(crate) struct HostScopedDeliveryGuards {
     pub(crate) identity: bamboo_domain::HostSessionPeerIdentity,
     pub(crate) caller: SessionCallerReference,
     pub(crate) target: HostScopeSessionObservation,
-    pub(crate) ticket_bound: bool,
+
     _authority: HostScopedSessionGuards,
 }
 
@@ -133,7 +132,6 @@ enum LegacySessionDeliveryAuthority {
     },
     CurrentUserPeer {
         _guard: Box<HostScopedSessionGuards>,
-        ticket_binding: Option<String>,
     },
     Supervisor {
         _guard: Box<super::supervisor_management::CurrentUserTargetGuard>,
@@ -149,27 +147,6 @@ pub(crate) struct LegacySessionDeliveryGuards {
 }
 
 impl LegacySessionDeliveryGuards {
-    pub(crate) fn current_user_ticket_binding(&self) -> Option<&str> {
-        match &self._authority {
-            LegacySessionDeliveryAuthority::CurrentUserPeer { ticket_binding, .. } => {
-                ticket_binding.as_deref()
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn peer_requires_worker_gate(&self, queue_only: bool) -> bool {
-        match &self._authority {
-            LegacySessionDeliveryAuthority::Peer { _guard } => _guard.ticket_bound,
-            // Only the current-user path permits bounded peer text at a
-            // running Worker's safe point. It cannot request a new turn.
-            LegacySessionDeliveryAuthority::CurrentUserPeer { ticket_binding, .. } => {
-                ticket_binding.is_some() && !queue_only
-            }
-            LegacySessionDeliveryAuthority::Supervisor { .. } => false,
-        }
-    }
-
     pub(crate) fn is_supervisor_root_target(&self) -> bool {
         matches!(
             &self._authority,
@@ -245,7 +222,7 @@ impl SessionStoreV2 {
     }
 
     /// Retain both trees and the caller's publication fence through physical
-    /// delivery. Neither a Supervisor nor a Project Manager gets control rights
+    /// delivery. A Supervisor never gets control rights
     /// from this path, and a revoked Host grant cannot fall back to it.
     pub(crate) async fn lock_current_user_peer_delivery(
         &self,
@@ -310,10 +287,6 @@ impl SessionStoreV2 {
             inbox_dir: self.abs_path_from_rel(&relative).join("inbox"),
             _authority: LegacySessionDeliveryAuthority::CurrentUserPeer {
                 _guard: Box::new(guards),
-                ticket_binding: receiver
-                    .metadata
-                    .get(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
-                    .cloned(),
             },
             _absence: Some(absence),
         })
@@ -626,7 +599,7 @@ impl SessionStoreV2 {
         }
         Ok(HostScopedSessionGuards {
             project_proof: None,
-            uninstalled_scope: None,
+
             trees,
             tree_roots,
             sessions,
@@ -774,9 +747,7 @@ impl SessionStoreV2 {
             identity,
             caller: caller.clone(),
             target,
-            ticket_bound: current_target
-                .metadata
-                .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY),
+
             _authority: guards,
         })
     }

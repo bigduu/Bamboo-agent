@@ -36,38 +36,6 @@ fn workspace(path: &str, plan: &ConditionWait) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Require a descendant in the assigned linked checkout and verify origin
-/// against the owner selection before any authenticated forge request.
-pub(crate) async fn correction_head(
-    checkout: &bamboo_tickets::ExecutionWorkspace,
-    plan: &ConditionWait,
-) -> Option<String> {
-    let path = checkout.worktree.clone();
-    let mut bound = plan.clone();
-    let head = tokio::task::spawn_blocking(move || {
-        let output = git::command_by(
-            Path::new(&path),
-            &["rev-parse", "--verify", "HEAD"],
-            Instant::now() + Duration::from_secs(3),
-        )
-        .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let head = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-        bound.head = Some(head.clone());
-        bamboo_orchestration::conditions::validate(&bound).ok()?;
-        workspace(&path, &bound)?;
-        Some(head)
-    })
-    .await
-    .ok()??;
-    bamboo_engine::ticket_worker_plan::files::verify_continuation_workspace(checkout.clone())
-        .await
-        .ok()?;
-    Some(head)
-}
-
 fn current_review(node: &Value, plan: &ConditionWait, state: &str) -> bool {
     node["latestReviews"]["nodes"]
         .as_array()
@@ -146,7 +114,33 @@ fn proof(repository: &str, target: &str, kind: Kind, node: &Value) -> bamboo_dom
     }
 }
 
-pub(crate) async fn configured(plan: &ConditionWait) -> bool {
+/// Session waits use the same workspace and revision checks as manual refresh.
+pub(crate) struct ForgeConditions;
+
+#[async_trait::async_trait]
+impl bamboo_engine::session_app::child_completion_coordinator::HostConditions for ForgeConditions {
+    async fn delivery_access(&self, plan: &ConditionWait) -> bool {
+        configured(plan).await
+    }
+
+    async fn observe(
+        &self,
+        session: &Session,
+        plan: &ConditionWait,
+        values: &mut [Obs],
+        evidence: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
+    ) {
+        if plan
+            .conditions
+            .iter()
+            .any(|condition| condition.kind.forge())
+        {
+            observe(session, plan, values, evidence).await;
+        }
+    }
+}
+
+async fn configured(plan: &ConditionWait) -> bool {
     let owned = plan.clone();
     tokio::task::spawn_blocking(move || gitlab::permitted(&owned))
         .await
@@ -288,61 +282,6 @@ async fn github(plan: &ConditionWait) -> Result<Value, Obs> {
         return Err(Obs::Unavailable);
     }
     Ok(reply)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ChangeChecks {
-    pub ci: Obs,
-    pub review: Obs,
-    pub approval_required: bool,
-}
-
-/// A correction can only follow the original branch of an open, non-draft
-/// PR. A carried-over request for changes is no more current than an old vote.
-pub(crate) fn change_checks(
-    plan: &ConditionWait,
-    branch: &str,
-    reply: &Value,
-) -> Result<ChangeChecks, Obs> {
-    let repo = &reply["data"]["repository"];
-    let node = &repo["pr"];
-    let same_repo = |value: &Value| {
-        value
-            .as_str()
-            .zip(plan.repository.as_deref())
-            .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
-    };
-    if !node.is_object() || node["state"] != "OPEN" || node["isDraft"] != false {
-        return Err(Obs::Unavailable);
-    }
-    if !same_repo(&repo["nameWithOwner"])
-        || !same_repo(&node["headRepository"]["nameWithOwner"])
-        || node["number"].as_u64().map(|v| v.to_string()).as_ref()
-            != plan.conditions.first().map(|c| &c.target)
-        || node["headRefName"] != branch
-    {
-        return Err(Obs::RevisionChanged);
-    }
-    let ci = verdict(plan, Kind::CiPassed, node);
-    if ci == Obs::RevisionChanged {
-        return Err(ci);
-    }
-    let mut review = verdict(plan, Kind::ReviewPassed, node);
-    if review == Obs::Failed && !current_review(node, plan, "CHANGES_REQUESTED") {
-        review = Obs::Pending;
-    }
-    Ok(ChangeChecks {
-        ci,
-        review,
-        approval_required: review == Obs::Pending && !node["reviewDecision"].is_null(),
-    })
-}
-
-pub(crate) async fn observe_change(
-    plan: &ConditionWait,
-    branch: &str,
-) -> Result<ChangeChecks, Obs> {
-    change_checks(plan, branch, &github(plan).await?)
 }
 
 #[cfg(test)]

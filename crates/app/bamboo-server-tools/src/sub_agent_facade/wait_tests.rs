@@ -67,7 +67,7 @@ fn compact_wait_excludes_processes_without_disabling_child_or_delivery_condition
         .contains(&json!("child_completed")));
     assert_eq!(
         until["delivery_v3"]["properties"]["source"]["properties"]["provider"]["enum"],
-        json!(["github", "gitlab", "ticket"])
+        json!(["github", "gitlab"])
     );
     for kind in ["process_exited", "process_succeeded"] {
         assert!(!schema.to_string().contains(kind));

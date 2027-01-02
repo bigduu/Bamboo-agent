@@ -68,9 +68,6 @@ fn condition_wait_preserves_full_schema_without_an_automatic_discovery_route() {
     limited.tool_projection_usage = (1, 2);
     limited.run_budget.max_tool_calls = Some(3);
     check(&root, &catalog, StickyFallback, true, &auto, &limited);
-    limited.run_budget.max_tool_calls = None;
-    limited.capability_observations.project_worker = true;
-    check(&root, &catalog, StickyFallback, true, &auto, &limited);
 }
 
 #[test]
@@ -220,7 +217,13 @@ async fn check_wait_wire(query: &'static str, max_rounds: u32) -> Session {
     assert!(hint.contains("discover_capabilities alone with query=SubAgent"));
     expected["function"]["description"] = agent(0)["function"]["description"].clone();
     assert_eq!(agent(0), &expected);
-    assert!(agent(0).to_string().len() + 3_000 < full.to_string().len());
+    // Measure the schema actually deferred, independent of retired condition variants.
+    let deferred = full["function"]["parameters"]["properties"]["until"]
+        .to_string()
+        .len();
+    assert!(
+        deferred > 0 && agent(0).to_string().len() + deferred * 9 / 10 < full.to_string().len()
+    );
     assert_eq!(agent(1), &full);
     assert_eq!(requests[1].to_string().matches("delivery_v3").count(), 1);
     assert_discovery_wire_tool_result(&root, "lookup", true);

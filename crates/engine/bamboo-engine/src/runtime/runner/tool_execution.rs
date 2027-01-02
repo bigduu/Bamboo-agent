@@ -114,7 +114,6 @@ mod read_snapshot_feedback;
 #[cfg(test)]
 mod supervisor_dispatch_tests;
 mod task;
-pub(super) use task::apply_status_updates;
 #[cfg(test)]
 pub(super) use task::maybe_handle_taskwrite;
 pub(crate) mod tool_error_collector;
@@ -818,7 +817,8 @@ pub(super) async fn execute_admitted_tool_calls(
         && (ordinary_root
             || execution.tool_calls.iter().any(|call| {
                 resolve(&call.function.name).as_deref().is_some_and(|name| {
-                    name == "SubAgent"
+                    // Ticket creation uses the checkpoint as its replay key on every root.
+                    matches!(name, "SubAgent" | "ticket_create")
                         || bamboo_domain::tool_names::personal_tool_contract(name).is_some()
                 })
             })) {

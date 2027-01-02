@@ -90,7 +90,6 @@ async fn supervisor_owner_uses_canonical_identity_and_preserves_http_errors_with
     let denied = "scope_denied: verified owner access required";
     for (uri, message, cache) in [
         (output.as_str(), denied, Some("no-store")),
-        ("/api/v1/tickets/scope", denied, None),
         (
             "/api/v1/ledger/todos",
             "verified owner access required",

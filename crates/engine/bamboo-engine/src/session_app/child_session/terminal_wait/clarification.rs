@@ -79,10 +79,7 @@ fn verified_answer(child: &Session, resolved: &ParentQuestionResolution) -> Opti
 }
 
 pub(super) fn answered_launch(parent: &Session, child: &Session) -> Option<Launch> {
-    if parent.is_project_manager_session()
-        || child.messages.len() > HISTORY
-        || child.child_launch_generation() != 1
-    {
+    if child.messages.len() > HISTORY || child.child_launch_generation() != 1 {
         return None;
     }
     let rows = &parent.messages[parent.messages.len().saturating_sub(HISTORY)..];

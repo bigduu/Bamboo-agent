@@ -1114,7 +1114,6 @@ mod execution_input_http {
             "completed",
             "waiting",
             "permission-handoff",
-            "managed-work",
             "counted-loop",
             "unresolved",
         ] {
@@ -1142,32 +1141,7 @@ mod execution_input_http {
                     "owned-generation".into(),
                 );
             }
-            if case == "managed-work" {
-                use bamboo_engine::ticket_runtime::{TicketDispatchBinding, TICKET_DISPATCH_KEY};
-                let dispatch = TicketDispatchBinding {
-                    dispatch_key: "dispatch-fixture".into(),
-                    spec_hash: "spec-fixture".into(),
-                    assignment_id: "assignment-fixture".into(),
-                    binding: bamboo_tickets::ScopeBinding {
-                        scope_id: "scope-fixture".into(),
-                        supervisor_session_id: "supervisor-fixture".into(),
-                        binding_revision: 1,
-                    },
-                    max_rounds: None,
-                    highest_reasoning: false,
-                    receipt: Some(bamboo_tickets::RuntimeReceipt {
-                        dispatch_key: "dispatch-fixture".into(),
-                        spec_hash: "spec-fixture".into(),
-                        run_id: "previous-work-run".into(),
-                        session_id: id.clone(),
-                    }),
-                    receipt_created_at: Some(chrono::Utc::now()),
-                };
-                session.metadata.insert(
-                    TICKET_DISPATCH_KEY.into(),
-                    serde_json::to_string(&dispatch).unwrap(),
-                );
-            }
+
             if case == "counted-loop" {
                 use bamboo_engine::runtime::counted_loop::{
                     LoopState, LoopStatus, LOOP_STATE_METADATA_KEY,

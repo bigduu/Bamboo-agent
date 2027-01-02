@@ -38,7 +38,7 @@ function fixture(t, profileName = 'default') {
     record('bamboo-engine', 'bamboo_engine', ['session_app::approval_replay::live', 'runtime::compression::budget']),
     record('bamboo-server', 'frontend_build_contract', ['frontend_build::manifest'], ['test']),
     record('bamboo-server', 'ordinary_root_owned_inbox_restart', ['real_host_loss'], ['test']),
-    record('bamboo-server', 'sprint_browser_fixture', ['browser_fixture'], ['test']),
+    record('bamboo-server', 'bamboo_server', ['browser::concurrent_drain_tests::app_state_shutdown_drains_one_shared_account_host']),
     record('bamboo-server', 'empty_platform_target', [], ['test']),
   ];
   samples[0].tests[1].ignored = true;
@@ -118,7 +118,7 @@ test('actual package/target routes separate costly cases before broad thematic g
     ['bamboo-orchestration', 'patrol_restart', ['test'], 'restart', 'restart-takeover'],
     ['bamboo-subagent', 'e2e_subprocess', ['test'], 'child', 'cross-process'],
     ['bamboo-broker', 'bus_e2e', ['test'], 'bus', 'cross-process'],
-    ['bamboo-server', 'sprint_browser_fixture', ['test'], 'lotus_sprint_browser_fixture', 'browser'],
+    ['bamboo-server', 'bamboo_server', ['lib'], 'browser::concurrent_drain_tests::app_state_shutdown_drains_one_shared_account_host', 'browser'],
     ['bamboo-server', 'bamboo_server', ['lib'], 'server::tls::tests::handshake', 'platform'],
     ['bamboo-storage', 'bamboo_storage', ['lib'], 'v2::actor_snapshot_windows_tests::regular_file_symlink_replacement_is_rejected', 'platform'],
     ['bamboo-storage', 'bamboo_storage', ['lib'], 'v2::actor_directory::tests::persisted_session_precedes_claim_and_attempt_survives_restart', 'platform'],
@@ -462,7 +462,8 @@ test('the full suite runs each default-member selection and runs doctests after 
 
     const all = caseLists.get(command);
     assert.ok(all, 'the executable came from a Cargo artifact');
-    assert.equal(options.env.BAMBOO_TICKET_FIXTURE_TMPDIR, os.tmpdir());
+    const libraryKey = process.platform === 'win32' ? 'PATH' : process.platform === 'darwin' ? 'DYLD_FALLBACK_LIBRARY_PATH' : 'LD_LIBRARY_PATH';
+    assert.ok(options.env[libraryKey].split(path.delimiter).includes(path.join(root, 'rustc-libdir')));
     const excluded = [];
     const include = [];
     for (let index = 0; index < args.length; index++) {

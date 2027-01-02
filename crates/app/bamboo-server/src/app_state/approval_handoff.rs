@@ -41,7 +41,7 @@ impl AppState {
                     }
                     let Some(state) = weak.upgrade() else { break };
                     deadlines.sweep(&state, Utc::now()).await;
-                    if !state.spawn_scheduler.supports_native_ticket_budget() {
+                    if !state.spawn_scheduler.supports_native_task_execution() {
                         continue;
                     }
                     if let Err(error) = sweep(&state, &mut after, Utc::now()).await {

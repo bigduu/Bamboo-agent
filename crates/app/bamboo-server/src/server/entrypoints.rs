@@ -467,6 +467,7 @@ async fn serve(
     }
     let mut listeners = build_bind_listeners(bind, port)?;
     let addresses = bound_addresses(&listeners)?;
+    app_state.dubhive.set_listeners(&addresses);
     // Reserve the requested sockets before changing persisted credentials.
     // Actix starts accepting only after the save has succeeded.
     if let Some(update) = password_update {
@@ -554,16 +555,7 @@ async fn serve(
                 biased;
                 result = &mut server => result,
                 ready = async { on_listening.map_or(Ok(()), |notify| notify(scheme, &addresses)) } => match ready {
-                    Ok(()) => {
-                        // Keep the HTTP server responsive during inspection. A
-                        // failed bind, failed notification, short-lived CLI or
-                        // desktop replacement must never trigger this recovery.
-                        tokio::select! {
-                            biased;
-                            result = &mut server => result,
-                            _ = app_state_for_shutdown.resume_standalone_monitoring() => server.await,
-                        }
-                    },
+                    Ok(()) => server.await,
                     Err(error) => Err(error),
                 },
             }

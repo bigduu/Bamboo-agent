@@ -321,7 +321,6 @@ pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> 
         || input.compressed_by_event_id.is_some()
         || input.content_parts.as_ref().is_some_and(|p| !p.is_empty())
         || !SessionCallerReference::from(parent).is_ordinary_root()
-        || parent.is_project_manager_session()
         || !dispatch_only(parent)
         || !local_member(parent, child)
         || child.host_run_id()?.is_empty()

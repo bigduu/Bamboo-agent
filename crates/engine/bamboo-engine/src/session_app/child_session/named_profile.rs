@@ -1,8 +1,6 @@
 //! Host-selected profile application on the existing strict local Child route.
 //! The persisted selection is an audit/replay binding, not a new storage grant.
-use bamboo_domain::{
-    session::tool_authority::TICKET_CREATOR_ROLE, ProviderModelRef, Role, Session,
-};
+use bamboo_domain::{ProviderModelRef, Role, Session};
 use bamboo_skills::named_agents::{
     BuiltinDelegate, NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
 };
@@ -136,12 +134,6 @@ impl ResolvedChildProfile {
             identity.name.as_str(),
             "explorer" | "reviewer" | "independent-reviewer"
         );
-        if identity.name == TICKET_CREATOR_ROLE
-            && (identity.source != NamedAgentProfileSource::Builtin
-                || parent.project_id_meta().is_none())
-        {
-            return Err(rejected());
-        }
         let allowed = definition.tool_allow();
         let denied = definition.tool_deny();
         let foreground_denied = denied.iter().any(|name| name == "bash");
@@ -179,10 +171,6 @@ impl ResolvedChildProfile {
         self.model.as_ref()
     }
 
-    pub(super) fn ticket_creator(&self) -> bool {
-        self.identity.name == TICKET_CREATOR_ROLE
-    }
-
     /// Upper bound for route selection. Binding and invocation may narrow it.
     pub fn supports_tool(&self, name: &str) -> bool {
         self.tools.iter().any(|tool| tool == name)
@@ -195,12 +183,11 @@ impl ResolvedChildProfile {
 
     /// Inspection profiles with reader-only grants use read-only execution.
     pub fn read_only(&self) -> bool {
-        self.ticket_creator()
-            || self.inspection_role
-                && self
-                    .tools
-                    .iter()
-                    .all(|tool| INSPECTION_TOOLS.contains(&tool.as_str()))
+        self.inspection_role
+            && self
+                .tools
+                .iter()
+                .all(|tool| INSPECTION_TOOLS.contains(&tool.as_str()))
     }
 
     pub(super) fn append_prompt(&self, base: &str) -> String {
@@ -465,7 +452,6 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
         ""
         | "guardian"
         | "planner"
-        | TICKET_CREATOR_ROLE
         | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
         _ => {
             if child.raw_metadata("spawned_by") != Some("SubAgent")
@@ -489,18 +475,6 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
             }
         }
     }
-}
-
-pub(crate) fn is_ticket_creator(session: &Session) -> bool {
-    read_binding(session).is_ok_and(|binding| {
-        binding.is_some_and(|binding| {
-            binding.name == TICKET_CREATOR_ROLE
-                && binding.source == "builtin"
-                && binding.read_only
-                && binding.tools.is_empty()
-                && binding.scope_project_id.is_some()
-        })
-    })
 }
 
 #[cfg(test)]
@@ -672,8 +646,6 @@ mod tests {
             NATIVE_LEAF_ROLE_HINT,
             "external.agent_id",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
             "lifecycle",
             bamboo_domain::CHILD_PACKET_BINDING_KEY,
         ] {
@@ -805,7 +777,6 @@ mod tests {
             "implementer",
             "guardian",
             "planner",
-            TICKET_CREATOR_ROLE,
             crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE,
         ] {
             child.set_subagent_type(name);
@@ -853,40 +824,18 @@ mod tests {
     }
 
     #[test]
-    fn parent_work_excludes_a_completed_builtin_ticket_creator() {
+    fn retired_ticket_creator_is_not_a_builtin() {
         let home = tempfile::tempdir().unwrap();
-        let mut parent = Session::new("parent", "model");
-        parent.set_project_id_meta("assigned-project");
         let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
             &home.path().canonicalize().unwrap(),
             None,
             NamedAgentLimits::default(),
         )
         .unwrap();
-        let identity = catalog
-            .metadata()
-            .entries
-            .iter()
-            .find_map(|row| {
-                row.identity
-                    .as_ref()
-                    .filter(|id| id.name == TICKET_CREATOR_ROLE)
-            })
-            .unwrap()
-            .clone();
-        let profile = ResolvedChildProfile::from_catalog(
-            identity.clone(),
-            catalog.get(&identity).unwrap(),
-            &parent,
-            "openai",
-        )
-        .unwrap();
-        let mut creator = bound(profile, &parent);
-        creator.set_last_run_status("completed");
-        assert!(is_ticket_creator(&creator));
-        assert!(!super::super::result_projection::ordinary_completed_child(
-            &creator
-        ));
+        assert!(!catalog.metadata().entries.iter().any(|row| row
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.name == "ticket-creator")));
     }
 
     #[test]

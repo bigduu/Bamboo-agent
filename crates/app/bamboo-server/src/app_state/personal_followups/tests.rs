@@ -556,3 +556,22 @@ async fn second_host_cannot_claim_the_same_watch_and_restart_cannot_run_it() {
     next.load(&mut guard, new_owner).await.unwrap();
     assert!(guard.as_ref().unwrap().book.watches.is_empty());
 }
+
+#[test]
+fn old_ticket_watch_does_not_disable_current_followups() {
+    let mut raw = serde_json::to_value(start(json!({"kind":"agenda"}))).unwrap();
+    let id = Uuid::new_v4();
+    raw["watches"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":id,"source":{"kind":"ticket"}}));
+    raw["proposal_keys"] = json!([["old", id]]);
+    raw["reports"] = json!([{"id":Uuid::new_v4(),"watch_id":id,"kind":"update","text":"stale","created_at":now(),"read":false}]);
+    let read = |v: &Value| persistence::decode(&serde_json::to_vec(v).unwrap());
+    let kept = read(&raw).unwrap();
+    assert_eq!(kept.watches.len(), 1);
+    assert_eq!(kept.watches[0].source, Source::Agenda);
+    assert!(kept.proposal_keys.is_empty() && kept.reports.is_empty());
+    raw["watches"][1]["source"]["kind"] = json!("unknown");
+    assert!(read(&raw).is_err());
+}

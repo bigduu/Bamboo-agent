@@ -7,7 +7,6 @@ use bamboo_domain::{
 use bamboo_orchestration::{
     conditions::decision,
     delivery_targets::{self as targets, NOTICE},
-    managed_session::project_worker::progress,
 };
 use bamboo_tools::tools::exec_command::{observe_process, ProcessObservation};
 
@@ -58,7 +57,6 @@ impl ChildCompletionCoordinator {
                     if latest.created_at != observed.created_at
                         || latest.last_run_status().as_deref() != Some("completed")
                         || latest.has_runtime_wait()
-                        || progress::pending_input(latest).is_some()
                         || latest.is_parked_for_planned_update()
                         || runners.get(&latest.id).is_some_and(|r| {
                             r.root_reset_admission_reserved()
@@ -89,19 +87,6 @@ impl ChildCompletionCoordinator {
         };
         let deadline = wait.deadline();
         let mut delay = Duration::from_secs(2);
-        // Subscribe before the first sample, including on restart. Hints
-        // trigger a bounded recheck, never an activation by themselves.
-        let mut tickets = self
-            .conditions
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .filter(|_| {
-                matches!(
-                    wait.request.source(),
-                    Some(bamboo_domain::DeliverySource::Ticket { .. })
-                )
-            })
-            .and_then(|host| host.subscribe_tickets());
         let mut result = None;
         loop {
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
@@ -122,17 +107,8 @@ impl ChildCompletionCoordinator {
             }
             // Foreground waits own resumption, but must not prevent an
             // independent observer from sampling a short-lived result.
-            if let Some(mut hold) = self.project_activity_hold(&session) {
-                if !matches!(
-                    tokio::time::timeout(remaining, hold.changed()).await,
-                    Ok(Ok(()))
-                ) {
-                    return;
-                }
-                continue;
-            }
+
             if (result.is_some() && session.has_runtime_wait())
-                || progress::pending_input(&session).is_some()
                 || session.is_parked_for_planned_update()
                 || session.has_plan_overlay()
             {
@@ -163,11 +139,11 @@ impl ChildCompletionCoordinator {
                             Some(process.status()),
                             true,
                         );
-                        return Some((vec![value], Default::default(), Default::default()));
+                        return Some((vec![value], Default::default()));
                     }
                     Some(self.observe_conditions(&session, &wait.request).await)
                 };
-                if let Ok(Some((values, evidence, _))) =
+                if let Ok(Some((values, evidence))) =
                     tokio::time::timeout(remaining.min(Duration::from_secs(32)), probe).await
                 {
                     let observed_at = Utc::now();
@@ -201,7 +177,6 @@ impl ChildCompletionCoordinator {
             let pause = super::conditions::recheck_after(delay, remaining);
             let hinted = tokio::select! {
                 _=tokio::time::sleep(pause)=>false,
-                _=super::conditions::ticket_hint(&mut tickets),if result.is_none()=>true,
                 _=async { if let Some(process) = process { process.wait().await } },
                     if result.is_none() && process.is_some()=>true,
             };

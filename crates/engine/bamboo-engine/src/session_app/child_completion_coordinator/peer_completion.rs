@@ -38,9 +38,7 @@ pub(super) fn predecessor(child: &Session) -> Option<ChildCompletionSource> {
 fn idle_owner(parent: &Session) -> bool {
     parent.kind == SessionKind::Root
         && parent.authority_identity.is_ordinary()
-        && !parent.is_project_manager_session()
         && parent.supervisor_management.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(parent)
         && parent.last_run_status().as_deref() == Some("completed")
         && parent.last_run_error().is_none()
         && !parent.has_runtime_wait()
@@ -78,12 +76,7 @@ fn other_tree(child: &Session, peer: &Session) -> bool {
         && peer.root_session_id != child.root_session_id
         && (peer.kind == SessionKind::Root || !peer.root_session_id.is_empty())
         && peer.authority_identity.is_ordinary()
-        && !peer.is_project_manager_session()
         && peer.supervisor_management.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(peer)
-        && !peer
-            .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
 }
 
 impl ChildCompletionCoordinator {

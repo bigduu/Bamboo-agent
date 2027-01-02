@@ -46,7 +46,7 @@ pub enum CapabilityLoadingMode {
 /// Core guarantees exact current-Session recall after older activation traces
 /// leave the active context without making the broad Root `session_history`
 /// viewer Core.
-pub const CORE_TOOL_NAMES: [&str; 18] = [
+pub const CORE_TOOL_NAMES: [&str; 10] = [
     "exec_command",
     "write_stdin",
     "Read",
@@ -59,16 +59,6 @@ pub const CORE_TOOL_NAMES: [&str; 18] = [
     crate::SESSION_LOOP_TOOL_NAME,
     // The engine emits this schema only during a selected adaptive iteration.
     crate::PACED_LOOP_WAKEUP_TOOL_NAME,
-    // Host registers these only when the opt-in Supervisor scope exists.
-    "work_overview",
-    "work_search",
-    "work_inspect",
-    "work_changes",
-    "work_update",
-    "work_dispatch",
-    "work_review",
-    // The model policy exposes this only to a Project Manager.
-    "project_manager_work",
 ];
 
 /// Host protocol helpers that must not enter model catalogs or discovery.
@@ -579,14 +569,6 @@ mod tests {
                 "session_history_current",
                 "session_loop",
                 "schedule_loop_wakeup",
-                "work_overview",
-                "work_search",
-                "work_inspect",
-                "work_changes",
-                "work_update",
-                "work_dispatch",
-                "work_review",
-                "project_manager_work",
             ]
         );
         for name in CORE_TOOL_NAMES {

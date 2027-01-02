@@ -461,10 +461,6 @@ impl Session {
             && self.spawn_depth == 0
             && self.root_session_id == self.id
             && self.id != super::DEFAULT_SUPERVISOR_SESSION_ID
-            && !self.is_project_manager_session()
-            && !self
-                .metadata
-                .contains_key(super::inbox::TICKET_DISPATCH_KEY)
     }
 
     /// Host-selected delegation guidance is scoped to a genuine root Session.
@@ -525,23 +521,22 @@ mod tests {
         ultra.set_root_orchestration_only(true).unwrap();
         let mut manager = root.clone();
         manager.set_project_id_meta("project");
-        manager.metadata.insert(
-            crate::PROJECT_MANAGER_SESSION_HINT.into(),
-            manager.id.clone(),
-        );
+        manager
+            .metadata
+            .insert("runtime.project_manager_session".into(), manager.id.clone());
         let mut worker = root.clone();
-        worker.metadata.insert(
-            crate::session::inbox::TICKET_DISPATCH_KEY.into(),
-            "managed".into(),
-        );
+        worker
+            .metadata
+            .insert("ticket.runtime.dispatch.v1".into(), "managed".into());
         let mut supervisor = root.clone();
         supervisor.authority_identity = crate::SessionAuthorityIdentity::Supervisor {
             incarnation_id: uuid::Uuid::new_v4(),
         };
+        // Retired metadata cannot grant a role or block an ordinary root.
+        assert!(manager.accepts_queued_root_delegation());
+        assert!(worker.accepts_queued_root_delegation());
         for other in [
             ultra,
-            manager,
-            worker,
             supervisor,
             Session::new(crate::DEFAULT_SUPERVISOR_SESSION_ID, "model"),
             Session::new_child_of("child", &root, "model", "child"),

@@ -57,9 +57,7 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
     result_checkpointed: bool,
     tool_duration: std::time::Duration,
 ) -> bool {
-    let ticket_result =
-        task::maybe_apply_ticket_task(ctx.tool_call, raw_result, ctx.session, ctx.config).await;
-    let result = ticket_result.as_ref().unwrap_or(raw_result);
+    let result = raw_result;
 
     // Server tools mutate a repository-owned Session clone. Pull only the
     // workflow activation namespace into the runner's live Session before the
@@ -201,12 +199,6 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
             // after ALL tool calls finish, once `waiting_for_children` is set.
             false
         }
-        ToolHandlingOutcome::Continue => {
-            ctx.config.ticket_worker_plan.is_some()
-                && ctx
-                    .session
-                    .metadata
-                    .contains_key(crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY)
-        }
+        ToolHandlingOutcome::Continue => false,
     }
 }

@@ -3746,10 +3746,10 @@ mod optional_model_e2e {
     }
 
     #[actix_web::test]
-    async fn queued_chat_delivers_hook_context_but_ticket_provenance_stays_raw() {
+    async fn queued_chat_delivers_hook_context_without_creating_a_local_board() {
         let root = tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(root.path().to_path_buf());
-        let mut state = AppState::for_test(root.path()).await;
+        let state = AppState::for_test(root.path()).await;
         {
             let mut config = state.config.write().await;
             *config = serde_json::from_value(serde_json::json!({
@@ -3770,15 +3770,11 @@ mod optional_model_e2e {
                 ..Default::default()
             };
         }
-        state.tickets = Arc::new(
-            crate::app_state::ticket_application::TicketApplication::open(
-                root.path(),
-                state.storage.clone(),
-                state.config.clone(),
-            )
-            .await,
-        );
-        assert!(state.tickets.service().is_ok());
+        state
+            .storage
+            .get_or_create_default_supervisor("test-model")
+            .await
+            .unwrap();
         let state = web::Data::new(state);
         let app = test::init_service(
             App::new()
@@ -3800,7 +3796,6 @@ mod optional_model_e2e {
                     "message":"raw Human request", "model":"test-model"
                 });
                 // A thread reference is valid Inbox context in either session.
-                // Only the bound default Supervisor can create Ticket ingress.
                 body["thread_id"] = serde_json::json!("hook-queued-work");
                 if image {
                     body["images"] = serde_json::json!([{
@@ -3842,14 +3837,6 @@ mod optional_model_e2e {
                     claims[0].envelope.thread_id.as_deref(),
                     Some("hook-queued-work")
                 );
-                let snapshot = state.tickets.service().unwrap().published().unwrap().1;
-                if ticket {
-                    let record = snapshot.resolutions[&id].ingress.as_ref().unwrap();
-                    assert_eq!(record.text, "raw Human request");
-                    assert!(!record.text.contains("Approve Invoice"));
-                } else {
-                    assert!(!snapshot.resolutions.contains_key(&id));
-                }
                 let mut session = state.storage.expect_session(session_id).await;
                 session.messages.push(message);
                 state.storage.save_session(&session).await.unwrap();
@@ -3858,6 +3845,7 @@ mod optional_model_e2e {
                 }
             }
         }
+        assert!(!root.path().join("tickets").exists());
     }
 
     #[actix_web::test]

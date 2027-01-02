@@ -29,7 +29,6 @@ fn request(root: &mut Session, case: &str, team: bool) -> Vec<Message> {
     let mut config = test_config("system");
     config.provider_type = Some("openai".into());
     config.provider_name = Some("local".into());
-    config.capability_observations.project_worker = case == "worker";
     let mut prepared = prefix_context(root.messages.clone());
     prepared.truncation_occurred = case == "truncated";
     if case == "compressed" {
@@ -157,7 +156,6 @@ fn leaves_nonselected_routes_and_incomplete_history_in_place() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     for case in [
         "off",
-        "worker",
         "native",
         "truncated",
         "discovery",
@@ -283,8 +281,6 @@ fn plain_team_task_keeps_noneligible_history_and_routes_unchanged() {
         "first_chat",
         "no_chat",
         "no_task",
-        "worker",
-        "ticket",
         "native",
         "progressive",
         "discovery",
@@ -302,12 +298,6 @@ fn plain_team_task_keeps_noneligible_history_and_routes_unchanged() {
             for msg in tool_pair("SubAgent") {
                 root.add_message(msg);
             }
-        }
-        if case == "ticket" {
-            root.metadata.insert(
-                crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                "ticket".into(),
-            );
         }
         if case == "pending" {
             root.messages.remove(4);

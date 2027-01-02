@@ -9,7 +9,6 @@ members = [
     "crates/infra/bamboo-llm",
     "crates/infra/bamboo-litellm-llms-types",
     "crates/infra/bamboo-storage",
-    "crates/infra/bamboo-tickets",
     "crates/infra/bamboo-a2a",
     "crates/infra/bamboo-infrastructure",
     "crates/infra/bamboo-memory",
@@ -55,7 +54,6 @@ default-members = [
     "crates/infra/bamboo-llm",
     "crates/infra/bamboo-litellm-llms-types",
     "crates/infra/bamboo-storage",
-    "crates/infra/bamboo-tickets",
     "crates/infra/bamboo-a2a",
     "crates/infra/bamboo-infrastructure",
     "crates/infra/bamboo-memory",
@@ -253,7 +251,6 @@ path = "src/bin/bamboo.rs"
 
 [features]
 otel-otlp = ["bamboo-infrastructure/otel-otlp"]
-ticket-runtime-fixtures = ["bamboo-server/ticket-runtime-fixtures"]
 
 [dev-dependencies]
 bamboo-storage = { path = "crates/infra/bamboo-storage", features = ["test-utils"] }

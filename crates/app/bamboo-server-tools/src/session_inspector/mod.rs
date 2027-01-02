@@ -62,15 +62,7 @@ impl SessionInspectorTool {
     /// Production discovery routing: installed Host scopes take precedence for
     /// every role. Legacy Supervisor history requires never-installed absence.
     pub fn host_routed(session_store: Arc<SessionStoreV2>, storage: Arc<dyn Storage>) -> Self {
-        Self::host_routed_with_tickets(session_store, storage, Default::default())
-    }
-
-    pub(crate) fn host_routed_with_tickets(
-        session_store: Arc<SessionStoreV2>,
-        storage: Arc<dyn Storage>,
-        tickets: bamboo_engine::ticket_runtime::links::TicketSource,
-    ) -> Self {
-        let router = host_discovery::SessionDiscoveryRouter::with_tickets(storage.clone(), tickets);
+        let router = host_discovery::SessionDiscoveryRouter::new(storage.clone());
         Self {
             session_store,
             discovery: Arc::new(router),
@@ -291,11 +283,9 @@ impl Tool for SessionInspectorTool {
                     "search_current",
                     "read_current",
                     "read_around",
-                    "read_slice",
-                    "worker_board"
+                    "read_slice"
                 ]);
-                properties["action"]["description"] =
-                    json!("read_slice pages messages. worker_board takes offset, limit and optional message_id=goal_id.");
+                properties["action"]["description"] = json!("read_slice pages messages.");
                 properties["ranking"] = json!({
                     "type":"string", "enum":["relevance"],
                     "description":"search_current ranks related terms, paths or task IDs by turn (8 hits, 1024 tokens max). Verify via read_around or read_slice. Omit for literal or lexical search."
@@ -435,61 +425,6 @@ impl Tool for SessionInspectorTool {
                 && !matches!(action, Some("list" | "inspect")),
             "authorized Session discovery permits only list and inspect",
         )?;
-        if action == Some("worker_board") {
-            use bamboo_orchestration::managed_session::board::WorkerBoard;
-            if self.access != SessionHistoryAccess::SelfOnly
-                || self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME
-            {
-                return Err(ToolError::InvalidArguments(
-                    "worker_board requires session_history_current".into(),
-                ));
-            }
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Page {
-                #[serde(rename = "action")]
-                _action: String,
-                #[serde(default)]
-                offset: usize,
-                limit: Option<usize>,
-                message_id: Option<String>,
-            }
-            let page: Page = serde_json::from_value(args).map_err(|e| {
-                ToolError::InvalidArguments(format!("invalid worker_board page: {e}"))
-            })?;
-            let limit = page.limit.unwrap_or(8);
-            if !(1..=20).contains(&limit)
-                || page
-                    .message_id
-                    .as_ref()
-                    .is_some_and(|id| id.trim().is_empty() || id.len() > 512)
-            {
-                return Err(ToolError::InvalidArguments(
-                    "Use limit 1..20 and an optional goal ID".into(),
-                ));
-            }
-            host_discovery::validate_original_caller(self.storage.as_ref(), &ctx).await?;
-            let caller = host_discovery::original_caller(&ctx)?;
-            let session = self.load_session(caller_session_id).await?;
-            if !caller.matches_session(&session) || !WorkerBoard::available(&session) {
-                return Err(ToolError::Execution(
-                    "worker_board needs the original executing Supervisor or Project Manager"
-                        .into(),
-                ));
-            }
-            let (before, _) = self_history::current_history_boundary(&session, &ctx.tool_call_id);
-            let output = WorkerBoard::read(&session, before).page(
-                page.message_id.as_deref(),
-                page.offset,
-                limit,
-            );
-            // Recheck the original conversation generation after reading, as
-            // for the other guarded history operations below.
-            host_discovery::validate_original_caller(self.storage.as_ref(), &ctx).await?;
-            return Ok(ToolOutcome::Completed(
-                bamboo_agent_core::tools::ToolResult::text(true, output.to_string()),
-            ));
-        }
         if self.access == SessionHistoryAccess::SelfOnly
             && !matches!(
                 action,

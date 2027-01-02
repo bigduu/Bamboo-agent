@@ -324,7 +324,7 @@ mod dispatch_tests {
             ),
         );
         intent.metadata =
-            Some(json!({"tool_origin":crate::runtime::runner::goal_dispatch::ORIGIN}));
+            Some(json!({"tool_origin":crate::runtime::runner::legacy_read_only::ORIGIN}));
         parent.add_message(intent);
         for id in ["child", "other"] {
             let mut receipt = Message::tool_result(

@@ -1431,19 +1431,6 @@ impl SubAgentTool {
             .await
             .map_err(tool_error_from_child_session)?;
 
-        use bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE;
-        if let SubAgentArgs::Create(create) = &parsed {
-            let ticket_creator = create.subagent_type.as_deref() == Some(TICKET_CREATOR_ROLE);
-            // A Project Manager works directly and delegates as a secondary
-            // option. Restricting it to the ticket-creator role made the exposed
-            // SubAgent unusable for every other corrected call; the role catalog
-            // and the permission gate stay authoritative for what may run.
-            ToolError::invalid_if(
-                ticket_creator && (ctx.plan_read_only || parent.project_id_meta().is_none()),
-                "Ticket Creator requires a writable Project Session",
-            )?;
-        }
-
         let _launch_guard = if parsed.serializes_launch() {
             Some(self.launch_guard(&parent.id).await)
         } else {

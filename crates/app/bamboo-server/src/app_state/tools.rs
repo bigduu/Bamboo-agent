@@ -20,7 +20,7 @@ use bamboo_llm::Config;
 use bamboo_mcp::manager::McpServerManager;
 use bamboo_plugin_protocol::ToolEventPublisher;
 use bamboo_server_tools::framework_session_tools::{
-    assemble_framework_session_tools_with_tickets, FrameworkMessagingTools,
+    assemble_framework_session_tools_with_messaging, FrameworkMessagingTools,
 };
 use bamboo_skills::SkillManager;
 use bamboo_storage::SessionStoreV2;
@@ -53,7 +53,7 @@ pub(super) fn build_base_tools(
     root_creator: Option<
         Arc<dyn bamboo_server_tools::session_control::root_creation::SessionRootCreatePort>,
     >,
-    tickets: bamboo_engine::ticket_runtime::links::TicketSource,
+
     diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
     workspace_scope_guard: Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
     workspace_handoff_hook: Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
@@ -214,7 +214,7 @@ pub(super) fn build_base_tools(
     // One real assembly serves Agent defaults, schedules and the Base supplied
     // to Child execution. LocalChildTools still applies its own immutable
     // native ceiling; registration here does not widen that separate boundary.
-    let base = assemble_framework_session_tools_with_tickets(
+    let base = assemble_framework_session_tools_with_messaging(
         base,
         builtin_executor.clone(),
         session_store,
@@ -225,7 +225,6 @@ pub(super) fn build_base_tools(
             message: Some(session_message_tool),
             coordination: Some(coordination_tool),
         },
-        tickets,
     );
     let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
         base,
@@ -344,29 +343,9 @@ impl bamboo_engine::external_agents::runtime::NativeToolCeilingSource for HostNa
             .iter()
             .flat_map(|name| self.resolve_disabled(name))
             .collect();
-        let ticket_child = session
-            .metadata
-            .contains_key(bamboo_engine::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY);
-        let ticket_packet = session
-            .metadata
-            .get("ticket.work_contract_ref.v1")
-            .and_then(|raw| {
-                serde_json::from_str::<
-                        bamboo_engine::ticket_worker_plan::tickets::WorkContextPacket,
-                    >(raw)
-                    .ok()
-            });
         Ok(candidates
             .filter(|&name| {
-                if (!ticket_child && name == "Task")
-                    || (ticket_child
-                        && name != "Task"
-                        && (!matches!(name, "Read" | "Write")
-                            || ticket_packet.as_ref().is_none_or(|packet| {
-                                packet.workspace.is_none()
-                                    || !packet.contract.allowed_tools.contains(name)
-                            })))
-                {
+                if name == "Task" {
                     return false;
                 }
                 self.native_owner(name)
@@ -555,36 +534,6 @@ mod native_ceiling_tests {
         }
     }
 
-    #[tokio::test]
-    async fn ticket_ceiling_selects_only_host_builtin_task_and_shells_stay_outside_ticket_scope() {
-        let home = tempfile::tempdir().unwrap();
-        let mut source = source(home.path());
-        let mut child = bamboo_domain::Session::new_child("ticket-child", "root", "", "");
-        assert_eq!(
-            source.observe(&child).await.unwrap(),
-            [
-                "Edit",
-                "Glob",
-                "Read",
-                "Write",
-                "exec_command",
-                "write_stdin"
-            ]
-        );
-        child.metadata.insert(
-            bamboo_engine::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
-            "assignment".into(),
-        );
-        assert_eq!(source.observe(&child).await.unwrap(), ["Task"]);
-        source.base = Arc::new(crate::tools::OverlayToolExecutor::new(
-            source.base.clone(),
-            Arc::new(Foreign("Task")),
-        ));
-        assert!(source.observe(&child).await.unwrap().is_empty());
-        source.base = source.builtin.clone();
-        source.config.write().await.tools.disabled = vec!["Task".into()];
-        assert!(source.observe(&child).await.unwrap().is_empty());
-    }
     #[tokio::test]
     async fn native_ceiling_preserves_exact_frozen_profile_grants() {
         use sha2::{Digest, Sha256};

@@ -31,12 +31,14 @@ pub enum DeliverySource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_sha256: Option<String>,
     },
-    Ticket {
+    /// Keep old session snapshots readable without granting delivery authority.
+    #[serde(alias = "ticket")]
+    Retired {
         submission: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        report: Option<ReportRequirement>,
+        report: Option<serde_json::Value>,
     },
 }
 
@@ -45,13 +47,6 @@ pub enum DeliverySource {
 pub struct DeliveryFork {
     pub project_id: u64,
     pub repository: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReportRequirement {
-    pub head: String,
-    pub tests: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

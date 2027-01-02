@@ -3,8 +3,8 @@
 //! `project.json` is authoritative. `projects/index.json` is a derived cache
 //! rebuilt from manifests on startup or after every mutation.
 
+use bamboo_domain::io_error::not_found;
 use bamboo_domain::io_error::optional_io;
-use bamboo_domain::io_error::{not_found, would_block};
 #[cfg(windows)]
 use bamboo_domain::windows_path::replace_path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,7 +35,6 @@ const PROJECT_MANIFEST_REVISION_FILE: &str = "manifest-revision";
 const PROJECT_INDEX_FILE: &str = "index.json";
 
 mod read_only;
-pub use read_only::ProjectManagerAdmissionLease;
 
 #[derive(Debug, Error)]
 pub enum ProjectStoreError {
@@ -337,6 +336,9 @@ fn validate_required_regular_file(path: &Path, label: &str) -> ProjectStoreResul
 #[derive(Debug, Clone)]
 pub struct ProjectStore {
     paths: ProjectPaths,
+    // Only manifest reads may cross the ACP runtime boundary. State, locks
+    // for mutations and project-local files still resolve under paths.
+    pinned: Option<(ProjectPaths, ProjectId)>,
 }
 
 impl ProjectStore {
@@ -349,10 +351,31 @@ impl ProjectStore {
         let data_dir = prepare_data_dir(data_dir.into())?;
         let paths = ProjectPaths::new(data_dir);
         ensure_confined_directory(paths.data_dir(), &paths.projects_dir())?;
-        let store = Self { paths };
+        let store = Self {
+            paths,
+            pinned: None,
+        };
         store.remove_orphan_temps()?;
         store.rebuild_index()?;
         Ok(store)
+    }
+
+    /// Resolve one explicitly selected Project from the operator's settings.
+    /// Do not open, rebuild or copy the personal registry. Re-read the primary
+    /// on every access so moving or archiving it invalidates old assignments.
+    pub fn with_isolated_project(
+        mut self,
+        settings: &Path,
+        id: ProjectId,
+    ) -> ProjectStoreResult<Self> {
+        self.pinned = Some((ProjectPaths::new(settings), id.clone()));
+        if self.get_read_only(&id)?.status != ProjectStatus::Active {
+            return Err(Validation("ACP requires an active Project".into()));
+        }
+        // Workflow discovery needs a project home. Keep all resources local
+        // to this ACP runtime, including any files created by tools.
+        ensure_confined_directory(&self.paths.projects_dir(), &self.paths.project_home(&id))?;
+        Ok(self)
     }
 
     pub fn paths(&self) -> &ProjectPaths {
@@ -432,7 +455,6 @@ impl ProjectStore {
             if validate_regular_file_if_exists(&path, "project manifest")? {
                 return Err(ProjectStoreError::AlreadyExists(manifest.id));
             }
-            let _fence = lock_manager_admission(&home, false)?;
             self.write_manifest_revision_floor(&manifest.id, manifest.revision)?;
             write_json_atomic(&path, &manifest)?;
         }
@@ -441,11 +463,17 @@ impl ProjectStore {
     }
 
     pub fn get(&self, project_id: &ProjectId) -> ProjectStoreResult<ProjectManifest> {
+        if self.pinned.is_some() {
+            return self.get_read_only(project_id);
+        }
         let _lock = self.lock_project(project_id)?;
         self.load_manifest_locked(project_id)
     }
 
     pub fn list(&self) -> ProjectStoreResult<Vec<ProjectManifest>> {
+        if let Some((_, id)) = &self.pinned {
+            return Ok(vec![self.get_read_only(id)?]);
+        }
         let index = self.index()?;
         let mut projects = Vec::with_capacity(index.projects.len());
         for project_id in index.projects.keys() {
@@ -1138,7 +1166,6 @@ impl ProjectStore {
         } else {
             write_bytes_atomic(&snapshot, legacy_bytes)?;
         }
-        let _fence = lock_manager_admission(&home, false)?;
         write_json_atomic(&home.join(PROJECT_MANIFEST_BACKUP_FILE), &candidate)?;
         self.write_manifest_revision_floor(project_id, candidate.revision)?;
         write_json_atomic(&self.paths.manifest_path(project_id), &candidate)?;
@@ -1151,7 +1178,6 @@ impl ProjectStore {
         candidate: &ProjectManifest,
     ) -> ProjectStoreResult<()> {
         let home = self.validate_project_home(&previous.id)?;
-        let _fence = lock_manager_admission(&home, false)?;
         let backup = home.join(PROJECT_MANIFEST_BACKUP_FILE);
         write_json_atomic(&backup, previous)?;
         // Persist the monotonic floor before publishing the new manifest. If
@@ -1176,8 +1202,7 @@ impl ProjectStore {
             Ok(candidate)
         } else {
             if manifest.revision > floor {
-                let home = self.validate_project_home(&manifest.id)?;
-                let _fence = lock_manager_admission(&home, false)?;
+                self.validate_project_home(&manifest.id)?;
                 self.write_manifest_revision_floor(&manifest.id, manifest.revision)?;
             }
             Ok(manifest)
@@ -1737,34 +1762,6 @@ impl Drop for FileLock {
     }
 }
 
-/// The per-Project commit fence is held across session I/O by the canonical
-/// Manager admission. No manifest writer ever waits on it, including repair
-/// paths reached from a read. Normal Project reads use their existing lock.
-fn lock_manager_admission(home: &Path, read: bool) -> ProjectStoreResult<FileLock> {
-    let path = home.join(".project-manager-admission.lock");
-    let file = open_project_lock(&path)?;
-    let result = if read {
-        FileExt::try_lock_shared(&file)
-    } else {
-        FileExt::try_lock_exclusive(&file)
-    };
-    result.map_err(|error| {
-        let contention = fs2::lock_contended_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock
-            || contention
-                .raw_os_error()
-                .is_some_and(|code| error.raw_os_error() == Some(code))
-        {
-            would_block("Project admission is busy; retry")
-        } else {
-            error
-        }
-    })?;
-    assert_plain_directory(home)?;
-    validate_open_regular_file(&file, &path, "project admission fence")?;
-    Ok(FileLock(file))
-}
-
 fn lock_exclusive(path: PathBuf) -> ProjectStoreResult<FileLock> {
     let file = open_project_lock(&path)?;
     file.lock_exclusive()?;
@@ -1785,45 +1782,6 @@ fn open_project_lock(path: &Path) -> ProjectStoreResult<File> {
     let file = options.open(path)?;
     validate_open_regular_file(&file, path, "project lock")?;
     Ok(file)
-}
-
-#[cfg(all(test, any(unix, windows)))]
-#[test]
-fn manager_admission_fence_allows_reads_and_rejects_writes_without_waiting() {
-    let root = tempfile::tempdir().unwrap();
-    let store = ProjectStore::open(root.path()).unwrap();
-    let first = store.create("Project being admitted", None).unwrap();
-    let other = store.create("Independent Project", None).unwrap();
-    let lease = store.retain_for_manager_admission(&first.id).unwrap();
-    assert_eq!(lease.manifest, first);
-    std::thread::scope(|scope| {
-        let (send, result) = std::sync::mpsc::channel();
-        let (reader, target, other_target) = (&store, &first, &other);
-        scope.spawn(move || {
-            let snapshot = reader.get(&target.id);
-            let listed = reader.list();
-            let attempted_archive = reader.archive(&target.id, target.revision);
-            let unrelated_archive = reader.archive(&other_target.id, other_target.revision);
-            send.send((snapshot, listed, attempted_archive, unrelated_archive))
-                .unwrap();
-        });
-        let outcome = result.recv_timeout(std::time::Duration::from_secs(2));
-        drop(lease); // Let a broken blocking implementation leave the test cleanly.
-        let (snapshot, listed, attempted_archive, unrelated_archive) =
-            outcome.expect("Project reads and writes must not block behind Session admission");
-        assert_eq!(snapshot.unwrap(), first);
-        assert!(listed.unwrap().iter().any(|p| p == &first));
-        assert!(
-            matches!(attempted_archive, Err(ProjectStoreError::Io(error))
-            if error.kind() == std::io::ErrorKind::WouldBlock)
-        );
-        assert_eq!(unrelated_archive.unwrap().status, ProjectStatus::Archived);
-    });
-    assert_eq!(store.get(&first.id).unwrap(), first);
-    assert_eq!(
-        store.archive(&first.id, first.revision).unwrap().status,
-        ProjectStatus::Archived
-    );
 }
 
 fn read_regular_file(path: &Path, label: &str) -> ProjectStoreResult<Vec<u8>> {

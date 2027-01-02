@@ -76,9 +76,7 @@ impl SessionPeerEntry {
             project_id: session.project_id_meta(),
             kind: session.kind,
             title,
-            requires_queue_only: session
-                .metadata
-                .contains_key(crate::session::inbox::TICKET_DISPATCH_KEY),
+            requires_queue_only: false,
             peer_ref: Self::reference(session)?,
         })
     }

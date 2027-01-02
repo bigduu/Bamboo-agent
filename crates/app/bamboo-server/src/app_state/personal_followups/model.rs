@@ -1,6 +1,6 @@
 //! A private, single inference. No chat injection, tools, workflow or
 //! permission grant. Provider output is untrusted data, never an instruction.
-use super::super::proactive::{self, Purpose};
+use super::super::proactive;
 use super::{PersonalFollowups, ReportKind};
 use bamboo_domain::Session;
 use bamboo_engine::{
@@ -97,15 +97,8 @@ impl PersonalFollowups {
             "evidence":check.evidence,
         })
         .to_string();
-        let Some(text) = proactive::answer(
-            &self.config,
-            route,
-            Purpose::Personal,
-            INSTRUCTIONS,
-            context,
-            admit,
-        )
-        .await?
+        let Some(text) =
+            proactive::answer(&self.config, route, INSTRUCTIONS, context, admit).await?
         else {
             return Ok(None);
         };

@@ -1,7 +1,6 @@
 //! Caller selection and Host integration for the one existing Root-create flow.
 
 use super::*;
-use bamboo_domain::io_error::permission_denied;
 use bamboo_domain::{
     host_session_create_identity, HostSessionScopeToken, ResultContext, SessionCallerReference,
 };
@@ -50,11 +49,6 @@ pub(super) enum CreationAuthority {
     Supervisor {
         reference: SupervisorReference,
         original_caller: Option<SessionCallerReference>,
-    },
-    ProjectManager {
-        caller: SessionCallerReference,
-        project_id: bamboo_domain::ProjectId,
-        project_path: String,
     },
     Host {
         caller: SessionCallerReference,
@@ -113,41 +107,6 @@ impl SupervisedRootCreator {
             creator: self.clone(),
             first_input: Some(first_input),
         })
-    }
-
-    pub(in crate::app_state) async fn create_project_manager_session(
-        &self,
-        caller: SessionCallerReference,
-        project_id: bamboo_domain::ProjectId,
-        project_path: String,
-        operation_id: uuid::Uuid,
-        title: Option<String>,
-        message: String,
-    ) -> Result<ToolResult, ToolError> {
-        let request = SupervisedRootCreateRequest {
-            operation_id,
-            expected_state_revision: 0,
-            project_id: Some(project_id.clone()),
-            workspace_path: Some(project_path.clone()),
-            title,
-            message,
-            notify_on_material_event: false,
-            thinking_mode: None,
-            ready_from: None,
-        };
-        request.validate()?;
-        let authority = CreationAuthority::ProjectManager {
-            caller,
-            project_id,
-            project_path,
-        };
-        self.spawn_creation(
-            authority,
-            request,
-            None,
-            "Project Manager creation task failed",
-        )
-        .await
     }
 
     pub(in crate::app_state) async fn check_original_caller(
@@ -244,7 +203,7 @@ impl SessionRootCreatePort for CallerRootCreator {
                 "This Host has no canonical create-purpose first-input port; no Root creation was started"));
         }
         self.creator
-            .spawn_creation(authority, request, None, "caller Root creation task failed")
+            .spawn_creation(authority, request, "caller Root creation task failed")
             .await
     }
 }
@@ -258,7 +217,7 @@ impl CreationAuthority {
     }
 
     pub(super) fn is_host(&self) -> bool {
-        matches!(self, Self::Host { .. } | Self::ProjectManager { .. })
+        matches!(self, Self::Host { .. })
     }
 
     pub(super) fn retains_operation(&self) -> bool {
@@ -305,17 +264,11 @@ impl CreationAuthority {
                 let fingerprint = payload_fingerprint(&(reference, request));
                 (digest, reserved_id, fingerprint)
             }
-            Self::ProjectManager { caller, .. } | Self::Host { caller, .. } => {
+            Self::Host { caller, .. } => {
                 let (digest, reserved_id) =
                     host_session_create_identity(caller, request.operation_id)
                         .map_err(ToolError::invalid_arguments)?;
                 let fingerprint = match &caller.authority_identity {
-                    _ if matches!(self, Self::ProjectManager { .. }) => payload_fingerprint(&(
-                        "project-manager-root:v1",
-                        &caller.session_id,
-                        caller.created_at,
-                        request,
-                    )),
                     // Preserve the already retained legacy operation across
                     // never-installed -> explicit Host scope selection changes.
                     bamboo_domain::SessionAuthorityIdentity::Supervisor { incarnation_id } => {
@@ -356,34 +309,6 @@ impl CreationAuthority {
                     .await
                     .map(|scope| scope.state_revision)
                     .map_err(|error| ToolError::Execution(format!("{}: {error}", io_code(&error))))
-            }
-            Self::ProjectManager {
-                caller,
-                project_id,
-                project_path,
-            } => {
-                let session = creator.check_original_caller(caller).await?;
-                let project = creator
-                    .projects
-                    .get_read_only(project_id)
-                    .map_err(ToolError::execution)?;
-                if project.status != bamboo_domain::ProjectStatus::Active
-                    || !super::super::ticket_application::project_manager::manager_matches(
-                        &project, &session,
-                    )
-                    || project.project_path.as_deref() != Some(project_path.as_str())
-                    || creator
-                        .store
-                        .find_host_session_scope(caller)
-                        .await
-                        .map_err(ToolError::execution)?
-                        .is_some()
-                {
-                    return Err(ToolError::execution(
-                        "Project Manager binding or workspace changed",
-                    ));
-                }
-                Ok(0)
             }
             Self::Host { caller, token, .. } => {
                 creator.check_original_caller(caller).await?;
@@ -428,9 +353,6 @@ impl CreationAuthority {
                 }
                 Ok(result)
             }
-            Self::ProjectManager { .. } => Err(ToolError::execution(
-                "Use the Project Manager's own Session actions",
-            )),
             Self::Host { token, .. } => {
                 let revision = self.current_revision(creator).await?;
                 let creates: Vec<_> = token.binding().creates.values().collect();
@@ -485,22 +407,6 @@ impl CreationAuthority {
                     .await
                     .map_err(CreationAuthorizationError::io)?;
                 Ok(scope.legacy_state_revision)
-            }
-            Self::ProjectManager {
-                project_id,
-                project_path,
-                ..
-            } => {
-                if request.project_id.as_ref() != Some(project_id)
-                    || request.workspace_path.as_ref() != Some(project_path)
-                {
-                    return Err(CreationAuthorizationError::denied(
-                        "Create inside the bound Project and its current directory",
-                    ));
-                }
-                self.current_revision(creator)
-                    .await
-                    .map_err(CreationAuthorizationError::denied)
             }
             Self::Host { token, .. } => {
                 let revision = self
@@ -560,7 +466,6 @@ impl CreationAuthority {
         request: &SupervisedRootCreateRequest,
         candidate: &Session,
         replayed: bool,
-        operation: &SessionCreateOperationRecord,
     ) -> std::io::Result<CreationPublication> {
         match self {
             Self::Supervisor {
@@ -596,38 +501,6 @@ impl CreationAuthority {
                     linked: relation.link_revision.map(|_| true),
                 })
             }
-            Self::ProjectManager {
-                caller,
-                project_id,
-                project_path,
-            } => {
-                let proof = ProjectManagerRootProof {
-                    projects: &creator.projects,
-                    project_id,
-                    project_path,
-                };
-                creator
-                    .store
-                    .create_project_manager_root(
-                        &proof,
-                        caller,
-                        request.operation_id,
-                        candidate,
-                        replayed,
-                        async {
-                            if !replayed {
-                                creator.operations.save(operation).await?;
-                            }
-                            Ok(())
-                        },
-                    )
-                    .await?;
-                Ok(CreationPublication {
-                    state_revision: 0,
-                    link_revision: None,
-                    linked: None,
-                })
-            }
             Self::Host { caller, token, .. } => {
                 creator
                     .store
@@ -653,7 +526,6 @@ impl CreationAuthority {
         creator: &SupervisedRootCreator,
         request: &SupervisedRootCreateRequest,
         candidate: &Session,
-        goal_tasks: Option<&bamboo_domain::GoalTaskSnapshot>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
         match self {
             Self::Supervisor {
@@ -670,7 +542,7 @@ impl CreationAuthority {
                             candidate,
                             &request.message,
                             request.notify_on_material_event,
-                            goal_tasks,
+                            None,
                         )
                         .await
                 }
@@ -685,27 +557,6 @@ impl CreationAuthority {
                     .await
                     .map(Into::into),
             },
-            Self::ProjectManager {
-                caller,
-                project_id,
-                project_path,
-            } => {
-                let proof = ProjectManagerRootProof {
-                    projects: &creator.projects,
-                    project_id,
-                    project_path,
-                };
-                creator
-                    .messenger
-                    .send_project_manager_root_first_input(
-                        &proof,
-                        caller,
-                        request.operation_id,
-                        candidate,
-                        &request.message,
-                    )
-                    .await
-            }
             Self::Host {
                 caller,
                 token,
@@ -726,49 +577,5 @@ impl CreationAuthority {
                 "host_root_first_input_unavailable".into(),
             )),
         }
-    }
-}
-
-pub(in crate::app_state) struct ProjectManagerRootProof<'a> {
-    pub(in crate::app_state) projects: &'a bamboo_projects::ProjectStore,
-    pub(in crate::app_state) project_id: &'a bamboo_domain::ProjectId,
-    pub(in crate::app_state) project_path: &'a str,
-}
-
-impl bamboo_domain::ProjectManagerRootProof for ProjectManagerRootProof<'_> {
-    fn retain(
-        &self,
-        manager: &Session,
-        reserved_root: &Session,
-    ) -> io::Result<Box<dyn Send + Sync>> {
-        let deny = || permission_denied("Project Manager binding or workspace changed");
-        let lease = self
-            .projects
-            .retain_for_manager_admission(self.project_id)
-            .map_err(|error| match error {
-                bamboo_projects::ProjectStoreError::Io(cause)
-                    if cause.kind() == io::ErrorKind::WouldBlock =>
-                {
-                    cause
-                }
-                _ => deny(),
-            })?;
-        let project = &lease.manifest;
-        if project.status != bamboo_domain::ProjectStatus::Active
-            || !super::super::ticket_application::project_manager::manager_matches(project, manager)
-            || project.project_path.as_deref() != Some(self.project_path)
-            || reserved_root.project_id_meta().as_deref() != Some(self.project_id.as_str())
-        {
-            return Err(deny());
-        }
-        let root = std::path::Path::new(self.project_path)
-            .canonicalize()
-            .map_err(|_| deny())?;
-        if reserved_root.workspace_path_meta().as_deref()
-            != Some(bamboo_config::paths::path_to_display_string(&root).as_str())
-        {
-            return Err(deny());
-        }
-        Ok(Box::new(lease))
     }
 }

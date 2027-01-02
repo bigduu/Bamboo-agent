@@ -30,8 +30,8 @@ run uses two ALREADY PREPARED, producer-owned, isolated loopback Hosts. It start
 only its own scripted provider; it never launches/builds/stops Bamboo, creates a
 Project/grant, changes mode/settings, logs in, or automatically approves a tool.
 Normal typed fixture approval, if needed, must be completed by its owner while
-the driver waits. Plain Standard Root input must succeed; only explicit formal Work refusal is expected.
-Formal Work task dispatch and submission/acceptance are outside this Root-composition suite.
+the driver waits. Standard and Ultra both use ordinary Root input.
+The driver never opens a local board or supplies a ticket thread.
 The two-mode run has a 120-second bound including normal typed owner response;
 per-mode scripted-model request and HTTP attempt caps remain unchanged.
 
@@ -45,7 +45,7 @@ Receipt schema bamboo.v2-native-fixture.v1:
   cases: exactly standard and ultra, each with api_base (literal loopback HTTP),
     host_pid, host_started_at (ps lstart), data_dir, workspace_path, project_id,
     supervisor_created_at, ordinary_session_id, ordinary_created_at,
-    provider_port, operation_id, expected_standard_ticket_denial (boolean).
+    provider_port, operation_id.
 Each Host must already use its case's provider_port at /v1/chat/completions,
 have a fresh v2 Supervisor and ordinary Ultra Root, an explicit existing bound
 Project/workspace and its normal permissions. No backend auth/cookie/proof is accepted; model auth is only the explicit fixture mode.
@@ -101,8 +101,6 @@ function validateReceipt(value) {
     requireFact(typeof c.supervisor_created_at === 'string' && typeof c.ordinary_created_at === 'string', 'session_birth_required');
     requireFact(path.isAbsolute(c.data_dir || '') && path.isAbsolute(c.workspace_path || '')
       && inside(value.fixture_root, c.data_dir) && inside(value.fixture_root, c.workspace_path), 'fixture_paths_required');
-    requireFact(typeof c.expected_standard_ticket_denial === 'boolean'
-      && c.expected_standard_ticket_denial === (c.mode === 'standard'), 'explicit_standard_boundary_required');
   }
   return value;
 }
@@ -424,17 +422,6 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
   requireFact(scope.scope?.supervisor?.session_id === SUPERVISOR && scope.scope.allowed_projects?.length === 1
     && scope.scope.allowed_projects[0] === c.project_id && uuid(scope.scope.supervisor.incarnation_id)
     && Number.isSafeInteger(scope.scope.state_revision), 'explicit_fixture_project_scope_required');
-  const work = await get('/tickets/scope');
-  requireFact(work.mutation_enabled === true, 'prepared_work_scope_required');
-  if (c.mode === 'standard') {
-    requireFact(work.available === false && work.availability?.kind === 'forbidden'
-      && work.availability.reason_code === 'supervisor_mode_required', 'standard_work_boundary_required');
-  } else {
-    requireFact(work.available === true && work.readable === true && work.availability?.kind === 'ready'
-      && work.binding?.supervisor_session_id === SUPERVISOR
-      && work.binding.scope_id === 'supervisor/' + scope.scope.supervisor.incarnation_id
-      && Number.isSafeInteger(work.binding.binding_revision) && work.binding.binding_revision > 0, 'prepared_work_scope_required');
-  }
   const flow = scenario(c, fixtureId);
   flow.createRequest = Object.freeze({ operation_id: c.operation_id, expected_state_revision: scope.scope.state_revision,
     project_id: c.project_id, workspace_path: c.workspace_path, message: flow.assignment, title: 'Synthetic v2 fixture Root' });
@@ -450,28 +437,6 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
       requireFact(running || queued, 'chat_start_failed');
       return true;
     };
-    if (c.mode === 'standard') {
-      const refusal = await api('/chat', { session_id: SUPERVISOR,
-        message: 'BAMBOO_NATIVE_FORMAL_WORK_ONLY:' + fixtureId, thread_id: 'native-work-' + fixtureId });
-      requireFact(refusal.status === 403 && JSON.stringify(refusal.body.error).includes('Supervisor orchestration authority required'), 'unexpected_standard_denial');
-      // Existing native chat preparation can materialize its System checkpoint
-      // and managed workspace before Work admission refuses the User envelope.
-      // Permit only those exact changes; User/Tool history, other Sessions,
-      // permissions, membership and management scope must remain unchanged.
-      const afterRefusal = await list(), rejectedHistory = messages(await get('/sessions/' + SUPERVISOR + '/history'));
-      const expectedList = structuredClone(initialList), expectedSup = expectedList.find(s => s.id === SUPERVISOR);
-      const actualSup = afterRefusal.find(s => s.id === SUPERVISOR);
-      const systemOnly = rejectedHistory.length === 1 && rejectedHistory[0].role === 'system'
-        && !textContent(rejectedHistory[0].content).includes('BAMBOO_NATIVE_FORMAL_WORK_ONLY:' + fixtureId);
-      if (systemOnly && actualSup) {
-        expectedSup.message_count = 1;
-        if (!expectedSup.workspace_path && actualSup.workspace_path === path.join(c.data_dir, 'workspaces', SUPERVISOR))
-          expectedSup.workspace_path = actualSup.workspace_path;
-      }
-      requireFact((rejectedHistory.length === 0 || systemOnly) && stable(afterRefusal) === stable(expectedList)
-        && stable(await get('/supervisor/default/scope')) === stable(scope)
-        && flow.requests === 0, 'standard_refusal_had_side_effects');
-    }
     await submit(SUPERVISOR, flow.markers.supervisor);
     const finalSupervisor = await waitFor(async () => { const s = await detail(SUPERVISOR); return flow.rootId && settled(s) && s; });
     requireFact(finalSupervisor.last_run_status === 'completed' && flow.rootId, 'supervisor_did_not_complete');
@@ -490,8 +455,7 @@ async function runCase(c, fixtureId, request, signal, injectedProvider = 'no_aut
     requireFact(flow.errors.length === 0, 'scripted_provider_errors');
     return { mode: c.mode, status: 'PASS', root_retry_deduplicated: true, child_notification_observed: true,
       independent_root: true, shared_workspace_child: true, ordinary_management_denied: true,
-      standard_formal_work_refused: c.mode === 'standard', formal_work_human_ingress: c.mode === 'ultra',
-      formal_work_dispatch: 'UNRUN', provider_requests: flow.requests };
+      provider_requests: flow.requests };
   } finally { await stopProvider(); }
 }
 async function runSuite(config, request = jsonRequest) {

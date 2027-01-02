@@ -1375,8 +1375,7 @@ mod tests {
                     "/defaults/sub_agent",
                     "/defaults/subagent_models/ops~1~0review",
                     "/defaults/task_summary",
-                    "/defaults/vision",
-                    "/defaults/work_review"
+                    "/defaults/vision"
                 ]
             })
         );

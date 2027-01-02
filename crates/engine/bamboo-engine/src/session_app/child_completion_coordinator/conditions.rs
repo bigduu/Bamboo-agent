@@ -4,45 +4,16 @@ use super::*;
 use bamboo_domain::{ConditionKind as Kind, ConditionWait, Observation as Obs, WaitReceipt};
 use bamboo_orchestration::conditions::{decision, validate, DELIVERY, LAST_WAIT};
 
-use bamboo_orchestration::managed_session::project_worker::watch;
-type ProbeResult = (Vec<Obs>, Evidence, watch::Observed);
+type ProbeResult = (Vec<Obs>, Evidence);
 type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
 pub trait HostConditions: Send + Sync {
-    /// A held Project Manager may retain a saved wait or Inbox item, but
-    /// cannot start an automatic turn. A signal only asks us to read again.
-    fn project_activity_hold(
-        &self,
-        _session: &Session,
-    ) -> Option<tokio::sync::watch::Receiver<()>> {
-        None
-    }
-
     /// Local authorization checks only. No provider requests on snapshot reads.
     async fn delivery_access(&self, _plan: &ConditionWait) -> bool {
         false
     }
-    /// A change is a hint only. No Ticket data or authority crosses this port.
-    fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
-        None
-    }
-    /// One optional Host correction at a natural handoff of a managed Work Run.
-    async fn coding_handoff(
-        &self,
-        _session: &mut Session,
-        _run_id: &str,
-        _room: bool,
-    ) -> Option<String> {
-        None
-    }
-    /// Only a trusted Host can supply an observation for pre-idle reconciliation.
-    async fn objective_decision(
-        &self,
-        _session: &mut Session,
-    ) -> bamboo_orchestration::autonomy::Decision {
-        bamboo_orchestration::autonomy::Decision::Stop
-    }
+
     async fn observe(
         &self,
         session: &Session,
@@ -50,17 +21,6 @@ pub trait HostConditions: Send + Sync {
         observations: &mut [Obs],
         evidence: &mut Evidence,
     );
-
-    async fn observe_with_receipts(
-        &self,
-        session: &Session,
-        wait: &ConditionWait,
-        observations: &mut [Obs],
-        evidence: &mut Evidence,
-    ) -> watch::Observed {
-        self.observe(session, wait, observations, evidence).await;
-        watch::Observed::new()
-    }
 }
 
 // Always leave room for a final bounded recheck, even if the Host was
@@ -108,15 +68,6 @@ async fn session_hint(
     }
 }
 
-pub(super) async fn ticket_hint(rx: &mut Option<tokio::sync::watch::Receiver<()>>) {
-    if let Some(rx) = rx {
-        if rx.changed().await.is_ok() {
-            return;
-        }
-    }
-    std::future::pending().await
-}
-
 pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]) {
     let pending = wait.conditions.iter().zip(last).filter(|(c, v)| {
         matches!(c.kind, Kind::ProcessSucceeded | Kind::ProcessExited) && **v == Obs::Pending
@@ -130,22 +81,7 @@ pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]
 }
 
 impl ChildCompletionCoordinator {
-    pub(super) fn project_activity_hold(
-        &self,
-        session: &Session,
-    ) -> Option<tokio::sync::watch::Receiver<()>> {
-        if !session.is_project_manager_session() {
-            return None;
-        }
-        match self.conditions.as_ref().and_then(Weak::upgrade) {
-            Some(host) => host.project_activity_hold(session),
-            // A dropped Host cannot authorize a Manager. A closed channel
-            // also lets its remaining monitors release their references.
-            None => Some(tokio::sync::watch::channel(()).1),
-        }
-    }
-
-    pub fn with_conditions(mut self, host: Weak<dyn HostConditions>) -> Self {
+    pub fn with_conditions(mut self, host: Arc<dyn HostConditions>) -> Self {
         self.conditions = Some(host);
         self
     }
@@ -201,13 +137,11 @@ impl ChildCompletionCoordinator {
             };
             observations.push(value);
         }
-        let observed = if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
-            host.observe_with_receipts(session, wait, &mut observations, &mut evidence)
-                .await
-        } else {
-            watch::Observed::new()
-        };
-        (observations, evidence, observed)
+        if let Some(host) = self.conditions.as_ref() {
+            host.observe(session, wait, &mut observations, &mut evidence)
+                .await;
+        }
+        (observations, evidence)
     }
     pub(super) async fn monitor_conditions(
         &self,
@@ -229,11 +163,7 @@ impl ChildCompletionCoordinator {
             .iter()
             .filter_map(|c| match c.kind {
                 Kind::ChildCompleted => Some(c.target.as_str()),
-                Kind::WorkerChanged => {
-                    bamboo_orchestration::managed_session::project_worker::progress::session_id(
-                        &c.target,
-                    )
-                }
+
                 _ => None,
             })
             .collect();
@@ -261,28 +191,9 @@ impl ChildCompletionCoordinator {
             .as_ref()
             .filter(|_| !targets.is_empty())
             .map(|s| s.subscribe());
-        let mut tickets = self
-            .conditions
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .filter(|_| {
-                wait.conditions.iter().any(|c| {
-                    matches!(
-                        c.kind,
-                        Kind::TicketChanged
-                            | Kind::TicketAccepted
-                            | Kind::ArtifactVerified
-                            | Kind::ReportPassed
-                            | Kind::ApprovalResolved
-                            | Kind::QuestionAnswered
-                    )
-                })
-            })
-            .and_then(|host| host.subscribe_tickets());
         let mut attempts = 0;
         let mut outcome = None;
         let mut proof = Evidence::new();
-        let mut observed = watch::Observed::new();
         loop {
             let current = self.storage.load_runtime_control_plane(&id).await;
             let session = match current {
@@ -293,13 +204,7 @@ impl ChildCompletionCoordinator {
                 }
                 _ => return,
             };
-            if let Some(mut hold) = self.project_activity_hold(&session) {
-                probe = None;
-                if hold.changed().await.is_err() {
-                    return;
-                }
-                continue;
-            }
+
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
             if outcome.is_none() && !remaining.is_zero() {
                 if !remote.conditions.is_empty()
@@ -313,11 +218,10 @@ impl ChildCompletionCoordinator {
                     }));
                 }
                 if !local.conditions.is_empty() {
-                    if let Ok((values, _, changes)) =
+                    if let Ok((values, _)) =
                         tokio::time::timeout(remaining, self.observe_conditions(&session, &local))
                             .await
                     {
-                        observed = changes;
                         let before = last.clone();
                         install_observations(
                             wait,
@@ -346,7 +250,7 @@ impl ChildCompletionCoordinator {
                 match self
                     .resume_saved_wait(
                         &id,
-                        notice(receipt, &observed),
+                        notice(receipt),
                         birth,
                         ResumeLease::Conditions(&lease),
                         attempts,
@@ -384,7 +288,6 @@ impl ChildCompletionCoordinator {
                 }
                 _=tokio::time::sleep(pause)=>false,
                 _=session_hint(&mut events,&targets)=>true,
-                _=ticket_hint(&mut tickets)=>true,
                 _=process_hint(&id,wait,&last)=>true,
             };
             if signalled {
@@ -425,16 +328,14 @@ fn install_observations(
     }
 }
 
-fn notice(receipt: &WaitReceipt, observed: &watch::Observed) -> Message {
+fn notice(receipt: &WaitReceipt) -> Message {
     let mut message = bash_resume_notice(format!(
         "Host condition result {}. Verify missing outcomes before reporting completion.",
         serde_json::json!(receipt)
     ));
     let metadata = message.metadata.as_mut().expect("runtime notice");
     metadata["condition_receipt"] = serde_json::json!(receipt);
-    if !observed.is_empty() {
-        metadata["worker_observations"] = serde_json::json!(observed);
-    }
+
     message
 }
 
@@ -448,12 +349,7 @@ pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Messa
     if &receipt.request != plan {
         return;
     }
-    if let Some(observed) = notice
-        .metadata_value("worker_observations")
-        .and_then(|raw| serde_json::from_value::<watch::Observed>(raw.clone()).ok())
-    {
-        watch::acknowledge(session, &observed);
-    }
+
     session.set_raw_metadata(LAST_WAIT, value.to_string());
     if plan.delivery_task.is_some() {
         let _ = bamboo_orchestration::delivery_targets::record(session, receipt);

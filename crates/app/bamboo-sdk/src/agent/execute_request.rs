@@ -32,8 +32,6 @@ mod tests {
     fn prior_public_execute_request_literal_remains_constructible() {
         let (event_tx, _rx) = mpsc::channel::<AgentEvent>(8);
         let req = bamboo_engine::ExecuteRequest {
-            ticket_token_budget: None,
-            ticket_worker_plan: None,
             initial_message: "legacy literal".into(),
             event_tx,
             cancel_token: CancellationToken::new(),

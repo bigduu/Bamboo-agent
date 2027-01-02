@@ -17,17 +17,13 @@ fn delivery_schema() -> Value {
     let source = json!({
         "type":"object","additionalProperties":false,"required":["provider"],
         "properties":{
-            "provider":{"type":"string","enum":["github","gitlab","ticket"]},
+            "provider":{"type":"string","enum":["github","gitlab"]},
             "instance":{"type":"string","description":"GitLab host[:port][/prefix] only. No tokens."},
             "project_id":{"type":"integer","minimum":1,"description":"GitLab project. Target local IID."},
             "artifact_sha256":{"type":"string","description":"Deployment digest. Job or SHA alone is insufficient."},
             "environment_id":{"type":"integer","minimum":1,"description":"Deployment ID only for deployment_succeeded."},
             "fork":{"type":"object","additionalProperties":false,"required":["project_id","repository"],"properties":{
-                "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}},
-            "submission":{"type":"string","description":"Authorized Ticket submission ID."},
-            "sha256":{"type":"string","description":"Managed artifact_verified/report_passed digest."},
-            "report":{"type":"object","additionalProperties":false,"required":["head","tests"],"properties":{
-                "head":{"type":"string"},"tests":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}}
+                "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}}
         }
     });
     json!({"type":"object","additionalProperties":false,"required":["id","revision","source"],
@@ -44,11 +40,6 @@ fn root_parameters() -> Value {
         "task_ready",
         "task_completed",
         "child_completed",
-        "worker_changed",
-        "ticket_accepted",
-        "ticket_changed",
-        "approval_resolved",
-        "question_answered",
         "pr_created",
         "ci_passed",
         "review_passed",
@@ -58,8 +49,6 @@ fn root_parameters() -> Value {
         "checks_passed",
         "change_merged",
         "deployment_succeeded",
-        "artifact_verified",
-        "report_passed",
     ];
     let mut schema = dispatch_schema::parameters();
     let properties = schema["properties"]
@@ -67,7 +56,7 @@ fn root_parameters() -> Value {
         .expect("SubAgent parameters");
     let fields = std::mem::take(properties);
     properties.insert("until".into(), json!({"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
-                "description":"Writable Root wait, no target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change/revocation. Check all decisions before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors/Project Managers observe ticket_accepted and Ticket-only approval_resolved/question_answered. Ticket delivery needs acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base, CI, reviews and approval for current revision.",
+                "description":"Writable Root wait, no target. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base, CI, reviews and approval for current revision.",
                 "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task for delivery=true. Keep commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative path."},"repository":{"type":"string","description":"Include GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","description":"Use intent=wait alone, no polling. For ci_passed use target=PR number, repository=owner/repo, head=40 lowercase hex, base=branch.","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],

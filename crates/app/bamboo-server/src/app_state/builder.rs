@@ -149,6 +149,7 @@ async fn resume_children(child_adapter: &crate::tools::ChildSessionAdapter) {
 }
 
 struct HostInputs {
+    acp_project: Option<bamboo_domain::ProjectId>,
     bamboo_home_dir: PathBuf,
     // Normal hosts colocate configuration and durable state. An isolated ACP
     // connection supplies a separate root before any session store is opened.
@@ -171,6 +172,7 @@ impl HostInputs {
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Self {
         Self {
+            acp_project: None,
             data_dir: bamboo_home_dir.clone(),
             bamboo_home_dir,
             config,
@@ -266,7 +268,13 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         runtime: &tempfile::TempDir,
     ) -> Result<Self, AppError> {
-        Self::isolated_acp(bamboo_home_dir, runtime.path(), HostStartup::IsolatedAcp).await
+        Self::isolated_acp(
+            bamboo_home_dir,
+            runtime.path(),
+            HostStartup::IsolatedAcp,
+            None,
+        )
+        .await
     }
 
     /// Use a dedicated scheduler-owned runtime across ACP processes. The
@@ -275,13 +283,30 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         runtime: &std::path::Path,
     ) -> Result<Self, AppError> {
-        Self::isolated_acp(bamboo_home_dir, runtime, HostStartup::PersistentAcp).await
+        Self::isolated_acp(bamboo_home_dir, runtime, HostStartup::PersistentAcp, None).await
+    }
+
+    /// The launcher selects the Project. ACP protocol messages can never
+    /// select another Project or open the personal session store.
+    pub async fn new_for_project_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &std::path::Path,
+        persistent: bool,
+        project: bamboo_domain::ProjectId,
+    ) -> Result<Self, AppError> {
+        let startup = if persistent {
+            HostStartup::PersistentAcp
+        } else {
+            HostStartup::IsolatedAcp
+        };
+        Self::isolated_acp(bamboo_home_dir, runtime, startup, Some(project)).await
     }
 
     async fn isolated_acp(
         bamboo_home_dir: PathBuf,
         runtime: &std::path::Path,
         startup: HostStartup,
+        project: Option<bamboo_domain::ProjectId>,
     ) -> Result<Self, AppError> {
         let bamboo_home_dir = std::path::absolute(bamboo_home_dir)
             .map_err(|error| AppError::InternalError(error.into()))?;
@@ -291,7 +316,14 @@ impl AppState {
         bamboo_config::paths::init_isolated_dirs(root.clone(), bamboo_home_dir.clone())
             .map_err(|error| AppError::InternalError(error.into()))?;
         let memory = bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu"));
-        Self::new_with_runtime_root(bamboo_home_dir, Some(root), memory, startup, None).await
+        Self::new_with_runtime_root(
+            bamboo_home_dir,
+            Some((root, project)),
+            memory,
+            startup,
+            None,
+        )
+        .await
     }
 
     /// Only the owner of a one-shot CLI may overlap read-only npm discovery
@@ -378,7 +410,7 @@ impl AppState {
 
     async fn new_with_runtime_root(
         bamboo_home_dir: PathBuf,
-        runtime_dir: Option<PathBuf>,
+        runtime_dir: Option<(PathBuf, Option<bamboo_domain::ProjectId>)>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
         discovery: Option<&mut HeadlessDiscovery>,
@@ -389,7 +421,8 @@ impl AppState {
             .map_err(|error| AppError::InternalError(error.into()))?;
         // Ensure all helpers that rely on `core::paths::bamboo_dir()` see the same
         // directory as the server runtime.
-        let data_dir = runtime_dir.unwrap_or_else(|| bamboo_home_dir.clone());
+        let (data_dir, acp_project) =
+            runtime_dir.unwrap_or_else(|| (bamboo_home_dir.clone(), None));
         bamboo_config::paths::init_bamboo_dir(data_dir.clone());
 
         // Complete the recoverable legacy split before any runtime component
@@ -469,6 +502,7 @@ impl AppState {
         });
 
         HostInputs {
+            acp_project,
             bamboo_home_dir,
             data_dir,
             config,
@@ -649,6 +683,7 @@ impl AppState {
             config_application,
         } = ready;
         let HostInputs {
+            acp_project,
             bamboo_home_dir,
             data_dir,
             config,
@@ -682,9 +717,14 @@ impl AppState {
             ),
         }
         let project_store = Arc::new(
-            bamboo_projects::ProjectStore::open(&data_dir).map_err(|error| {
-                anyhow::anyhow!("failed to initialize Project registry: {error}")
-            })?,
+            bamboo_projects::ProjectStore::open(&data_dir)
+                .and_then(|store| match acp_project {
+                    Some(id) => store.with_isolated_project(&bamboo_home_dir, id),
+                    None => Ok(store),
+                })
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to initialize Project registry: {error}")
+                })?,
         );
         let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
         let file_session_inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
@@ -737,22 +777,6 @@ impl AppState {
         let memory_store = memory_store
             .with_plugin_home(data_dir.clone(), config.clone())
             .with_plugin_authority(config_facade.clone());
-        let tickets = Arc::new(
-            super::ticket_application::TicketApplication::open(
-                &data_dir,
-                storage.clone(),
-                config.clone(),
-            )
-            .await,
-        );
-        // Native completion can outlive a Host exit at Ticket HEAD publication.
-        // Recover its durable result before any startup path can admit work.
-        if recover_work {
-            if let Err(error) = tickets.reconcile_completed_native_results().await {
-                tracing::warn!(%error, "failed to reconcile completed native Ticket results on startup");
-            }
-        }
-
         // Build one coherent configured-default/root provider pair. The process
         // globals below intentionally remain first-registration-wins, while
         // this AppState retains the same pair for instance-scoped Project
@@ -952,13 +976,6 @@ impl AppState {
             messenger: session_messenger.clone(),
             account: account_sink.clone(),
         });
-        tickets.bind_managed_work_host(
-            root_creator.clone(),
-            persistence.clone(),
-            provider_registry.clone(),
-            file_session_inbox.clone(),
-        );
-        tickets.initialize_project_activity().await;
         let diagnostics = Arc::new(crate::tools::diagnostics::DiagnosticsSource::default());
         let workflow_workspace_scope_guard =
             Arc::new(crate::workflow::WorkflowWorkspaceScopeGuard::default());
@@ -1005,7 +1022,6 @@ impl AppState {
             session_messenger.clone(),
             directory.clone(),
             Some(root_creator.caller_port()),
-            tickets.managed_work_service(),
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
@@ -1129,15 +1145,7 @@ impl AppState {
             agent_builder
                 .build()
                 .expect("agent runtime should be fully configured")
-                .with_session_model_selection(provider_registry.clone(), sessions.clone())
-                .with_managed_work_runtime(
-                    bamboo_engine::ticket_runtime::managed::ManagedWorkRuntime {
-                        service: tickets.managed_work_service(),
-                        inbox: file_session_inbox.clone(),
-                        config: config.clone(),
-                        projects: project_context_source,
-                    },
-                ),
+                .with_session_model_selection(provider_registry.clone(), sessions.clone()),
         );
 
         // Only Host-owned Connect and Schedule use the mutable default
@@ -1164,8 +1172,9 @@ impl AppState {
                 Some(account_sink.inbox()),
             )
             .with_root_account_sink(account_sink.clone())
-            .with_conditions(Arc::downgrade(&(tickets.clone() as Arc<dyn bamboo_engine::session_app::child_completion_coordinator::HostConditions>)))
-            .with_ticket_draft_publisher(tickets.clone()),
+            .with_conditions(Arc::new(
+                crate::handlers::agent::worktrees::delivery::ForgeConditions,
+            )),
         );
         let host_spawner = Arc::downgrade(&child_completion_coordinator);
         session_activation_router
@@ -1237,13 +1246,6 @@ impl AppState {
             },
         ));
         external_runner.set_actor_directory_store(Some(session_store.clone()));
-        external_runner.set_ticket_service(tickets.service().ok());
-        let ticket_runner = Arc::downgrade(&external_runner);
-        tickets.bind_service_publisher(Arc::new(move |service| {
-            if let Some(runner) = ticket_runner.upgrade() {
-                runner.set_ticket_service(Some(service));
-            }
-        }));
         external_runner.set_actor_event_observer(Some(actor_event_hub.clone()));
         // Broker receipts belong only to explicitly configured legacy routes.
         // The default local runtime must not scan/reconnect old broker receipts.
@@ -1259,18 +1261,14 @@ impl AppState {
             // A bounded startup pass keeps an unavailable remote broker from
             // delaying the HTTP server indefinitely. The periodic pass retries
             // receipts left after that bound or a transient broker failure.
-            // Route configuration stays frozen at boot. Resolve only the
-            // current in-process Work service at each existing repair pass.
             let build_broker_receipt_reconciler = {
                 let store = session_store.clone();
                 let boot_config = config_snapshot.clone();
-                let app = tickets.clone();
                 move || {
                     bamboo_engine::external_agents::actor_adapter::BrokerTerminalReceiptReconciler::new(
                         store.clone(),
                         &boot_config,
                     )
-                    .with_ticket_service(app.service().ok())
                 }
             };
             let broker_receipt_reconciler = build_broker_receipt_reconciler();
@@ -1518,7 +1516,6 @@ impl AppState {
             live_retry: live_retry.clone(),
             fresh_sync: fresh_sync.clone(),
         });
-        tickets.bind_managed_work_runs(root_run.clone());
 
         // Root tools and host services share dependencies, but each needs
         // its own parent wait slots and recovered launch tracking.
@@ -1564,7 +1561,6 @@ impl AppState {
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
         let editor = Arc::new(std::sync::OnceLock::new());
         let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
-        let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
         let workflow_run_tool =
             Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(
@@ -1588,7 +1584,6 @@ impl AppState {
             provider_registry.clone(),
             session_activation_router.clone(),
             &account_sink,
-            tickets.clone(),
             proactive_shutdown.clone(),
         );
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
@@ -1598,6 +1593,39 @@ impl AppState {
                     Arc::downgrade(&personal_followups),
                 )),
             ));
+        use super::dubhive_tickets::{Operation, TicketTool, TicketTurns};
+        let ticket_turns = Arc::new(TicketTurns::default());
+        let dubhive = Arc::new(crate::handlers::agent::projects::dubhive::Hub::new(
+            &data_dir,
+        ));
+        // Resume paired devices without waiting for a browser. An ACP child
+        // must never open a second copy of the Host's dispatch journals.
+        if !isolated && dubhive.has_devices() {
+            let hub = dubhive.clone();
+            tokio::spawn(async move {
+                if hub.call(serde_json::json!({"op":"resume"})).await.is_err() {
+                    tracing::warn!("Dubhive device startup failed. Retry from Lotus.");
+                }
+            });
+        }
+        let operations: &[Operation] = if isolated {
+            &[Operation::Followup]
+        } else {
+            &[Operation::List, Operation::Get, Operation::Create]
+        };
+        let mut tools = tools;
+        for &op in operations {
+            tools = Arc::new(crate::tools::OverlayToolExecutor::new(
+                tools,
+                Arc::new(TicketTool {
+                    storage: storage.clone(),
+                    op,
+                    turns: ticket_turns.clone(),
+                    hub: dubhive.clone(),
+                    access: config.clone(),
+                }),
+            ));
+        }
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
             persistence.clone(),
@@ -1699,15 +1727,12 @@ impl AppState {
                 file_session_inbox,
                 session_activation_router.clone(),
                 storage.clone(),
-                spawn_scheduler.supports_native_ticket_budget(),
+                spawn_scheduler.supports_native_task_execution(),
             ),
         );
         if recover_work && startup.start_inbox_reconciler() {
             discussions.start_polling(mcp_proxy_shutdown.clone());
             personal_followups.listen(&account_sink);
-            tickets.spawn_project_scans(proactive_shutdown.clone());
-            tickets.spawn_worker_observations(&account_sink, proactive_shutdown.clone());
-            tickets.spawn_project_goals(&account_sink, proactive_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             bamboo_domain::future::boxed_for_debug(|| {
                 observer_subscriptions.tick(chrono::Utc::now())
@@ -1786,20 +1811,6 @@ impl AppState {
             .bind_team_observer(child_adapter.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
         let guardian_spawner: Arc<dyn bamboo_engine::GuardianSpawner> = child_adapter.clone();
-        tickets.bind_adapter(child_adapter.clone());
-        tickets.bind_messenger(session_messenger.clone());
-        tickets.bind_patrol_sources(
-            memory_store.clone(),
-            project_store.clone(),
-            provider_registry.clone(),
-            config_io_lock.clone(),
-            config_facade
-                .as_ref()
-                .map(|facade| facade.registry().model_limits.clone()),
-        );
-        if recover_work {
-            tickets.spawn_ready_worker(mcp_proxy_shutdown.clone());
-        }
         // Wire the spawner into the completion coordinator too, so a resumed run
         // can re-spawn a guardian to re-review a fix after a reject verdict.
         child_completion_coordinator
@@ -1933,9 +1944,10 @@ impl AppState {
             spawn_scheduler,
             external_child_runner: external_runner,
             managed_update_runtime,
-            tickets,
             child_completion_coordinator,
             paced_loops,
+            ticket_turns,
+            dubhive,
             personal_followups,
             proactive_shutdown,
             guardian_spawner,
@@ -2106,6 +2118,18 @@ fn parse_external_broker_snapshot(
     }
     cfg.hydrate_credential_from_store(data_dir)?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn host_keeps_forge_conditions_for_ordinary_session_waits() {
+    use bamboo_engine::BashResumeHook;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::for_test(home.path()).await;
+    let coordinator = &state.child_completion_coordinator;
+    assert!(coordinator.supports_conditions());
+    assert!(coordinator.condition_host().is_some());
 }
 
 #[cfg(test)]

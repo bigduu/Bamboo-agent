@@ -965,8 +965,7 @@ pub(crate) struct SessionModelRouter {
 pub struct AgentLoopConfig {
     /// Keep tool guidance stable while activation updates append to model context.
     pub freeze_tool_exposure_for_cache: bool,
-    /// Host-installed exact Assignment/Run permit; never taken from model args.
-    pub(crate) ticket_worker_plan: Option<Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>>,
+
     pub(crate) system_prompt: Option<String>,
     pub(crate) paced_loop_turn: Option<super::paced_loop_wakeup::PacedLoopTurn>,
     /// Skill IDs that are disabled globally for this execution.
@@ -1000,8 +999,7 @@ pub struct AgentLoopConfig {
     pub(crate) guidance_active_run_id: Option<String>,
     /// Durable logical-session inbox admitted at safe round boundaries.
     pub(crate) session_inbox: Option<Arc<dyn SessionInboxPort>>,
-    /// Restricted to the continuing Work owner at provider boundaries.
-    pub(crate) work_peer_inbox: Option<Arc<dyn SessionInboxPort>>,
+
     pub(crate) mcp_task_messenger: Option<Arc<crate::SessionMessenger>>,
     pub(crate) live_bootstrap_host: Option<Arc<dyn LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
@@ -1165,7 +1163,7 @@ pub struct AgentLoopConfig {
         Option<std::sync::Weak<dyn crate::session_app::child_session::ChildSessionPort>>,
     pub(crate) prior_team:
         Vec<crate::session_app::child_completion_coordinator::team_continuity::TeamMember>,
-    pub(crate) active_workers: Option<super::runner::session_setup::capabilities::ActiveWorkers>,
+
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
     /// Current request only. Requires a Host-checked local Read assignment
@@ -1269,7 +1267,7 @@ impl Default for AgentLoopConfig {
     fn default() -> Self {
         Self {
             freeze_tool_exposure_for_cache: true,
-            ticket_worker_plan: None,
+
             system_prompt: None,
             paced_loop_turn: None,
             disabled_skill_ids: BTreeSet::new(),
@@ -1287,7 +1285,7 @@ impl Default for AgentLoopConfig {
             persistence: None,
             guidance_active_run_id: None,
             session_inbox: None,
-            work_peer_inbox: None,
+
             mcp_task_messenger: None,
             live_bootstrap_host: None,
             interrupted_resume_context: false,
@@ -1345,7 +1343,7 @@ impl Default for AgentLoopConfig {
             capability_observations: Default::default(),
             team_observer: None,
             prior_team: Vec::new(),
-            active_workers: None,
+
             native_exec_guidance: false,
             compact_read_context: false,
             tool_projection_usage: (0, 0),
@@ -1422,12 +1420,6 @@ impl AgentLoopConfig {
         models
     }
 
-    pub fn bind_ticket_worker_plan(
-        &mut self,
-        plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
-    ) {
-        self.ticket_worker_plan = Some(plan);
-    }
     /// Live `(disabled_tools, disabled_skill_ids)` for the current round: the
     /// resolver if one is wired (#136 — follows live global config between
     /// rounds), else the per-run snapshot (#44 frozen behavior). `Cow` avoids

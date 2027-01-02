@@ -994,16 +994,17 @@ async fn authorize_access(req: &HttpRequest) -> Result<(), AppError> {
     ))
 }
 
+pub(crate) fn remote_credentials_required(config: &Config) -> bool {
+    access_password_enabled(config) || has_active_devices(config) || access_repair_required(config)
+}
+
 fn build_access_status(config: &Config, req: &HttpRequest) -> AccessStatusResponse {
     let password_enabled = access_password_enabled(config);
     let local_bypass = is_local_request(req);
     // v2-P2 (#181): once any device is paired, public access requires a
     // credential even if the root password itself is unset — the device tokens
     // become the gating mechanism. No devices + no password ⇒ unchanged behavior.
-    let credential_required = server_password_required(req)
-        || password_enabled
-        || has_active_devices(config)
-        || access_repair_required(config);
+    let credential_required = server_password_required(req) || remote_credentials_required(config);
 
     AccessStatusResponse {
         password_enabled,

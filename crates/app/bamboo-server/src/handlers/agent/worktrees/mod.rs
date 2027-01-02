@@ -1,14 +1,10 @@
 //! User worktree management, separate from ephemeral runtime-child cleanup.
 pub(crate) mod delivery;
-mod dispatch;
 mod forge;
 mod git;
 mod merge_state;
 
-pub(crate) use dispatch::{
-    check_dispatch_root, dispatch_root, dispatch_worktrees, prepared_checkout,
-};
-pub(crate) use git::{committed_file_presence, root as checked_root, Worktree};
+pub(crate) use git::committed_file_presence;
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;

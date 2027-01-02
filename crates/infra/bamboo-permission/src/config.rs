@@ -1686,20 +1686,12 @@ impl PermissionConfig {
     ) -> PermissionOutcome {
         let peer_reply =
             input.tool_name == "session_message" && input.tool_args["action"] == "reply";
-        if input.tool_name == "project_manager_work" || peer_reply {
-            let (resource, rows, invalid) = if peer_reply {
-                (
-                    "session_message reply",
-                    crate::tool_permissions::current_user_reply_restrictions(&input.tool_args),
-                    "Invalid Session reply",
-                )
-            } else {
-                (
-                    "project_manager_work followup_sessions",
-                    crate::tool_permissions::project_worker_restrictions(&input.tool_args),
-                    "Invalid Project Worker batch",
-                )
-            };
+        if peer_reply {
+            let (resource, rows, invalid) = (
+                "session_message reply",
+                crate::tool_permissions::current_user_reply_restrictions(&input.tool_args),
+                "Invalid Session reply",
+            );
             if input.permission_type != PermissionType::ExecuteCommand
                 || input.resource != resource
                 || rows.is_err()

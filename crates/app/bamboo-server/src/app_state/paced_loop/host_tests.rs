@@ -396,10 +396,10 @@ impl Fixture {
     }
 
     async fn with_probe(probe: Probe, ultra: bool) -> Self {
-        Self::with_root(probe, ultra, false).await
+        Self::with_root(probe, ultra).await
     }
 
-    async fn with_root(probe: Probe, ultra: bool, manager: bool) -> Self {
+    async fn with_root(probe: Probe, ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let probe = Arc::new(probe);
         let mut config = Config::from_data_dir(Some(home.path().to_path_buf()));
@@ -431,24 +431,7 @@ impl Fixture {
             .unwrap();
         let mut session = Session::new(SESSION_ID, MODEL);
         session.set_root_orchestration_only(ultra).unwrap();
-        if manager {
-            let project = state.project_store.create("Loop project", None).unwrap();
-            state
-                .project_store
-                .update(&project.id, project.revision, |manifest| {
-                    manifest.project_manager = Some(bamboo_domain::ProjectManagerBinding {
-                        session_id: SESSION_ID.parse().unwrap(),
-                        created_at: session.created_at,
-                    });
-                    Ok(())
-                })
-                .unwrap();
-            session.set_project_id_meta(project.id.to_string());
-            session.metadata.insert(
-                bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-                SESSION_ID.into(),
-            );
-        }
+
         session.title_generated = true;
         session.set_workspace_path_meta(workspace.to_string_lossy());
         session.metadata.insert("provider".into(), PROVIDER.into());
@@ -729,75 +712,6 @@ async fn host_paced_loop_retries_next_due_after_failure_and_scopes_system_guidan
     assert!(!requests[2]
         .iter()
         .any(|message| message.content.contains(SYSTEM_GUIDANCE)));
-}
-
-#[actix_web::test]
-async fn host_paced_loop_keeps_a_paused_manager_due_until_resume_without_reviving_stop() {
-    let fixture = Fixture::with_root(Probe::default(), false, true).await;
-    let state = &fixture.state;
-    let project =
-        bamboo_domain::ProjectId::parse(fixture.session().await.project_id_meta().unwrap())
-            .unwrap();
-    let manifest = || state.project_store.get(&project).unwrap();
-    let original = fixture.start().await;
-    state
-        .tickets
-        .pause_project_activity(&manifest())
-        .await
-        .unwrap();
-    state.paced_loops.tick(original.next_fire_at).await;
-    let held = fixture.loop_state().await;
-    assert_eq!(held.iteration, 0);
-    assert_eq!(held.next_fire_at, original.next_fire_at);
-    assert!(fixture.probe.requests.lock().unwrap().is_empty());
-    assert!(state
-        .session_activation_router
-        .current_run_id(SESSION_ID)
-        .await
-        .is_none());
-
-    // The owner can still speak to this Manager while automatic work is held.
-    fixture.human_turn(HUMAN).await;
-    fixture.wait_for_settle(1).await;
-    assert_eq!(fixture.loop_state().await.iteration, 0);
-    state
-        .tickets
-        .resume_project_activity(&manifest())
-        .await
-        .unwrap();
-    state
-        .paced_loops
-        .tick(original.next_fire_at + RETRY_DELAY)
-        .await;
-    fixture.wait_for_settle(2).await;
-    let fired = fixture.loop_state().await;
-    assert_eq!(fired.iteration, 1);
-    assert_eq!(fired.id, original.id);
-
-    state
-        .tickets
-        .pause_project_activity(&manifest())
-        .await
-        .unwrap();
-    state.paced_loops.tick(fired.next_fire_at).await;
-    state
-        .apply_paced_loop(SESSION_ID, PacedLoopCommand::Stop)
-        .await
-        .unwrap();
-    state
-        .tickets
-        .resume_project_activity(&manifest())
-        .await
-        .unwrap();
-    state
-        .paced_loops
-        .tick(fired.next_fire_at + RETRY_DELAY)
-        .await;
-    let stopped = fixture.loop_state().await;
-    assert!(stopped.stopped);
-    assert_eq!(stopped.iteration, 1);
-    assert_eq!(fixture.probe.requests.lock().unwrap().len(), 2);
-    state.shutdown().await;
 }
 
 #[actix_web::test]

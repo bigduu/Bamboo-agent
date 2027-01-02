@@ -1200,7 +1200,7 @@ fn preview_cancel_is_read_only_and_apply_replay_returns_original_receipt() {
 }
 
 #[test]
-fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none() {
+fn code_review_share_import_remaps_selected_account_and_preserves_explicit_none() {
     let _provider = crate::test_support::override_runtime_env_var("BAMBOO_PROVIDER", None);
     let _key = crate::encryption::set_test_encryption_key([0x41; 32]);
     let source = fixture();
@@ -1213,7 +1213,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
         "https://shared.invalid/v1".into();
     incoming["data"]["defaults"] = serde_json::json!({
         "chat": {"provider": "relay", "model": "good"},
-        "work_review": {"provider": "relay", "model": "good", "reasoning_effort": "none"},
+        "code_review": {"provider": "relay", "model": "good", "reasoning_effort": "none"},
     });
     std::fs::write(
         source.path().join("providers.json"),
@@ -1230,7 +1230,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
     saved["data"]["defaults"] = serde_json::json!({
         "chat": {"provider": "relay", "model": "good", "reasoning_effort": "low"},
         "fast": {"provider": "other-review", "model": "good"},
-        "work_review": {"provider": "other-review", "model": "good", "reasoning_effort": "high"},
+        "code_review": {"provider": "other-review", "model": "good", "reasoning_effort": "high"},
     });
     let providers_path = destination.path().join("providers.json");
     std::fs::write(&providers_path, serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -1245,13 +1245,13 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
         .unwrap()
         .scenarios
         .is_empty());
-    selection.scenarios.insert(ShareScenario::WorkReview);
+    selection.scenarios.insert(ShareScenario::CodeReview);
     let share = export_config_share(source.path(), &selection, false, None).unwrap();
     let exported = config_share::decode_bundle(&share, None).unwrap();
     assert_eq!(
         serde_json::to_value(&exported).unwrap()["scenarios"],
         serde_json::json!({
-            "work_review": {"provider": "relay", "model": "good", "reasoning_effort": "none"},
+            "code_review": {"provider": "relay", "model": "good", "reasoning_effort": "none"},
         })
     );
     assert_eq!(exported.providers.len(), 1);
@@ -1265,7 +1265,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
     assert_eq!(
         serde_json::to_value(&preview.preview.scenarios).unwrap(),
         serde_json::json!([
-            {"scenario": "work_review", "provider": "relay", "model": "good", "conflict": true},
+            {"scenario": "code_review", "provider": "relay", "model": "good", "conflict": true},
         ])
     );
     let [provider] = preview.preview.providers.as_slice() else {
@@ -1286,7 +1286,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
                 target: "shared-review".into(),
             },
         )]),
-        scenarios: BTreeMap::from([(ShareScenario::WorkReview, ShareConflictChoice::Replace)]),
+        scenarios: BTreeMap::from([(ShareScenario::CodeReview, ShareConflictChoice::Replace)]),
         ..Default::default()
     };
     let receipt = apply_config_share(
@@ -1311,7 +1311,7 @@ fn work_review_share_import_remaps_selected_account_and_preserves_explicit_none(
     assert_eq!(shared["base_url"], "https://shared.invalid/v1");
     assert!(shared.get("credential_ref").is_none());
     assert!(shared.get("api_key").is_none());
-    saved["data"]["defaults"]["work_review"] = serde_json::json!({
+    saved["data"]["defaults"]["code_review"] = serde_json::json!({
         "provider": "shared-review", "model": "good", "reasoning_effort": "none",
     });
     assert!(installed.get("revision").is_none());

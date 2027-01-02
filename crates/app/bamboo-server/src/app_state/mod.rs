@@ -323,15 +323,14 @@ pub struct AppState {
     pub(crate) external_child_runner: Arc<dyn bamboo_engine::execution::ExternalChildRunner>,
     managed_update_runtime: Option<planned_update::ManagedUpdateRuntime>,
 
-    /// One Host-owned Ticket authority; records survive disabling dispatch.
-    pub tickets: Arc<ticket_application::TicketApplication>,
-
     /// Coordinates child completion notifications into parent resume.
     pub child_completion_coordinator: Arc<bamboo_engine::ChildCompletionCoordinator>,
 
     paced_loops: Arc<paced_loop::PacedLoops>,
     /// Revoke all proactive work before HTTP and chat drain on irreversible exit.
     pub(crate) proactive_shutdown: CancellationToken,
+    pub ticket_turns: Arc<dubhive_tickets::TicketTurns>,
+    pub(crate) dubhive: Arc<crate::handlers::agent::projects::dubhive::Hub>,
     pub(crate) personal_followups: Arc<personal_followups::PersonalFollowups>,
 
     /// Spawner for the guardian adversarial-review child, injected into each run
@@ -620,6 +619,7 @@ pub mod parent_approval_reviewer;
 mod parent_permission_outcome;
 mod parent_permission_reconcile;
 pub(crate) use parent_permission_reconcile::pending_for_child as pending_permissions_for_child;
+pub mod dubhive_tickets;
 pub(crate) mod paced_loop;
 mod parent_permission_request;
 mod parent_question_outcome;
@@ -647,7 +647,6 @@ mod supervisor_observers;
 pub use observer_subscriptions::ObserverSubscriptionStart;
 mod running_session_directory;
 pub mod supervisor_owner_authorization;
-pub mod ticket_application;
 mod tools;
 pub(crate) mod update_admission;
 pub mod watchers;

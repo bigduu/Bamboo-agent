@@ -24,9 +24,7 @@ pub struct GoalRestartCheckpoint {
 }
 
 fn supported_root(session: &Session) -> bool {
-    session.has_ordinary_root_authority()
-        && !crate::ticket_runtime::is_managed_work_root(session)
-        && !session.has_runtime_wait()
+    session.has_ordinary_root_authority() && !session.has_runtime_wait()
 }
 
 fn explicitly_enabled(session: &Session, goal: &GoalState) -> bool {

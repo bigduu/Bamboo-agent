@@ -317,13 +317,11 @@ fn revision(session: &Session) -> Option<String> {
         || session.parent_created_at.is_some()
         || session.spawn_depth != 0
         || session.supervisor_management.is_some()
-        || session.is_project_manager_session()
         || session.root_final_message_candidate.is_some()
         || [
             "created_by_schedule_id",
             "session.origin.v1",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
             bamboo_domain::PACED_LOOP_METADATA_KEY,
         ]
         .iter()

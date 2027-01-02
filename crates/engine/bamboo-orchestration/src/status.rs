@@ -348,7 +348,7 @@ mod tests {
         session.set_last_run_status("completed");
         let now = Utc::now();
         assert_eq!(snapshot(&session, now)["delivery_status"], "untracked");
-        let mut receipt = json!({"request":{"delivery":true,"conditions":[{"kind":"ticket_accepted","target":"a"}],"deadline_ms":5000},
+        let mut receipt = json!({"request":{"delivery":true,"conditions":[{"kind":"process_succeeded","target":"a"}],"deadline_ms":5000},
             "observations":[],"observed_at":now,"timed_out":false,"satisfied":true});
         session
             .metadata
@@ -360,7 +360,11 @@ mod tests {
         let mut plan: bamboo_domain::ConditionWait =
             serde_json::from_value(receipt["request"].clone()).unwrap();
         assert!(retains_requirements(&session, &plan, Binding::Unavailable));
+        // A restarted process may have a new handle, but a weaker predicate
+        // cannot replace successful completion.
         plan.conditions[0].target = "other".into();
+        assert!(retains_requirements(&session, &plan, Binding::Unavailable));
+        plan.conditions[0].kind = ConditionKind::ProcessExited;
         assert!(!retains_requirements(&session, &plan, Binding::Unavailable));
         plan.delivery = false;
         assert!(retains_requirements(&session, &plan, Binding::Unavailable));

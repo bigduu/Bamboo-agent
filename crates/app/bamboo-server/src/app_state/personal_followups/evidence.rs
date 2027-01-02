@@ -1,24 +1,17 @@
 //! Bounded facts for a read-only personal check. Notifications invalidate a
-//! previous observation; neither their payload nor a user-supplied ticket ID
+//! previous observation; neither their payload nor a user-supplied ID
 //! grants access. Re-read the current source on each check.
 use super::Source;
-use crate::app_state::ticket_application::TicketApplication;
 use bamboo_agent_core::AgentEvent;
-use bamboo_domain::{
-    session::task::TaskPriority, LedgerRecord, LedgerScope, RecordKind,
-    DEFAULT_SUPERVISOR_SESSION_ID,
-};
+use bamboo_domain::{session::task::TaskPriority, LedgerRecord, LedgerScope, RecordKind};
 use bamboo_engine::{auto_dream::extraction_sources_are_secret_safe, events::ChangeEvent};
 use bamboo_memory::ledger_store::{LedgerStore, RecordFilter};
-use bamboo_tickets::{Health, Principal, RequestKind, RequestStatus, Snapshot, WorkState};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 
 const MAX_ITEMS: usize = 16;
 const MAX_BYTES: usize = 8 * 1024;
 
-/// Ticket publications have a separate HostConditions::subscribe_tickets
-/// channel. Session messages and project activity are not personal signals.
 pub(super) fn changed(event: &ChangeEvent) -> bool {
     matches!(&event.event, AgentEvent::LedgerRecordChanged { change }
         if change.scope == LedgerScope::Global && change.project_key.is_none())
@@ -26,7 +19,6 @@ pub(super) fn changed(event: &ChangeEvent) -> bool {
 
 pub(super) async fn observe(
     ledger: &LedgerStore,
-    tickets: &TicketApplication,
     source: &Source,
     now: DateTime<Utc>,
 ) -> Result<Value, ()> {
@@ -37,19 +29,6 @@ pub(super) async fn observe(
                 .await
                 .map_err(|_| ())?;
             Ok(agenda(records.iter().map(|doc| &doc.record), now))
-        }
-        Source::Ticket { ticket_id } => {
-            let (service, authority) = tickets
-                .authority(Principal::Supervisor {
-                    session_id: DEFAULT_SUPERVISOR_SESSION_ID.into(),
-                })
-                .await
-                .map_err(|_| ())?;
-            let (_, board) = service.supervisor_snapshot(&authority).map_err(|_| ())?;
-            if service.health() != Health::Writable {
-                return Err(());
-            }
-            ticket(&board, ticket_id)
         }
         // Inbox evidence is supplied through the authenticated owner path.
         Source::Inbox => Err(()),
@@ -147,71 +126,6 @@ fn agenda<'a>(records: impl Iterator<Item = &'a LedgerRecord>, now: DateTime<Utc
     result["truncated"] = json!(partial || items.len() < total);
     result["items"] = Value::Array(items);
     result
-}
-
-fn ticket(board: &Snapshot, id: &str) -> Result<Value, ()> {
-    // outcome checks the exact ID, Work kind, binding, generation, contract
-    // and dependency inputs. A stale submission is never acceptance proof.
-    let outcome = board.outcome(id).ok_or(())?;
-    let work = outcome.work;
-    if work.state == WorkState::Accepted && !outcome.accepted {
-        // Never send a model an "accepted" label contradicted by its proof.
-        return Err(());
-    }
-    let expected_completion = work
-        .expected_completion_at
-        .as_deref()
-        .map(DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| ())?
-        .map(|at| at.with_timezone(&Utc));
-    let (title, blocked, shortened) = labels(
-        &work.contract.title,
-        work.blocked.as_ref().map(|block| block.reason.as_str()),
-    );
-    let mut open_questions = 0;
-    let mut open_approvals = 0;
-    let mut last_approval: Option<(u64, RequestStatus)> = None;
-    for request in board
-        .requests
-        .values()
-        .filter(|r| r.work_id == id && r.matches_work_revision(work))
-    {
-        match request.kind {
-            RequestKind::Question => {
-                open_questions += usize::from(request.status == RequestStatus::Open)
-            }
-            RequestKind::Approval { .. } => {
-                open_approvals += usize::from(request.status == RequestStatus::Open);
-                if last_approval.is_none_or(|(seq, _)| request.updated_seq > seq) {
-                    last_approval = Some((request.updated_seq, request.status));
-                }
-            }
-        }
-    }
-    // No request prompts, answers, action fingerprints, raw evidence,
-    // artifact paths or metadata belonging to other tickets.
-    Ok(json!({
-        "kind":"ticket", "ticket_id":id, "title":title, "state":work.state, "truncated":shortened,
-        "expected_completion_at":expected_completion, "priority":work.priority,
-        "generation":work.generation.to_string(), "contract_revision":work.contract_revision.to_string(),
-        "paused":work.paused, "archived":work.archived,
-        "blocked":work.state == WorkState::Blocked, "block_reason":blocked,
-        "dependencies_ready":board.dependencies_ready(work),
-        "open_questions":open_questions, "open_approvals":open_approvals,
-        "latest_approval_status":last_approval.map(|(_, status)| status),
-        "assignment_state":outcome.attempt.map(|a| a.state),
-        "process_stopped":outcome.attempt.map(|a| a.process_stopped),
-        "user_acceptance_required":work.contract.user_acceptance_required,
-        "accepted":outcome.accepted,
-        "submission":outcome.evidence.map(|s| json!({
-            "evidence_count":s.evidence.len(), "artifact_count":s.artifacts.len(),
-            "verification":s.artifact_verification.as_ref().map(|v| json!({
-                "status":v.status, "required_files":v.required_new_files.len(),
-                "missing_files":v.missing_new_files.len()
-            }))
-        }))
-    }))
 }
 
 /// A clock crossing a deadline is also a change, even if no record is

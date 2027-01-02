@@ -18,13 +18,20 @@ pub enum ConditionKind {
     TaskReady,
     TaskCompleted,
     ChildCompleted,
-    WorkerChanged,
+    /// Stored waits from the removed board may be decoded, never admitted.
+    #[serde(
+        alias = "worker_changed",
+        alias = "ticket_accepted",
+        alias = "ticket_changed",
+        alias = "approval_resolved",
+        alias = "question_answered",
+        alias = "artifact_verified",
+        alias = "report_passed"
+    )]
+    Retired,
     ProcessExited,
     ProcessSucceeded,
-    TicketAccepted,
-    TicketChanged,
-    ApprovalResolved,
-    QuestionAnswered,
+
     #[serde(alias = "change_created")]
     PrCreated,
     #[serde(alias = "checks_passed")]
@@ -34,8 +41,6 @@ pub enum ConditionKind {
     PrMerged,
     IssueClosed,
     DeploymentSucceeded,
-    ArtifactVerified,
-    ReportPassed,
 }
 
 impl ConditionKind {

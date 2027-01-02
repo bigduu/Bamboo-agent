@@ -869,7 +869,7 @@ mod tests {
         Arc::get_mut(&mut f.base).unwrap().names = Some(SKILLS);
         let mut strict = f.child.clone();
         strict.metadata.insert(
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
+            crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY.into(),
             "bounded-policy-fixture".into(),
         );
         let tools = f.tools(&strict, SKILLS, &[]);
@@ -1181,10 +1181,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(subagent.0.load(Ordering::SeqCst), 1);
-        for key in [
-            crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY,
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
-        ] {
+        {
+            let key = crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY;
             let mut strict = f.child.clone();
             strict.metadata.insert(key.into(), "fixture".into());
             let strict = f

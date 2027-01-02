@@ -68,30 +68,27 @@ use tokio::sync::RwLock;
 /// Keep member material and other private input out of stream warnings,
 /// repair details, and diagnostic records. Resolve aliases before logging.
 pub fn private_tool_arguments(name: &str) -> bool {
-    matches!(
-        canonical_tool_name(name).to_ascii_lowercase().as_str(),
-        "browser"
-            | "browser_eval"
-            | "session_message"
-            | "subagent"
-            | "read_assignment_brief"
-            | "session_coordination"
-            | "session_loop"
-            | "spawn_session"
-            | "spawnsession"
-            | "personal_ledger"
-            | "personal_followup"
-            | "ledger"
-            | "work_overview"
-            | "work_search"
-            | "work_inspect"
-            | "work_changes"
-            | "work_update"
-            | "work_dispatch"
-            | "work_review"
-            | "project_manager_work"
-            | "work_project_manager"
-    )
+    let name = canonical_tool_name(name).to_ascii_lowercase();
+    bamboo_domain::session::tool_authority::is_retired_work_tool(&name)
+        || matches!(
+            name.as_str(),
+            "browser"
+                | "browser_eval"
+                | "session_message"
+                | "subagent"
+                | "read_assignment_brief"
+                | "session_coordination"
+                | "session_loop"
+                | "spawn_session"
+                | "spawnsession"
+                | "personal_ledger"
+                | "personal_followup"
+                | "ticket_create"
+                | "ticket_get"
+                | "ticket_list"
+                | "ticket_followup"
+                | "ledger"
+        )
 }
 
 fn parse_warning_log_details<'a>(
@@ -820,11 +817,7 @@ impl BuiltinToolExecutor {
                                     .ok()?.iter().find_map(|(_, _, restriction)| permission_checker.hard_deny_reason(restriction))
                                     .map(|_| "Session reply denied by Host policy".into());
                             }
-                            if execution_name == "project_manager_work" {
-                                return crate::permission::tool_permissions::project_worker_restrictions(&args)
-                                    .ok()?.iter().find_map(|(_, _, restriction)| permission_checker.hard_deny_reason(restriction))
-                                    .map(|_| "Project Worker followup denied by Host policy".into());
-                            }
+
                             crate::permission::tool_permissions::framework_scoped_session_send_restriction(&args)
                                 .ok()
                                 .and_then(|(_, legacy)| permission_checker.hard_deny_reason(&legacy))

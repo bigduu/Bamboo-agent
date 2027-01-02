@@ -641,7 +641,7 @@ impl Drop for SessionLifecycleReadGuard {
 pub(crate) struct PeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
     pub(crate) child_steering_admission_matches: Option<bool>,
-    pub(crate) ticket_bound: bool,
+
     tree: Option<ActorTreeWriteGuard>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
@@ -3855,7 +3855,7 @@ impl SessionStoreV2 {
         let tree = self
             .acquire_actor_tree_write_guard(&source.root_actor_id)
             .await?;
-        let mut guard = PeerDeliveryGuard {
+        let guard = PeerDeliveryGuard {
             inbox_dir: self
                 .abs_path_from_rel(&if target.actor_id == target.root_actor_id {
                     Self::root_rel_path(&target.actor_id)
@@ -3864,7 +3864,7 @@ impl SessionStoreV2 {
                 })
                 .join("inbox"),
             child_steering_admission_matches: None,
-            ticket_bound: false,
+
             tree: Some(tree),
             sessions,
             _task: task,
@@ -3876,21 +3876,17 @@ impl SessionStoreV2 {
                 let session = self
                     .peer_delivery_session(&expected.actor_id, &expected.root_actor_id)
                     .await?;
-                // A Child may observe its parent before the owner binds a
-                // Ticket. Use the target read protected through Inbox commit.
-                if expected.actor_id == target.actor_id {
-                    if reply_to.is_some_and(|proof| {
+                // Check the target's reset receipt under the Inbox commit guard.
+                if expected.actor_id == target.actor_id
+                    && reply_to.is_some_and(|proof| {
                         session
                             .conversation_reset
                             .as_ref()
                             .and_then(|reset| reset.receipts.last())
                             .is_some_and(|receipt| proof.created_at <= receipt.reset_at)
-                    }) {
-                        return Err(denied());
-                    }
-                    guard.ticket_bound = session
-                        .metadata
-                        .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
+                    })
+                {
+                    return Err(denied());
                 }
                 bamboo_domain::ActorSession::from_session(&session).map_err_text(Error::other)?
             };

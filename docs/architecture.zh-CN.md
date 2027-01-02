@@ -2,7 +2,7 @@
 
 [English](./architecture.md) · [班布 README](../README.zh-CN.md)
 
-一次运行结束后，会话和 Work 还可以继续。班布分别保存会话历史、运行状态和 Work 记录。你可以回到原会话，也可以重新指派 Work，沿用已有的目标和验收条件。
+Bamboo 保存会话历史和运行状态。Dubhive 保存工单和验收记录。更换执行会话不会改变工单归属。
 
 ## 运行入口
 
@@ -68,19 +68,17 @@ flowchart TD
 
 记忆查询使用会话已保存的项目和分组归属。切换工作目录时仍沿用这个范围，查到的内容作为工具结果交给模型。[记忆归属与范围](../crates/infra/bamboo-skills/assets/bamboo-manual/references/memory.md#ownership-and-scope) · [项目标识](./project-identity.md#project-and-workspace) · [简牍](https://github.com/bigduu/Jiandu)
 
-## Supervisor、Work 与执行
+## Dubhive 与执行会话
 
 ```mermaid
 flowchart TD
-    User["用户 · 提出目标和审批"] --> Supervisor["Supervisor · 计划、分派、核验"]
-    Supervisor -->|请求派发| Host["Bamboo 宿主 · 检查权限"]
-    Policy["编排策略 · 派发与并行限制"] --> Host
-    Host <-->|Work 操作与记录| Ledger["Work 记录 · 目标、指派、提交、验收"]
-    Host <-->|启动工作 / 收到证据| Session["执行会话 · 自己的工具和权限"]
-    User -.->|需要时批准| Session
+    Lotus -->|打开看板| Hub[Dubhive Hub]
+    User[用户] -->|指派和验收| Hub
+    Hub <-->|派发任务和接收结果| Client[已配对的 Dubhive Client]
+    Client <-->|ACP| Bamboo[Bamboo 执行会话]
 ```
 
-同一个 Work 可以重新指派，执行会话换了，任务目标和验收条件仍在。用户可以在执行时审批工具，交付后再决定是否验收。[Supervisor 职责](./supervisor-identity.md#model-role-and-thinking-mode) · [Work 操作](./guides/TICKET_CONTROLS.md) · [Work 记录](../crates/infra/bamboo-tickets/src/lib.rs) · [编排策略](../crates/engine/bamboo-orchestration/src/lib.rs)
+在 Dubhive 中验收或要求返工。Bamboo 的工具权限只约束执行会话。删除会话或更换个人助理不需要进行工单交接。
 
 ## 子代理的运行位置
 
