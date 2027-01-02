@@ -55,10 +55,20 @@ struct LiveActivation {
 }
 
 impl TerminalRecoveryVersion {
-    /// A successful inspection can only be parked if lease expiry cannot
-    /// make the same physical files eligible for recovery later.
+    /// Whether time alone can no longer make this version eligible.
     pub fn is_quiescent(&self) -> bool {
         self.live_activation.is_none()
+    }
+
+    /// After a successful inspection, an unchanged live lease needs another
+    /// look at expiry. An expired lease alone cannot prove a terminal outcome.
+    pub fn recheck_at(&self, inspected_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let expiry = self.live_activation.as_ref()?.lease_expires_at;
+        Some(if expiry > inspected_at {
+            expiry
+        } else {
+            inspected_at + chrono::Duration::seconds(60)
+        })
     }
 
     /// Only a scheduling hint for an already blocked, unchanged Root. The
@@ -223,4 +233,26 @@ async fn recovery_file_version(path: &Path) -> Option<Option<FileVersion>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
         _ => None,
     }
+}
+
+#[test]
+fn live_recovery_waits_for_expiry_then_uses_bounded_retry() {
+    let now = Utc::now();
+    let expiry = now + chrono::Duration::minutes(5);
+    let mut version = TerminalRecoveryVersion {
+        directory: PathBuf::new(),
+        created_at: now,
+        files: [None; 9],
+        live_activation: Some(LiveActivation {
+            metadata_version: 1,
+            lease_expires_at: expiry,
+        }),
+    };
+    assert_eq!(version.recheck_at(now), Some(expiry));
+    let retry = chrono::Duration::seconds(60);
+    assert_eq!(version.recheck_at(expiry), Some(expiry + retry));
+    let late = expiry + chrono::Duration::hours(1);
+    assert_eq!(version.recheck_at(late), Some(late + retry));
+    version.live_activation = None;
+    assert_eq!(version.recheck_at(late), None);
 }
