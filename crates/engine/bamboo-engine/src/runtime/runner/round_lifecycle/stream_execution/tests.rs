@@ -4464,11 +4464,9 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(wire
         .iter()
         .any(|message| message.content == "Check its progress."));
-    let mut policies = wire.iter().filter(|message| {
-        message
-            .content
-            .contains("Supervisor delegation-first policy")
-    });
+    let mut policies = wire
+        .iter()
+        .filter(|message| message.content.contains("Dubhive manages tickets"));
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
     assert!(policy.content.contains("Personal Bot"));
@@ -4477,10 +4475,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
         .contains("Keep personal requests here by default"));
     assert!(policy
         .content
-        .contains("Do not poll the same assignment across tool rounds or turns"));
+        .contains("Never run a parallel board, poll agents"));
     assert!(policy
         .content
-        .contains("end the turn quietly without recapping unchanged progress"));
+        .contains("Only the designated reviewer or user can accept delivery"));
     let anthropic = bamboo_llm::providers::anthropic::build_anthropic_request_with_cache(
         &wire,
         &[],
@@ -4493,7 +4491,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     );
     assert!(anthropic["messages"]
         .to_string()
-        .contains("Prefer Tickets for authorized deliverables"));
+        .contains("use ticket_create once"));
     assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();

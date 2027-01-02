@@ -7632,9 +7632,7 @@ mod tests {
             assert_eq!(
                 messages
                     .iter()
-                    .filter(|message| message
-                        .content
-                        .contains("Supervisor delegation-first policy"))
+                    .filter(|message| message.content.contains("Dubhive manages tickets"))
                     .count(),
                 1,
                 "the stable policy appears exactly once across discovery"

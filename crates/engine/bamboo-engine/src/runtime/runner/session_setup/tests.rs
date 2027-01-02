@@ -1837,9 +1837,13 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         let role =
             super::prompt_envelope::build_root_orchestration_context_block(&supervisor, false)
                 .expect("Supervisor role context");
+        assert!(role.content.contains("Dubhive manages tickets"));
+        assert!(role.content.contains("use ticket_create once"));
+        assert!(role.content.contains("First call ticket_list"));
         assert!(role
             .content
-            .contains("Delegate execution, including simple implementation tasks"));
+            .contains("For requested updates use ticket_get"));
+        assert!(!role.content.contains("personal_dubhive"));
     }
     let config = crate::runtime::config::AgentLoopConfig {
         disabled_tools: ["SubAgent".into()].into(),
