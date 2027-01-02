@@ -38,6 +38,8 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 默认 Supervisor 可以协调当前用户在本实例中的项目和会话。执行会话各自使用自己的工具和权限。你可以查看待审批项，追问缺失的证据，再决定是否验收。
 
+对已保存的只读任务图，可用 `ready_from.verify_results` 开启自动核验。每项只设一条标准，例如 `exact=42` 要求结果严格等于 42，`sum_i64` 要求结果等于直接前置项的整数之和。结果到齐后，只有自身和所有前置项均通过的任务才会自动完成。不符项和依赖它的任务留给经理处理。全部通过后，Host 才会报告整体验收成功。
+
 **[动手体验分工与审批](https://bigduu.github.io/Pavilion/tour/?lang=zh)** · 在浏览器模拟环境中分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。
 
 [打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)

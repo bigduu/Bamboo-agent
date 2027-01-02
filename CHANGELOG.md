@@ -34,6 +34,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Let owners opt a project goal into time-limited, read-only monitoring
   after a standalone server restarts. A paired device can check the latest
   result or revoke consent. Dispatch still requires manual resume (#5373).
+- Keep verified prerequisites complete when a read-only Goal fails a later
+  check. The Manager can correct the remaining items without resubmitting
+  those results (#5596).
 - Let a new local member with an explicit project or global profile assign
   an inspection to a built-in explorer or reviewer and wait for its result.
   The inspector gets a subset of the member's file tools. Both keep their

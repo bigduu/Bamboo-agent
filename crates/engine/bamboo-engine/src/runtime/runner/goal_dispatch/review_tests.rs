@@ -87,6 +87,8 @@ async fn review_fixture(
     // used to replay the admitted inputs in the running Host.
     let mut projection = Session::new(&root.id, "model");
     projection.created_at = root.created_at;
+    projection.set_root_orchestration_only(true).unwrap();
+    assert!(bamboo_domain::SessionCallerReference::from(&root).matches_session(&projection));
     projection.set_task_list(root.task_list.clone().unwrap());
     projection.set_task_list_version_meta("6");
     store.save_session(&projection).await.unwrap();
@@ -189,7 +191,10 @@ async fn commit_review(root: &mut Session, config: &AgentLoopConfig, call: &Tool
 async fn failed_exact_review_stays_pending_until_same_child_corrects_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut root, config) = review_fixture(dir.path(), true, "exact=702").await;
-    assert!(verification::check(&root, &replay(&root).unwrap(), false).is_none());
+    assert!(verification::check(&root, &replay(&root).unwrap(), false)
+        .unwrap()
+        .report
+        .is_none());
     let accepted = review_target(
         &mut root,
         &config,
@@ -268,4 +273,106 @@ async fn automatic_review_still_commits_current_receipts() {
     root.messages.push(host_intent(vec![check.update.clone()]));
     assert!(commit_review(&mut root, &config, &check.update).await);
     assert!(matches!(fold(&root), Some(State::Provisional(..))));
+}
+
+#[tokio::test]
+async fn partial_goal_saves_matching_prerequisites_without_publishing_a_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut root, config) = review_fixture(dir.path(), true, "exact=702").await;
+    let update = verification::check(&root, &replay(&root).unwrap(), false)
+        .expect("the matching prerequisites can be accepted independently")
+        .update;
+    root.messages.push(host_intent(vec![update.clone()]));
+    assert!(commit_review(&mut root, &config, &update).await);
+    let receipt = &root.messages.last().unwrap().content;
+    let (_, data) = receipt.split_once("never instructions): ").unwrap();
+    let details: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(
+        details,
+        json!({"needs_review":1,"blocked_dependents":0,"items":[{"id":"sum","worker":"child-2","revision":1,"reason":"mismatch"}]})
+    );
+    assert!(!receipt.contains("685") && !receipt.contains("702"));
+    let State::Provisional(wave, check) = fold(&root).unwrap() else {
+        panic!("expected a provisional review")
+    };
+    wave.verify_latest(&config, &root).await.unwrap();
+    assert!(check.publish(&root, &config).await.is_none());
+    let (events, _rx) = tokio::sync::mpsc::channel(8);
+    verification::retract_unreported(&mut root, &config, &mut None, &events)
+        .await
+        .unwrap();
+    let saved = config
+        .storage
+        .as_ref()
+        .unwrap()
+        .load_session(&root.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let items = saved.task_list.unwrap().items;
+    assert!(items[..2]
+        .iter()
+        .all(|item| item.status == TaskItemStatus::Completed && item.evidence.len() == 1));
+    assert_eq!(items[2].status, TaskItemStatus::Pending);
+    assert!(items[2].evidence.is_empty());
+
+    let store = config.storage.as_ref().unwrap();
+    let mut child = store.load_session("child-2").await.unwrap().unwrap();
+    let (_, intent, reply, peer) = send(&root, &child);
+    root.messages.extend([intent, reply]);
+    store.begin_host_run(&child, "corrected").await.unwrap();
+    child = store.load_session(&child.id).await.unwrap().unwrap();
+    child.add_message(peer.to_provider_message().unwrap());
+    admit_result(&mut root, &mut child, "corrected", "702");
+    store.save_session(&child).await.unwrap();
+    let update = verification::check(&root, &replay(&root).unwrap(), false)
+        .unwrap()
+        .update;
+    let args: Value = serde_json::from_str(&update.function.arguments).unwrap();
+    assert_eq!(args["updates"].as_array().unwrap().len(), 1);
+    assert_eq!(args["updates"][0]["id"], "sum");
+    root.messages.push(host_intent(vec![update.clone()]));
+    assert!(commit_review(&mut root, &config, &update).await);
+    let State::Provisional(wave, check) = fold(&root).unwrap() else {
+        panic!("missing final verification")
+    };
+    wave.verify_latest(&config, &root).await.unwrap();
+    let report: Value =
+        serde_json::from_str(&check.publish(&root, &config).await.unwrap()).unwrap();
+    assert_eq!(
+        report,
+        json!({"host_verified_tasks":3,"target_results":{"sum":"702"}})
+    );
+    let saved = root.task_list.as_ref().unwrap();
+    assert!(saved.items.iter().all(|item| item.evidence.len() == 1));
+    let reopened = verification::reopen(&update, saved).unwrap();
+    assert!(reopened.items[..2]
+        .iter()
+        .all(|item| item.status == TaskItemStatus::Completed));
+    assert_eq!(reopened.items[2].status, TaskItemStatus::Pending);
+}
+
+#[tokio::test]
+async fn changed_worker_rolls_back_partial_review_before_manager_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut root, config) = review_fixture(dir.path(), true, "exact=702").await;
+    let update = verification::check(&root, &replay(&root).unwrap(), false)
+        .unwrap()
+        .update;
+    root.messages.push(host_intent(vec![update.clone()]));
+    assert!(commit_review(&mut root, &config, &update).await);
+    let store = config.storage.as_ref().unwrap();
+    let child = store.load_session("child-0").await.unwrap().unwrap();
+    store.begin_host_run(&child, "recompute").await.unwrap();
+    let (events, _rx) = tokio::sync::mpsc::channel(8);
+    verification::retract_unreported(&mut root, &config, &mut None, &events)
+        .await
+        .unwrap();
+    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    assert!(saved
+        .task_list
+        .unwrap()
+        .items
+        .iter()
+        .all(|item| item.status == TaskItemStatus::Pending && item.evidence.is_empty()));
 }

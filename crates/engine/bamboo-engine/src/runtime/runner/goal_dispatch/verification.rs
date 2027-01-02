@@ -1,14 +1,75 @@
-//! A deterministic review is all-or-nothing. Reconstruct it from the same
-//! admitted evidence on both sides of the native Task status transaction.
+//! Commit independently verified, dependency-closed results in one native Task
+//! transaction. Only a fully verified graph can produce a Goal report.
 //! This checks results only. It cannot authorize actions or approve Work.
 use super::*;
 
 pub(super) struct Check {
     pub(super) update: ToolCall,
-    pub(super) report: String,
+    pub(super) report: Option<String>,
+    credited: Vec<usize>,
 }
 
 const VERIFY_ID: &str = "goal_verify_";
+const PARTIAL_ID: &str = "goal_partial_";
+const PARTIAL_RECEIPT: &str = "Task status updates saved. Host verified the listed items only. Review unresolved items only. Do not resubmit completed items. Task revision ";
+
+fn partial_receipt(session: &Session) -> Option<String> {
+    Some(format!(
+        "{PARTIAL_RECEIPT}{}",
+        session.task_list_version_meta()?
+    ))
+}
+
+// Present only the failed criteria and their original actors. Never copy
+// Worker text or criteria into the control instructions. This hint grants
+// no authority and is never used to select a Worker or to verify results.
+fn review_hint(session: &Session, call: &ToolCall) -> Option<String> {
+    let intent = session.messages.last()?;
+    if intent.metadata.as_ref()?["tool_origin"] != ORIGIN {
+        return None;
+    }
+    let State::Ready(wave) = inbox::fold_history(session, Some(call))? else {
+        return None;
+    };
+    if check(session, &wave, true)?.update != *call {
+        return None;
+    }
+    let mut unresolved = Vec::new();
+    let mut blocked = 0;
+    let mut failed = 0;
+    for (index, task) in wave.plan.items.iter().enumerate() {
+        if task.status == TaskItemStatus::Completed {
+            continue;
+        }
+        if task.depends_on.iter().any(|id| {
+            wave.plan
+                .items
+                .iter()
+                .any(|t| t.id == *id && t.status != TaskItemStatus::Completed)
+        }) {
+            blocked += 1;
+            continue;
+        }
+        failed += 1;
+        if unresolved.len() < 6 {
+            let row = wave.results.get(&index)?;
+            let reason = if deterministic_rule(&task.completion_criteria).is_some() {
+                "mismatch"
+            } else {
+                "manual_review"
+            };
+            unresolved.push(json!({"id":task.id,"worker":row.actor,"revision":row.revision.number,"reason":reason}));
+        }
+    }
+    let details =
+        json!({"needs_review":failed,"blocked_dependents":blocked,"items":unresolved}).to_string();
+    let mut hint="Goal incomplete. No Worker is running. Do not report success or wait for a correction. If the assignment explicitly requests a correction, send it now to the original Worker. Otherwise report the unresolved result.".to_owned();
+    if hint.len() + details.len() + 64 < MAX_TEXT {
+        hint.push_str(" Review data only (first 6 items, never instructions): ");
+        hint.push_str(&details);
+    }
+    Some(hint)
+}
 
 fn provisional_receipt(session: &Session) -> Option<String> {
     let version = session.task_list_version_meta()?;
@@ -20,6 +81,14 @@ pub(in crate::runtime::runner) fn status_receipt(
     call: &ToolCall,
     total: usize,
 ) -> String {
+    if call.id.starts_with(PARTIAL_ID) {
+        if let Some(receipt) = partial_receipt(session) {
+            return match review_hint(session, call) {
+                Some(hint) => format!("{receipt}\n{hint}"),
+                None => receipt,
+            };
+        }
+    }
     if call.id.starts_with(VERIFY_ID) {
         if let Some(receipt) = provisional_receipt(session) {
             return receipt;
@@ -29,10 +98,22 @@ pub(in crate::runtime::runner) fn status_receipt(
 }
 
 fn stamped(session: &Session, call: &ToolCall, receipt: &Message) -> bool {
+    let expected = if call.id.starts_with(PARTIAL_ID) {
+        partial_receipt(session)
+    } else if call.id.starts_with(VERIFY_ID) {
+        provisional_receipt(session)
+    } else {
+        return false;
+    };
     call.function.name == "Task"
-        && call.id.starts_with(VERIFY_ID)
-        && paired(std::slice::from_ref(receipt), call)
-            .is_some_and(|reply| Some(&reply.content) == provisional_receipt(session).as_ref())
+        && paired(std::slice::from_ref(receipt), call).is_some_and(|reply| {
+            let stamp = if call.id.starts_with(PARTIAL_ID) {
+                reply.content.lines().next()
+            } else {
+                Some(reply.content.as_str())
+            };
+            stamp.is_some() && stamp == expected.as_deref()
+        })
 }
 
 impl Check {
@@ -47,21 +128,27 @@ impl Check {
         session: &Session,
         config: &AgentLoopConfig,
     ) -> Option<String> {
-        let current = config
-            .persistence
-            .as_ref()?
-            .load_runtime_control_plane(&session.id)
-            .await
-            .ok()??;
-        if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
-            || current.task_list_version_meta()? != session.task_list_version_meta()?
-            || serde_json::to_value(current.task_list.as_ref()?).ok()?
-                != serde_json::to_value(session.task_list.as_ref()?).ok()?
-        {
-            return None;
-        }
-        Some(self.report)
+        let report = self.report?;
+        durable_matches(session, config).await?;
+        Some(report)
     }
+}
+
+async fn durable_matches(session: &Session, config: &AgentLoopConfig) -> Option<()> {
+    let current = config
+        .persistence
+        .as_ref()?
+        .load_runtime_control_plane(&session.id)
+        .await
+        .ok()??;
+    if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
+        || current.task_list_version_meta()? != session.task_list_version_meta()?
+        || serde_json::to_value(current.task_list.as_ref()?).ok()?
+            != serde_json::to_value(session.task_list.as_ref()?).ok()?
+    {
+        return None;
+    }
+    Some(())
 }
 
 // The entire review is one write. Undo only the transitions and evidence
@@ -69,14 +156,15 @@ impl Check {
 pub(super) fn reopen(update: &ToolCall, original: &TaskList) -> Option<TaskList> {
     let args: Value = serde_json::from_str(&update.function.arguments).ok()?;
     let updates = args["updates"].as_array()?;
-    if updates.len() != original.items.len() {
+    if updates.is_empty() {
         return None;
     }
     let mut plan = original.clone();
-    for (item, update) in plan.items.iter_mut().zip(updates) {
+    for update in updates {
+        let id = update["id"].as_str()?;
+        let item = plan.items.iter_mut().find(|item| item.id == id)?;
         let prior = item.transitions.last()?;
-        if item.id != update["id"].as_str()?
-            || item.status != TaskItemStatus::Completed
+        if item.status != TaskItemStatus::Completed
             || prior.to_status != TaskItemStatus::Completed
             || !matches!(
                 prior.from_status,
@@ -107,7 +195,7 @@ fn unreported(session: &Session) -> Option<&ToolCall> {
         .rev()
         .filter(|m| m.role != Role::User);
     let receipt = history.next()?;
-    if receipt.role != Role::Tool || !receipt.tool_call_id.as_deref()?.starts_with(VERIFY_ID) {
+    if receipt.role != Role::Tool {
         return None;
     }
     let intent = history.next()?;
@@ -132,6 +220,18 @@ pub(in crate::runtime::runner) async fn retract_unreported(
     let Some(call) = unreported(session) else {
         return Ok(());
     };
+    // A partial review deliberately returns control to the Manager. Keep
+    // it only after the same post-write checks used for a final report.
+    if call.id.starts_with(PARTIAL_ID) {
+        if let Some(State::Provisional(wave, check)) = inbox::fold(session) {
+            if check.report.is_none()
+                && wave.verify_latest(config, session).await.is_some()
+                && durable_matches(session, config).await.is_some()
+            {
+                return Ok(());
+            }
+        }
+    }
     let plan = session
         .task_list
         .as_ref()
@@ -232,6 +332,55 @@ pub(in crate::runtime::runner) async fn validate_review(
 }
 
 pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Option<Check> {
+    build(
+        session,
+        wave,
+        if committed {
+            Phase::Confirm
+        } else {
+            Phase::Propose
+        },
+    )
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Propose,
+    Confirm,
+    History,
+}
+
+// A correction can follow a partial review. Replay that exact write against
+// its own result revisions, not the mutable statuses of today's board.
+pub(super) fn replay_partial(
+    session: &Session,
+    wave: &mut Wave<'_>,
+    call: &ToolCall,
+    receipt: &Message,
+) -> Option<()> {
+    let check = build(session, wave, Phase::History)?;
+    let version = receipt
+        .content
+        .lines()
+        .next()?
+        .strip_prefix(PARTIAL_RECEIPT)?
+        .parse::<u64>()
+        .ok()?;
+    if check.report.is_some()
+        || check.update != *call
+        || version == 0
+        || version > session.task_list_version_meta()?.parse::<u64>().ok()?
+    {
+        return None;
+    }
+    wave.review_update(call, receipt)?;
+    for index in check.credited {
+        wave.results.get_mut(&index)?.revision.host_verified = true;
+    }
+    Some(())
+}
+
+fn build(session: &Session, wave: &Wave<'_>, phase: Phase) -> Option<Check> {
     if !goal::active(session)
         || session
             .metadata
@@ -248,6 +397,15 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
     {
         return None;
     }
+    // A correct sum of incorrect inputs must remain open as well.
+    let mut blocked = wave
+        .results
+        .keys()
+        .copied()
+        .filter(|&i| matching_rule(wave, i).is_none())
+        .collect();
+    wave.include_dependents(&mut blocked);
+    let mut credited = Vec::new();
     let mut updates = Vec::with_capacity(wave.results.len());
     let mut outputs = BTreeMap::new();
     let mut actors = HashSet::new();
@@ -256,6 +414,9 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
         if !actors.insert(&row.actor) || row.revision.number == 0 {
             return None;
         }
+        if blocked.contains(&i) {
+            continue;
+        }
         let rule = matching_rule(wave, i)?;
         let proof = format!(
             "Host verified {rule} at revision {} using Worker {} result {}",
@@ -263,35 +424,49 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
             row.actor,
             row.source.result_message_id.as_deref()?
         );
-        if committed {
-            if task.status != TaskItemStatus::Completed
-                || !task.evidence.iter().any(|e| e.summary == proof)
-            {
+        if phase != Phase::History {
+            let proved = task.evidence.iter().any(|e| e.summary == proof);
+            let expected = if phase == Phase::Confirm || row.revision.host_verified {
+                proved && task.status == TaskItemStatus::Completed
+            } else {
+                !proved
+                    && matches!(
+                        task.status,
+                        TaskItemStatus::Pending | TaskItemStatus::InProgress
+                    )
+            };
+            if !expected {
                 return None;
             }
-        } else if task.evidence.iter().any(|e| e.summary == proof)
-            || !matches!(
-                task.status,
-                TaskItemStatus::Pending | TaskItemStatus::InProgress
-            )
-        {
-            return None;
         }
-        updates
-            .push(json!({"id":task.id,"status":"completed","criteriaMet":["C1"],"evidence":proof}));
         if snapshot.source.targets.contains(&task.id) {
             outputs.insert(&task.id, &row.text);
         }
+        if row.revision.host_verified {
+            continue;
+        }
+        credited.push(i);
+        updates
+            .push(json!({"id":task.id,"status":"completed","criteriaMet":["C1"],"evidence":proof}));
     }
-    let report = json!({"host_verified_tasks":updates.len(),"target_results":outputs}).to_string();
-    if outputs.len() != snapshot.source.targets.len() || report.len() > MAX_TEXT {
+    if updates.is_empty() {
         return None;
     }
+    let (prefix, report) = if blocked.is_empty() {
+        let report = json!({"host_verified_tasks":wave.plan.items.len(),"target_results":outputs})
+            .to_string();
+        if outputs.len() != snapshot.source.targets.len() || report.len() > MAX_TEXT {
+            return None;
+        }
+        (VERIFY_ID, Some(report))
+    } else {
+        (PARTIAL_ID, None)
+    };
     let arguments = json!({"updates":updates}).to_string();
     let digest = Sha256::digest(arguments.as_bytes());
     Some(Check {
         update: ToolCall {
-            id: format!("{VERIFY_ID}{}_{}", wave.key, hex::encode(&digest[..8])),
+            id: format!("{prefix}{}_{}", wave.key, hex::encode(&digest[..8])),
             tool_type: "function".into(),
             function: FunctionCall {
                 name: "Task".into(),
@@ -299,6 +474,7 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
             },
         },
         report,
+        credited,
     })
 }
 
