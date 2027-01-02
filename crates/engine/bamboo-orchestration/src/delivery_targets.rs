@@ -464,6 +464,80 @@ mod tests {
         assert_eq!(pending(&s)[0].request, check(2, "second"));
     }
 
+    fn confirm_checks(s: &mut Session, now: DateTime<Utc>) {
+        for id in ["build", "test"] {
+            let check: ConditionWait = serde_json::from_value(json!({
+                "delivery":true,"delivery_task":"ship","deadline_ms":15000,
+                "delivery_v3":{"id":id,"revision":1,"source":{"provider":"host"}},
+                "conditions":[{"kind":"process_succeeded","target":id}]
+            }))
+            .unwrap();
+            register(s, &check, now).unwrap();
+            let receipt =
+                crate::conditions::decision(&check, vec![Observation::Satisfied], now, false)
+                    .unwrap();
+            record(s, receipt).unwrap();
+        }
+    }
+
+    #[test]
+    fn confirmed_checks_identify_the_unfinished_delivery_task_once() {
+        let now = Utc::now();
+        let mut s = root(now);
+        s.set_last_run_status("completed");
+        s.task_list.as_mut().unwrap().items[0].completion_criteria = vec!["verify release".into()];
+        confirm_checks(&mut s, now);
+        let assess = |s: &Session| {
+            crate::status::assess_targets(s, now, Binding::Current, &[Binding::Current; 2])
+        };
+        let pending = assess(&s);
+        assert!(pending.open);
+        let view = pending.snapshot;
+        assert_eq!(view["delivery_status"], "completed_with_open_loops");
+        assert_eq!(view["delivery_targets"][0]["satisfied"], true);
+        assert_eq!(view["delivery_targets"][1]["satisfied"], true);
+        assert_eq!(view["pending_delivery_tasks"], json!(["ship"]));
+        let partial = crate::status::checked_targets(
+            &s,
+            now,
+            Binding::Current,
+            &[Binding::Unavailable, Binding::Current],
+        );
+        assert_eq!(partial["delivery_targets"][0]["satisfied"], false);
+        assert_eq!(partial["pending_delivery_tasks"], json!(["ship"]));
+        let stale = crate::status::assess_targets(
+            &s,
+            now + VALID_FOR,
+            Binding::Current,
+            &[Binding::Current; 2],
+        );
+        assert!(stale.open);
+        assert!(stale.snapshot.get("pending_delivery_tasks").is_none());
+        s.task_list.as_mut().unwrap().items[0].status = bamboo_domain::TaskItemStatus::Completed;
+        let done = assess(&s);
+        assert!(!done.open);
+        assert_eq!(done.snapshot["delivery_status"], "verified");
+        assert!(done.snapshot.get("pending_delivery_tasks").is_none());
+    }
+
+    #[test]
+    fn confirmed_checks_still_wait_for_the_delivery_group_children() {
+        let now = Utc::now();
+        let mut s = root(now);
+        let items = &mut s.task_list.as_mut().unwrap().items;
+        items[0].status = bamboo_domain::TaskItemStatus::Completed;
+        items.push(TaskItem {
+            id: "publish".into(),
+            parent_id: Some("ship".into()),
+            ..Default::default()
+        });
+        confirm_checks(&mut s, now);
+        let view =
+            crate::status::checked_targets(&s, now, Binding::Current, &[Binding::Current; 2]);
+        assert_eq!(view["delivery_status"], "awaiting_evidence");
+        assert_eq!(view["pending_delivery_tasks"], json!(["ship"]));
+    }
+
     fn mr(instance: &str, id: &str) -> ConditionWait {
         serde_json::from_value(json!({
             "delivery":true,"delivery_task":"ship","deadline_ms":60000,"repository":"org/mobile/app",
