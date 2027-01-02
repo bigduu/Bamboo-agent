@@ -503,7 +503,8 @@ mod tests {
             .await
             .unwrap();
         let granted = list(&state, &caller, Some(&tracked.id), false).await;
-        assert_eq!(granted["targets"][0]["can_send"], false, "{granted}");
+        assert_eq!(granted["targets"][0]["session_id"], tracked.id);
+        assert_eq!(granted["targets"][0]["can_send"], true, "{granted}");
         registrations.last_mut().unwrap().begin_finalization().await;
         let scoped = list(&state, &caller, None, false).await;
         assert_eq!(scoped["targets"][0]["session_id"], peer.id);
