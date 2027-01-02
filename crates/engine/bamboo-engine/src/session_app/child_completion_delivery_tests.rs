@@ -67,11 +67,7 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
     let (store, inbox, coordinator, _, _) =
         open_completion_inbox_fixture(temp.path(), Default::default()).await;
     let host: Arc<dyn HostConditions> = Arc::new(Host);
-    let coordinator = Arc::new(
-        (*coordinator)
-            .clone()
-            .with_conditions(Arc::downgrade(&host)),
-    );
+    let coordinator = Arc::new((*coordinator).clone().with_conditions(host));
     assert!(coordinator.supports_delivery_watch());
     assert_eq!(
         store.delivery_watch_candidates().await.unwrap(),
@@ -283,9 +279,7 @@ async fn flapping_conditions_back_off_and_time_out_with_the_last_sample() {
     let (_temp, store, _inbox, coordinator, _, _) = completion_inbox_fixture().await;
     let checks = Arc::new(AlternatingChecks::default());
     let host: Arc<dyn HostConditions> = checks.clone();
-    let coordinator = (*coordinator)
-        .clone()
-        .with_conditions(Arc::downgrade(&host));
+    let coordinator = (*coordinator).clone().with_conditions(host);
     let mut session = Session::new("flapping-checks", "model");
     let wait = ConditionSuspension {
         request: serde_json::from_value(serde_json::json!({

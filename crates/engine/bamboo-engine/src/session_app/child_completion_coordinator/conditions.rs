@@ -81,7 +81,7 @@ pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]
 }
 
 impl ChildCompletionCoordinator {
-    pub fn with_conditions(mut self, host: Weak<dyn HostConditions>) -> Self {
+    pub fn with_conditions(mut self, host: Arc<dyn HostConditions>) -> Self {
         self.conditions = Some(host);
         self
     }
@@ -137,7 +137,7 @@ impl ChildCompletionCoordinator {
             };
             observations.push(value);
         }
-        if let Some(host) = self.conditions.as_ref().and_then(Weak::upgrade) {
+        if let Some(host) = self.conditions.as_ref() {
             host.observe(session, wait, &mut observations, &mut evidence)
                 .await;
         }

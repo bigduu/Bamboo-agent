@@ -1470,7 +1470,7 @@ pub struct HeadlessRunDeadlineBinding {
 
 #[derive(Clone)]
 pub struct ChildCompletionCoordinator {
-    conditions: Option<Weak<dyn HostConditions>>,
+    conditions: Option<Arc<dyn HostConditions>>,
     delivery_watches: Arc<parking_lot::Mutex<HashSet<String>>>,
     delivery_slots: Arc<tokio::sync::Semaphore>,
     storage: Arc<dyn Storage>,
@@ -5303,7 +5303,7 @@ impl BashResumeHook for ChildCompletionCoordinator {
         self.start_delivery_watch(session, wait);
     }
     fn condition_host(&self) -> Option<Arc<dyn HostConditions>> {
-        self.conditions.as_ref().and_then(Weak::upgrade)
+        self.conditions.clone()
     }
     fn supports_conditions(&self) -> bool {
         true

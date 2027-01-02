@@ -1171,7 +1171,10 @@ impl AppState {
                 data_dir.clone(),
                 Some(account_sink.inbox()),
             )
-            .with_root_account_sink(account_sink.clone()),
+            .with_root_account_sink(account_sink.clone())
+            .with_conditions(Arc::new(
+                crate::handlers::agent::worktrees::delivery::ForgeConditions,
+            )),
         );
         let host_spawner = Arc::downgrade(&child_completion_coordinator);
         session_activation_router
@@ -2115,6 +2118,18 @@ fn parse_external_broker_snapshot(
     }
     cfg.hydrate_credential_from_store(data_dir)?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn host_keeps_forge_conditions_for_ordinary_session_waits() {
+    use bamboo_engine::BashResumeHook;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::for_test(home.path()).await;
+    let coordinator = &state.child_completion_coordinator;
+    assert!(coordinator.supports_conditions());
+    assert!(coordinator.condition_host().is_some());
 }
 
 #[cfg(test)]
