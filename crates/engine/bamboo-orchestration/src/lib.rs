@@ -54,7 +54,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub mod ready_recovery;
+mod ready_status;
 use ready_recovery::{ReadyRecovery, RetryContext, RetryGate, RetryPermit};
+use ready_status::AdmissionPass;
+pub use ready_status::{ReadyAdmissionIssue, ReadyPolicyObserver, ReadyPolicyStatus};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_WAKE_INTERVAL: Duration = Duration::from_millis(100);
@@ -283,6 +286,7 @@ struct InstalledPolicy {
     revoked: CancellationToken,
     failures: BTreeMap<String, u8>,
     stopped: BTreeMap<String, ReadyReconcile>,
+    admission_issues: Option<Vec<ReadyAdmissionIssue>>,
 }
 
 struct Worker {
@@ -320,11 +324,7 @@ impl ReadyWorkScheduler {
     /// Permission observation only; it proves no execution or progress. Never
     /// wait behind queue backpressure: an owner must still be able to revoke.
     pub fn policy_is_active(&self) -> Option<bool> {
-        self.state.try_lock().ok().map(|state| {
-            state.as_ref().is_some_and(|installed| {
-                !installed.revoked.is_cancelled() && Instant::now() < installed.expires
-            })
-        })
+        self.policy_status(None).map(|status| status.active)
     }
 
     /// Host-only retry metadata; installing this store does not install a policy.
@@ -373,6 +373,15 @@ impl ReadyWorkScheduler {
     }
 
     pub async fn install(&self, host: &dyn ReadyWorkHost, policy: ReadyWorkPolicy) -> Result<()> {
+        self.install_observed(host, policy).await.map(drop)
+    }
+
+    /// Install with an observation handle that does not keep the grant alive.
+    pub async fn install_observed(
+        &self,
+        host: &dyn ReadyWorkHost,
+        policy: ReadyWorkPolicy,
+    ) -> Result<ReadyPolicyObserver> {
         let mut work_ids = BTreeSet::new();
         if !(1..=3).contains(&policy.capacity)
             || policy.grants.is_empty()
@@ -421,10 +430,13 @@ impl ReadyWorkScheduler {
             _ = revoked.cancelled() => return Err(installation_revoked()),
             result = validation => result?,
         };
+        let policy = Arc::new(policy);
+        let observer = ReadyPolicyObserver(Arc::downgrade(&policy));
         *state = Some(InstalledPolicy {
+            admission_issues: None,
             expires: Instant::now() + policy.lifetime,
             revoked,
-            policy: Arc::new(policy),
+            policy,
             binding: snapshot.binding,
             epoch: snapshot.authority_epoch,
             failures: BTreeMap::new(),
@@ -432,7 +444,7 @@ impl ReadyWorkScheduler {
         });
         drop(state);
         self.wake();
-        Ok(())
+        Ok(observer)
     }
 
     /// Cancel current/pending installs and admission waits, then drain the old
@@ -477,14 +489,19 @@ impl ReadyWorkScheduler {
             *state = None;
             return Ok(ReadyReconcile::Disabled);
         }
+        // Dropping an unfinished pass must not expose partial or stale reports.
+        installed.admission_issues = None;
+        let mut pass = AdmissionPass::default();
         let revoked = installed.revoked.clone();
         let result = tokio::select! {
             biased;
             _ = revoked.cancelled() => Ok(ReadyReconcile::Disabled),
-            result = self.reconcile_installed(host, installed) => result,
+            result = self.reconcile_installed(host, installed, &mut pass) => result,
         };
-        if matches!(&result, Ok(ReadyReconcile::Disabled)) {
-            *state = None;
+        match &result {
+            Ok(ReadyReconcile::Disabled) => *state = None,
+            Ok(report) => installed.admission_issues = Some(pass.finish(report)),
+            Err(_) => {}
         }
         result
     }
@@ -493,6 +510,7 @@ impl ReadyWorkScheduler {
         &self,
         host: &dyn ReadyWorkHost,
         installed: &mut InstalledPolicy,
+        pass: &mut AdmissionPass,
     ) -> Result<ReadyReconcile> {
         let policy = Arc::clone(&installed.policy);
         host.check_budget(policy.max_rounds).await?;
@@ -528,12 +546,11 @@ impl ReadyWorkScheduler {
             return Ok(ReadyReconcile::Disabled);
         }
         let mut candidates = Vec::new();
-        let mut blocked = None;
         let mut pending_wait = None;
         let mut objectives = snapshot.objective_scope();
         for grant in &policy.grants {
             if let Some(report) = installed.stopped.get(&grant.work_id) {
-                blocked.get_or_insert(report.clone());
+                pass.record(report.clone());
                 continue;
             }
             let Some(work) = snapshot.tickets.get(&grant.work_id) else {
@@ -569,7 +586,7 @@ impl ReadyWorkScheduler {
                         reason: "canonical execution outcome is unknown; original receipt reconciliation required".into(),
                     };
                     pending_wait.get_or_insert(report.clone());
-                    blocked.get_or_insert(report);
+                    pass.record(report);
                 }
                 continue;
             }
@@ -597,7 +614,7 @@ impl ReadyWorkScheduler {
                         if pending.is_some() {
                             pending_wait.get_or_insert(report.clone());
                         }
-                        blocked.get_or_insert(report);
+                        pass.record(report);
                         continue;
                     }
                 }
@@ -677,7 +694,7 @@ impl ReadyWorkScheduler {
                 if pending.is_some() {
                     return Ok(report);
                 }
-                blocked.get_or_insert(report);
+                pass.record(report);
                 continue;
             }
             if let Some(assignment) = pending {
@@ -753,7 +770,7 @@ impl ReadyWorkScheduler {
             ClaimDecision::CapacityBlocked { occupied, capacity } => {
                 Ok(pending_wait.unwrap_or(ReadyReconcile::CapacityBlocked { occupied, capacity }))
             }
-            ClaimDecision::NoEligibleWork => Ok(blocked.unwrap_or(ReadyReconcile::Idle)),
+            ClaimDecision::NoEligibleWork => Ok(pass.first.take().unwrap_or(ReadyReconcile::Idle)),
             ClaimDecision::Prepared(command) => {
                 let work_id = match &command.operations[0] {
                     Operation::Start { work_id, .. } => work_id,

@@ -2,7 +2,7 @@
 //! dispatch receipts and cumulative spending. These receipts confer no authority
 //! after revocation, expiry or restart and are never written to disk.
 use super::*;
-use bamboo_orchestration::ReadyWorkHost;
+use bamboo_orchestration::{ReadyPolicyObserver, ReadyWorkHost};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -56,7 +56,7 @@ pub(super) struct ReadyOwnerControl {
     revision: u64,
     receipts: BTreeMap<String, Cached>,
     pending_revoke: Option<String>,
-    policy: Option<ReadyPolicyInstall>,
+    policy: Option<(ReadyPolicyInstall, ReadyPolicyObserver)>,
 }
 
 impl Default for ReadyOwnerControl {
@@ -82,13 +82,23 @@ fn owner(principal: &Principal) -> Result<()> {
 impl TicketApplication {
     /// No authority/bootstrap or model call. A live policy is permission to try
     /// admission, never evidence that a worker started or made progress.
+    /// `admission_issues` lists only per-Work blocks and deferrals observed in
+    /// the latest completed pass. Null means no matching observation is
+    /// available (including while busy). An empty list cannot prove that
+    /// every grant was visited or that the Host has capacity.
     pub async fn ready_policy_status(&self, principal: Principal) -> Result<Value> {
         owner(&principal)?;
         let control = self.ready_owner.lock().await;
-        let active = self.ready_scheduler.policy_is_active();
+        let (policy, observer) = control
+            .policy
+            .as_ref()
+            .map(|(policy, observer)| (policy, observer))
+            .unzip();
+        let status = self.ready_scheduler.policy_status(observer);
         Ok(json!({
             "process_id":control.process_id,"revision":control.revision,
-            "active":active,"policy":control.policy,
+            "active":status.as_ref().map(|s|s.active),"policy":policy,
+            "admission_issues":status.and_then(|s|s.admission_issues),
             "pending_revoke_operation":control.pending_revoke,
             "receipt_capacity_remaining":RECEIPT_LIMIT - control.receipts.len(),
             "execution_progress":"unknown",
@@ -153,26 +163,27 @@ impl TicketApplication {
                     "revoke the previous Host policy first",
                 )?;
                 self.validate_owner_ready_policy(policy).await?;
-                self.install_ready_work_policy(ReadyWorkPolicy {
-                    project_id: policy.project_id.clone(),
-                    grants: policy
-                        .grants
-                        .iter()
-                        .map(|grant| ReadyWorkGrant {
-                            work_id: grant.work_id.clone(),
-                            contract_revision: grant.contract_revision,
-                            context_hash: grant.context_hash.clone(),
-                            workspace: grant.workspace.clone(),
-                        })
-                        .collect(),
-                    capacity: policy.capacity,
-                    max_rounds: policy.max_rounds,
-                    lifetime: Duration::from_secs(u64::from(policy.lifetime_secs)),
-                })
-                .await?;
+                let observer = self
+                    .install_observed_ready_work_policy(ReadyWorkPolicy {
+                        project_id: policy.project_id.clone(),
+                        grants: policy
+                            .grants
+                            .iter()
+                            .map(|grant| ReadyWorkGrant {
+                                work_id: grant.work_id.clone(),
+                                contract_revision: grant.contract_revision,
+                                context_hash: grant.context_hash.clone(),
+                                workspace: grant.workspace.clone(),
+                            })
+                            .collect(),
+                        capacity: policy.capacity,
+                        max_rounds: policy.max_rounds,
+                        lifetime: Duration::from_secs(u64::from(policy.lifetime_secs)),
+                    })
+                    .await?;
                 let expires_at =
                     chrono::Utc::now() + chrono::Duration::seconds(i64::from(policy.lifetime_secs));
-                control.policy = Some(policy.clone());
+                control.policy = Some((policy.clone(), observer));
                 ("installed", Some(expires_at))
             }
             ReadyPolicyAction::Revoke => {
