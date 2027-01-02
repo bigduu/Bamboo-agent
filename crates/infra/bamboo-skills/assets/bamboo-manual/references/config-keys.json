@@ -557,8 +557,8 @@
       "section": "core"
     },
     {
-      "coverage": "selected_fields",
-      "documented_entries": 2,
+      "coverage": "not_documented",
+      "documented_entries": 0,
       "kind": "compatibility_dto_field",
       "root": "features",
       "section": "providers"
