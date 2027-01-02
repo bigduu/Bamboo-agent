@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 mod diagnostics;
 pub(super) mod input;
+pub(super) mod mcp;
 pub(super) mod models;
 pub(super) mod permissions;
 mod persistent;
@@ -105,6 +106,9 @@ pub struct AcpArgs {
     /// Restrict native Read to these approved directories. Repeat for cwd and optional extra roots.
     #[arg(long, value_name = "DIR")]
     read_root: Vec<PathBuf>,
+    /// Host JSON allowlist for prompt-local stdio MCP tools. Disabled by default.
+    #[arg(long, value_name = "FILE")]
+    mcp_allowlist: Option<PathBuf>,
     /// Trust this stdio client to append approved system instructions for individual sessions.
     #[arg(long)]
     allow_system_prompt: bool,
@@ -159,6 +163,7 @@ struct Prompt {
 struct Endpoint {
     state: web::Data<AppState>,
     persistent: Option<persistent::Directory>,
+    mcp: mcp::Policy,
     settings_root: Option<PathBuf>,
     args: AcpArgs,
     target: ProviderModelRef,
@@ -255,6 +260,7 @@ pub async fn serve_with_data_binding(
         .map(|path| persistent::Directory::open(path, &data_dir, &args))
         .transpose()
         .error_context("open private ACP session directory")?;
+    let mcp = mcp::load(args.mcp_allowlist.as_deref())?;
     let can_resume = persistent.is_some();
     let allow_system_prompt = args.allow_system_prompt;
     let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
@@ -284,6 +290,7 @@ pub async fn serve_with_data_binding(
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let images = input::accepts_images(&state, &target).await;
     let endpoint = Arc::new(Endpoint {
+        mcp,
         read_roots,
         choices: models::choices(&state, &target, args.model.is_some(), images).await,
         images,
@@ -532,7 +539,7 @@ impl Endpoint {
         let workspace = self.check_setup(
             request.cwd,
             request.additional_directories,
-            !request.mcp_servers.is_empty(),
+            request.mcp_servers,
         )?;
         let instructions =
             input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
@@ -552,7 +559,7 @@ impl Endpoint {
         let workspace = self.check_setup(
             request.cwd,
             request.additional_directories,
-            !request.mcp_servers.is_empty(),
+            request.mcp_servers,
         )?;
         let instructions =
             input::instructions(request.system_prompt, self.args.allow_system_prompt)?;
@@ -570,13 +577,11 @@ impl Endpoint {
         &self,
         cwd: PathBuf,
         extra: Vec<PathBuf>,
-        mcp: bool,
+        servers: Vec<agent_client_protocol::v1::schema::McpServer>,
     ) -> Result<workspace::Workspace, Error> {
-        if mcp {
-            return Err(invalid("Configure MCP in Bamboo"));
-        }
-        let workspace = workspace::Workspace::new(cwd, extra, &self.read_roots)?;
+        let mut workspace = workspace::Workspace::new(cwd, extra, &self.read_roots)?;
         workspace.validate(self)?;
+        workspace.mcp = mcp::select(self, &workspace, servers)?;
         Ok(workspace)
     }
 
@@ -676,12 +681,15 @@ impl Endpoint {
         if let Some(directory) = &self.persistent {
             directory.begin(&prompt.session)?;
         }
+        let acp_mcp = (!prompt.workspace.mcp.is_empty())
+            .then(|| tokio::sync::Mutex::new(mcp::Turn::new(self, &prompt)));
         *clean = false;
         let notify = |update| {
             connection.send_notification(SessionNotification::new(prompt.session.clone(), update))
         };
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
+            acp_mcp,
             acp_previous_model: prompt.previous,
             acp_instructions: prompt.instructions,
             acp_reads: prompt
@@ -740,6 +748,9 @@ impl Endpoint {
         }
 
         *clean = !terminal.cleanup_unconfirmed;
+        if let Some(mcp) = &control.acp_mcp {
+            *clean &= mcp.lock().await.close().await;
+        }
         let session_usage = self.sessions.lock().record(
             &prompt.session,
             // Startup may fail after allocating an ID but before saving the selection.
@@ -750,7 +761,7 @@ impl Endpoint {
             terminal.usage,
             &prompt.target,
         );
-        if terminal.cleanup_unconfirmed {
+        if !*clean {
             return Err(Error::internal_error()
                 .data(json!({"detail": "runner or command cleanup unconfirmed"})));
         }
@@ -761,6 +772,9 @@ impl Endpoint {
             ) {
             StopReason::Cancelled
         } else {
+            if let Some(error) = terminal.acp_mcp_error {
+                return Err(error);
+            }
             exit.map_err(|error| Error::internal_error().data(json!({"detail": error})))?;
             if let Some(reply) = terminal.reply.filter(|_| !sent_text) {
                 notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
