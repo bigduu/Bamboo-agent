@@ -140,6 +140,7 @@ mod tests {
             isolated: false,
             allow_system_prompt: false,
             ask_client: false,
+            mcp_allowlist: None,
             project_id: None,
             read_root: Vec::new(),
             session_dir: None,

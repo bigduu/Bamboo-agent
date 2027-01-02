@@ -16,6 +16,7 @@ fn expectation(root: &Session) -> RootChatModePrecondition {
         birth_token: root.root_mode_birth_token(),
         epoch: root.root_mode_transition_epoch,
         tool_authority_revision: root.root_tool_authority_revision,
+        root_orchestration_prompt: None,
     }
 }
 
@@ -311,6 +312,7 @@ async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
 
 struct ModeExecutionProvider {
     tool_names: Mutex<Vec<Vec<String>>>,
+    team_request: Mutex<Option<(Option<bamboo_domain::ReasoningEffort>, bool)>>,
     entered: Semaphore,
     release: Semaphore,
     terminal_failure: bool,
@@ -318,6 +320,24 @@ struct ModeExecutionProvider {
 
 #[async_trait::async_trait]
 impl LLMProvider for ModeExecutionProvider {
+    async fn chat_stream_with_options(
+        &self,
+        messages: &[bamboo_domain::Message],
+        tools: &[bamboo_domain::ToolSchema],
+        max_output_tokens: Option<u32>,
+        model: &str,
+        options: Option<&bamboo_llm::LLMRequestOptions>,
+    ) -> Result<LLMStream, LLMError> {
+        *self.team_request.lock().unwrap() = Some((
+            options.and_then(|options| options.reasoning_effort),
+            messages
+                .iter()
+                .any(|m| m.content.contains("Launch ready assignments in parallel")),
+        ));
+        self.chat_stream(messages, tools, max_output_tokens, model)
+            .await
+    }
+
     async fn chat_stream(
         &self,
         _messages: &[bamboo_domain::Message],
@@ -357,6 +377,7 @@ async fn execution_host(
     });
     let provider = Arc::new(ModeExecutionProvider {
         tool_names: Mutex::new(Vec::new()),
+        team_request: Mutex::new(None),
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
         terminal_failure,
@@ -373,6 +394,72 @@ async fn execution_host(
     ));
     state.provider_router = Arc::new(ProviderModelRouter::new(state.provider_registry.clone()));
     (web::Data::new(state), provider)
+}
+
+#[actix_web::test]
+async fn root_chat_mode_team_change_checks_observed_choice_and_preserves_actual_effort() {
+    use bamboo_domain::ReasoningEffort::{Disabled, Low};
+    for (effort, referenced) in [(Low, false), (Disabled, true)] {
+        let home = tempfile::tempdir().unwrap();
+        let (host, provider) = execution_host(home.path(), false).await;
+        let mut root = Session::new("team-checked", "test-model");
+        root.title_generated = true;
+        root.reasoning_effort = Some(effort);
+        root.set_workspace_path_meta(home.path().canonicalize().unwrap().to_string_lossy());
+        host.storage.save_session(&root).await.unwrap();
+        let root = host.storage.expect_session(&root.id).await;
+        let app = crate::test_http::app(host.clone(), crate::routes::configure_routes).await;
+        let mut body = json!({
+            "session_id":root.id, "message":"Investigate two independent tasks", "model":root.model,
+            "root_orchestration_prompt":true, "expected_root_mode":expectation(&root),
+        });
+        if referenced {
+            body["message_id"] = "team-choice".into();
+        }
+        body["expected_root_mode"]["root_orchestration_prompt"] = true.into();
+        let send = |body: &Value| {
+            test::TestRequest::post()
+                .uri("/api/v1/chat")
+                .peer_addr("127.0.0.1:5700".parse().unwrap())
+                .set_json(body)
+                .to_request()
+        };
+        let rejected = test::call_service(&app, send(&body)).await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let error: Value = test::read_body_json(rejected).await;
+        assert_eq!(error["error"]["code"], "root_chat_mode_conflict");
+        assert_no_input(&host, &root.id, None).await;
+
+        body["expected_root_mode"]["root_orchestration_prompt"] = false.into();
+        let response = test::call_service(&app, send(&body)).await;
+        let status = response.status();
+        let response: Value = test::read_body_json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        tokio::time::timeout(Duration::from_secs(15), provider.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        provider.release.add_permits(1);
+        assert_eq!(
+            *provider.team_request.lock().unwrap(),
+            Some((Some(effort), true))
+        );
+        let detail: Value = app.get_json("/api/v1/sessions/team-checked").await;
+        let session = &detail["session"];
+        assert_eq!(session["root_orchestration_prompt"], true);
+        assert_eq!(session["thinking_mode"], "standard");
+        assert_eq!(session["root_orchestration_only"], false);
+        assert_eq!(session["reasoning_effort"], effort.as_str());
+        assert_eq!(
+            session["root_mode_transition_epoch"],
+            root.root_mode_transition_epoch
+        );
+        assert_eq!(
+            session["root_tool_authority_revision"],
+            root.root_tool_authority_revision
+        );
+    }
 }
 
 fn resume_request(id: &str) -> test::TestRequest {

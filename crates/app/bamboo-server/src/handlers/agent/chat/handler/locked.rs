@@ -326,6 +326,33 @@ impl Chat<'_> {
         finish_reload();
 
         self.check_preconditions(authoritative_session.as_ref(), loop_prompt)?;
+        if let (Some(session), Some(mode)) = (&authoritative_session, &req.expected_root_mode) {
+            // An accepted input can change its own Team precondition. Recover
+            // its receipt before saving any new chat settings. The ID alone
+            // never authorizes a replay: Inbox verifies the content and intent.
+            if mode.root_orchestration_prompt.is_some() && session.accepts_queued_root_delegation()
+            {
+                if let Some(receipt) = Box::pin(ingress::replay_team_input(
+                    state,
+                    session,
+                    req,
+                    self.http_request,
+                ))
+                .await?
+                {
+                    return Err(Box::new(created_chat_response(
+                        session.id.clone(),
+                        Some(&receipt),
+                        true,
+                        Some(session.created_at),
+                        None,
+                    )));
+                }
+            }
+            if !mode.matches_publication(session) {
+                return Err(Box::new(ingress::root_chat_mode_conflict(session_id)));
+            }
+        }
         let existing_root = authoritative_session.as_ref().is_some_and(|session| {
             session.kind == bamboo_domain::SessionKind::Root && session.parent_session_id.is_none()
         });
@@ -396,7 +423,12 @@ impl Chat<'_> {
             return Err(Box::new(delegation_control_conflict()));
         }
         let queued_delegation = if ordinary
-            && (root_input_messages.is_some() || req.message_id.is_some())
+            && (root_input_messages.is_some()
+                || req.message_id.is_some()
+                || req
+                    .expected_root_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.root_orchestration_prompt.is_some()))
             && goal_command.is_none()
             && delivery.task_retry().is_none()
         {
@@ -405,6 +437,16 @@ impl Chat<'_> {
             None
         };
 
+        // Seed the new session only. A replay sees an existing session, so
+        // only an explicit choice belongs in the stable Inbox envelope.
+        if ordinary
+            && authoritative_session.is_none()
+            && queued_delegation.is_none()
+            && config_snapshot.features.chat_team_by_default
+            && !config_snapshot.features.chat_ultra_by_default
+        {
+            input.root_orchestration_prompt.get_or_insert(true);
+        }
         let checkpoint = Checkpoint {
             workflow: WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref()),
             authority: RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref()),

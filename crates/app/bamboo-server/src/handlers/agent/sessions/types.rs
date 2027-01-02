@@ -207,6 +207,13 @@ pub struct SessionSummary {
     /// authoritative record; index-only list rows omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_orchestration_only: Option<bool>,
+    /// Effective Team selection. Only eligible interactive Root details
+    /// advertise the independent control. Ultra implies active delegation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_orchestration_prompt: Option<bool>,
+    /// Legacy Ultra's actual named tier, absent for routes with no tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_reasoning_effort: Option<ReasoningEffort>,
     /// Detail-only projection from durable Root authority, not the list index.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_mode: Option<RootThinkingMode>,
@@ -370,6 +377,8 @@ impl SessionSummary {
             plan_mode: entry.plan_mode,
             active_workflow: None,
             root_orchestration_only: None,
+            root_orchestration_prompt: None,
+            ultra_reasoning_effort: None,
             thinking_mode: None,
             root_mode_transition_epoch: None,
             root_mode_birth_token: None,

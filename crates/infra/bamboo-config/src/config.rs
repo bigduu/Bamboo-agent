@@ -2454,6 +2454,9 @@ pub struct FeatureFlags {
     pub work_execution: WorkExecutionSettings,
     /// Start new interactive chats in Root Ultra mode.
     pub chat_ultra_by_default: bool,
+    /// Prefer parallel delegation in new standard interactive chats, at the
+    /// ordinary reasoning effort. Existing sessions retain their own choice.
+    pub chat_team_by_default: bool,
     /// Use the highest supported reasoning tier for new Work. Managed Work
     /// Roots also start in Ultra thinking mode.
     pub work_ultra_by_default: bool,

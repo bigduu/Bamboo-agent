@@ -45,6 +45,7 @@ pub(super) struct Workspace {
     pub execution: PathBuf,
     pub extra: Vec<PathBuf>,
     reads: Vec<ReadRoot>,
+    pub mcp: super::mcp::Policy,
 }
 
 impl Workspace {
@@ -87,6 +88,7 @@ impl Workspace {
             root,
             extra,
             reads,
+            mcp: Vec::new(),
         })
     }
 
@@ -177,7 +179,7 @@ impl Workspace {
     }
 }
 
-fn owns(state: &AppState, project: Option<&ProjectId>, path: &Path) -> bool {
+pub(super) fn owns(state: &AppState, project: Option<&ProjectId>, path: &Path) -> bool {
     let Some(display) = path.to_str() else {
         return false;
     };

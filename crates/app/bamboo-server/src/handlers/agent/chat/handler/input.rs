@@ -109,7 +109,14 @@ impl Chat<'_> {
         }
         if !queue_root_input {
             let mut envelope = checked(
-                images::construct_native_envelope(state, session, req, effective_message).await,
+                images::construct_native_envelope(
+                    state,
+                    session,
+                    req,
+                    effective_message,
+                    queued_delegation,
+                )
+                .await,
                 staging,
             )
             .await?;

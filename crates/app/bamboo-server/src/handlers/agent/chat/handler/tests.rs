@@ -1283,6 +1283,49 @@ mod optional_model_e2e {
             .get_json(&format!("/api/v1/sessions/{}", child.id))
             .await;
         assert_eq!(detail["session"]["thinking_mode"], "standard");
+        assert!(detail["session"].get("root_orchestration_prompt").is_none());
+    }
+
+    #[actix_web::test]
+    async fn provider_team_default_uses_ordinary_effort_and_respects_explicit_off() {
+        let state = new_state().await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let saved: Value = test::call_and_read_body_json(
+            &app,
+            crate::test_http::post_json(
+                "/api/v1/bamboo/config",
+                serde_json::json!({"features": {"chat_team_by_default": true}}),
+            ),
+        )
+        .await;
+        assert_eq!(saved["features"]["chat_team_by_default"], true);
+        let providers: Value = app
+            .get_json("/api/v1/bamboo/settings/provider-instances")
+            .await;
+        assert_eq!(providers["features"]["chat_team_by_default"], true);
+        for (id, choice, expected) in [
+            ("default-team", None, true),
+            ("explicit-off", Some(false), false),
+            ("explicit-off", None, false),
+        ] {
+            let mut body = serde_json::json!({
+                "session_id":id, "message":"Review progress", "model":"test-model",
+                "reasoning_effort":"low"
+            });
+            if let Some(choice) = choice {
+                body["root_orchestration_prompt"] = choice.into();
+            }
+            let response = app.post_json("/api/v1/chat", body).await;
+            assert!(
+                response.status().is_success(),
+                "{id}: {}",
+                response.status()
+            );
+            let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
+            assert_eq!(detail["session"]["root_orchestration_prompt"], expected);
+            assert_eq!(detail["session"]["thinking_mode"], "standard");
+            assert_eq!(detail["session"]["reasoning_effort"], "low");
+        }
     }
 
     #[actix_web::test]
@@ -6692,6 +6735,7 @@ mod native_chat_scope {
         Native,
         ActiveId,
         ColdId,
+        CheckedId,
     }
 
     async fn check_activated_root_delegation(
@@ -6768,6 +6812,14 @@ mod native_chat_scope {
         if stable_id {
             body["message_id"] = "stable-delegation".into();
             body["correlation_id"] = "chat-reference".into();
+        }
+        if matches!(path, DelegationPath::CheckedId) {
+            body["expected_root_mode"] = json!({
+                "birth_token": before.root_mode_birth_token(),
+                "epoch": before.root_mode_transition_epoch,
+                "tool_authority_revision": before.root_tool_authority_revision,
+                "root_orchestration_prompt": initial,
+            });
         }
         if stable_id && !cold {
             let mut unfenced = before.clone();
@@ -6846,21 +6898,74 @@ mod native_chat_scope {
             assert_eq!(proof.id.as_str(), "stable-delegation");
             assert_eq!(proof.correlation_id.as_deref(), Some("chat-reference"));
             assert_eq!(proof.source, bamboo_domain::SessionMessageSource::User);
+            #[cfg(unix)]
+            let hook_marker = fixture.a.join("unexpected-replay");
+            #[cfg(unix)]
+            if matches!(path, DelegationPath::CheckedId) {
+                fixture.state.config.write().await.lifecycle_hooks =
+                    bamboo_config::LifecycleHooksConfig {
+                        enabled: true,
+                        user_prompt_submit: vec![bamboo_config::LifecycleHookGroup {
+                            enabled: true,
+                            matcher: None,
+                            hooks: vec![bamboo_config::LifecycleHookHandler::command(
+                                format!("printf x >> '{}'", hook_marker.display()),
+                                bamboo_config::DEFAULT_LIFECYCLE_HOOK_TIMEOUT_MS,
+                            )],
+                        }],
+                        ..Default::default()
+                    };
+            }
             let (status, retry) = fixture
                 .post_with_key(body.clone(), Some("delegation-retry"))
                 .await;
             assert_eq!(status, StatusCode::CREATED, "{retry}");
             assert_eq!(retry["message_id"], response["message_id"]);
             assert_eq!(retry["ingress_seq"], response["ingress_seq"]);
+            if matches!(path, DelegationPath::CheckedId) {
+                let mut changed = body.clone();
+                changed["images"] = json!([{"base64":"YQ==","type":"image/png"}]);
+                let (status, denied) = fixture.post_with_key(changed, Some("changed-image")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+                let image_url = fixture
+                    .state
+                    .session_store
+                    .deduplicated_image_url(&stored, "YQ==", Some("image/png"))
+                    .unwrap();
+                let attachment_id = image_url.rsplit('/').next().unwrap();
+                assert!(fixture
+                    .state
+                    .session_store
+                    .read_attachment(&stored.id, attachment_id)
+                    .await
+                    .unwrap()
+                    .is_none());
+                let mut stale = body.clone();
+                stale["message_id"] = "different-delegation".into();
+                let (status, rejected) =
+                    fixture.post_with_key(stale, Some("new-stale-input")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+                assert_eq!(rejected["error"]["code"], "root_chat_mode_conflict");
+            }
             body["root_orchestration_prompt"] = (!request.unwrap_or(initial)).into();
             let (status, denied) = fixture
                 .post_with_key(body, Some("delegation-conflict"))
                 .await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
-            assert!(
-                denied.to_string().contains("different delivery semantics"),
-                "{denied}"
-            );
+            if matches!(path, DelegationPath::CheckedId) {
+                assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+                assert_eq!(denied["error"]["code"], "root_chat_mode_conflict");
+                #[cfg(unix)]
+                assert!(
+                    !hook_marker.exists(),
+                    "receipt lookup must not re-run hooks"
+                );
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+                assert!(
+                    denied.to_string().contains("different delivery semantics"),
+                    "{denied}"
+                );
+            }
             assert_eq!(
                 fixture
                     .state
@@ -6953,6 +7058,22 @@ mod native_chat_scope {
     }
 
     #[actix_web::test]
+    async fn activated_root_delegation_replays_its_own_checked_change() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            Some(true),
+            DelegationPath::CheckedId,
+        ))
+        .await;
+        Box::pin(check_activated_root_delegation(
+            true,
+            Some(false),
+            DelegationPath::CheckedId,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
     async fn activated_root_delegation_cold_id_retries_after_activation() {
         Box::pin(check_activated_root_delegation(
             false,
@@ -6996,10 +7117,30 @@ mod native_chat_scope {
 
     #[actix_web::test]
     async fn activated_root_delegation_first_explicit_id_uses_the_http_owner() {
+        check_first_team_delivery(false, Some(true)).await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_first_default_replays_the_same_receipt() {
+        check_first_team_delivery(true, None).await;
+        check_first_team_delivery(true, Some(false)).await;
+    }
+
+    async fn check_first_team_delivery(default_team: bool, choice: Option<bool>) {
         let mut fixture = Fixture::new("separate-seed").await;
         fixture.id = "new-root-with-id".into();
-        let body = json!({"message": "first input", "message_id": "initial-choice",
-            "workspace_path":fixture.a, "root_orchestration_prompt": true});
+        fixture
+            .state
+            .config
+            .write()
+            .await
+            .features
+            .chat_team_by_default = default_team;
+        let mut body = json!({"message": "first input", "message_id": "initial-choice",
+            "workspace_path":fixture.a});
+        if let Some(enabled) = choice {
+            body["root_orchestration_prompt"] = enabled.into();
+        }
         let (status, first) = fixture
             .post_with_key(body.clone(), Some("first-explicit"))
             .await;
@@ -7020,7 +7161,10 @@ mod native_chat_scope {
         assert_eq!(status, StatusCode::CREATED, "{retry}");
         assert_eq!(first["ingress_seq"], retry["ingress_seq"]);
         let current = fixture.state.storage.expect_session(&fixture.id).await;
-        assert!(current.root_orchestration_prompt_enabled());
+        assert_eq!(
+            current.root_orchestration_prompt_enabled(),
+            choice.unwrap_or(default_team)
+        );
         assert_eq!(
             current
                 .messages
