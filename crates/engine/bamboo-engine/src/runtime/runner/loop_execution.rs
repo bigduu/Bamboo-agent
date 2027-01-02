@@ -199,6 +199,14 @@ async fn run_agent_loop_with_config_inner(
         super::state_bridge::ensure_initial_root_tool_authority(session, config.storage.as_ref())
             .await?;
         let tools = tools.for_session(session).unwrap_or_else(|| tools.clone());
+        let tools: Arc<dyn ToolExecutor> = match config
+            .session_update_router
+            .as_ref()
+            .and_then(|router| router.headless_tools(&session.id))
+        {
+            Some(extra) => Arc::new(bamboo_mcp::CompositeToolExecutor::new(tools, extra)),
+            None => tools,
+        };
         let mut state: LoopRunState = boxed_for_debug(|| {
             initialize_loop_state(
                 session,
