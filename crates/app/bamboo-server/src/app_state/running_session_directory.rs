@@ -268,7 +268,7 @@ impl ProjectRunningSessionDirectory {
                 title,
                 brief,
                 observed_at: Utc::now(),
-                can_send: can_send,
+                can_send,
             });
             if result.len() == limit {
                 break;
@@ -441,7 +441,9 @@ mod tests {
         );
         assert_eq!(page["targets"][0]["can_send"], true);
         let observed = list(&state, &caller, Some(&tracked.id), false).await;
-        assert_eq!(observed["targets"][0]["can_send"], false, "{observed}");
+        // A retired dispatch marker must not override ordinary project permissions.
+        assert_eq!(observed["targets"][0]["session_id"], tracked.id);
+        assert_eq!(observed["targets"][0]["can_send"], true, "{observed}");
         let planned = list(&state, &caller, Some("database"), true).await;
         assert_eq!(planned["targets"][0]["session_id"], peer.id);
         assert_eq!(planned["targets"][0]["can_send"], false);
