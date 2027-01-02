@@ -349,6 +349,8 @@ async fn governor_outside_cors_regression_drops_cors_and_throttles_preflight() {
 #[test]
 fn default_csp_allows_browser_frames_without_relaxing_scripts() {
     let csp = default_csp(&[]);
+    assert!(csp.contains("frame-src 'self' http://127.0.0.1:4317 http://localhost:4317;"));
+    assert!(csp.contains("frame-ancestors 'none';"));
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
     assert!(csp.contains("img-src 'self' data: blob: https:;"));

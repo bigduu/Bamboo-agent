@@ -81,6 +81,7 @@ pub fn private_tool_arguments(name: &str) -> bool {
             | "spawnsession"
             | "personal_ledger"
             | "personal_followup"
+            | "personal_dubhive"
             | "ledger"
             | "work_overview"
             | "work_search"

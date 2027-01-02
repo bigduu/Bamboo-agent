@@ -622,6 +622,7 @@ mod parent_permission_request;
 mod parent_question_outcome;
 mod parent_question_reconcile;
 mod persistence;
+mod personal_dubhive;
 pub(crate) mod personal_followups;
 pub(crate) mod planned_update;
 mod proactive;

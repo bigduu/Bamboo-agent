@@ -271,7 +271,7 @@ fn hash_field(fingerprint: &mut Sha256, bytes: &[u8]) {
     fingerprint.update(bytes);
 }
 
-const STRICT_ARGUMENT_TOOL_NAMES: [&str; 12] = [
+const STRICT_ARGUMENT_TOOL_NAMES: [&str; 13] = [
     "Write",
     "Edit",
     "NotebookEdit",
@@ -284,6 +284,7 @@ const STRICT_ARGUMENT_TOOL_NAMES: [&str; 12] = [
     "memory",
     "personal_ledger",
     "personal_followup",
+    "personal_dubhive",
 ];
 
 fn normalize_tool_for_policy(raw_tool_name: &str, admitted_execution_name: Option<&str>) -> String {

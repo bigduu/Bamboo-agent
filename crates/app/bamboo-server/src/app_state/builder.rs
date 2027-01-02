@@ -1591,6 +1591,14 @@ impl AppState {
                     Arc::downgrade(&personal_followups),
                 )),
             ));
+        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
+            Arc::new(crate::tools::OverlayToolExecutor::new(
+                tools,
+                Arc::new(super::personal_dubhive::DubhiveTool {
+                    manager: mcp_manager.clone(),
+                    storage: storage.clone(),
+                }),
+            ));
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
             persistence.clone(),

@@ -84,7 +84,7 @@ pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
 /// These are delegation or bounded business views, never raw workspace/file,
 /// process, Skill, Workflow or external-provider execution. Concrete Session
 /// ports still require their live Host instance proof; names grant nothing.
-pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 20] = [
+pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 21] = [
     "SubAgent",
     "spawn_session",
     "Task",
@@ -97,6 +97,7 @@ pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 20] = [
     "supervisor_log_monitor",
     "personal_ledger",
     "personal_followup",
+    "personal_dubhive",
     "work_overview",
     "work_search",
     "work_inspect",
@@ -365,6 +366,8 @@ mod tests {
             assert!(child.allows_model_tool_execution("Read"));
             assert!(child.allows_model_tool_execution("Edit"));
             assert!(child.allows_model_tool_execution("exec_command"));
+            assert!(!child.allows_model_tool_execution("personal_dubhive"));
+            assert!(restored.allows_model_tool_execution("personal_dubhive"));
         }
         let mut ordinary = Session::new("ordinary", "model");
         for ultra in [false, true] {
@@ -372,6 +375,7 @@ mod tests {
             assert!(ordinary.allows_model_tool_execution("Read"));
             assert_eq!(ordinary.supervisor_incarnation_id(), None);
             assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
+            assert!(!ordinary.allows_model_tool_execution("personal_dubhive"));
         }
     }
 
@@ -413,12 +417,15 @@ mod tests {
             assert!(child.authority_identity.is_ordinary());
             assert!(child.allows_model_tool_execution("Edit"));
             assert!(child.allows_model_tool_execution("exec_command"));
+            assert!(!child.allows_model_tool_execution("personal_dubhive"));
+            assert!(restored.allows_model_tool_execution("personal_dubhive"));
         }
         let mut ordinary = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
         ordinary.metadata.insert("role".into(), "supervisor".into());
         assert!(ordinary.allows_model_tool_execution("Edit"));
         ordinary.set_root_orchestration_only(true).unwrap();
         assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
+        assert!(!ordinary.allows_model_tool_execution("personal_dubhive"));
         assert!(ordinary.allows_model_tool_execution("session_history"));
     }
 
@@ -482,6 +489,7 @@ mod tests {
         ordinary.set_root_orchestration_only(true).unwrap();
         ordinary.metadata.insert("role".into(), "supervisor".into());
         assert!(!ordinary.allows_model_tool_execution("work_dispatch"));
+        assert!(!ordinary.allows_model_tool_execution("personal_dubhive"));
         assert!(ordinary.allows_model_tool_execution("session_history"));
     }
 

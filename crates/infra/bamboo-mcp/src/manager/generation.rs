@@ -695,23 +695,48 @@ impl McpRuntimeSnapshot {
     }
 
     pub fn list_tools(&self) -> Vec<ToolSchema> {
-        self.generation.schemas.to_vec()
+        if !self
+            .generation
+            .servers
+            .keys()
+            .any(|id| id.starts_with("dubhive-assistant-"))
+        {
+            return self.generation.schemas.to_vec();
+        }
+        self.generation
+            .schemas
+            .iter()
+            .filter(|schema| self.contains_exact_alias(&schema.function.name))
+            .cloned()
+            .collect()
     }
 
     pub fn aliases(&self) -> Vec<ToolAlias> {
-        self.generation.index.all_aliases()
+        self.generation
+            .index
+            .all_aliases()
+            .into_iter()
+            .filter(|a| !a.server_id.starts_with("dubhive-assistant-"))
+            .collect()
     }
 
     pub fn contains_exact_alias(&self, alias: &str) -> bool {
-        self.generation.index.contains_exact(alias)
+        self.generation.index.contains_exact(alias) && self.lookup(alias).is_some()
     }
 
     pub fn lookup(&self, alias: &str) -> Option<ToolAlias> {
-        self.generation.index.lookup(alias)
+        self.generation
+            .index
+            .lookup(alias)
+            .filter(|a| !a.server_id.starts_with("dubhive-assistant-"))
     }
 
     pub fn resolve_call(&self, reference: &str) -> Option<ResolvedMcpCall> {
-        self.generation.resolve(&self.authority, reference)
+        // Reserved assistant connections are reachable only through the
+        // Supervisor overlay and exact server/tool lookup, never a model alias.
+        self.generation
+            .resolve(&self.authority, reference)
+            .filter(|r| !r.server_id().starts_with("dubhive-assistant-"))
     }
 
     pub fn server_ids(&self) -> Vec<String> {
@@ -744,6 +769,7 @@ impl McpRuntimeSnapshot {
         self.generation
             .servers
             .iter()
+            .filter(|(id, _)| !id.starts_with("dubhive-assistant-"))
             .filter_map(|(server_id, publication)| {
                 let info = publication.runtime.runtime.info.try_read().ok()?;
                 (info.status == crate::types::ServerStatus::Ready)
