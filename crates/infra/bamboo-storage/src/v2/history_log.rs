@@ -474,7 +474,9 @@ fn read_array(
 
 #[derive(Debug, thiserror::Error)]
 #[error("session history changed repeatedly during the read")]
-struct HistoryReplaced;
+pub(super) struct HistoryReplaced;
+
+pub(super) const MAX_REPLACEMENTS: usize = 3;
 
 pub(super) fn history_was_replaced(error: &io::Error) -> bool {
     error
@@ -501,7 +503,6 @@ pub(super) fn hydrate_snapshot(
     mut bytes: Vec<u8>,
     limit: usize,
 ) -> io::Result<Hydrated> {
-    const MAX_REPLACEMENTS: usize = 3;
     let mut replacements = 0;
     loop {
         #[cfg(test)]
