@@ -6,12 +6,14 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionActivationRouter;
+use bamboo_agent_core::ToolExecutor;
 
 /// One prompt runs at a time per headless Root. A fresh binding for a
 /// resumed prompt deliberately excludes resources of earlier invocations.
 pub struct HeadlessRun {
     root: String,
     instructions: Option<Arc<str>>,
+    prompt_tools: std::sync::OnceLock<Arc<dyn ToolExecutor>>,
     runners: Mutex<Vec<Weak<HeadlessRunner>>>,
     retired: tokio::sync::Notify,
     stopped: CancellationToken,
@@ -76,6 +78,13 @@ impl SessionActivationRouter {
         self.current_headless_root(session)?.instructions.clone()
     }
 
+    pub(crate) fn headless_tools(&self, session: &str) -> Option<Arc<dyn ToolExecutor>> {
+        self.current_headless_root(session)?
+            .prompt_tools
+            .get()
+            .cloned()
+    }
+
     pub(crate) fn has_live_headless_root(&self, id: &str) -> bool {
         self.headless
             .lock()
@@ -97,6 +106,7 @@ impl SessionActivationRouter {
     ) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
             instructions,
+            prompt_tools: std::sync::OnceLock::new(),
             commands: Arc::new(ExecCommandScope::headless(&root)),
             last_response: Mutex::default(),
             root,
@@ -176,6 +186,11 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    /// This invocation's Root only. Children, later prompts and ambient
+    /// sessions cannot acquire tools from the router by knowing a session ID.
+    pub fn bind_prompt_tools(&self, tools: Arc<dyn ToolExecutor>) {
+        let _ = self.prompt_tools.set(tools);
+    }
     pub(crate) fn record_model_response(&self, reason: &'static str, tool_calls: usize) {
         *self.last_response.lock() = Some((reason, tool_calls));
     }

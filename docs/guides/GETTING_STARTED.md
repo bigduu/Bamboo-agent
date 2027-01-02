@@ -839,6 +839,50 @@ bamboo acp --project-id "$PROJECT_ID" \
   commands, other tools and processes. Backups and recovery serve separate
   purposes.
 
+#### Approve a local MCP tool for an ACP session
+
+By default, pass `"mcpServers":[]`. To opt in, start the Host with
+`bamboo acp --mcp-allowlist /private/host/acp-tools.json`. Keep this file,
+the executable and any scripts it loads under trusted Host control, outside
+editor-writable directories. The file is a JSON array read at startup.
+
+```json
+[{
+  "cwd": "/work/docs",
+  "name": "docs",
+  "command": "/opt/tools/docs",
+  "args": ["--stdio"],
+  "env": [{"name": "INDEX", "value": "public"}],
+  "tools": ["lookup"]
+}]
+```
+
+In `session/new` or `session/resume`, use the approved `cwd` and put the
+same `name`, absolute `command`, ordered `args` and complete `env` in a
+`mcpServers` entry. The Host alone selects `tools`. Use the server's
+handshake name. Keep credentials out of the file and client declarations.
+An empty list gives the session only the normal Bamboo integrations.
+Session-local declarations expire with the handle. Supply them again on
+resume. Shared MCP settings are unchanged.
+
+List at most 64 grants in the file. Select up to four local stdio servers
+per session, each with up to 32 tool names. Server
+and tool names use ASCII letters, digits, hyphens and single internal
+underscores. The combined name, e.g. `acp__docs__lookup`, must fit 64 bytes.
+Use `discover_capabilities` to load a deferred tool before calling it.
+Additional roots, redirected workspaces, managed server ID collisions,
+duplicate declarations, HTTP and SSE are rejected. Project ownership must
+remain valid. The Host starts a fresh process per prompt in the approved
+directory after any recovery inventory and input backup. The Host clears
+inherited environment variables and checks server identity and listed tools
+before contacting the model. The handshake shares the prompt deadline and
+has a 15-second overall limit. A failed startup or a cancelled
+or completed prompt drains the process group on Unix or the Job Object on
+Windows. Tool results follow the shared MCP text, structured content and
+image handling rules. These programs run with the
+Host user's OS access. Native Read roots do not sandbox them. Approve only
+trusted programs and tool outputs suitable for the model and chat history.
+
 #### Isolate an ACP job
 
 For a scheduler or evaluation harness, start one process per independent job.
@@ -896,7 +940,7 @@ Only this mode advertises `agentCapabilities.sessionCapabilities.resume`.
 Save the `sessionId` returned by `session/new`. After a successful turn,
 stop the first process and restart it with the same directory and settings.
 After `initialize`, send `session/resume` with the saved ID, the same
-canonical `cwd` and an empty `mcpServers` array. The response contains the
+canonical `cwd` and `mcpServers` (empty by default). The response contains the
 model configuration. Resume does not stream old messages or call the model.
 Send only the new input to `session/prompt` using the original ID.
 
