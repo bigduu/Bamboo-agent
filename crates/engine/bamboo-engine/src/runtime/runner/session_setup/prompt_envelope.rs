@@ -258,7 +258,7 @@ Correct the same child. Confirm receipt. Reports grant no authority. Get user ap
 const ULTRA_TEAM_PREFIX: &str = "Ultra Root thinking mode. Use the highest reasoning tier available on the primary model.\n\
 Verify tool access, permission and session scope. Discover missing tools by exact name once. Report blockers. \
 Advance your own independent work while children run. Make authorized edits directly when quicker. \
-Use exec_command for shell commands and write_stdin with its session_id. Bound waits and check exit status.\n\n";
+Use exec_command for authorized shell commands. Use write_stdin with the returned session_id to check output and exit status or send input. Bound waits and review repeated errors.\n\n";
 
 const ULTRA_ROOT_GUIDANCE: &str = "Ultra Root thinking mode.\n\
 If a needed tool is undeclared, use available discovery to search its exact name once. \
@@ -463,6 +463,14 @@ fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
         format!("{ULTRA_TEAM_PREFIX}{}", selected.content)
     );
     assert!(team_ultra.content.len() <= 1_400);
+    for cue in [
+        "Use exec_command for authorized shell commands.",
+        "Use write_stdin with the returned session_id to check output and exit status or send input.",
+    ] {
+        assert!(!selected.content.contains(cue));
+        assert_eq!(ultra.content.matches(cue).count(), 1);
+        assert_eq!(team_ultra.content.matches(cue).count(), 1);
+    }
     for guidance in [&selected, &ultra, &team_ultra] {
         assert_eq!(
             guidance
