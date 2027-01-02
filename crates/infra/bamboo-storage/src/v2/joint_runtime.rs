@@ -6,7 +6,7 @@ use super::{
     compact_main::{self, CompactMainAuthority},
     history_log, runtime_sidecar_snapshot, SessionControlPlane, RUNTIME_SIDECAR_FILE,
 };
-use bamboo_domain::{AgentStatusState, Session};
+use bamboo_domain::{AgentStatusState, ResultContext, Session};
 use std::{
     io::{self, Read},
     path::Path,
@@ -105,20 +105,81 @@ fn open_current_main(
     ))
 }
 
+fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    #[cfg(unix)]
+    let file = open_current_main(path, |path| history_log::open(path, false))?;
+    #[cfg(not(unix))]
+    let file = history_log::open(path, false)?;
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+/// Local to one full read. Only the bounded manifest is compared. Hydration
+/// already validated the history referenced by those bytes.
+pub(super) struct FullRead {
+    manifest: Option<Vec<u8>>,
+    framed: bool,
+}
+
+impl FullRead {
+    pub(super) async fn load(path: &Path) -> io::Result<(Session, Self)> {
+        tracing::trace!(target: "bamboo_storage::v2::cold_main", "Reading complete Session Main");
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let bytes = super::cold_main::read_plain(&path, usize::MAX)?;
+            let hydrated = history_log::hydrate_snapshot(&path, bytes, usize::MAX)?;
+            let framed = compact_main::validate_full_main(&hydrated.bytes)?.is_some();
+            let raw = std::str::from_utf8(&hydrated.bytes).map_err(crate::invalid_data)?;
+            let session = serde_json::from_str(raw)
+                .map_err_context("invalid session.json", io::Error::other)?;
+            // Move the original buffer for this one comparison. Keep only
+            // bounded Main bytes, never the expanded JSONL transcript.
+            let manifest = hydrated.manifest.unwrap_or(hydrated.bytes);
+            let manifest = (manifest.len() <= LIMIT).then_some(manifest);
+            Ok((session, Self { manifest, framed }))
+        })
+        .await?
+    }
+
+    /// The marker can remain identical across many checkpoints. Reopen with
+    /// the normal link and size checks, then require the same decoded Main
+    /// before using the already validated control fields. On replacement,
+    /// load_session repeats both halves under its existing writer guard.
+    pub(super) async fn project(
+        self,
+        side: &Path,
+        main: &Session,
+        marker: &[u8],
+    ) -> io::Result<Box<Session>> {
+        let path = side.with_file_name("session.json");
+        tokio::task::spawn_blocking(move || {
+            let bytes = super::cold_main::decode_bounded(read_bounded(&path)?, LIMIT)?;
+            if self.manifest.as_deref() != Some(bytes.as_slice()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    history_log::HistoryReplaced,
+                ));
+            }
+            if !self.framed {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+        .await??;
+        project(main, marker).map(Box::new)
+    }
+}
+
 pub(super) fn read_main(
     side: &Path,
     proof: Option<&super::control_main::ProofCache>,
 ) -> io::Result<Session> {
     let path = side.with_file_name("session.json");
-    let mut bytes = Vec::new();
-    #[cfg(unix)]
-    let file = open_current_main(&path, |path| history_log::open(path, false))?;
-    #[cfg(not(unix))]
-    let file = history_log::open(&path, false)?;
-    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT {
-        return Err(invalid());
-    }
+    let bytes = read_bounded(&path)?;
     if let Some(fields) = proof.and_then(|p| p.linked_fields(&path, &bytes, LIMIT)) {
         tracing::debug!(target:"bamboo.session_persistence",phase="tool_control_generation_reused",
             "Validated current Main for the linked tool boundary");
@@ -216,11 +277,59 @@ pub(super) async fn plan(
     .await?
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
+    #[tokio::test]
+    async fn full_read_requires_a_bounded_framed_main_and_the_exact_marker() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let side = home.path().join(RUNTIME_SIDECAR_FILE);
+        let path = home.path().join("session.json");
+        let mut root = Session::new("linked-inline", "model");
+        let mut run = bamboo_domain::AgentRuntimeState::new("same-run");
+        run.status = AgentStatusState::Running;
+        root.agent_runtime_state = Some(run);
+        let marker = reference(&root)?.unwrap();
+        let bytes = compact_main::serialize_main(&root)?;
+        for stored in [super::super::cold_main::encode(&bytes)?, bytes] {
+            fs::write(&path, stored)?;
+            let (session, read) = FullRead::load(&path).await?;
+            let projected = read.project(&side, &session, &marker).await?;
+            assert_eq!(
+                canonical(&projected)?,
+                canonical(&project(&read_main(&side, None)?, &marker)?)?
+            );
+            let (_, read) = FullRead::load(&path).await?;
+            let mut changed = marker.clone();
+            changed.push(b' ');
+            assert_eq!(
+                read.project(&side, &session, &changed)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let legacy = serde_json::to_vec(&root)?;
+        root.add_message(bamboo_domain::Message::user("x".repeat(LIMIT)));
+        let large = compact_main::serialize_main(&root)?;
+        for stored in [legacy, super::super::cold_main::encode(&large)?, large] {
+            fs::write(&path, stored)?;
+            let (session, read) = FullRead::load(&path).await?;
+            assert_eq!(
+                read.project(&side, &session, &marker)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn main_open_follows_replacement_but_preserves_stable_errors() -> io::Result<()> {
         let home = tempfile::tempdir()?;
@@ -256,6 +365,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn continuous_main_replacement_requests_a_stable_read() -> io::Result<()> {
         let home = tempfile::tempdir()?;

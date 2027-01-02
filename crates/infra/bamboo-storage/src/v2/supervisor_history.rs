@@ -152,7 +152,9 @@ impl History {
         let history_log::Hydrated {
             mut bytes,
             messages,
+            manifest,
         } = snapshot;
+        drop(manifest);
         let Some((generation, range)) = messages else {
             return decode(&bytes);
         };

@@ -6936,12 +6936,23 @@ impl SessionStoreV2 {
         path: &Path,
         id: &str,
     ) -> io::Result<Option<Box<Session>>> {
+        Self::read_runtime_for_main(path, id, None).await
+    }
+
+    async fn read_runtime_for_main(
+        path: &Path,
+        id: &str,
+        full: Option<(&Session, joint_runtime::FullRead)>,
+    ) -> io::Result<Option<Box<Session>>> {
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read(path).await?;
         let decoded = if joint_runtime::linked(&raw) {
-            Ok(joint_runtime::projected(path, raw).await?)
+            Ok(match full {
+                Some((main, read)) => read.project(path, main, &raw).await?,
+                None => joint_runtime::projected(path, raw).await?,
+            })
         } else {
             let raw = std::str::from_utf8(&raw).map_err(crate::invalid_data)?;
             serde_json::from_str::<Box<Session>>(raw)
@@ -8847,7 +8858,7 @@ impl SessionStoreV2 {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
-        let session = match self.read_full_session_main(session_id, &path).await {
+        let (session, read) = match self.read_full_session_main(session_id, &path).await {
             Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.ensure_no_unindexed_root(session_id).await?;
@@ -8855,18 +8866,25 @@ impl SessionStoreV2 {
             }
             Err(error) => return Err(error),
         };
-        self.finish_session_read(session_id, session).await
+        self.finish_session_read_with(session_id, session, None::<()>, read)
+            .await
+            .map(|read| read.map(|(session, _)| session))
     }
 
-    async fn read_full_session_main(&self, id: &str, path: &Path) -> io::Result<Session> {
+    async fn read_full_session_main(
+        &self,
+        id: &str,
+        path: &Path,
+    ) -> io::Result<(Session, Option<joint_runtime::FullRead>)> {
         if id == DEFAULT_SUPERVISOR_SESSION_ID {
             self.supervisor_history
                 .read(path, supervisor_history::parse_session)
                 .await
+                .map(|session| (session, None))
         } else {
-            Self::load_session_main_at(path)
+            joint_runtime::FullRead::load(path)
                 .await
-                .map(|(session, _)| session)
+                .map(|(session, read)| (session, Some(read)))
         }
     }
 
@@ -8890,9 +8908,10 @@ impl SessionStoreV2 {
         &self,
         session_id: &str,
         main: &Session,
+        read: Option<joint_runtime::FullRead>,
     ) -> io::Result<Option<Session>> {
         let sidecar = if let Some(path) = self.runtime_json_path(session_id).await {
-            Self::read_runtime_sidecar_boxed_at(&path, session_id)
+            Self::read_runtime_for_main(&path, session_id, read.map(|r| (main, r)))
                 .await?
                 .map(|side| *side)
         } else {
@@ -8909,7 +8928,7 @@ impl SessionStoreV2 {
         session_id: &str,
         session: Session,
     ) -> io::Result<Option<Session>> {
-        self.finish_session_read_with(session_id, session, None::<()>)
+        self.finish_session_read_with(session_id, session, None::<()>, None)
             .await
             .map(|read| read.map(|(session, _)| session))
     }
@@ -8919,14 +8938,16 @@ impl SessionStoreV2 {
         session_id: &str,
         mut session: Session,
         mut original_main_projection: Option<T>,
+        mut read: Option<joint_runtime::FullRead>,
     ) -> io::Result<Option<(Session, Option<T>)>> {
         const PAIR_ATTEMPTS: usize = 3;
+        let full_read = read.is_some();
         for attempt in 0..PAIR_ATTEMPTS {
             if !self.session_lifetime_is_live(&session).await? {
                 return Ok(None);
             }
             let sidecar = self
-                .read_checked_runtime_sidecar(session_id, &session)
+                .read_checked_runtime_sidecar(session_id, &session, read.take())
                 .await?;
             if !sidecar
                 .as_ref()
@@ -8943,7 +8964,13 @@ impl SessionStoreV2 {
             let Some(path) = self.session_json_path(session_id).await else {
                 return Ok(None);
             };
-            let (newer_main, _) = Self::load_session_main_at(&path).await?;
+            let newer_main = if full_read {
+                let (newer, next) = self.read_full_session_main(session_id, &path).await?;
+                read = next;
+                newer
+            } else {
+                Self::load_session_main_at(&path).await?.0
+            };
             if newer_main.created_at != session.created_at {
                 return Ok(None);
             }

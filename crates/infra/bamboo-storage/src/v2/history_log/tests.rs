@@ -584,3 +584,76 @@ fn inline_tail_stays_atomic_and_drains_on_rollover() -> io::Result<()> {
     assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, large);
     Ok(())
 }
+
+// Replace only this fixture's Main before open or between open and fstat on the linked
+// runtime read. The reader already decoded the first generation's history.
+#[cfg(unix)]
+static LINKED_REPLACEMENT: std::sync::Mutex<Option<(PathBuf, Vec<u8>, bool)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) fn replace_open_main(path: &Path, opened: bool) -> io::Result<()> {
+    let Some((_, bytes, _)) = LINKED_REPLACEMENT
+        .lock()
+        .unwrap()
+        .take_if(|(main, _, phase)| main == path && *phase == opened)
+    else {
+        return Ok(());
+    };
+    durable_atomic_write_blocking(path, &bytes, |_| Ok(()))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_runtime_replacement_restarts_the_whole_session_read() -> io::Result<()> {
+    use crate::v2::{compact_main, joint_runtime, RUNTIME_SIDECAR_FILE};
+
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().into()).await?;
+    let mut root = Session::new("linked-history", "model");
+    root.add_message(Message::user("original"));
+    let mut run = bamboo_domain::AgentRuntimeState::new("same-run");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    root.agent_runtime_state = Some(run);
+    root.metadata.insert("live-round".into(), "first".into());
+    store.save_session(&root).await?;
+    let main = store.session_json_path(&root.id).await.unwrap();
+    let marker = joint_runtime::reference(&root)?.unwrap();
+    fs::write(main.with_file_name(RUNTIME_SIDECAR_FILE), &marker)?;
+    let initial = store.load_session(&root.id).await?.unwrap();
+    assert_eq!(initial.metadata["live-round"], "first");
+    assert_eq!(initial.messages[0].content, "original");
+
+    root.messages[0].content = "replacement".into();
+    root.metadata.insert("live-round".into(), "second".into());
+    assert_eq!(joint_runtime::reference(&root)?.unwrap(), marker);
+    *LINKED_REPLACEMENT.lock().unwrap() =
+        Some((main.clone(), compact_main::serialize_main(&root)?, true));
+    let read = store.load_session(&root.id).await;
+    assert!(LINKED_REPLACEMENT.lock().unwrap().is_none());
+    let loaded = read?.unwrap();
+    assert_eq!(loaded.metadata["live-round"], "second");
+    assert_eq!(loaded.messages[0].content, "replacement");
+
+    root.messages[0].content = "third".into();
+    root.metadata.insert("live-round".into(), "third".into());
+    *LINKED_REPLACEMENT.lock().unwrap() =
+        Some((main.clone(), compact_main::serialize_main(&root)?, false));
+    let read = store.load_session(&root.id).await;
+    assert!(LINKED_REPLACEMENT.lock().unwrap().is_none());
+    let loaded = read?.unwrap();
+    assert_eq!(loaded.metadata["live-round"], "third");
+    assert_eq!(loaded.messages[0].content, "third");
+
+    let link = main.with_extension("alias");
+    fs::hard_link(&main, &link)?;
+    let error = store.load_session(&root.id).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    fs::remove_file(link)?;
+
+    let log = stream(&main, Stream::Messages);
+    fs::write(log, b"broken")?;
+    let error = store.load_session(&root.id).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}

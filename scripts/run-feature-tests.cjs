@@ -735,7 +735,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // same test-utils gates and additive feature cases.
 // #5691 keeps the actor claim helper and response fault injection behind
 // their existing test-utils gates. Heartbeat regressions run in default Engine.
-const FEATURE_SOURCE_SHA256 = "23b77a0c6739ca25493321398de9cab904046070be00179562f615ea226aaf0a";
+// #4169 keeps linked Main reads and their regressions in default Storage
+// (packages-0). The open-race fixture is Unix-only. No feature gates changed.
+const FEATURE_SOURCE_SHA256 = "a90542319de901015d1ddd226346e1e50bae5912cc266e999766efdad68ca940";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
