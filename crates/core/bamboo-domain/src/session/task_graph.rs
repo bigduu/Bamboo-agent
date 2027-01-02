@@ -43,10 +43,34 @@ impl TaskState<'_> {
     }
 }
 
+/// A failed graph check. Reference positions belong to the source Task,
+/// independent of the order in which a caller edited the plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskGraphError<'a> {
+    InvalidId,
+    MissingParent { task: &'a str },
+    MissingPrerequisite { task: &'a str, index: usize },
+    DuplicatePrerequisite { task: &'a str, index: usize },
+    Cycle,
+}
+
+impl TaskGraphError<'_> {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidId => "empty or duplicate Task id",
+            Self::MissingParent { .. } => "missing parent Task",
+            Self::MissingPrerequisite { .. } | Self::DuplicatePrerequisite { .. } => {
+                "missing or duplicate prerequisite"
+            }
+            Self::Cycle => "cycle in parent or prerequisite links",
+        }
+    }
+}
+
 pub struct TaskGraph<'a> {
     indices: HashMap<&'a str, usize>,
     states: Vec<TaskState<'a>>,
-    error: Option<&'static str>,
+    error: Option<TaskGraphError<'a>>,
 }
 
 impl<'a> TaskGraph<'a> {
@@ -58,6 +82,10 @@ impl<'a> TaskGraph<'a> {
     /// reference or cycle to the affected branch. Duplicate identities
     /// make every read ambiguous.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_detailed().map_err(TaskGraphError::reason)
+    }
+
+    pub fn validate_detailed(&self) -> Result<(), TaskGraphError<'a>> {
         self.error.map_or(Ok(()), Err)
     }
 
@@ -76,7 +104,7 @@ impl<'a> TaskGraph<'a> {
         for (index, node) in nodes.iter().enumerate() {
             if node.id.trim().is_empty() || graph.indices.insert(node.id, index).is_some() {
                 graph.indices.clear();
-                graph.error = Some("empty or duplicate Task id");
+                graph.error = Some(TaskGraphError::InvalidId);
                 return graph;
             }
         }
@@ -94,16 +122,26 @@ impl<'a> TaskGraph<'a> {
                     add(i + count, p + count);
                     graph.states[p].group = true;
                 } else {
-                    graph.error = Some("missing parent Task");
+                    graph.error = Some(TaskGraphError::MissingParent { task: node.id });
                     graph.states[i].held_by = Some(parent);
                 }
             }
             let mut seen = HashSet::new();
-            for id in node.prerequisites {
-                if let Some(&d) = graph.indices.get(id.as_str()).filter(|_| seen.insert(id)) {
-                    add(d + count, i);
-                } else {
-                    graph.error = Some("missing or duplicate prerequisite");
+            for (index, id) in node.prerequisites.iter().enumerate() {
+                match graph.indices.get(id.as_str()) {
+                    None => {
+                        graph.error = Some(TaskGraphError::MissingPrerequisite {
+                            task: node.id,
+                            index,
+                        })
+                    }
+                    Some(_) if !seen.insert(id) => {
+                        graph.error = Some(TaskGraphError::DuplicatePrerequisite {
+                            task: node.id,
+                            index,
+                        })
+                    }
+                    Some(&d) => add(d + count, i),
                 }
             }
         }
@@ -159,7 +197,7 @@ impl<'a> TaskGraph<'a> {
             }
         }
         if visited != count * 2 {
-            graph.error = Some("cycle in parent or prerequisite links");
+            graph.error = Some(TaskGraphError::Cycle);
             for (i, state) in graph.states.iter_mut().enumerate() {
                 if incoming[i + count] > 0 {
                     state.completed = false;
@@ -226,6 +264,31 @@ mod tests {
             assert!(graph.validate().is_err());
             assert!(!graph.state("a").unwrap().ready);
             assert!(graph.state("independent").unwrap().ready);
+        }
+    }
+
+    #[test]
+    fn prerequisite_diagnostics_preserve_the_shared_validation_reason() {
+        for (dependencies, expected) in [
+            (
+                vec!["a", "x"],
+                TaskGraphError::MissingPrerequisite {
+                    task: "b",
+                    index: 1,
+                },
+            ),
+            (
+                vec!["a", "a"],
+                TaskGraphError::DuplicatePrerequisite {
+                    task: "b",
+                    index: 1,
+                },
+            ),
+        ] {
+            let items = [step("a", None, &[]), step("b", None, &dependencies)];
+            let graph = TaskGraph::new(&items);
+            assert_eq!(graph.validate_detailed(), Err(expected));
+            assert_eq!(graph.validate(), Err("missing or duplicate prerequisite"));
         }
     }
 
