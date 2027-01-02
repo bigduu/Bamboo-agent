@@ -277,7 +277,8 @@ async fn framework_ports_preserve_readonly_strict_profile_and_disabled_boundarie
     assert!(invoke(&live, &f.child, &call("session_history"))
         .await
         .is_err());
-    assert_eq!(host.gates(), 4);
+    // Two read-only history ports and one named-profile message reach the gate.
+    assert_eq!(host.gates(), 3);
 }
 
 #[tokio::test]
