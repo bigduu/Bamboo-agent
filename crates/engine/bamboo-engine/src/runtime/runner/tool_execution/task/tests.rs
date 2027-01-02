@@ -1342,11 +1342,12 @@ async fn task_write_returns_refs_for_saved_steps_and_accepts_separate_evidence()
 #[tokio::test]
 async fn replan_moves_method_without_detaching_the_registered_requirement() {
     for method_field in ["approach", "activeForm"] {
-        check_replan_method_write(method_field).await;
+        check_replan_method_write(method_field, false).await;
+        check_replan_method_write(method_field, true).await;
     }
 }
 
-async fn check_replan_method_write(method_field: &str) {
+async fn check_replan_method_write(method_field: &str, repeat_outcome: bool) {
     use bamboo_domain::{ConditionWait, TaskEvidence};
     use bamboo_orchestration::delivery_targets as targets;
     use bamboo_tools::TaskTool;
@@ -1387,10 +1388,15 @@ async fn check_replan_method_write(method_field: &str) {
     let mut tracker = TaskLoopContext::from_session(&session);
     let (tx, mut rx) = mpsc::channel(8);
     let (mut call, result) = task_call_and_result();
-    let edit = json!({"replan":{"expected_version":5,"reason":"quota","changes":[
+    let mut edit = json!({"replan":{"expected_version":5,"reason":"quota","changes":[
         {"id":"deliver",(method_field):"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
         {"id":"preflight","content":"Check available space","parentId":"second"}
     ]}});
+    if repeat_outcome {
+        let step = &mut edit["replan"]["changes"][0];
+        step["content"] = json!("Export all rows");
+        step["completionCriteria"] = json!(["Owner confirms"]);
+    }
     // A rejected batch must not consume the revision needed by its valid subset.
     let mut mixed = edit.clone();
     mixed["replan"]["changes"]

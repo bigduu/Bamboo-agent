@@ -95,11 +95,25 @@ impl Revision {
                         task_status_label(&item.status)
                     )));
                 }
-                for (field, supplied) in [
-                    ("content", change.content.is_some()),
-                    ("completionCriteria", change.criteria.is_some()),
+                // A method edit may repeat the saved outcome verbatim. Never
+                // copy it back or normalize criteria: their order defines IDs.
+                let method_edit = change.approach.is_some();
+                for (field, invalid) in [
+                    (
+                        "content",
+                        change
+                            .content
+                            .as_ref()
+                            .is_some_and(|text| !method_edit || text != &item.description),
+                    ),
+                    (
+                        "completionCriteria",
+                        change.criteria.as_ref().is_some_and(|criteria| {
+                            !method_edit || criteria != &item.completion_criteria
+                        }),
+                    ),
                 ] {
-                    if !supplied {
+                    if !invalid {
                         continue;
                     }
                     return Err(error(&format!(
@@ -334,6 +348,51 @@ mod tests {
             "s",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn method_edits_can_repeat_only_the_exact_saved_outcome_and_ordered_criteria() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"check","status":"blocked","content":"Compare reports",
+                 "completionCriteria":["Same rows","Same sums"]}
+            ]}),
+            "s",
+        )
+        .unwrap();
+        let revise = |change| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":2,"reason":"Try another method","changes":[change]}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let edit = json!({"id":"check","activeForm":"Use a pivot table","content":"Compare reports",
+                          "completionCriteria":["Same rows","Same sums"]});
+        let next = revise(edit.clone()).unwrap();
+        let item = &next.items[0];
+        assert_eq!(item.active_form.as_deref(), Some("Use a pivot table"));
+        assert_eq!(item.status, TaskItemStatus::Blocked);
+        assert_eq!(item.description, plan.items[0].description);
+        assert_eq!(item.completion_criteria, plan.items[0].completion_criteria);
+
+        for (field, value) in [
+            ("content", json!("Compare reports ")),
+            ("completionCriteria", json!(["Same sums", "Same rows"])),
+            ("completionCriteria", json!(["Same rows"])),
+            ("completionCriteria", json!([])),
+            (
+                "completionCriteria",
+                json!(["Same rows", "Same sums", "Extra"]),
+            ),
+        ] {
+            let mut changed = edit.clone();
+            changed[field] = value;
+            let message = revise(changed).unwrap_err().to_string();
+            assert!(message.contains(&format!("replan.changes[0].{field}")));
+        }
+        assert!(plan.items[0].active_form.is_none());
     }
 
     #[test]
