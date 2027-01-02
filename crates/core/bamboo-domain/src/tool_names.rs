@@ -97,7 +97,6 @@ pub const PERSONAL_FOLLOWUP_CONTRACT: &str = "bamboo.personal_followup.v1";
 pub fn personal_tool_contract(name: &str) -> Option<&'static str> {
     match name {
         "personal_ledger" => Some(PERSONAL_LEDGER_CONTRACT),
-        "personal_dubhive" => Some("bamboo.personal_dubhive.v1"),
         "personal_followup" => Some(PERSONAL_FOLLOWUP_CONTRACT),
         _ => None,
     }
@@ -107,7 +106,7 @@ pub fn personal_tool_contract(name: &str) -> Option<&'static str> {
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 38] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 41] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -120,7 +119,10 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 38] = [
     "ledger",
     "personal_ledger",
     "personal_followup",
-    "personal_dubhive",
+    "ticket_create",
+    "ticket_get",
+    "ticket_list",
+    "ticket_followup",
     "load_skill",
     "manage_mcp",
     "manage_skills",

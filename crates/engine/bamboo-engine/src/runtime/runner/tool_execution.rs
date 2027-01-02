@@ -817,7 +817,8 @@ pub(super) async fn execute_admitted_tool_calls(
         && (ordinary_root
             || execution.tool_calls.iter().any(|call| {
                 resolve(&call.function.name).as_deref().is_some_and(|name| {
-                    name == "SubAgent"
+                    // Ticket creation uses the checkpoint as its replay key on every root.
+                    matches!(name, "SubAgent" | "ticket_create")
                         || bamboo_domain::tool_names::personal_tool_contract(name).is_some()
                 })
             })) {

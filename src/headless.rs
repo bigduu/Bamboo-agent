@@ -318,6 +318,7 @@ impl OutputMode {
 
 #[derive(Default)]
 struct RunControl {
+    followups: Option<std::sync::Arc<bamboo_server::app_state::dubhive_tickets::Followups>>,
     acp_parts: Vec<acp::input::Part>,
     acp_previous_model: Option<bamboo_domain::ProviderModelRef>,
     acp_instructions: Option<std::sync::Arc<str>>,
@@ -1027,6 +1028,12 @@ async fn run_session(
     let prompt_id;
     // A live actor can consume the Inbox before handle_execute returns.
     // Install the trusted append before publishing its input.
+    let ticket_turns = state.ticket_turns.clone();
+    let _ticket_binding = control
+        .followups
+        .as_ref()
+        .map(|rows| ticket_turns.bind(&session_id, rows.clone()))
+        .transpose()?;
     let instructed_run =
         (control.acp_instructions.is_some() || control.acp_reads.is_some()).then(|| {
             let run = state

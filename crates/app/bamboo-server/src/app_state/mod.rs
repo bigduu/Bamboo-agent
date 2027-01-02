@@ -329,6 +329,7 @@ pub struct AppState {
     paced_loops: Arc<paced_loop::PacedLoops>,
     /// Revoke all proactive work before HTTP and chat drain on irreversible exit.
     pub(crate) proactive_shutdown: CancellationToken,
+    pub ticket_turns: Arc<dubhive_tickets::TicketTurns>,
     pub(crate) personal_followups: Arc<personal_followups::PersonalFollowups>,
 
     /// Spawner for the guardian adversarial-review child, injected into each run
@@ -617,12 +618,12 @@ pub mod parent_approval_reviewer;
 mod parent_permission_outcome;
 mod parent_permission_reconcile;
 pub(crate) use parent_permission_reconcile::pending_for_child as pending_permissions_for_child;
+pub mod dubhive_tickets;
 pub(crate) mod paced_loop;
 mod parent_permission_request;
 mod parent_question_outcome;
 mod parent_question_reconcile;
 mod persistence;
-mod personal_dubhive;
 pub(crate) mod personal_followups;
 pub(crate) mod planned_update;
 mod proactive;

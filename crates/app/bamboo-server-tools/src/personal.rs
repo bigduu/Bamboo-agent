@@ -21,19 +21,18 @@ pub async fn current_supervisor(
 /// Stable across retries of one checkpointed call. A later assistant message
 /// may legitimately reuse a provider call ID for a different request.
 pub fn request_id(ctx: &ToolCtx, name: &str) -> Result<String, ToolError> {
+    scoped_request_id(ctx, name, DEFAULT_SUPERVISOR_SESSION_ID)
+}
+
+pub fn scoped_request_id(ctx: &ToolCtx, name: &str, session_id: &str) -> Result<String, ToolError> {
     let call_id = ctx.tool_call_id.as_ref();
-    let key = if let Some(generation) =
-        current_permission_replay_generation(DEFAULT_SUPERVISOR_SESSION_ID, call_id)
-    {
+    let key = if let Some(generation) = current_permission_replay_generation(session_id, call_id) {
         // Approval resumes have no active assistant batch. The Host binds
         // the parked call to the same request generation on each retry.
         json!(["approval", generation, call_id])
     } else {
-        let (message_id, _) =
-            assistant_tool_call_for_dispatch(DEFAULT_SUPERVISOR_SESSION_ID, call_id, name)
-                .ok_or_else(|| {
-                    ToolError::execution("Cannot identify the original personal request")
-                })?;
+        let (message_id, _) = assistant_tool_call_for_dispatch(session_id, call_id, name)
+            .ok_or_else(|| ToolError::execution("Cannot identify the original request"))?;
         json!(["assistant", message_id.as_ref(), call_id])
     };
     Ok(bamboo_domain::sha256_hex(key.to_string().as_bytes()))

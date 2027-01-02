@@ -734,15 +734,12 @@ pub fn check_permissions(
                 ))
             }
         },
-        "personal_dubhive" => match required_string_arg(args, "action")? {
-            "projects" | "list_tickets" | "get_ticket" => return Ok(None),
-            "create_ticket" => PermissionContext::new(
-                WriteFile,
-                "personal_dubhive create_ticket",
-                "Submit a ticket to the authorized Dubhive project and start its assigned execution.",
-            ),
-            _ => return Err(PermissionError::InvalidArguments("unsupported Dubhive action".into())),
-        },
+        "ticket_list" | "ticket_get" | "ticket_followup" => return Ok(None),
+        "ticket_create" => PermissionContext::new(
+            WriteFile,
+            "ticket_create",
+            "Submit a ticket to the authorized Dubhive project and start its assigned execution.",
+        ),
         "personal_followup" => match required_string_arg(args, "action")? {
             "list" => return Ok(None),
             "propose" => PermissionContext::new(

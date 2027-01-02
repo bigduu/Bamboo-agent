@@ -145,6 +145,7 @@ pub struct AcpArgs {
 }
 
 struct Prompt {
+    followups: bool,
     session: SessionId,
     turn_id: Uuid,
     args: HeadlessArgs,
@@ -665,6 +666,12 @@ impl Endpoint {
             recovery_roots: self.args.recovery_root.clone(),
         };
         Ok(Prompt {
+            followups: self.args.isolated
+                && request
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("dubhive"))
+                    .is_some_and(|v| v["followups"] == true),
             target,
             previous: session.previous,
             instructions: session.instructions,
@@ -716,6 +723,7 @@ impl Endpoint {
         };
         let (sender, mut events) = mpsc::unbounded_channel();
         let control = RunControl {
+            followups: prompt.followups.then(Default::default),
             acp_previous_model: prompt.previous,
             acp_instructions: prompt.instructions,
             acp_reads: prompt
@@ -828,7 +836,16 @@ impl Endpoint {
                     .await?;
             }
         }
-        Ok(prompt_response(stop, session_usage, terminal.usage))
+        let mut response = prompt_response(stop, session_usage, terminal.usage);
+        if stop == StopReason::EndTurn {
+            if let Some(rows) = &control.followups {
+                response
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .insert("dubhive".into(), json!({"followups":rows.receipt()}));
+            }
+        }
+        Ok(response)
     }
 }
 

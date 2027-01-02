@@ -1591,13 +1591,24 @@ impl AppState {
                     Arc::downgrade(&personal_followups),
                 )),
             ));
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-            Arc::new(crate::tools::OverlayToolExecutor::new(
+        use super::dubhive_tickets::{Operation, TicketTool, TicketTurns};
+        let ticket_turns = Arc::new(TicketTurns::default());
+        let operations: &[Operation] = if isolated {
+            &[Operation::Followup]
+        } else {
+            &[Operation::List, Operation::Get, Operation::Create]
+        };
+        let mut tools = tools;
+        for &op in operations {
+            tools = Arc::new(crate::tools::OverlayToolExecutor::new(
                 tools,
-                Arc::new(super::personal_dubhive::DubhiveTool {
+                Arc::new(TicketTool {
                     storage: storage.clone(),
+                    op,
+                    turns: ticket_turns.clone(),
                 }),
             ));
+        }
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
             persistence.clone(),
@@ -1918,6 +1929,7 @@ impl AppState {
             managed_update_runtime,
             child_completion_coordinator,
             paced_loops,
+            ticket_turns,
             personal_followups,
             proactive_shutdown,
             guardian_spawner,
