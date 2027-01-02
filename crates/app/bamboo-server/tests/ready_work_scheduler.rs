@@ -5,8 +5,10 @@ use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, ProjectId, Role, Session, SessionKind, WorkspaceBinding};
 use bamboo_engine::{execution::AgentStatus, ticket_runtime};
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream};
+use bamboo_orchestration::ready_recovery::{ReadyRetryKey, ReadyRetryPhase, ReadyRetryStore};
 use bamboo_server::app_state::ticket_application::{
-    ReadyReconcile, ReadyWorkGrant, ReadyWorkPolicy, TicketApplication,
+    FileReadyRetryStore, ReadyBlockKind, ReadyReconcile, ReadyWorkGrant, ReadyWorkPolicy,
+    TicketApplication,
 };
 use bamboo_server::AppState;
 use bamboo_storage::SessionStoreV2;
@@ -1965,9 +1967,30 @@ async fn corrupt_durable_retry_metadata_never_starts_a_child_or_supervisor() {
 
 #[tokio::test]
 async fn missing_workspace_stays_fail_closed_across_repeated_reconcile() {
+    assert_workspace_blocked(|_| {}, "worktree is missing,").await;
+}
+
+#[tokio::test]
+async fn missing_workspace_replaced_by_file_is_not_retryable() {
+    assert_workspace_blocked(
+        |path| std::fs::write(path, "occupied").unwrap(),
+        "not a directory",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn missing_workspace_git_marker_is_not_retryable() {
+    assert_workspace_blocked(|path| std::fs::create_dir(path).unwrap(), "missing .git").await;
+}
+
+async fn assert_workspace_blocked(replace: impl FnOnce(&Path), cause: &str) {
     let mut fixture = Fixture::new(1).await;
     let supervisor_authority = fixture.assert_supervisor_tool_boundary().await;
-    std::fs::remove_dir_all(&fixture.works[0].workspace.worktree).unwrap();
+    let worktree = std::path::PathBuf::from(&fixture.works[0].workspace.worktree);
+    let saved = worktree.with_extension("saved");
+    std::fs::rename(&worktree, &saved).unwrap();
+    replace(&worktree);
     let before = serde_json::to_value(fixture.snapshot()).unwrap();
     fixture
         .state
@@ -1975,13 +1998,48 @@ async fn missing_workspace_stays_fail_closed_across_repeated_reconcile() {
         .install_ready_work_policy(fixture.policy(1))
         .await
         .unwrap();
-    for _ in 0..2 {
-        assert!(matches!(
-            fixture.state.tickets.reconcile_ready_work().await.unwrap(),
-            ReadyReconcile::Blocked { work_id, reason, .. }
-                if work_id == fixture.works[0].id && !reason.is_empty()
-        ));
+    let key = ReadyRetryKey {
+        scope_id: fixture.snapshot().binding.scope_id,
+        work_id: fixture.works[0].id.clone(),
+    };
+    let store = FileReadyRetryStore::new(fixture._root.path());
+    let first = fixture.state.tickets.reconcile_ready_work().await.unwrap();
+    assert!(
+        matches!(
+            &first,
+            ReadyReconcile::Blocked { work_id, kind: ReadyBlockKind::Configuration, reason }
+                if work_id == &key.work_id && reason.contains(cause)
+                    && reason.contains("restore the original linked worktree")
+                    && !reason.contains(worktree.to_str().unwrap())
+        ),
+        "{first:?}"
+    );
+    let blocked = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(blocked.record.phase, ReadyRetryPhase::Quarantined);
+    assert_eq!(blocked.record.attempts, 0);
+    assert!(blocked.record.request.is_none());
+    assert_eq!(
+        fixture.state.tickets.reconcile_ready_work().await.unwrap(),
+        first
+    );
+
+    // Restoring the path alone cannot make a quarantined grant executable.
+    fixture.state.tickets.revoke_ready_work_policy().await;
+    if worktree.exists() {
+        std::fs::rename(&worktree, worktree.with_extension("replacement")).unwrap();
     }
+    std::fs::rename(saved, worktree).unwrap();
+    fixture
+        .state
+        .tickets
+        .install_ready_work_policy(fixture.policy(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.state.tickets.reconcile_ready_work().await.unwrap(),
+        first
+    );
+    assert_eq!(store.load(&key).await.unwrap().unwrap(), blocked);
     fixture.state.tickets.wake_ready_work();
     fixture.assert_quiet(0).await;
     let snapshot = fixture.snapshot();
