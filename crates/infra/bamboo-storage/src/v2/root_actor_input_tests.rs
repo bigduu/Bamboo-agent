@@ -1695,6 +1695,87 @@ async fn checkpoint_successor_once(
 }
 
 #[tokio::test]
+async fn root_chat_mode_team_ack_replays_only_the_exact_input() {
+    use bamboo_domain::{RootChatModePrecondition, SessionMessageBody, SessionMessageId};
+    let mut f = Fixture::new(LeaseDuration::minutes(1)).await;
+    let initial = f.claim(LeaseDuration::seconds(5)).await;
+    f.checkpoint(&initial).await.unwrap();
+    f.base = f.a.expect_session(ROOT).await;
+    let mode = RootChatModePrecondition {
+        root_orchestration_prompt: Some(false),
+        birth_token: f.base.root_mode_birth_token(),
+        epoch: f.base.root_mode_transition_epoch,
+        tool_authority_revision: f.base.root_tool_authority_revision,
+    };
+    let policy = SessionActivationPolicy::RespectSpecificWait;
+    let mut input = SessionMessageEnvelope::user_input(ROOT, "Split the work");
+    let SessionMessageBody::Content(content) = &mut input.body else {
+        unreachable!()
+    };
+    content.root_orchestration_prompt = Some(true);
+    let receipt = f
+        .raw
+        .deliver_with_root_chat_mode(&input, policy, &mode)
+        .await
+        .unwrap();
+    f.input = input.clone();
+    let claim = f.claim(LeaseDuration::seconds(5)).await;
+    // The Host applies this choice when preparing its checkpoint candidate.
+    f.base.set_root_orchestration_prompt_enabled(true);
+    f.checkpoint(&claim).await.unwrap();
+    let cold = crate::FileSessionInbox::new(f.b.clone(), SessionInboxLimits::default());
+    assert!(cold.was_admitted(ROOT, &input.id).await.unwrap());
+    assert!(f
+        .b
+        .expect_session(ROOT)
+        .await
+        .root_orchestration_prompt_enabled());
+    assert_eq!(
+        cold.deliver_with_root_chat_mode(&input, policy, &mode)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let mut changed = input.clone();
+    let SessionMessageBody::Content(content) = &mut changed.body else {
+        unreachable!()
+    };
+    content.root_orchestration_prompt = Some(false);
+    let mut new_id = input.clone();
+    new_id.id = SessionMessageId::parse("a-different-message").unwrap();
+    for candidate in [&changed, &new_id] {
+        assert!(matches!(
+            cold.deliver_with_root_chat_mode(candidate, policy, &mode)
+                .await,
+            Err(SessionInboxError::RootChatModeConflict)
+        ));
+    }
+    for stale in [
+        RootChatModePrecondition {
+            epoch: mode.epoch + 1,
+            ..mode.clone()
+        },
+        RootChatModePrecondition {
+            birth_token: "a".repeat(64),
+            ..mode.clone()
+        },
+        RootChatModePrecondition {
+            tool_authority_revision: mode.tool_authority_revision + 1,
+            ..mode.clone()
+        },
+    ] {
+        assert!(matches!(
+            cold.deliver_with_root_chat_mode(&input, policy, &stale)
+                .await,
+            Err(SessionInboxError::RootChatModeConflict)
+        ));
+    }
+    let backlog = cold.inspect(ROOT).await.unwrap();
+    assert_eq!(backlog.generation, receipt.generation);
+    assert_eq!(backlog.pending + backlog.claimed, 0);
+}
+
+#[tokio::test]
 async fn root_receipt_claim_uses_current_writer_run_and_existing_checkpoint_ack() {
     let f = Fixture::new(LeaseDuration::seconds(30)).await;
     let selected = bamboo_domain::SessionInboxReceipt {

@@ -3691,12 +3691,15 @@ impl SessionStoreV2 {
         &self.bamboo_home_dir
     }
 
+    /// Return the physical guard and whether it authorizes a new publication.
+    /// A committed Team selection can itself supersede the observed choice.
+    /// Keep the writer locked for a receipt-only replay in that case.
     pub(crate) async fn lock_root_chat_mode(
         &self,
         session_id: &str,
         mode: &bamboo_domain::RootChatModePrecondition,
         retry: Option<&bamboo_domain::TaskRequestGuard>,
-    ) -> io::Result<Option<Arc<DefaultWriterPhysicalGuards>>> {
+    ) -> io::Result<Option<(Arc<DefaultWriterPhysicalGuards>, bool)>> {
         validate_session_id(session_id)?;
         let guards = self.lock_shared_maintenance(session_id).await?;
         let current = self.load_root_authority_unchecked(session_id).await?;
@@ -3717,9 +3720,18 @@ impl SessionStoreV2 {
                 return Ok(None);
             }
         }
-        Ok(current
-            .filter(|current| mode.matches_publication(current))
-            .map(|_| guards.physical.clone()))
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let can_publish = mode.matches_publication(&current);
+        if !can_publish
+            && (retry.is_some()
+                || !mode.matches_session(&current)
+                || !current.accepts_queued_root_delegation())
+        {
+            return Ok(None);
+        }
+        Ok(Some((guards.physical.clone(), can_publish)))
     }
 
     async fn open_session_lifecycle_file(&self, exclusive: bool) -> io::Result<std::fs::File> {

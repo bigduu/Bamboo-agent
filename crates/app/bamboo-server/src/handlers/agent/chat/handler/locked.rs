@@ -156,7 +156,7 @@ impl Chat<'_> {
             }
         }
         if let Some(mode) = req.expected_root_mode.as_ref() {
-            if session.is_none_or(|session| !mode.matches_publication(session)) {
+            if session.is_none_or(|session| !mode.matches_session(session)) {
                 return Err(Box::new(ingress::root_chat_mode_conflict(session_id)));
             }
         }
@@ -326,6 +326,34 @@ impl Chat<'_> {
         finish_reload();
 
         self.check_preconditions(authoritative_session.as_ref(), loop_prompt)?;
+        if let (Some(session), Some(mode)) = (&authoritative_session, &req.expected_root_mode) {
+            // An accepted input can change its own Team precondition. Recover
+            // its receipt before saving any new chat settings. The ID alone
+            // never authorizes a replay: Inbox verifies the content and intent.
+            if mode.root_orchestration_prompt.is_some() && session.accepts_queued_root_delegation()
+            {
+                if let Some(receipt) = Box::pin(ingress::replay_team_input(
+                    state,
+                    session,
+                    req,
+                    self.http_request,
+                    &config_snapshot,
+                ))
+                .await?
+                {
+                    return Err(Box::new(created_chat_response(
+                        session.id.clone(),
+                        Some(&receipt),
+                        true,
+                        Some(session.created_at),
+                        None,
+                    )));
+                }
+            }
+            if !mode.matches_publication(session) {
+                return Err(Box::new(ingress::root_chat_mode_conflict(session_id)));
+            }
+        }
         let existing_root = authoritative_session.as_ref().is_some_and(|session| {
             session.kind == bamboo_domain::SessionKind::Root && session.parent_session_id.is_none()
         });

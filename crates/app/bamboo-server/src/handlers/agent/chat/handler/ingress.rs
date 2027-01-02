@@ -251,6 +251,48 @@ pub(super) async fn queue_task_retry(
     }
 }
 
+pub(super) async fn replay_team_input(
+    state: &AppState,
+    session: &Session,
+    request: &ChatRequest,
+    http: &HttpRequest,
+    config: &bamboo_config::Config,
+) -> ResponseResult<Option<SessionInboxReceipt>> {
+    let Some(id) = &request.message_id else {
+        return Ok(None);
+    };
+    let id = SessionMessageId::parse(id.clone()).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    if !state
+        .session_inbox
+        .was_admitted(&session.id, &id)
+        .await
+        .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?
+    {
+        return Ok(None);
+    }
+    // Reconstruct the original input, including hook context, on a copy so
+    // an old message cannot overwrite newer workspace or model preferences.
+    let effective = crate::lifecycle_hooks::apply_user_prompt_submit_hooks(
+        &config.lifecycle_hooks,
+        Some(state.app_data_dir.clone()),
+        &mut session.clone(),
+        &request.message,
+        state.managed_lifecycle_hook_admission(),
+    )
+    .await
+    .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    queue(
+        state,
+        session,
+        request,
+        &effective,
+        http,
+        None,
+        request.root_orchestration_prompt,
+    )
+    .await
+}
+
 pub(super) async fn queue(
     state: &AppState,
     session: &Session,

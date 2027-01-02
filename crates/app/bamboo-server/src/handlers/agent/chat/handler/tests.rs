@@ -6735,6 +6735,7 @@ mod native_chat_scope {
         Native,
         ActiveId,
         ColdId,
+        CheckedId,
     }
 
     async fn check_activated_root_delegation(
@@ -6811,6 +6812,14 @@ mod native_chat_scope {
         if stable_id {
             body["message_id"] = "stable-delegation".into();
             body["correlation_id"] = "chat-reference".into();
+        }
+        if matches!(path, DelegationPath::CheckedId) {
+            body["expected_root_mode"] = json!({
+                "birth_token": before.root_mode_birth_token(),
+                "epoch": before.root_mode_transition_epoch,
+                "tool_authority_revision": before.root_tool_authority_revision,
+                "root_orchestration_prompt": initial,
+            });
         }
         if stable_id && !cold {
             let mut unfenced = before.clone();
@@ -6895,15 +6904,28 @@ mod native_chat_scope {
             assert_eq!(status, StatusCode::CREATED, "{retry}");
             assert_eq!(retry["message_id"], response["message_id"]);
             assert_eq!(retry["ingress_seq"], response["ingress_seq"]);
+            if matches!(path, DelegationPath::CheckedId) {
+                let mut stale = body.clone();
+                stale["message_id"] = "different-delegation".into();
+                let (status, rejected) =
+                    fixture.post_with_key(stale, Some("new-stale-input")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+                assert_eq!(rejected["error"]["code"], "root_chat_mode_conflict");
+            }
             body["root_orchestration_prompt"] = (!request.unwrap_or(initial)).into();
             let (status, denied) = fixture
                 .post_with_key(body, Some("delegation-conflict"))
                 .await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
-            assert!(
-                denied.to_string().contains("different delivery semantics"),
-                "{denied}"
-            );
+            if matches!(path, DelegationPath::CheckedId) {
+                assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+                assert_eq!(denied["error"]["code"], "root_chat_mode_conflict");
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+                assert!(
+                    denied.to_string().contains("different delivery semantics"),
+                    "{denied}"
+                );
+            }
             assert_eq!(
                 fixture
                     .state
@@ -6991,6 +7013,22 @@ mod native_chat_scope {
             false,
             Some(true),
             DelegationPath::ActiveId,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_replays_its_own_checked_change() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            Some(true),
+            DelegationPath::CheckedId,
+        ))
+        .await;
+        Box::pin(check_activated_root_delegation(
+            true,
+            Some(false),
+            DelegationPath::CheckedId,
         ))
         .await;
     }
