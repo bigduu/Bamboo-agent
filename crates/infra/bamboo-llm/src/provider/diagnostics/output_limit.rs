@@ -9,7 +9,10 @@ pub const OUTPUT_LIMIT_CONVERGENCE_HINT: &str =
      single next useful tool call. Otherwise, report confirmed progress and what remains.";
 
 pub const OUTPUT_LIMIT_TRUNCATED_TOOL_HINT: &str =
-    "Bamboo discarded an incomplete tool call before execution. Use the results already +     available and do not repeat completed actions. If more work is needed, make one +     smaller, complete tool call. Split long writes into separate steps. Otherwise +     answer concisely from the available evidence.";
+    "Bamboo discarded an incomplete tool call before execution. Use the results already \
+     available and do not repeat completed actions. If more work is needed, make one \
+     smaller, complete tool call. Split long writes into separate steps. Otherwise \
+     answer concisely from the available evidence.";
 
 /// An attempt authorized by a completed request's wire controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +247,7 @@ impl CompletionDiagnostics {
         &self,
         endpoint: &'static str,
         output_limit: Option<u64>,
+        wire_effort: Option<ReasoningEffort>,
         candidate: Option<OutputLimitRecoveryControls>,
         private_request: bool,
     ) -> Result<()> {
@@ -260,9 +264,9 @@ impl CompletionDiagnostics {
         }
         state.changed_protocol |= state.endpoint.is_some_and(|previous| previous != endpoint);
         state.endpoint = Some(endpoint);
-        // Only report an effort backed by the actual request controls.
+        // Trace the request even if its prompt precludes a recovery hint.
         if let Some(trace) = &mut state.attribution {
-            trace.effort = candidate.and_then(|controls| controls.effort);
+            trace.effort = wire_effort;
         }
         if let Some(expected) = requested {
             let lost_private_chat = expected.is_truncated_client_tool_retry()

@@ -814,7 +814,7 @@ mod tests {
         use serde_json::json;
 
         let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
-        d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+        d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, None, true)
             .unwrap();
         let stream_error = LLMError::Stream("formatted API failure".into());
         d.observe_event(
@@ -877,7 +877,7 @@ mod tests {
             ),
         ] {
             let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
-            d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+            d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, None, true)
                 .unwrap();
             d.observe_event(
                 "",

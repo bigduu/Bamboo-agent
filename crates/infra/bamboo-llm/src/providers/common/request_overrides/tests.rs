@@ -282,8 +282,9 @@ async fn truncated_chat_tool_needs_a_private_request_and_only_client_deltas() {
     use serde_json::json;
 
     let request = |diagnostics: CompletionDiagnostics, mut body: Value| async move {
-        body["reasoning_effort"] = json!("max");
-        body["max_tokens"] = json!(8000);
+        let fields = body.as_object_mut().unwrap();
+        fields.entry("reasoning_effort").or_insert(json!("max"));
+        fields.entry("max_tokens").or_insert(json!(8000));
         body["tools"] = json!([{"type":"function","function":{"name":"Read"}}]);
         scope_completion_diagnostics(diagnostics, async {
             mask_and_prepare_agent_request(
@@ -340,11 +341,21 @@ async fn truncated_chat_tool_needs_a_private_request_and_only_client_deltas() {
         assert_eq!(retry.is_some(), allowed);
         if let Some(retry) = retry {
             assert!(retry.is_truncated_client_tool_retry());
+            assert!(retry
+                .advisory()
+                .unwrap()
+                .contains("make one smaller, complete tool call"));
             assert!(d
                 .truncated_client_tool_retry(&[call.clone(), call.clone()])
                 .is_none());
-            let changed = CompletionDiagnostics::for_agent_round(Some(retry));
-            assert!(request(changed, json!({"store":true})).await.is_err());
+            for change in [
+                json!({"store":true}),
+                json!({"reasoning_effort":"low"}),
+                json!({"max_tokens":16000}),
+            ] {
+                let changed = CompletionDiagnostics::for_agent_round(Some(retry));
+                assert!(request(changed, change).await.is_err());
+            }
         }
     }
 }

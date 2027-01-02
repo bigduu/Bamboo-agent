@@ -154,7 +154,13 @@ pub(crate) fn mask_and_prepare_agent_request(
             compatible_messages,
         })
     });
-    diagnostics.observe_agent_round_request(endpoint, limit, candidate, private_request)
+    diagnostics.observe_agent_round_request(
+        endpoint,
+        limit,
+        effort.filter(|_| native_control),
+        candidate,
+        private_request,
+    )
 }
 
 fn client_search_only(endpoint: &str, body: &Value) -> bool {
