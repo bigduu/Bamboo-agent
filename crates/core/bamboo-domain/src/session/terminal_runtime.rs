@@ -27,8 +27,11 @@ fn restore_waits(mut state: AgentRuntimeState) -> AgentRuntimeState {
         if matches!(wait.source(), Some(super::DeliverySource::Retired { .. })) {
             return true;
         }
+        // Delivery requires every original observation. Keep no weaker
+        // substitute if even one of those observations is no longer available.
         previous != wait.conditions.len()
-            && (wait.conditions.is_empty()
+            && (wait.delivery
+                || wait.conditions.is_empty()
                 || wait.quorum.is_some_and(|n| n > wait.conditions.len()))
     }
 
@@ -249,14 +252,17 @@ mod tests {
     fn retired_waits_cannot_suspend_a_restored_session_or_complete_a_live_condition() {
         use serde_json::json;
         for legacy in [false, true] {
-            for mixed in [false, true] {
+            for (mixed, delivery) in [(false, false), (true, false), (true, true)] {
                 let mut session = Session::new("ordinary", "model");
                 let mut runtime = serde_json::to_value(AgentRuntimeState::new("saved")).unwrap();
-                let mut conditions = vec![json!({"kind":"ticket_changed","target":"removed"})];
+                let mut conditions = vec![
+                    json!({"kind":"ticket_accepted","target":"d7e94fa8-7d20-4872-bf55-f3bbf84c6976"}),
+                ];
                 if mixed {
-                    conditions.push(json!({"kind":"ci_passed","target":"change"}));
+                    conditions.push(json!({"kind":"task_completed","target":"change"}));
                 }
-                let request = json!({"deadline_ms":5000,"conditions":conditions});
+                let request =
+                    json!({"deadline_ms":5000,"delivery":delivery,"conditions":conditions});
                 let now = chrono::Utc::now();
                 let reason = if legacy {
                     "waiting_for_bash"
@@ -280,8 +286,9 @@ mod tests {
                     state.as_ref(),
                     &loaded.legacy_runtime_state().unwrap().unwrap()
                 );
-                assert_eq!(state.has_background_wait(), mixed);
-                if mixed {
+                let still_waiting = mixed && !delivery;
+                assert_eq!(state.has_background_wait(), still_waiting);
+                if still_waiting {
                     let remaining = &state.condition_plan().unwrap().conditions;
                     assert_eq!(remaining.len(), 1);
                     assert_eq!(remaining[0].target, "change");
