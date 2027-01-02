@@ -444,10 +444,28 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
-In Standard mode, an ordinary Root with this option enabled is prompted to
-check the evidence already delivered by members before repeating their reads. It can
+In Standard mode, Team asks an ordinary Root to start independent assignments
+in parallel when allowed and check the evidence already delivered by members
+before repeating their reads. It can
 still check missing or conflicting evidence and perform required verification.
 A member's report alone never authorizes a change of scope.
+
+Set `thinking_mode` to `standard` and `root_orchestration_prompt` to `true`
+on first chat to enable Team with any ordinary `reasoning_effort`, including
+`low` or `none`. Leaving Team off retains ordinary discretionary delegation.
+`features.chat_team_by_default` seeds omitted choices on new ordinary chats.
+The legacy `features.chat_ultra_by_default` still takes precedence when active.
+`GET /api/v1/bamboo/settings/provider-instances` returns the Team default
+and a read-only `features.chat_ultra_effort` for the configured Chat model.
+That value is null when the route has no named tier.
+
+On eligible interactive Roots, Session detail returns a boolean
+`root_orchestration_prompt`. Legacy Ultra returns true and includes its
+`ultra_reasoning_effort` when the model has a named tier. To separate
+these choices, leave Ultra through the recoverable mode operation, retain
+the desired ordinary effort and send the Team choice with the next chat.
+Changing Team does not modify the reasoning effort, tool mode or existing
+assignments.
 
 For independent investigations that require many reads of separate inputs,
 the Root can assign one check to a suitable member while doing another itself.
@@ -535,6 +553,14 @@ input and continues with any eligible siblings. Chat returns
 when the selected input is stale or the batch has no usable input. The discarded
 input adds no transcript message and reaches no provider request. Recompose
 against the current Session detail and submit with a fresh message ID.
+
+For a Team change, include the observed boolean in
+`expected_root_mode.root_orchestration_prompt` and the desired boolean in
+the top-level `root_orchestration_prompt`. This additional check applies
+when the Inbox accepts the message. It returns the same conflict for a
+stale choice. Each accepted message keeps its own selection until the
+execution owner commits that input. Read Session detail again after that
+checkpoint to confirm the active choice.
 
 The transcript checkpoint for a matching input pins its effective mode through
 the turn, including interruptions and durable waits. A mode operation that

@@ -94,7 +94,7 @@ pub(super) async fn root_chat_mode_changed(
         .is_ok_and(|current| {
             current
                 .as_ref()
-                .is_none_or(|session| !expected.matches_session(session))
+                .is_none_or(|session| !expected.matches_publication(session))
         })
 }
 

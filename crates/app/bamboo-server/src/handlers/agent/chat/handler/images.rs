@@ -75,6 +75,7 @@ pub(super) async fn construct_native_envelope(
     session: &Session,
     request: &super::ChatRequest,
     message: &str,
+    queued_delegation: Option<bool>,
 ) -> ResponseResult<bamboo_domain::SessionMessageEnvelope> {
     let data = super::ingress::skill_request(request)?;
     let user = construct_user_message(state, session, message, request.images.as_deref()).await?;
@@ -88,7 +89,7 @@ pub(super) async fn construct_native_envelope(
             text: user.content,
             parts: user.content_parts.unwrap_or_default(),
             skill_request: data,
-            root_orchestration_prompt: None,
+            root_orchestration_prompt: queued_delegation,
             goal_tasks: None,
         });
     envelope
@@ -114,9 +115,10 @@ mod tests {
         let request: super::super::ChatRequest = serde_json::from_value(serde_json::json!({
             "message":"before hook", "images":(0..17).map(|_|serde_json::json!({"base64":png,"type":"image/png"})).collect::<Vec<_>>()
         })).unwrap();
-        let envelope = construct_native_envelope(&state, &session, &request, "after hook 原样")
-            .await
-            .unwrap();
+        let envelope =
+            construct_native_envelope(&state, &session, &request, "after hook 原样", None)
+                .await
+                .unwrap();
         assert_eq!(
             serde_json::to_value(&session).unwrap(),
             original,
@@ -146,7 +148,7 @@ mod tests {
         let mut invalid = request;
         invalid.images.as_mut().unwrap()[8].base64 = "not base64!".into();
         assert!(
-            construct_native_envelope(&state, &session, &invalid, "after hook")
+            construct_native_envelope(&state, &session, &invalid, "after hook", None)
                 .await
                 .is_err()
         );
@@ -346,7 +348,7 @@ mod tests {
             let mut selected = None;
             for _ in 0..16 {
                 let envelope =
-                    construct_native_envelope(&state, &session, &request, &request.message)
+                    construct_native_envelope(&state, &session, &request, &request.message, None)
                         .await
                         .unwrap();
                 let actual = serde_json::to_vec(&envelope).unwrap().len();

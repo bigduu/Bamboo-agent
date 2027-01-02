@@ -33,6 +33,7 @@ fn root_chat_mode(root: &Session) -> bamboo_domain::RootChatModePrecondition {
         birth_token: root.root_mode_birth_token(),
         epoch: root.root_mode_transition_epoch,
         tool_authority_revision: root.root_tool_authority_revision,
+        root_orchestration_prompt: None,
     }
 }
 
@@ -105,6 +106,10 @@ async fn root_chat_mode_receipt_replays_its_checked_version_after_reopen() {
     let policy = SessionActivationPolicy::RespectSpecificWait;
     let envelope = SessionMessageEnvelope::user_input(&root.id, "Mode checked input");
     for stale in [
+        bamboo_domain::RootChatModePrecondition {
+            root_orchestration_prompt: Some(true),
+            ..mode.clone()
+        },
         bamboo_domain::RootChatModePrecondition {
             epoch: mode.epoch + 1,
             ..mode.clone()

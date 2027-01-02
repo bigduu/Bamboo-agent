@@ -37,9 +37,17 @@ pub struct ListInstancesResponse {
     pub default_provider_instance_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<bamboo_config::DefaultsConfig>,
-    pub features: FeatureFlags,
+    pub features: ChatFeatures,
     pub provider_create_operation_v1: bool,
     pub provider_credential_actions_v1: bool,
+}
+
+/// A derived, read-only ceiling for migrating the old combined Chat setting.
+#[derive(Serialize)]
+pub struct ChatFeatures {
+    #[serde(flatten)]
+    flags: FeatureFlags,
+    chat_ultra_effort: Option<bamboo_domain::ReasoningEffort>,
 }
 
 /// Frontend-facing provider instance shape.
@@ -586,7 +594,19 @@ pub async fn list_provider_instances(
         retired_provider_aliases: config.providers().retired_provider_aliases.clone(),
         default_provider_instance_id: config.default_provider_instance.clone(),
         defaults: config.defaults.clone(),
-        features: config.features.clone(),
+        features: ChatFeatures {
+            flags: config.features.clone(),
+            chat_ultra_effort: config.get_model().and_then(|model| {
+                let target = config
+                    .defaults
+                    .as_ref()
+                    .filter(|_| config.features.provider_model_ref)
+                    .map(|d| &d.chat);
+                crate::handlers::agent::chat::legacy_ultra_effort(
+                    &app_state, &config, target, &model,
+                )
+            }),
+        },
         provider_create_operation_v1: true,
         provider_credential_actions_v1: true,
     }))

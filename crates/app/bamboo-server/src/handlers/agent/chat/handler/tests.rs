@@ -1283,6 +1283,49 @@ mod optional_model_e2e {
             .get_json(&format!("/api/v1/sessions/{}", child.id))
             .await;
         assert_eq!(detail["session"]["thinking_mode"], "standard");
+        assert!(detail["session"].get("root_orchestration_prompt").is_none());
+    }
+
+    #[actix_web::test]
+    async fn provider_team_default_uses_ordinary_effort_and_respects_explicit_off() {
+        let state = new_state().await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let saved: Value = test::call_and_read_body_json(
+            &app,
+            crate::test_http::post_json(
+                "/api/v1/bamboo/config",
+                serde_json::json!({"features": {"chat_team_by_default": true}}),
+            ),
+        )
+        .await;
+        assert_eq!(saved["features"]["chat_team_by_default"], true);
+        let providers: Value = app
+            .get_json("/api/v1/bamboo/settings/provider-instances")
+            .await;
+        assert_eq!(providers["features"]["chat_team_by_default"], true);
+        for (id, choice, expected) in [
+            ("default-team", None, true),
+            ("explicit-off", Some(false), false),
+            ("explicit-off", None, false),
+        ] {
+            let mut body = serde_json::json!({
+                "session_id":id, "message":"Review progress", "model":"test-model",
+                "reasoning_effort":"low"
+            });
+            if let Some(choice) = choice {
+                body["root_orchestration_prompt"] = choice.into();
+            }
+            let response = app.post_json("/api/v1/chat", body).await;
+            assert!(
+                response.status().is_success(),
+                "{id}: {}",
+                response.status()
+            );
+            let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
+            assert_eq!(detail["session"]["root_orchestration_prompt"], expected);
+            assert_eq!(detail["session"]["thinking_mode"], "standard");
+            assert_eq!(detail["session"]["reasoning_effort"], "low");
+        }
     }
 
     #[actix_web::test]

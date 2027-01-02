@@ -3718,7 +3718,7 @@ impl SessionStoreV2 {
             }
         }
         Ok(current
-            .filter(|current| mode.matches_session(current))
+            .filter(|current| mode.matches_publication(current))
             .map(|_| guards.physical.clone()))
     }
 

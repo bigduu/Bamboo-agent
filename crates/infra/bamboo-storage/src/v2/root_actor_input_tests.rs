@@ -64,6 +64,7 @@ impl Fixture {
                     birth_token: base.root_mode_birth_token(),
                     epoch: base.root_mode_transition_epoch,
                     tool_authority_revision: base.root_tool_authority_revision,
+                    root_orchestration_prompt: None,
                 },
             )
             .await

@@ -156,7 +156,7 @@ impl Chat<'_> {
             }
         }
         if let Some(mode) = req.expected_root_mode.as_ref() {
-            if session.is_none_or(|session| !mode.matches_session(session)) {
+            if session.is_none_or(|session| !mode.matches_publication(session)) {
                 return Err(Box::new(ingress::root_chat_mode_conflict(session_id)));
             }
         }
@@ -385,6 +385,13 @@ impl Chat<'_> {
             |session| session.accepts_queued_root_delegation(),
         );
         if ordinary
+            && authoritative_session.is_none()
+            && config_snapshot.features.chat_team_by_default
+            && !config_snapshot.features.chat_ultra_by_default
+        {
+            input.root_orchestration_prompt.get_or_insert(true);
+        }
+        if ordinary
             && root_input_messages.is_some()
             && goal_command.is_some()
             && input.root_orchestration_prompt.is_some_and(|choice| {
@@ -396,7 +403,12 @@ impl Chat<'_> {
             return Err(Box::new(delegation_control_conflict()));
         }
         let queued_delegation = if ordinary
-            && (root_input_messages.is_some() || req.message_id.is_some())
+            && (root_input_messages.is_some()
+                || req.message_id.is_some()
+                || req
+                    .expected_root_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.root_orchestration_prompt.is_some()))
             && goal_command.is_none()
             && delivery.task_retry().is_none()
         {
