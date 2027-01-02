@@ -1,4 +1,9 @@
-# 班布 Bamboo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="班布 Bamboo">
+  </picture>
+</h1>
 
 **班布是用 Rust 编写的高性能 AI 智能体运行时。** 让个人助手管理日常待办，跨会话跟进项目。
 

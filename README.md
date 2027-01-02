@@ -1,4 +1,9 @@
-# Bamboo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="Bamboo">
+  </picture>
+</h1>
 
 **A high-performance AI agent harness in Rust.** Use Personal Bot for everyday tasks and coordinate project work across sessions.
 
