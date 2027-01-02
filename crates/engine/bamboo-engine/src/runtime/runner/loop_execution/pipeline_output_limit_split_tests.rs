@@ -218,6 +218,7 @@ async fn run(
         replies,
         budget,
         Arc::new(SplitExecutor::default()),
+        |_, _, _| {},
     )
     .await
 }
@@ -228,6 +229,7 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     replies: Vec<ResponseTemplate>,
     budget: bamboo_config::RunBudgetConfig,
     tools: Arc<T>,
+    setup: impl FnOnce(&mut Session, &mut super::AgentLoopConfig, &mut super::LoopRunState),
 ) -> Run<T> {
     let count = replies.len();
     let server = MockServer::start().await;
@@ -262,6 +264,17 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     ));
     session.add_message(Message::tool_result("call_prior", "Verified prerequisite."));
     let mut state = e2e_loop_state("task-split");
+    setup(&mut session, &mut config, &mut state);
+    if state.current_inputs.is_some() {
+        // The runner retains a bound input only after a successful poll.
+        use bamboo_agent_core::storage::Storage;
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
+        store.save_session(&session).await.unwrap();
+        config.session_inbox = Some(Arc::new(bamboo_storage::FileSessionInbox::new(
+            store,
+            Default::default(),
+        )));
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let cancel = CancellationToken::new();
     let result = tokio::time::timeout(
@@ -343,6 +356,7 @@ async fn pipeline_output_limit_split_checks_the_exec_command_exit_code() {
             replies,
             Default::default(),
             Arc::new(BuiltinToolExecutor::with_registry(registry)),
+            |_, _, _| {},
         )
         .await;
         let result = run
@@ -367,6 +381,159 @@ async fn pipeline_output_limit_split_checks_the_exec_command_exit_code() {
             assert!(matches!(run.result, Err(AgentError::Tool(ref error))
                 if error.contains("unconfirmed step")));
         }
+    }
+}
+
+fn admit_ordinary_request(
+    root: &mut Session,
+    config: &mut super::AgentLoopConfig,
+    state: &mut super::LoopRunState,
+) {
+    use crate::runtime::managers::lifecycle::{
+        project_input_request_batch, BorrowedInputRequestRecord, InputRequestProjection,
+    };
+    use bamboo_domain::{RootActorRuntimeWrite, SessionMessageEnvelope};
+    struct Checkpoint(RootActorRuntimeWrite);
+
+    #[async_trait::async_trait]
+    impl bamboo_domain::RuntimeSessionPersistence for Checkpoint {
+        fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+            Some(self.0.clone())
+        }
+        async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let input = SessionMessageEnvelope::user_input(&root.id, &root.messages[0].content);
+    root.messages[0] = input.to_provider_message().unwrap();
+    root.session_inbox_admission_mut()
+        .record(input.id.clone(), 1);
+    config.persistence = Some(Arc::new(Checkpoint(RootActorRuntimeWrite {
+        fence: bamboo_domain::ActorActivationFence {
+            schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
+            actor_id: root.id.clone(),
+            activation_id: "activation".into(),
+            attempt: 1,
+            run_id: state.execution_id.clone(),
+            lease_owner: "host".into(),
+            lease_epoch: 1,
+        },
+        created_at: root.created_at,
+        conversation_generation: root.conversation_generation_observation(),
+    })));
+    let InputRequestProjection::Available(batch) = project_input_request_batch(
+        &root.id,
+        &state.execution_id,
+        &[BorrowedInputRequestRecord {
+            input_id: input.id.as_str(),
+            source: &input.source,
+            kind: input.kind,
+            wrapper: None,
+            created_at: input.created_at,
+            request: None,
+        }],
+    ) else {
+        panic!("valid input")
+    };
+    state.current_inputs = Some(batch);
+}
+
+#[tokio::test]
+async fn solo_recheck_on_the_normal_wire_once_after_cost_repetition_or_output_recovery() {
+    struct SoloExecutor {
+        repeat: bool,
+    }
+    #[async_trait::async_trait]
+    impl ToolExecutor for SoloExecutor {
+        async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
+            assert_eq!(call.function.name, "Read");
+            Ok(ToolResult::text(
+                true,
+                if self.repeat {
+                    "unchanged"
+                } else {
+                    call.id.as_str()
+                },
+            ))
+        }
+
+        fn list_tools(&self) -> Vec<ToolSchema> {
+            let mut tools = SplitExecutor::default().list_tools();
+            tools.push(ToolSchema::function(
+                "SubAgent",
+                "contact",
+                crate::session_app::child_session::dispatch_schema::parameters(),
+            ));
+            tools
+        }
+    }
+    const MARKER: &str = "one independent unassigned check";
+    for (case, expected) in [
+        ("cost", Some(8)),
+        ("legacy", Some(8)),
+        ("repeat", Some(4)),
+        ("recover", Some(5)),
+        ("off", None),
+        ("cheap", None),
+        ("no_capacity", None),
+        ("unscoped", None),
+        ("superseded", None),
+    ] {
+        let mut replies = Vec::new();
+        let costly = !matches!(case, "repeat" | "recover" | "cheap");
+        for n in 0..if costly { 9 } else { 6 } {
+            if case == "recover" && n == 3 {
+                replies.push(limit());
+            }
+            replies.push(tool(&format!("read_{n}"), if costly { 512 } else { 12 }));
+        }
+        replies.push(text("Done."));
+        let run = run_with_executor(
+            Protocol::Messages { compatible: false },
+            Some(ReasoningEffort::Max),
+            replies,
+            bamboo_config::RunBudgetConfig {
+                max_rounds: (case == "no_capacity").then_some(10),
+                // Three reads, one interrupted request and just under two
+                // more full attempts. This gateway then takes its ordinary
+                // lower-effort retry instead of its private split protocol.
+                max_total_tokens: (case == "recover").then_some(3 * (31 + 12) + 3 * (31 + CAP) - 1),
+                ..Default::default()
+            },
+            Arc::new(SoloExecutor {
+                repeat: case == "repeat",
+            }),
+            |s, config, state| {
+                s.set_root_orchestration_prompt_enabled(!matches!(case, "legacy" | "off"));
+                s.set_root_orchestration_only(case == "legacy").unwrap();
+                if case != "unscoped" {
+                    admit_ordinary_request(s, config, state);
+                }
+                if case == "superseded" {
+                    s.session_inbox_admission_mut().observe(2);
+                }
+            },
+        )
+        .await;
+        assert!(run.result.unwrap(), "{case}");
+        let seen = run
+            .requests
+            .iter()
+            .enumerate()
+            .filter_map(|(n, req)| req.to_string().contains(MARKER).then_some(n))
+            .collect::<Vec<_>>();
+        assert_eq!(seen, expected.into_iter().collect::<Vec<_>>(), "{case}");
+        assert!(!serde_json::to_string(&run.session)
+            .unwrap()
+            .contains(MARKER));
+        assert_eq!(
+            run.session
+                .model_context_state
+                .as_ref()
+                .unwrap()
+                .prefix_epoch,
+            0
+        );
     }
 }
 

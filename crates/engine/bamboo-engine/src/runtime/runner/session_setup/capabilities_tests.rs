@@ -359,6 +359,57 @@ async fn project_assignment_survives_internal_notifications_until_human_takeover
 }
 
 #[tokio::test]
+async fn solo_recheck_requires_real_creation_on_the_final_wire_and_an_ordinary_team() {
+    let mut root = Session::new("root", "model");
+    let mut tools = [schema("SubAgent", &["chat"])];
+    tools[0].function.parameters["properties"]["message"] = json!({"type":"string"});
+    let hint = |root: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        solo_recheck_advisory(
+            root,
+            cfg,
+            &tools,
+            wire,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+    };
+    let cfg = config(1);
+    assert!(hint(&root, &cfg, &tools).is_none());
+    root.set_root_orchestration_prompt_enabled(true);
+    let text = hint(&root, &cfg, &tools).unwrap();
+    assert!(text.len() <= 200 && text.contains("user limits") && text.contains("consider"));
+    assert!(hint(&root, &cfg, &[]).is_none());
+    let mut targeted = tools.clone();
+    targeted[0].function.parameters["required"] = json!(["target"]);
+    assert!(hint(&root, &cfg, &targeted).is_none());
+    assert!(solo_recheck_advisory(
+        &root,
+        &cfg,
+        &targeted,
+        &tools,
+        CapabilityLoadingMode::LegacyFullCatalog
+    )
+    .is_none());
+    assert!(hint(&root, &config(0), &tools).is_none());
+    assert!(bamboo_agent_core::tools::with_suspension_disabled(async {
+        hint(&root, &cfg, &tools)
+    })
+    .await
+    .is_none());
+    let mut blocked = config(1);
+    blocked.permission_mode = Some(PermissionMode::Plan);
+    assert!(hint(&root, &blocked, &tools).is_none());
+    blocked.permission_mode = None;
+    blocked.run_budget.max_subagents = Some(0);
+    assert!(hint(&root, &blocked, &tools).is_none());
+    blocked.run_budget.max_subagents = None;
+    blocked.capability_observations.project_worker = true;
+    assert!(hint(&root, &blocked, &tools).is_none());
+    root.metadata
+        .insert(bamboo_domain::TICKET_DISPATCH_KEY.into(), "work".into());
+    assert!(hint(&root, &cfg, &tools).is_none());
+}
+
+#[tokio::test]
 async fn child_wait_advisory_requires_a_callable_plain_wait_on_the_final_ordinary_root() {
     let root = Session::new("root", "model");
     let tools = [schema("SubAgent", &["inspect", "wait"])];
