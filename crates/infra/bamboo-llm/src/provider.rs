@@ -24,7 +24,7 @@ pub(crate) use diagnostics::{
 pub use diagnostics::{
     is_output_token_limit, scope_completion_diagnostics, ChatInput, CompletionDiagnostics,
     OutputLimitRecovery, RequestStage, OUTPUT_LIMIT_CONVERGENCE_HINT,
-    REASONING_REPETITION_FINISH_REASON,
+    OUTPUT_LIMIT_TRUNCATED_TOOL_HINT, REASONING_REPETITION_FINISH_REASON,
 };
 pub use queued::{
     fixed_injected_provider_with_identity, fixed_provider_with_identity,
@@ -814,7 +814,7 @@ mod tests {
         use serde_json::json;
 
         let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
-        d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+        d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, None, true)
             .unwrap();
         let stream_error = LLMError::Stream("formatted API failure".into());
         d.observe_event(
@@ -877,7 +877,7 @@ mod tests {
             ),
         ] {
             let d = CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
-            d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, true)
+            d.observe_agent_round_request(ENDPOINT_CHAT_COMPLETIONS, None, None, None, true)
                 .unwrap();
             d.observe_event(
                 "",

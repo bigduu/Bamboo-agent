@@ -14,7 +14,10 @@ mod stream_retry;
 mod usage;
 
 pub use chat_input::ChatInput;
-pub use output_limit::{is_output_token_limit, OutputLimitRecovery, OUTPUT_LIMIT_CONVERGENCE_HINT};
+pub use output_limit::{
+    is_output_token_limit, OutputLimitRecovery, OUTPUT_LIMIT_CONVERGENCE_HINT,
+    OUTPUT_LIMIT_TRUNCATED_TOOL_HINT,
+};
 pub(crate) use output_limit::{required_messages_output_limit, OutputLimitRecoveryControls};
 
 pub const REASONING_REPETITION_FINISH_REASON: &str = "reasoning_repetition";
@@ -64,7 +67,7 @@ struct CompletionDiagnosticState {
     endpoint: Option<&'static str>,
     changed_protocol: bool,
     output_limit: Option<u64>,
-    next_recovery: Option<OutputLimitRecovery>,
+    recovery_controls: Option<OutputLimitRecoveryControls>,
 }
 
 tokio::task_local! {
