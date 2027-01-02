@@ -444,10 +444,11 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
-In Standard mode, Team asks an ordinary Root to start independent assignments
-in parallel when allowed and check the evidence already delivered by members
-before repeating their reads. It can
-still check missing or conflicting evidence and perform required verification.
+In Standard with Team enabled and in legacy Ultra, an ordinary Root considers
+who should read each input before starting work. It keeps quick checks local,
+launches independent assignments in parallel when allowed and checks evidence
+delivered by members before repeating their reads. It can still check missing
+or conflicting evidence and perform required verification.
 A member's report alone never authorizes a change of scope.
 
 Set `thinking_mode` to `standard` and `root_orchestration_prompt` to `true`

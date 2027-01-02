@@ -301,8 +301,16 @@ async fn run_ultra_fixture() {
         assert_eq!(request["reasoning_effort"], "max");
         let prompt = request.to_string();
         assert!(prompt.contains(REQUIRED));
-        assert!(prompt.contains("At the start, identify useful independent slices"));
-        assert!(prompt.contains("Prefer SubAgents for useful independent work"));
+        assert!(prompt.contains("Before reading, choose who does each part."));
+        assert!(prompt.contains("If allowed, use SubAgent early."));
+        assert_eq!(
+            prompt
+                .matches("Launch ready assignments in parallel.")
+                .count(),
+            1
+        );
+        assert!(prompt.contains("Keep quick checks local."));
+        assert!(prompt.contains("Check delivered evidence first."));
         assert!(prompt.contains("Advance your own independent work while children run"));
     }
     let child_requests: Vec<_> = requests

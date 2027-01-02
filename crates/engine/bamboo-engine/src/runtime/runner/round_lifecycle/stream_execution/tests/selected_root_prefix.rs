@@ -91,6 +91,44 @@ fn repeated_sticky_tool_surface_keeps_selected_root_guidance_stable() {
 }
 
 #[test]
+fn legacy_ultra_replays_team_guidance_and_leaving_team_keeps_max_effort() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let (mut root, config) = selected();
+    root.set_root_orchestration_prompt_enabled(false);
+    root.set_root_orchestration_only(true).unwrap();
+    let mode = CapabilityLoadingMode::StickyFallback;
+    let (first, sent) = project(&mut root, &config, &[], mode, None);
+    assert!(sent.content.contains("Ultra Root thinking mode."));
+    assert!(sent.content.contains("Keep quick checks local."));
+    assert!(sent.content.contains("If allowed, use SubAgent early."));
+    assert!(sent.content.contains("Check delivered evidence first."));
+    let mut resumed: Session =
+        serde_json::from_str(&serde_json::to_string(&root).unwrap()).unwrap();
+    let (event, replay) = project(&mut resumed, &config, &[], mode, None);
+    assert_eq!(first, event);
+    assert_eq!(sent.content, replay.content);
+
+    resumed.set_root_orchestration_only(false).unwrap();
+    resumed.reasoning_effort = Some(bamboo_domain::ReasoningEffort::Max);
+    let request = super::super::build_request_envelope_reconciled(
+        &mut resumed,
+        &workspace_prepared_context(),
+        &config,
+        &[],
+        "test-model",
+    );
+    assert!(request
+        .ir
+        .body_chat()
+        .iter()
+        .all(|m| !m.content.contains("context_type: root_orchestration")));
+    assert_eq!(
+        resumed.reasoning_effort,
+        Some(bamboo_domain::ReasoningEffort::Max)
+    );
+}
+
+#[test]
 fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
     struct Handoff;
     #[async_trait]
@@ -154,7 +192,7 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
                 .contains("Before reading, choose who does each part."),
             matches!(
                 case,
-                "explicit_native" | "progressive" | "legacy" | "other_family"
+                "explicit_native" | "progressive" | "legacy" | "other_family" | "ultra"
             ),
             "{case}"
         );

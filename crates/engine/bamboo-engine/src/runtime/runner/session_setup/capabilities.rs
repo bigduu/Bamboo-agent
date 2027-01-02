@@ -820,7 +820,9 @@ fn append_prior_targets(
     content.len() > original
 }
 
-fn orchestration_selected(session: &Session) -> bool {
+/// Legacy Ultra implies Team even without the independent Chat selection.
+/// This controls suggestions only. Check the role and live routes separately.
+pub(crate) fn orchestration_selected(session: &Session) -> bool {
     session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()
 }
 
@@ -893,8 +895,7 @@ pub(crate) fn team_advisory(
             // executable steps. The model still needs to check whether their
             // inputs are disjoint and the work justifies another context.
             let split_checks = (work.running_step.is_some() || work.other_pending_step.is_some())
-                && session.root_orchestration_prompt_enabled()
-                && !session.root_orchestration_only_enabled()
+                && orchestration_selected(session)
                 && !crate::ticket_runtime::is_managed_work_root(session)
                 && config.prior_team.is_empty()
                 && config.run_budget.max_subagents != Some(0)

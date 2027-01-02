@@ -2670,6 +2670,24 @@ const ROOT_CATALOG_TASKS: [&str; 3] = [
     "Report the first Ultra catalog check.",
     "Report the same Ultra Root catalog again.",
 ];
+const ROOT_CATALOG_OWNERSHIP: &str = "If authorized, let each owner read their inputs first. Split independent checks when requested or if it saves time or context. Keep necessary discovery and verification.";
+
+// This fixture's initial Ultra input has one request-only user-role advisory.
+// Never search past an unrelated turn for a marker from an earlier request.
+fn root_catalog_task(messages: &[Value]) -> Option<usize> {
+    let (last, previous) = messages.split_last()?;
+    let input = if last["role"] == "user" && last["content"] == ROOT_CATALOG_OWNERSHIP {
+        previous.last()?
+    } else {
+        last
+    };
+    if input["role"] != "user" {
+        return None;
+    }
+    ROOT_CATALOG_TASKS
+        .iter()
+        .position(|task| input["content"] == *task)
+}
 
 #[derive(Default)]
 struct RootCatalogProbe {
@@ -2720,9 +2738,9 @@ async fn root_catalog_provider(
         titles.push(ordinal);
         assert!(titles.len() <= 2, "more than two Root title requests");
         r#"{"title":"Root Catalog Test"}"#
-    } else if let Some(ordinal) = ROOT_CATALOG_TASKS
-        .iter()
-        .position(|task| last_user == Some(*task))
+    } else if let Some(ordinal) = body["messages"]
+        .as_array()
+        .and_then(|rows| root_catalog_task(rows))
     {
         assert_eq!(body["model"], "catalog-root");
         let tools = body["tools"]
@@ -2821,8 +2839,19 @@ async fn root_catalog_probe_counts_structured_titles_separately() {
             {"role": "user", "content": standard.to_string()}
         ]
     });
-    for _ in 0..4 {
-        let response = root_catalog_provider(web::Json(auxiliary.clone()), probe.clone()).await;
+    // A historical marker followed by a different user input must not count
+    // as the original Root request, even with a valid advisory at the end.
+    let stale = json!({
+        "model": "catalog-root",
+        "tools": [],
+        "messages": [
+            {"role": "user", "content": ROOT_CATALOG_TASKS[1]},
+            {"role": "user", "content": "Review auxiliary run context."},
+            {"role": "user", "content": ROOT_CATALOG_OWNERSHIP}
+        ]
+    });
+    for request in [&auxiliary, &auxiliary, &auxiliary, &stale] {
+        let response = root_catalog_provider(web::Json(request.clone()), probe.clone()).await;
         assert!(response.status().is_success());
     }
     for evidence in [ultra, standard] {
@@ -3095,6 +3124,27 @@ async fn root_catalog_fixture() {
         .all(|request| request["model"] == "catalog-root"));
     for (index, request) in requests.iter().enumerate() {
         let ultra = index > 0;
+        let messages = request["messages"].as_array().unwrap();
+        let advice_count = messages
+            .iter()
+            .filter(|m| m["content"] == ROOT_CATALOG_OWNERSHIP)
+            .count();
+        assert_eq!(
+            advice_count,
+            usize::from(index == 1),
+            "only the first Ultra request receives ownership advice"
+        );
+        if index == 1 {
+            assert_eq!(messages.last().unwrap()["content"], ROOT_CATALOG_OWNERSHIP);
+        }
+        if index == 2 {
+            assert!(messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == ROOT_CATALOG_TASKS[1]));
+            assert!(messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == ROOT_CATALOG_REPLIES[1]));
+        }
         let tools = request["tools"].as_array().unwrap();
         for shell_tool in ["exec_command", "write_stdin"] {
             assert!(tools
@@ -3155,6 +3205,10 @@ async fn root_catalog_fixture() {
     let cold_store = SessionStoreV2::for_test(data).await;
     let cold_standard = cold_store.expect_session("f1-standard-root").await;
     let cold_ultra = cold_store.expect_session("f1-ultra-root").await;
+    assert!(cold_ultra
+        .messages
+        .iter()
+        .all(|m| m.content != ROOT_CATALOG_OWNERSHIP));
     assert!(!cold_standard.root_orchestration_only_enabled());
     assert!(cold_ultra.root_orchestration_only_enabled());
     assert_eq!(cold_standard.id, standard.id);
