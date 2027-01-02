@@ -221,7 +221,7 @@ async fn team_board_discovery_respects_local_child_ceilings() {
 }
 
 #[tokio::test]
-async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_boundaries() {
+async fn framework_ports_preserve_readonly_strict_profile_and_disabled_boundaries() {
     let f = Fixture::new().await;
     let host = FixtureTools::new(&Kind::ALL.map(Kind::execution_name));
     let mut readonly = f.child.clone();
@@ -244,10 +244,8 @@ async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_bo
             kind.is_reader()
         );
     }
-    for key in [
-        crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY,
-        "ticket.local_plan.v1",
-    ] {
+    {
+        let key = crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY;
         let mut strict = f.child.clone();
         strict.metadata.insert(key.into(), "fixture".into());
         let tools = local(&f, &strict, host.clone(), &[], &[]);
@@ -425,9 +423,10 @@ async fn central_replay_and_child_keep_frozen_known_custom_owner_without_root_re
     assert!(fresh.invocations().is_empty());
     assert_eq!(serde_json::to_value(&child).unwrap(), before);
     let mut strict = child.clone();
-    strict
-        .metadata
-        .insert("ticket.local_plan.v1".into(), "fixture".into());
+    strict.metadata.insert(
+        crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY.into(),
+        "fixture".into(),
+    );
     let strict_tools = local(&f, &strict, inner, &["spawn_session"], &[]);
     assert!(
         resolve_permission_replay_owner(&strict, &target, &strict_tools)

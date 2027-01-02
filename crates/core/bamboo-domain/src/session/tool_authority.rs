@@ -102,6 +102,23 @@ pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 15] = [
     "ticket_list",
 ];
 
+/// Historical tool schemas and cached calls are never dispatch authority.
+/// Keep this list exact so unrelated extension names are unaffected.
+pub fn is_retired_work_tool(execution_name: &str) -> bool {
+    matches!(
+        execution_name,
+        "work_overview"
+            | "work_search"
+            | "work_inspect"
+            | "work_changes"
+            | "work_dispatch"
+            | "work_review"
+            | "work_update"
+            | "work_project_manager"
+            | "project_manager_work"
+    )
+}
+
 pub const TICKET_CREATOR_ROLE: &str = "ticket-creator";
 
 #[deprecated(note = "Check the current Session tool eligibility instead")]
@@ -206,18 +223,7 @@ impl Session {
                         && self.supervisor_incarnation_id().is_some()));
         }
 
-        if matches!(
-            execution_name,
-            "work_overview"
-                | "work_search"
-                | "work_inspect"
-                | "work_changes"
-                | "work_dispatch"
-                | "work_review"
-                | "work_update"
-                | "work_project_manager"
-                | "project_manager_work"
-        ) {
+        if is_retired_work_tool(execution_name) {
             return false;
         }
         if self.model_orchestration_only_enabled() {

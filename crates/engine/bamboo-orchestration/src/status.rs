@@ -360,7 +360,11 @@ mod tests {
         let mut plan: bamboo_domain::ConditionWait =
             serde_json::from_value(receipt["request"].clone()).unwrap();
         assert!(retains_requirements(&session, &plan, Binding::Unavailable));
+        // A restarted process may have a new handle, but a weaker predicate
+        // cannot replace successful completion.
         plan.conditions[0].target = "other".into();
+        assert!(retains_requirements(&session, &plan, Binding::Unavailable));
+        plan.conditions[0].kind = ConditionKind::ProcessExited;
         assert!(!retains_requirements(&session, &plan, Binding::Unavailable));
         plan.delivery = false;
         assert!(retains_requirements(&session, &plan, Binding::Unavailable));

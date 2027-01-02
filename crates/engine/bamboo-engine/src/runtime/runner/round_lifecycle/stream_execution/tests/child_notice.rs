@@ -163,7 +163,6 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
         "no-read",
         "child",
         "supervisor",
-        "ticket-binding",
         "duplicate",
         "duplicate-prepared",
         "duplicate-body",
@@ -191,11 +190,6 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                 parent.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
                     incarnation_id: uuid::Uuid::new_v4(),
                 }
-            }
-            "ticket-binding" => {
-                parent
-                    .metadata
-                    .insert("ticket.runtime.dispatch.v1".into(), "invalid".into());
             }
             "duplicate" => parent.add_message(msg.clone()),
             "duplicate-prepared" => prepared.messages.push(parent.messages[1].clone()),

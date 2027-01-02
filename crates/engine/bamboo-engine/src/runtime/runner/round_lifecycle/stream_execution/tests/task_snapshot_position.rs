@@ -281,7 +281,6 @@ fn plain_team_task_keeps_noneligible_history_and_routes_unchanged() {
         "first_chat",
         "no_chat",
         "no_task",
-        "ticket",
         "native",
         "progressive",
         "discovery",
@@ -299,10 +298,6 @@ fn plain_team_task_keeps_noneligible_history_and_routes_unchanged() {
             for msg in tool_pair("SubAgent") {
                 root.add_message(msg);
             }
-        }
-        if case == "ticket" {
-            root.metadata
-                .insert("ticket.runtime.dispatch.v1".into(), "ticket".into());
         }
         if case == "pending" {
             root.messages.remove(4);

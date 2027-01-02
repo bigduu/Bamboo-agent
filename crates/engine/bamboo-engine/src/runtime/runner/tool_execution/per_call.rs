@@ -696,7 +696,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 ctx.tools.as_ref(),
                 execution_name,
             ));
-    if outside_evaluation
+    let retired = bamboo_domain::session::tool_authority::is_retired_work_tool(execution_name)
+        || bamboo_domain::session::tool_authority::is_retired_work_tool(reference);
+    if retired
+        || outside_evaluation
+        || (!executing_supervisor && execution_name == "supervisor_log_monitor")
         || framework_unavailable
         || personal_unavailable
         || (executing_supervisor
@@ -711,22 +715,22 @@ async fn execute_tool_call_only_with_execution_name_inner(
             ctx.tool_call.function.name,
             execution_name,
         );
-        return Ok(ToolExecutionOutcome::without_post_hook(Err(
-            if outside_evaluation {
-                "Tool is outside the isolated execution and current-history surface".into()
-            } else if framework_unavailable {
-                let code = if execution_name == "spawn_session" {
-                    "session_root_port_unavailable"
-                } else {
-                    "session_framework_port_unavailable"
-                };
-                format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
-            } else if personal_unavailable {
-                format!("{execution_name} requires the current Supervisor and its native Host tool")
+        return Ok(ToolExecutionOutcome::without_post_hook(Err(if retired {
+            "Retired work tool. Use Dubhive for shared tickets.".into()
+        } else if outside_evaluation {
+            "Tool is outside the isolated execution and current-history surface".into()
+        } else if framework_unavailable {
+            let code = if execution_name == "spawn_session" {
+                "session_root_port_unavailable"
             } else {
-                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Use Dubhive for tracked work. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
-            },
-        )));
+                "session_framework_port_unavailable"
+            };
+            format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
+        } else if personal_unavailable {
+            format!("{execution_name} requires the current Supervisor and its native Host tool")
+        } else {
+            format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Use Dubhive for tracked work. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
+        })));
     }
 
     if let Err(policy_error) =
@@ -4170,7 +4174,7 @@ mod hook_tests {
                 )
                 .await
                 .unwrap();
-                assert!(outcome.result.unwrap_err().contains("trusted Supervisor"));
+                assert!(outcome.result.unwrap_err().contains("Retired work tool"));
                 assert!(!outcome.post_tool_hook_eligible);
             }
             assert!(concrete.entered().is_empty());

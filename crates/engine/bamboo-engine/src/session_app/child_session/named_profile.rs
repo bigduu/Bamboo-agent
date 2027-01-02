@@ -653,7 +653,6 @@ mod tests {
             "external.agent_id",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
             bamboo_domain::TICKET_DISPATCH_KEY,
-            "ticket.local_plan.v1",
             "lifecycle",
             bamboo_domain::CHILD_PACKET_BINDING_KEY,
         ] {

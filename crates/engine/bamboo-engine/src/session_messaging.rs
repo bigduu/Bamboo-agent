@@ -2975,20 +2975,21 @@ mod tests {
     #[tokio::test]
     async fn peer_only_roles_cannot_use_legacy_sends_replies_or_steer() {
         let (_temp, store, _, messenger) = fixture().await;
-        let mut manager = Session::new("peer-manager", "model");
-        manager.set_project_id_meta("peer-project");
-        manager
-            .metadata
-            .insert("runtime.project_manager_session".into(), manager.id.clone());
-        let mut child = Session::new_child_of("peer-worker", &manager, "model", "Worker");
-        child.set_project_id_meta("peer-project");
-        child
-            .metadata
-            .insert("ticket.local_plan.v1".into(), "assignment".into());
-        for session in [&manager, &child] {
+        let parent = Session::new("parent", "model");
+        let mut leaf = Session::new_child_of("peer-leaf", &parent, "model", "Leaf");
+        leaf.metadata.insert(
+            crate::session_app::child_session::named_profile::NATIVE_LEAF_ROLE_HINT.into(),
+            "explorer".into(),
+        );
+        let mut named = Session::new_child_of("peer-named", &parent, "model", "Named");
+        named.metadata.insert(
+            crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY.into(),
+            "fixture".into(),
+        );
+        for session in [&parent, &leaf, &named] {
             store.save_session(session).await.unwrap();
         }
-        for (caller, target) in [(&manager, &child), (&child, &manager)] {
+        for (caller, target) in [(&leaf, &parent), (&named, &parent)] {
             assert!(matches!(
                 messenger
                     .send_peer(&caller.id, &target.id, "send", "check")
