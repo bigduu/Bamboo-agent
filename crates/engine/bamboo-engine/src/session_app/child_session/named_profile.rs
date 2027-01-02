@@ -1,8 +1,6 @@
 //! Host-selected profile application on the existing strict local Child route.
 //! The persisted selection is an audit/replay binding, not a new storage grant.
-use bamboo_domain::{
-    session::tool_authority::TICKET_CREATOR_ROLE, ProviderModelRef, Role, Session,
-};
+use bamboo_domain::{ProviderModelRef, Role, Session};
 use bamboo_skills::named_agents::{
     BuiltinDelegate, NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
 };
@@ -136,9 +134,6 @@ impl ResolvedChildProfile {
             identity.name.as_str(),
             "explorer" | "reviewer" | "independent-reviewer"
         );
-        if identity.name == TICKET_CREATOR_ROLE {
-            return Err(rejected());
-        }
         let allowed = definition.tool_allow();
         let denied = definition.tool_deny();
         let foreground_denied = denied.iter().any(|name| name == "bash");
@@ -457,7 +452,6 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
         ""
         | "guardian"
         | "planner"
-        | TICKET_CREATOR_ROLE
         | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
         _ => {
             if child.raw_metadata("spawned_by") != Some("SubAgent")
@@ -652,7 +646,6 @@ mod tests {
             NATIVE_LEAF_ROLE_HINT,
             "external.agent_id",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
             "lifecycle",
             bamboo_domain::CHILD_PACKET_BINDING_KEY,
         ] {
@@ -784,7 +777,6 @@ mod tests {
             "implementer",
             "guardian",
             "planner",
-            TICKET_CREATOR_ROLE,
             crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE,
         ] {
             child.set_subagent_type(name);
@@ -843,7 +835,7 @@ mod tests {
         assert!(!catalog.metadata().entries.iter().any(|row| row
             .identity
             .as_ref()
-            .is_some_and(|id| id.name == TICKET_CREATOR_ROLE)));
+            .is_some_and(|id| id.name == "ticket-creator")));
     }
 
     #[test]

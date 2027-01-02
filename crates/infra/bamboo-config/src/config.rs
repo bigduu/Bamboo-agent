@@ -2448,9 +2448,6 @@ impl ProviderConfigs {
 pub struct FeatureFlags {
     /// Start new interactive chats in Root Ultra mode.
     pub chat_ultra_by_default: bool,
-    /// Use the highest supported reasoning tier for new Work. Managed Work
-    /// Roots also start in Ultra thinking mode.
-    pub work_ultra_by_default: bool,
     /// Enable the ProviderModelRef system (multi-provider + unified model selection).
     pub provider_model_ref: bool,
     /// Enable MiniLoop-based complexity evaluation and dynamic per-round model switching.
@@ -2462,15 +2459,6 @@ pub struct FeatureFlags {
     /// Allow one speculative history map near the trigger. This can use
     /// additional provider tokens even if the user stops before compaction.
     pub background_summary_segments: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkExecutionSettings {
-    /// Session override for future Work executions. Auto inherits the model route.
-    pub reasoning_effort: Option<bamboo_domain::ReasoningEffort>,
-    /// Maximum occupied Work dispatch slots. None uses the existing scheduler limits.
-    pub max_parallel: Option<std::num::NonZeroU32>,
 }
 
 /// Default model assignments for specific capabilities.
@@ -2499,9 +2487,6 @@ pub struct DefaultsConfig {
     /// Falls back to `fast`, then `chat`, when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_review: Option<bamboo_domain::ProviderModelRef>,
-    /// Model for reviewing Work records. An absent role uses the configured Fast model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_review: Option<bamboo_domain::ProviderModelRef>,
     /// Default model for child SubAgent runs.
     /// Falls back to `fast`, then `chat` when unset.
     #[serde(
@@ -2529,7 +2514,6 @@ impl DefaultsConfig {
             planning: None,
             search: None,
             code_review: None,
-            work_review: None,
             sub_agent: None,
             subagent_models: HashMap::new(),
         }

@@ -322,7 +322,6 @@ fn revision(session: &Session) -> Option<String> {
             "created_by_schedule_id",
             "session.origin.v1",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
             bamboo_domain::PACED_LOOP_METADATA_KEY,
         ]
         .iter()

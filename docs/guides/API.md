@@ -47,8 +47,7 @@ or replaced. Unverifiable authority returns HTTP 503. Verified owner access is
 required, including on an otherwise open remote instance; Worker run
 credentials cannot create or open this authority.
 
-This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
-does not change either flag or attach/import a Ticket scope. Session-list GETs
+Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
 Show Personal Bot conversation starters only with verified owner access and
@@ -70,8 +69,7 @@ must never be cached. Older servers can still serve the normal conversation.
 | `POST /api/v1/personal/followups/actions` | Apply one owner decision and return the new snapshot. |
 
 Pass the snapshot's `expected_revision` as a string on every POST. For example,
-to follow a single existing Work ticket, replace both identifiers with the
-values for this owner.
+to follow inbox updates, use the current revision for this owner.
 
 ```json
 {
@@ -1831,19 +1829,6 @@ An owner can check a lost response with
 returns `{"instance_id":"…","present":true}`. A value of `present: false` indicates the provider
 was removed. A `null` result means the Host has no committed receipt at the time of
 the read. Retry the original payload with the same operation ID if the write is still needed.
-
-### Work review in Config Share
-
-Add `work_review` to `selection.scenarios` in
-`POST /api/v1/bamboo/config/share/export` to include the saved Work review
-model. Use the existing preview and apply steps to confirm the destination
-provider account. An explicit `reasoning_effort` of `"none"` is preserved.
-
-Bundles retain the `BAMBOO-SHARE:1:` format. A bundle containing `work_review`
-requires an updated reader. Earlier Bamboo readers reject that scenario.
-Bundles using the previous scenario set remain compatible with earlier
-readers. Importing a bundle that omits `work_review` preserves the destination's
-saved Work review model.
 
 ---
 

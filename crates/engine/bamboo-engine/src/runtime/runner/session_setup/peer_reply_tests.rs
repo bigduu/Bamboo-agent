@@ -193,7 +193,7 @@ fn peer_reply_offer_rechecks_exact_admission_response_policy_and_schema() {
     let mut historical = child.clone();
     historical
         .metadata
-        .insert(bamboo_domain::TICKET_DISPATCH_KEY.into(), "ticket".into());
+        .insert("ticket.runtime.dispatch.v1".into(), "ticket".into());
     assert!(offer.valid_after_response(&historical, &cfg, &tools, &tools));
     let edits: &[fn(&mut Session)] = &[
         |s| s.created_at -= chrono::Duration::seconds(1),

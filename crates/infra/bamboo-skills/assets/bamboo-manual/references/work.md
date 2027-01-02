@@ -5,7 +5,7 @@
 Personal Bot uses the default Supervisor conversation in Standard and Ultra.
 New default conversations start with the title Personal Bot. Existing ones
 keep their history and title. Answer questions and draft messages here.
-Do not forward personal details to workers, create Tickets or contact others
+Do not forward personal details to other sessions, create tickets or contact others
 without authorization.
 
 For a request like “Remind me tomorrow at 10 am Shanghai time to follow up
@@ -49,8 +49,8 @@ Checks stop when Bamboo exits and stay paused after relaunch until resumed.
 
 ## Project work in Dubhive
 
-Open **Dubhive · My tickets** from Lotus. The Hub manages ticket state, dependencies, dispatch, rework and review. Pair a Client in Dubhive and select Bamboo ACP as the executor. The Client starts the execution session and reports results to the Hub.
+Open **Dubhive** in Lotus Web. Select the embedded workspace or connect a remote instance and bind your Bamboo project to a Dubhive project. The Hub manages ticket state, dependencies, dispatch, rework and review. Pair a Client in Dubhive and select Bamboo ACP as the executor. The Client starts the execution session and reports results to the Hub.
 
 For a dispatched assignment, work within the supplied scope. Return evidence and blockers. Leave subjective acceptance to the designated Agent or user in Dubhive. Do not infer acceptance from an execution receipt or a successful command.
 
-The personal assistant can help draft requirements and explain results. Opening the Hub does not send chat history, files or credentials. Never claim that a ticket was created or accepted without confirmation from Dubhive.
+Sessions in a bound project can use ticket_list, ticket_get and ticket_create within their authorized project. When an ACP assignment allows follow-ups, use ticket_followup to stage a request for Dubhive triage on successful delivery. Opening the Hub does not send chat history, files or credentials. Never claim that a ticket was created or accepted without confirmation from Dubhive.

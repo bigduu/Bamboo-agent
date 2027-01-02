@@ -2519,13 +2519,12 @@ async fn peer_steer_replays_exact_receipt_after_replacement_and_ack_without_reta
     assert_eq!(restarted.calls.load(SeqCst), 0);
     assert_eq!(run.notified.load(SeqCst), 1);
 
-    // Once the acknowledged Root is ticket-bound, the old Run receipt
+    // Even with obsolete dispatch metadata, the old Run receipt
     // still replays without any notification or successor activation.
     let mut bound = store.expect_session("parent").await;
-    bound.metadata.insert(
-        bamboo_domain::session::inbox::TICKET_DISPATCH_KEY.into(),
-        "pending".into(),
-    );
+    bound
+        .metadata
+        .insert("ticket.runtime.dispatch.v1".into(), "pending".into());
     bound.metadata_version += 1;
     store.save_session(&bound).await.unwrap();
     let bound_retry = reopened

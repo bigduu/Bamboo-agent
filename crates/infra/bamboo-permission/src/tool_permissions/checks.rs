@@ -553,13 +553,6 @@ pub(super) fn subagent(args: &Value) -> CheckResult {
         return Ok(None);
     };
     let (kind, description) = match action.as_str() {
-        "create"
-            if args.get("action").is_none()
-                && args.str_field("role")
-                    == Some(bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE) =>
-        {
-            return Ok(None)
-        }
         "create" | "run" | "send_message" => (
             PermissionType::ExecuteCommand,
             "spawn/run a child agent session",

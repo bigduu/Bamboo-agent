@@ -121,8 +121,6 @@ pub struct SessionProgressObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intervention: Option<bamboo_orchestration::supervision::Intervention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub followup_blocker: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_user_target: Option<SupervisorCurrentUserTarget>,
 }
 
@@ -362,9 +360,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         if target.is_some() {
             // This is persisted history, not a live idle check or an implicit
             // invitation to reuse user-opened Sessions.
-            let route = if result.followup_blocker.is_some() {
-                Route::InspectTicket
-            } else if session.raw_metadata("session.origin.v1") == Some("supervisor_created")
+            let route = if session.raw_metadata("session.origin.v1") == Some("supervisor_created")
                 && session.kind == bamboo_domain::SessionKind::Root
                 && !session
                     .agent_runtime_state
@@ -452,7 +448,6 @@ pub(super) fn progress_observation(
 
         worker_match: None,
         intervention: None,
-        followup_blocker: None,
         current_user_target: None,
     }
 }

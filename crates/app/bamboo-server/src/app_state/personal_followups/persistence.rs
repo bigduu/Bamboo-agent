@@ -21,6 +21,32 @@ pub(super) struct Local {
     lock: Option<File>,
 }
 
+// Drop only retired watches and their own results. Unknown or damaged
+// current records must still fail validation, not silently disappear.
+pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Book> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut retired = std::collections::HashSet::new();
+    if let Some(rows) = value.get_mut("watches").and_then(|v| v.as_array_mut()) {
+        rows.retain(|row| {
+            if row["source"]["kind"] != "ticket" {
+                return true;
+            }
+            if let Some(id) = row["id"]
+                .as_str()
+                .and_then(|s| s.parse::<uuid::Uuid>().ok())
+            {
+                retired.insert(id);
+            }
+            false
+        });
+    }
+    let mut book: Book = serde_json::from_value(value)?;
+    book.reports
+        .retain(|r| !r.watch_id.is_some_and(|id| retired.contains(&id)));
+    book.proposal_keys.retain(|(_, id)| !retired.contains(id));
+    Ok(book)
+}
+
 fn open(path: &Path, owner: Owner) -> io::Result<Local> {
     if !path.try_exists()? {
         return Ok(Local {
@@ -33,7 +59,7 @@ fn open(path: &Path, owner: Owner) -> io::Result<Local> {
     if !meta.file_type().is_file() || meta.len() > MAX_BYTES as u64 {
         return Err(io::Error::other("Invalid follow-up storage"));
     }
-    let mut book: Book = serde_json::from_slice(&fs::read(path)?)?;
+    let mut book = decode(&fs::read(path)?)?;
     if book.owner != owner {
         book = Book::empty(owner);
     } else {

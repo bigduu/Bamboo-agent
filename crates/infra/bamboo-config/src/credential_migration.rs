@@ -18140,7 +18140,7 @@ mod tests {
                 ReferencesInstance => {
                     editor["defaults"] = serde_json::json!({
                         "chat": {"provider": "work", "model": "gpt-test"},
-                        "work_review": {"provider": "work", "model": "gpt-test"}
+                        "code_review": {"provider": "work", "model": "gpt-test"}
                     })
                 }
                 SharesCredential => {

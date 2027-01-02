@@ -783,8 +783,7 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
     let event_baseline = app_state.account_sink.latest_seq();
     let app = crate::test_http::app(app_state.clone(), config_write_route).await;
 
-    // The existing Lotus editor omits work_review when repairing other roles.
-    // Its patch must preserve the already configured role and model limits.
+    // Retired fields must not survive a rewrite of typed model defaults.
     let repaired_defaults = serde_json::json!({
         "chat": {"provider": instance_id, "model": "gpt-repaired-chat"},
         "fast": {"provider": instance_id, "model": "gpt-repaired-fast"},
@@ -820,7 +819,7 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
     let response_json: serde_json::Value =
         serde_json::from_str(&response_text).expect("valid response JSON");
     assert_eq!(response_json["defaults"]["chat"]["provider"], instance_id);
-    assert_eq!(response_json["defaults"]["work_review"], saved_work_review);
+    assert!(response_json["defaults"].get("work_review").is_none());
     assert_eq!(
         response_json["defaults"]["subagent_models"]["researcher"]["model"],
         "gpt-repaired-research"
@@ -970,10 +969,10 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
         .as_ref()
         .expect("repaired defaults survive restart");
     assert_eq!(restarted_defaults.chat.model, "gpt-repaired-chat");
-    assert_eq!(
-        serde_json::to_value(&restarted_defaults.work_review).unwrap(),
-        saved_work_review
-    );
+    assert!(serde_json::to_value(restarted_defaults)
+        .unwrap()
+        .get("work_review")
+        .is_none());
     assert_eq!(
         restarted_config.provider_instances[&instance_id]
             .credential_ref

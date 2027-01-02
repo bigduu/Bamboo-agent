@@ -46,7 +46,6 @@ impl Events {
             if w.status == Status::Active
                 && match w.source {
                     Source::Agenda => ledger,
-                    Source::Ticket { .. } => false,
                     Source::Inbox => false,
                 }
             {

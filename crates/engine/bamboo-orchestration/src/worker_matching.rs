@@ -1,5 +1,5 @@
 //! Rank already scoped execution routes. A match cannot authorize delivery,
-//! revive a stale target or bypass an existing Ticket assignment.
+//! revive a stale target or bypass owner checks.
 use bamboo_domain::{PermissionAuditSnapshot, PermissionMode, Session, TaskItem, TaskPhase};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,6 @@ pub enum Route {
     VerifyOwner,
     Busy,
     Blocked,
-    InspectTicket,
     OutsideScope,
     WorkspaceChanged,
     ReviewSeparately,
@@ -196,7 +195,6 @@ mod tests {
         assert_eq!(fit.route, Route::ContinueAssignment);
         assert_eq!(fit.priority(), (true, None, true));
         for guard in [
-            Route::InspectTicket,
             Route::WorkspaceChanged,
             Route::Busy,
             Route::OutsideScope,

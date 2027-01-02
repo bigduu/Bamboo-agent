@@ -1,5 +1,5 @@
 //! Bounded facts for a read-only personal check. Notifications invalidate a
-//! previous observation; neither their payload nor a user-supplied ticket ID
+//! previous observation; neither their payload nor a user-supplied ID
 //! grants access. Re-read the current source on each check.
 use super::Source;
 use bamboo_agent_core::AgentEvent;
@@ -30,7 +30,6 @@ pub(super) async fn observe(
                 .map_err(|_| ())?;
             Ok(agenda(records.iter().map(|doc| &doc.record), now))
         }
-        Source::Ticket { .. } => Err(()),
         // Inbox evidence is supplied through the authenticated owner path.
         Source::Inbox => Err(()),
     }

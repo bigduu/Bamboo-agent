@@ -275,8 +275,7 @@ outcome, evidence, acceptance criteria and per-task commitments intact.
 To revise a step, leave it pending or blocked. Refresh a stale version
 before retrying. A plan with registered delivery commitments requires
 incremental edits. A full rewrite must also retain any unfinished task
-with criteria and preserve its outcome and required checks. A Ticket
-Worker's private plan keeps its own writer.
+with criteria and preserve its outcome and required checks.
 
 For the current session, `GET /sessions/{id}/orchestration` includes a
 bounded `process_v1` projection of up to 32 steps. On explicit request,

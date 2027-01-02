@@ -18,9 +18,6 @@ pub use goal_tasks::{GoalTaskSnapshot, GoalTaskSource};
 
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
-/// Historical provenance. Disqualifies old managed runs from automatic reuse.
-pub const TICKET_DISPATCH_KEY: &str = "ticket.runtime.dispatch.v1";
-
 /// A precondition, never a grant. Only the Host can supply this observation
 /// alongside an approved task action. It cannot be decoded from a chat envelope.
 #[derive(Clone, Debug, Eq, PartialEq)]

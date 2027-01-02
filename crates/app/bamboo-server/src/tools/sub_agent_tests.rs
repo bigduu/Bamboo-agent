@@ -8757,10 +8757,10 @@ async fn compact_chat_gives_the_same_routing_hint_for_unavailable_targets() {
         .to_string();
         assert!(error.contains("direct Child"), "{error}");
         assert!(
-            error.contains("project_manager_work followup_sessions"),
+            error.contains("direct Child ActorId") && error.contains("Dubhive"),
             "{error}"
         );
-        assert!(error.contains("work_project_manager send"), "{error}");
+        assert!(!error.contains("project_manager"), "{error}");
         for private in [target, &caller.id, "private-project"] {
             assert!(!error.contains(private), "{error}");
         }

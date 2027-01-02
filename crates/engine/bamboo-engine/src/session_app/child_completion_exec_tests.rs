@@ -2366,6 +2366,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
     };
 
     let (temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let mut expected_calls = 0;
     for case in [
         "committed",
         "promoted_stale",
@@ -2384,10 +2385,10 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
         "legacy_hook_gate",
         "structured_hook_gate",
         "plan_gate",
-        "managed_work",
+        "retired_metadata",
     ] {
         let promoted_case = matches!(case, "promoted_stale" | "promoted_malformed");
-        let should_commit = case == "committed" || promoted_case;
+        let should_commit = matches!(case, "committed" | "retired_metadata") || promoted_case;
         let now = Utc::now();
         let mut root = Session::new(format!("expired-wait-{case}"), "model");
         root.add_message(Message::user("prior transcript"));
@@ -2540,7 +2541,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
                 | "legacy_hook_gate"
                 | "structured_hook_gate"
                 | "plan_gate"
-                | "managed_work"
+                | "retired_metadata"
         ) {
             let mut latest = store.expect_session(&root.id).await;
             let mut current = read_runtime_state(&latest);
@@ -2576,7 +2577,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
                         status: PlanModeStatus::AwaitingApproval,
                     });
                 }
-                "managed_work" => {
+                "retired_metadata" => {
                     latest
                         .metadata
                         .insert("ticket.runtime.dispatch.v1".into(), "{}".into());
@@ -2747,7 +2748,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             continue;
         }
 
-        assert_eq!(provider.0.lock().unwrap().len(), 0);
+        assert_eq!(provider.0.lock().unwrap().len(), expected_calls, "{case}");
         let mut events =
             ResumeExecutionPort::get_or_create_event_sender(coordinator.as_ref(), &root.id)
                 .await
@@ -2759,7 +2760,8 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             .sweep_one_suspended_session(&root.id, None)
             .await;
         wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
-        assert_eq!(provider.0.lock().unwrap().len(), 1);
+        expected_calls += 1;
+        assert_eq!(provider.0.lock().unwrap().len(), expected_calls, "{case}");
         let saved = store.expect_session(&root.id).await;
         assert_eq!(
             store
@@ -2784,7 +2786,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             .sweep_one_suspended_session(&root.id, None)
             .await;
         wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
-        assert_eq!(provider.0.lock().unwrap().len(), 1);
+        assert_eq!(provider.0.lock().unwrap().len(), expected_calls, "{case}");
 
         let message = saved
             .messages

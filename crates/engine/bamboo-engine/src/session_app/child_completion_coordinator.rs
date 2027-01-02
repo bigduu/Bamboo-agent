@@ -6185,7 +6185,6 @@ impl UnconfirmedChildStop {
     fn permits_notice(&self, child: &Session, wait: &WaitingForChildrenState) -> bool {
         !wait.provisional_deliveries.contains_key(&self.child_id)
             && child.subagent_type().as_deref() != Some("guardian")
-            && !child.metadata.contains_key("ticket.runtime.dispatch.v1")
             && !child
                 .metadata
                 .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
@@ -9724,9 +9723,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfirmed_stop_notice_skips_guardian_ticket_and_workflow_children() {
+    async fn unconfirmed_stop_notice_ignores_old_ticket_metadata_but_respects_guardian_and_workflow(
+    ) {
         let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
-        for kind in ["guardian", "ticket", "workflow"] {
+        for kind in ["guardian", "workflow"] {
             let parent_id = format!("waiting-{kind}");
             let child_id = format!("unconfirmed-{kind}");
             save_waiting_test_parent(
@@ -9741,13 +9741,12 @@ mod tests {
             let (mut child, stop) = unconfirmed_local_child(&parent, &child_id);
             let now = stop.observed_at;
             assert!(stop.permits_notice(&child, &wait));
+            child
+                .metadata
+                .insert("ticket.runtime.dispatch.v1".into(), "{}".into());
+            assert!(stop.permits_notice(&child, &wait));
             match kind {
                 "guardian" => child.set_subagent_type("guardian"),
-                "ticket" => {
-                    child
-                        .metadata
-                        .insert("ticket.runtime.dispatch.v1".into(), "{}".into());
-                }
                 _ => {
                     child.metadata.insert(
                         bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY.into(),

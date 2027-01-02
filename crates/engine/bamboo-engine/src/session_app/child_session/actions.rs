@@ -135,11 +135,6 @@ async fn create_child_action_inner(
                 .await?
         }
     };
-    if input.subagent_type == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE {
-        return Err(ChildSessionError::Execution(
-            "The built-in Ticket Creator is unavailable".into(),
-        ));
-    }
     let requested_total = input
         .runtime_metadata
         .contains_key(bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS);

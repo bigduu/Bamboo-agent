@@ -39,7 +39,6 @@ pub(crate) use super::proactive::Error;
 #[serde(tag = "kind", rename_all = "snake_case", from = "InputSource")]
 pub(crate) enum Source {
     Agenda,
-    Ticket { ticket_id: String },
     Inbox,
 }
 
@@ -48,7 +47,6 @@ pub(crate) enum Source {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum InputSource {
     Agenda {},
-    Ticket { ticket_id: String },
     Inbox {},
 }
 
@@ -56,24 +54,8 @@ impl From<InputSource> for Source {
     fn from(value: InputSource) -> Self {
         match value {
             InputSource::Agenda {} => Self::Agenda,
-            InputSource::Ticket { ticket_id } => Self::Ticket { ticket_id },
             InputSource::Inbox {} => Self::Inbox,
         }
-    }
-}
-
-impl Source {
-    fn validate(&self) -> Result<(), Error> {
-        if let Self::Ticket { ticket_id } = self {
-            if ticket_id.trim() != ticket_id
-                || ticket_id.is_empty()
-                || ticket_id.len() > 256
-                || ticket_id.chars().any(char::is_control)
-            {
-                return Err(Error::Invalid);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -175,7 +157,6 @@ impl PersonalFollowups {
                 Some(Source::Agenda) => {
                     disabled.contains("ledger") || disabled.contains("personal_ledger")
                 }
-                Some(Source::Ticket { .. }) => true,
                 _ => false,
             }
         {
@@ -243,11 +224,7 @@ impl PersonalFollowups {
             _ => None,
         };
         if let Some(source) = source {
-            source.validate()?;
             self.allowed(&session, Some(&source)).await?;
-            if matches!(source, Source::Ticket { .. }) {
-                return Err(Error::Invalid);
-            }
         }
         if !next.apply(edit, Utc::now())? {
             return Ok(guard.as_ref().ok_or(Error::Unavailable)?.book.snapshot());
@@ -272,10 +249,6 @@ impl PersonalFollowups {
     ) -> Result<Value, Error> {
         let (guard, session) = self.access(Some(caller)).await?;
         self.allowed(&session, Some(&source)).await?;
-        source.validate()?;
-        if matches!(source, Source::Ticket { .. }) {
-            return Err(Error::Invalid);
-        }
         let mut next = guard.as_ref().ok_or(Error::Unavailable)?.book.clone();
         let key = request_id;
         let replay = next.proposal_keys.iter().any(|(k, _)| *k == key);

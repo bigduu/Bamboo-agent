@@ -87,7 +87,6 @@ pub(super) struct Watch {
 impl Watch {
     fn new(goal: String, source: Source) -> Result<Self, Error> {
         let goal = goal.trim().to_string();
-        source.validate()?;
         if goal.is_empty()
             || goal.chars().count() > 500
             || !extraction_sources_are_secret_safe(&[&goal])

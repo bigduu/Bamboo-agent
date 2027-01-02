@@ -14,7 +14,6 @@ fn ordinary(session: &Session) -> bool {
         && session.supervisor_management.is_none()
         && ![
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
-            bamboo_domain::TICKET_DISPATCH_KEY,
             bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY,
             super::NATIVE_LEAF_ROLE_HINT,
             "lifecycle",

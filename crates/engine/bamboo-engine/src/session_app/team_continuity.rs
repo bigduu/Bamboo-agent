@@ -765,7 +765,7 @@ mod tests {
             "updates",
             "replan",
             "stale",
-            "managed",
+            "retired_metadata",
             "mixed",
             "later",
             "busy",
@@ -795,7 +795,7 @@ mod tests {
                         .arguments
                         .replace("in_progress", "completed")
                 }
-                "managed" => {
+                "retired_metadata" => {
                     p.metadata
                         .insert("ticket.runtime.dispatch.v1".into(), "bound".into());
                 }
@@ -815,7 +815,7 @@ mod tests {
                 resolve_prior_chat(&port, &parent, target, "next", "chat")
                     .await
                     .is_some(),
-                case == "current",
+                matches!(case, "current" | "retired_metadata"),
                 "{case}"
             );
         }

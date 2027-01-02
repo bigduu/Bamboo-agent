@@ -520,10 +520,9 @@ mod tests {
             .metadata
             .insert("runtime.project_manager_session".into(), manager.id.clone());
         let mut worker = root.clone();
-        worker.metadata.insert(
-            crate::session::inbox::TICKET_DISPATCH_KEY.into(),
-            "managed".into(),
-        );
+        worker
+            .metadata
+            .insert("ticket.runtime.dispatch.v1".into(), "managed".into());
         let mut supervisor = root.clone();
         supervisor.authority_identity = crate::SessionAuthorityIdentity::Supervisor {
             incarnation_id: uuid::Uuid::new_v4(),

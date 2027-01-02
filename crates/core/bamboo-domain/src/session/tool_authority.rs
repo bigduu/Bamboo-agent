@@ -119,8 +119,6 @@ pub fn is_retired_work_tool(execution_name: &str) -> bool {
     )
 }
 
-pub const TICKET_CREATOR_ROLE: &str = "ticket-creator";
-
 #[deprecated(note = "Check the current Session tool eligibility instead")]
 #[allow(deprecated)]
 pub fn orchestration_only_allows_execution_name_for_supervisor(

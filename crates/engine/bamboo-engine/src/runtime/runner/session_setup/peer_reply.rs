@@ -221,7 +221,6 @@ fn local_port<'a>(
             .metadata
             .get("external.agent_id")
             .is_some_and(|id| id != crate::external_agents::config::LOCAL_ACTOR_AGENT_ID)
-        || role.as_deref() == Some(bamboo_domain::TICKET_CREATOR_ROLE)
         || (!leaf && !matches!(role.as_deref(), None | Some("worker")))
         || leaf != crate::session_app::peer_messages_only(session)
     {

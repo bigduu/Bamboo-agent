@@ -30,9 +30,9 @@ For ongoing checks, open **Briefs & follow-ups**. You can set morning and evenin
 
 ## Dubhive
 
-Open **Dubhive · My tickets** in Lotus to create tickets, set dependencies and assign an Agent. The Hub and Client run separately. Pair a Dubhive Client with the project and select Bamboo ACP as the executor. The Client starts Bamboo in an isolated session. Check the result in Dubhive to accept it or request another revision.
+Open **Dubhive** in Lotus Web. The embedded workspace opens without a separate login. You can also connect remote instances. Bind each Bamboo project to its destination instance and project. Existing local ticket files are ignored.
 
-The default address is `http://127.0.0.1:4317/`. For a remote browser or phone, set `VITE_DUBHIVE_URL` to the Hub address reachable from that device when building Lotus Web. The native app opens the local Hub. Each service handles its own login. Existing Bamboo ticket files stay on disk and are not imported.
+Dubhive handles assignments and review. Select Bamboo ACP as the executor in the paired Client. Bamboo runs each assignment in a session in the bound project. Review the result or request another revision in Dubhive.
 
 [Open the default Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [Read session history](./docs/guides/supervisor-current-user-history.md)
 

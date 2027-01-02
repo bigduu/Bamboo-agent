@@ -260,7 +260,6 @@ mod tests {
             Route::Busy,
             Route::OutsideScope,
             Route::WorkspaceChanged,
-            Route::InspectTicket,
         ] {
             check(&author, &tasks, guard, None, guard);
         }
