@@ -28,10 +28,15 @@ async fn stop(mut process: tokio::process::Child, client: Client) {
 
 #[tokio::test]
 async fn project_identity_is_host_selected_and_rechecked_before_dispatch() {
-    within_secs(150, projects()).await;
+    within_secs(150, projects(false)).await;
 }
 
-async fn projects() {
+#[tokio::test]
+async fn isolated_acp_reads_only_the_pinned_project_and_observes_revocation() {
+    within_secs(150, projects(true)).await;
+}
+
+async fn projects(isolated: bool) {
     let fixture = tempfile::tempdir().unwrap();
     let home = fixture.path().canonicalize().unwrap();
     let data = home.join("bamboo");
@@ -76,6 +81,9 @@ async fn projects() {
     stop(process, client).await;
 
     let mut command = acp(&home, &server);
+    if isolated {
+        command.arg("--isolated");
+    }
     command.arg("--project-id").arg(project.id.as_str());
     for path in [&shared, &extra, &foreign] {
         command.arg("--read-root").arg(path);

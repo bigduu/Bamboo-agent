@@ -182,9 +182,11 @@ async fn startup(
     if let Some(directory) = persistent {
         let runtime = directory.runtime();
         bind(&runtime);
-        let state = AppState::new_for_persistent_acp(data_dir, &runtime)
-            .await
-            .error_context("boot private ACP state")?;
+        let state = match args.project_id.clone() {
+            Some(id) => AppState::new_for_project_acp(data_dir, &runtime, true, id).await,
+            None => AppState::new_for_persistent_acp(data_dir, &runtime).await,
+        }
+        .error_context("boot private ACP state")?;
         Ok((None, web::Data::new(state)))
     } else if args.isolated {
         let mut builder = tempfile::Builder::new();
@@ -195,9 +197,11 @@ async fn startup(
             .tempdir()
             .error_context("create isolated ACP storage")?;
         bind(runtime.path());
-        let state = AppState::new_for_isolated_acp(data_dir, &runtime)
-            .await
-            .error_context("boot app state")?;
+        let state = match args.project_id.clone() {
+            Some(id) => AppState::new_for_project_acp(data_dir, runtime.path(), false, id).await,
+            None => AppState::new_for_isolated_acp(data_dir, &runtime).await,
+        }
+        .error_context("boot app state")?;
         Ok((Some(runtime), web::Data::new(state)))
     } else {
         bind(&data_dir);

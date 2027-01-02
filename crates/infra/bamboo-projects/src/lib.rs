@@ -337,6 +337,9 @@ fn validate_required_regular_file(path: &Path, label: &str) -> ProjectStoreResul
 #[derive(Debug, Clone)]
 pub struct ProjectStore {
     paths: ProjectPaths,
+    // Only manifest reads may cross the ACP runtime boundary. State, locks
+    // for mutations and project-local files still resolve under paths.
+    pinned: Option<(ProjectPaths, ProjectId)>,
 }
 
 impl ProjectStore {
@@ -349,10 +352,31 @@ impl ProjectStore {
         let data_dir = prepare_data_dir(data_dir.into())?;
         let paths = ProjectPaths::new(data_dir);
         ensure_confined_directory(paths.data_dir(), &paths.projects_dir())?;
-        let store = Self { paths };
+        let store = Self {
+            paths,
+            pinned: None,
+        };
         store.remove_orphan_temps()?;
         store.rebuild_index()?;
         Ok(store)
+    }
+
+    /// Resolve one explicitly selected Project from the operator's settings.
+    /// Do not open, rebuild or copy the personal registry. Re-read the primary
+    /// on every access so moving or archiving it invalidates old assignments.
+    pub fn with_isolated_project(
+        mut self,
+        settings: &Path,
+        id: ProjectId,
+    ) -> ProjectStoreResult<Self> {
+        self.pinned = Some((ProjectPaths::new(settings), id.clone()));
+        if self.get_read_only(&id)?.status != ProjectStatus::Active {
+            return Err(Validation("ACP requires an active Project".into()));
+        }
+        // Workflow discovery needs a project home. Keep all resources local
+        // to this ACP runtime, including any files created by tools.
+        ensure_confined_directory(&self.paths.projects_dir(), &self.paths.project_home(&id))?;
+        Ok(self)
     }
 
     pub fn paths(&self) -> &ProjectPaths {
@@ -441,11 +465,17 @@ impl ProjectStore {
     }
 
     pub fn get(&self, project_id: &ProjectId) -> ProjectStoreResult<ProjectManifest> {
+        if self.pinned.is_some() {
+            return self.get_read_only(project_id);
+        }
         let _lock = self.lock_project(project_id)?;
         self.load_manifest_locked(project_id)
     }
 
     pub fn list(&self) -> ProjectStoreResult<Vec<ProjectManifest>> {
+        if let Some((_, id)) = &self.pinned {
+            return Ok(vec![self.get_read_only(id)?]);
+        }
         let index = self.index()?;
         let mut projects = Vec::with_capacity(index.projects.len());
         for project_id in index.projects.keys() {

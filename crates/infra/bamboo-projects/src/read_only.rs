@@ -50,6 +50,16 @@ impl ProjectStore {
     pub fn get_read_only(&self, project_id: &ProjectId) -> ProjectStoreResult<ProjectManifest> {
         #[cfg(any(unix, windows))]
         {
+            if let Some((paths, pinned)) = &self.pinned {
+                if pinned != project_id {
+                    return Err(ProjectStoreError::NotFound(project_id.clone()));
+                }
+                let source = Self {
+                    paths: paths.clone(),
+                    pinned: None,
+                };
+                return read(&source, project_id, || {});
+            }
             read(self, project_id, || {})
         }
         #[cfg(not(any(unix, windows)))]

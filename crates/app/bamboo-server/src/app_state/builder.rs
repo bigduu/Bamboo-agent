@@ -149,6 +149,7 @@ async fn resume_children(child_adapter: &crate::tools::ChildSessionAdapter) {
 }
 
 struct HostInputs {
+    acp_project: Option<bamboo_domain::ProjectId>,
     bamboo_home_dir: PathBuf,
     // Normal hosts colocate configuration and durable state. An isolated ACP
     // connection supplies a separate root before any session store is opened.
@@ -171,6 +172,7 @@ impl HostInputs {
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Self {
         Self {
+            acp_project: None,
             data_dir: bamboo_home_dir.clone(),
             bamboo_home_dir,
             config,
@@ -266,7 +268,13 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         runtime: &tempfile::TempDir,
     ) -> Result<Self, AppError> {
-        Self::isolated_acp(bamboo_home_dir, runtime.path(), HostStartup::IsolatedAcp).await
+        Self::isolated_acp(
+            bamboo_home_dir,
+            runtime.path(),
+            HostStartup::IsolatedAcp,
+            None,
+        )
+        .await
     }
 
     /// Use a dedicated scheduler-owned runtime across ACP processes. The
@@ -275,13 +283,30 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         runtime: &std::path::Path,
     ) -> Result<Self, AppError> {
-        Self::isolated_acp(bamboo_home_dir, runtime, HostStartup::PersistentAcp).await
+        Self::isolated_acp(bamboo_home_dir, runtime, HostStartup::PersistentAcp, None).await
+    }
+
+    /// The launcher selects the Project. ACP protocol messages can never
+    /// select another Project or open the personal session store.
+    pub async fn new_for_project_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &std::path::Path,
+        persistent: bool,
+        project: bamboo_domain::ProjectId,
+    ) -> Result<Self, AppError> {
+        let startup = if persistent {
+            HostStartup::PersistentAcp
+        } else {
+            HostStartup::IsolatedAcp
+        };
+        Self::isolated_acp(bamboo_home_dir, runtime, startup, Some(project)).await
     }
 
     async fn isolated_acp(
         bamboo_home_dir: PathBuf,
         runtime: &std::path::Path,
         startup: HostStartup,
+        project: Option<bamboo_domain::ProjectId>,
     ) -> Result<Self, AppError> {
         let bamboo_home_dir = std::path::absolute(bamboo_home_dir)
             .map_err(|error| AppError::InternalError(error.into()))?;
@@ -291,7 +316,14 @@ impl AppState {
         bamboo_config::paths::init_isolated_dirs(root.clone(), bamboo_home_dir.clone())
             .map_err(|error| AppError::InternalError(error.into()))?;
         let memory = bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu"));
-        Self::new_with_runtime_root(bamboo_home_dir, Some(root), memory, startup, None).await
+        Self::new_with_runtime_root(
+            bamboo_home_dir,
+            Some((root, project)),
+            memory,
+            startup,
+            None,
+        )
+        .await
     }
 
     /// Only the owner of a one-shot CLI may overlap read-only npm discovery
@@ -378,7 +410,7 @@ impl AppState {
 
     async fn new_with_runtime_root(
         bamboo_home_dir: PathBuf,
-        runtime_dir: Option<PathBuf>,
+        runtime_dir: Option<(PathBuf, Option<bamboo_domain::ProjectId>)>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
         discovery: Option<&mut HeadlessDiscovery>,
@@ -389,7 +421,8 @@ impl AppState {
             .map_err(|error| AppError::InternalError(error.into()))?;
         // Ensure all helpers that rely on `core::paths::bamboo_dir()` see the same
         // directory as the server runtime.
-        let data_dir = runtime_dir.unwrap_or_else(|| bamboo_home_dir.clone());
+        let (data_dir, acp_project) =
+            runtime_dir.unwrap_or_else(|| (bamboo_home_dir.clone(), None));
         bamboo_config::paths::init_bamboo_dir(data_dir.clone());
 
         // Complete the recoverable legacy split before any runtime component
@@ -469,6 +502,7 @@ impl AppState {
         });
 
         HostInputs {
+            acp_project,
             bamboo_home_dir,
             data_dir,
             config,
@@ -649,6 +683,7 @@ impl AppState {
             config_application,
         } = ready;
         let HostInputs {
+            acp_project,
             bamboo_home_dir,
             data_dir,
             config,
@@ -682,9 +717,14 @@ impl AppState {
             ),
         }
         let project_store = Arc::new(
-            bamboo_projects::ProjectStore::open(&data_dir).map_err(|error| {
-                anyhow::anyhow!("failed to initialize Project registry: {error}")
-            })?,
+            bamboo_projects::ProjectStore::open(&data_dir)
+                .and_then(|store| match acp_project {
+                    Some(id) => store.with_isolated_project(&bamboo_home_dir, id),
+                    None => Ok(store),
+                })
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to initialize Project registry: {error}")
+                })?,
         );
         let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
         let file_session_inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
