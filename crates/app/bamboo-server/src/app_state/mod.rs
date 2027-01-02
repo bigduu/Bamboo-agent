@@ -330,6 +330,7 @@ pub struct AppState {
     /// Revoke all proactive work before HTTP and chat drain on irreversible exit.
     pub(crate) proactive_shutdown: CancellationToken,
     pub ticket_turns: Arc<dubhive_tickets::TicketTurns>,
+    pub(crate) dubhive: Arc<crate::handlers::agent::projects::dubhive::Hub>,
     pub(crate) personal_followups: Arc<personal_followups::PersonalFollowups>,
 
     /// Spawner for the guardian adversarial-review child, injected into each run

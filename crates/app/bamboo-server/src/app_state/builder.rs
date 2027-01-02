@@ -1592,6 +1592,19 @@ impl AppState {
             ));
         use super::dubhive_tickets::{Operation, TicketTool, TicketTurns};
         let ticket_turns = Arc::new(TicketTurns::default());
+        let dubhive = Arc::new(crate::handlers::agent::projects::dubhive::Hub::new(
+            &data_dir,
+        ));
+        // Resume paired devices without waiting for a browser. An ACP child
+        // must never open a second copy of the Host's dispatch journals.
+        if !isolated && dubhive.has_devices() {
+            let hub = dubhive.clone();
+            tokio::spawn(async move {
+                if hub.call(serde_json::json!({"op":"resume"})).await.is_err() {
+                    tracing::warn!("Dubhive device startup failed. Retry from Lotus.");
+                }
+            });
+        }
         let operations: &[Operation] = if isolated {
             &[Operation::Followup]
         } else {
@@ -1605,6 +1618,7 @@ impl AppState {
                     storage: storage.clone(),
                     op,
                     turns: ticket_turns.clone(),
+                    hub: dubhive.clone(),
                 }),
             ));
         }
@@ -1929,6 +1943,7 @@ impl AppState {
             child_completion_coordinator,
             paced_loops,
             ticket_turns,
+            dubhive,
             personal_followups,
             proactive_shutdown,
             guardian_spawner,

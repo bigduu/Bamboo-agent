@@ -255,8 +255,12 @@ fn session_index_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn project_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/dubhive/clients", get().to(projects::dubhive::list))
-        .route("/dubhive/clients", post().to(projects::dubhive::bind));
+    cfg.route(
+        "/dubhive/workspace",
+        post().to(projects::dubhive::workspace),
+    )
+    .route("/dubhive/clients", get().to(projects::dubhive::list))
+    .route("/dubhive/clients", post().to(projects::dubhive::bind));
     const PROJECT: &str = "/projects/{project_id}";
     const WORKTREES: &str = "/projects/{project_id}/worktrees";
     cfg.route(

@@ -85,51 +85,162 @@ fn stale() -> actix_web::Error {
     actix_web::error::ErrorConflict("Reload Dubhive Client bindings")
 }
 
-async fn run<T: serde::de::DeserializeOwned>(update: Option<Value>) -> actix_web::Result<T> {
-    let flag = if update.is_some() {
-        "--bamboo-edit"
-    } else {
-        "--bamboo-list"
-    };
-    invoke(&["native-projects", flag], update)
-        .await
-        .map_err(|conflict| if conflict { stale() } else { unavailable() })
+// Only Bamboo chooses the data directory and ACP executable. The child owns
+// the embedded server, device journals and background dispatch loops.
+struct Channel {
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
 
-pub(crate) async fn tickets(input: Value) -> Result<Value, ()> {
-    invoke(&["native-tickets"], Some(input))
-        .await
-        .map_err(|_| ())
+pub(crate) struct Hub {
+    home: PathBuf,
+    bamboo: PathBuf,
+    channel: tokio::sync::Mutex<Option<Channel>>,
 }
 
-async fn invoke<T: serde::de::DeserializeOwned>(
-    args: &[&str],
-    update: Option<Value>,
-) -> Result<T, bool> {
-    let mut cmd = tokio::process::Command::new(executable().ok_or(false)?);
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    // The Hub sees grant keys and labels only. Keep paths out of process listings.
-    let result = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut child = cmd.spawn()?;
-        if let (Some(mut input), Some(change)) = (child.stdin.take(), update) {
-            input.write_all(&serde_json::to_vec(&change)?).await?;
+impl Hub {
+    pub(crate) fn new(dir: &std::path::Path) -> Self {
+        // Bamboo's persistent ACP protocol forbids storing sessions inside
+        // its settings or session trees. Give each Host a private sibling.
+        let bamboo = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut name = bamboo.file_name().unwrap_or_default().to_owned();
+        name.push(".dubhive");
+        Self {
+            home: bamboo.with_file_name(name),
+            bamboo,
+            channel: Default::default(),
         }
-        child.wait_with_output().await
-    })
-    .await
-    .map_err(|_| false)?
-    .map_err(|_| false)?;
-    if result.status.code() == Some(3) {
-        return Err(true);
     }
-    if !result.status.success() {
-        return Err(false);
+
+    pub(crate) fn has_devices(&self) -> bool {
+        self.home.join("client/profiles").is_dir()
     }
-    serde_json::from_slice(&result.stdout).map_err(|_| false)
+
+    fn start(&self) -> Result<Channel, ()> {
+        let mut child = tokio::process::Command::new(executable().ok_or(())?)
+            .arg("lotus-host")
+            .env("DUBHIVE_LOTUS_HOME", &self.home)
+            .env("BAMBOO_DATA_DIR", &self.bamboo)
+            .env(
+                "DUBHIVE_LOTUS_BAMBOO",
+                std::env::current_exe().map_err(|_| ())?,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| ())?;
+        let input = child.stdin.take().ok_or(())?;
+        let output = tokio::io::BufReader::new(child.stdout.take().ok_or(())?);
+        Ok(Channel {
+            child,
+            input,
+            output,
+        })
+    }
+
+    // Serialize the local control channel, never the remote execution loops.
+    // A cancelled exchange cannot leave a response for a different caller.
+    pub(crate) async fn call(&self, input: Value) -> Result<Value, bool> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut data = serde_json::to_vec(&input).map_err(|_| false)?;
+        data.push(b'\n');
+        let mut lock = self.channel.lock().await;
+        let mut channel = match lock.take() {
+            Some(mut ch) if ch.child.id().is_some() => {
+                if ch.child.try_wait().map_err(|_| false)?.is_some() {
+                    self.start().map_err(|_| false)?
+                } else {
+                    ch
+                }
+            }
+            _ => self.start().map_err(|_| false)?,
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(45), async {
+            channel.input.write_all(&data).await?;
+            let mut line = String::new();
+            (&mut channel.output)
+                .take(2_097_152)
+                .read_line(&mut line)
+                .await?;
+            serde_json::from_str::<Value>(&line).map_err(std::io::Error::other)
+        })
+        .await
+        .map_err(|_| false)?
+        .map_err(|_| false)?;
+        *lock = Some(channel);
+        answer.get("ok").cloned().ok_or(true)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Workspace {
+    Open {
+        embedded: bool,
+    },
+    Add {
+        name: String,
+        web: String,
+        server: String,
+        pin: String,
+        code: String,
+    },
+    Remove {
+        profile: String,
+        device_id: String,
+    },
+}
+
+pub(crate) async fn workspace(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+    action: web::Json<Workspace>,
+) -> actix_web::Result<HttpResponse> {
+    crate::handlers::owner_access::require_owner(&state, &request).await?;
+    let origin = request
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let local = url::Url::parse(origin).ok().is_some_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+            && url.origin().ascii_serialization() == origin
+            && url.port().is_some()
+            && request.headers().get("host").and_then(|v| v.to_str().ok())
+                == origin.strip_prefix("http://")
+    });
+    if !request.peer_addr().is_some_and(|p| p.ip().is_loopback())
+        || (!origin.is_empty()
+            && !local
+            && !matches!(
+                origin,
+                "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+            ))
+    {
+        return Err(actix_web::error::ErrorForbidden(
+            "Local Lotus owner required",
+        ));
+    }
+    let mut input = json!(&*action);
+    if matches!(&*action, Workspace::Open { embedded: true }) {
+        if !local {
+            return Err(actix_web::error::ErrorForbidden(
+                "Local Lotus origin required",
+            ));
+        }
+        input["origin"] = json!(origin);
+    }
+    let receipt =
+        state
+            .dubhive
+            .call(input)
+            .await
+            .map_err(|conflict| if conflict { stale() } else { unavailable() })?;
+    Ok(project_read_response().json(receipt))
 }
 
 pub(crate) async fn list(
@@ -139,7 +250,18 @@ pub(crate) async fn list(
     crate::handlers::owner_access::require_owner(&state, &request).await?;
     let projects = state.project_store.list().map_err(|_| unavailable())?;
     let mut clients = Vec::new();
-    for client in run::<Vec<Client>>(None).await? {
+    let snapshot = state
+        .dubhive
+        .call(json!({"op":"list"}))
+        .await
+        .map_err(|_| unavailable())?;
+    let registrations: Vec<Client> =
+        serde_json::from_value(snapshot["clients"].clone()).map_err(|_| unavailable())?;
+    let assigned: std::collections::HashSet<_> = registrations
+        .iter()
+        .flat_map(|c| c.grants.iter().map(|g| g.project_id.clone()))
+        .collect();
+    for client in registrations {
         let mut targets = client.targets;
         // An operator must be able to revoke a local grant after the Hub
         // has detached this runtime from the target project.
@@ -156,7 +278,9 @@ pub(crate) async fn list(
             let mut options = Vec::new();
             for p in &projects {
                 let grant = client.grants.iter().find(|g| g.project_id == p.id);
-                let active = p.status == ProjectStatus::Active && p.project_path.is_some();
+                let active = p.status == ProjectStatus::Active
+                    && p.project_path.is_some()
+                    && !assigned.contains(&p.id);
                 if grant.map_or(active && !target.name.is_empty(), |g| {
                     g.target_id == target.id
                 }) {
@@ -175,7 +299,23 @@ pub(crate) async fn list(
             );
         }
     }
-    Ok(project_read_response().json(json!({"clients":clients})))
+    // Keep removed or archived projects selectable only for revocation.
+    let mut local: Vec<_> = projects
+        .iter()
+        .filter(|p| {
+            assigned.contains(&p.id)
+                || (p.status == ProjectStatus::Active && p.project_path.is_some())
+        })
+        .map(|p| json!({"id":p.id, "name":p.name}))
+        .collect();
+    for id in assigned {
+        if !projects.iter().any(|p| p.id == id) {
+            local.push(json!({"id":id, "name":id}));
+        }
+    }
+    Ok(project_read_response().json(json!({
+        "clients":clients, "instances":snapshot["instances"], "local_projects":local
+    })))
 }
 
 pub(crate) async fn bind(
@@ -196,7 +336,11 @@ pub(crate) async fn bind(
         command["workspace"] = json!(project.project_path.ok_or_else(stale)?);
         command["name"] = json!(project.name);
     }
-    let receipt: Value = run(Some(command)).await?;
+    let receipt = state
+        .dubhive
+        .call(json!({"op":"bind","change":command}))
+        .await
+        .map_err(|conflict| if conflict { stale() } else { unavailable() })?;
     let key = receipt["key"].as_str().ok_or_else(stale)?;
     if key.is_empty() == change.expected.is_empty() {
         return Err(stale());
@@ -211,6 +355,19 @@ mod tests {
         http::{header, StatusCode},
         test,
     };
+
+    #[actix_web::test]
+    async fn each_host_keeps_private_acp_data_outside_its_settings_tree() {
+        let parent = tempfile::tempdir().unwrap();
+        let first = Hub::new(&parent.path().join("alpha"));
+        let second = Hub::new(&parent.path().join("beta"));
+        assert_ne!(first.home, second.home);
+        assert!(!first.home.starts_with(&first.bamboo));
+        assert!(!first.has_devices());
+        std::fs::create_dir_all(first.home.join("client/profiles")).unwrap();
+        assert!(first.has_devices());
+        assert!(!second.has_devices());
+    }
 
     #[actix_web::test]
     async fn runtime_links_use_only_the_paired_origin_and_scoped_device() {

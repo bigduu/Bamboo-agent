@@ -22,6 +22,7 @@ pub(super) struct TicketTool {
     pub storage: Arc<dyn Storage>,
     pub op: Operation,
     pub turns: Arc<TicketTurns>,
+    pub hub: Arc<dubhive::Hub>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,7 +205,7 @@ impl Tool for TicketTool {
         };
         let local_project = session.project_id_meta();
         input["localProject"] = json!(local_project);
-        let receipt=dubhive::tickets(input).await.map_err(|_|ToolError::execution("Dubhive Client unavailable or authorization changed. Check ticket_list before any retry."))?;
+        let receipt=self.hub.call(json!({"op":"tickets","input":input})).await.map_err(|_|ToolError::execution("Dubhive Client unavailable or authorization changed. Check ticket_list before any retry."))?;
         ToolError::fail_if(
             self.current(&ctx).await?.project_id_meta() != local_project,
             "Project changed. Check ticket_list before any retry.",
