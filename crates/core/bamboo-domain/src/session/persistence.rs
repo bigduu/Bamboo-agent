@@ -99,25 +99,45 @@ pub fn append_missing_runtime_messages(session: &mut Session, durable: &Session)
         prefix += 1;
     }
 
-    let mut seen = durable
-        .messages
-        .iter()
-        .map(|message| message.id.clone())
-        .collect::<std::collections::HashSet<_>>();
-    let missing = session
-        .messages
-        .drain(prefix..)
-        .filter(|message| seen.insert(message.id.clone()))
-        .collect::<Vec<_>>();
-    let appended = missing.len();
-    session
-        .messages
-        .extend_from_slice(&durable.messages[prefix..]);
-    session.messages.extend(missing);
+    let appended = merge_message_suffix(&mut session.messages, &durable.messages, prefix);
     // Provider-native groups are message-anchored and append-only as well. A
     // concurrent durable prefix must not be erased by a stale runner save, and
     // a runner's newly completed group must remain paired with its new message.
     session.merge_provider_transcript_from_durable(durable);
+    appended
+}
+
+fn merge_message_suffix(
+    live: &mut Vec<crate::Message>,
+    durable: &[crate::Message],
+    prefix: usize,
+) -> usize {
+    if live.len() == prefix {
+        live.extend_from_slice(&durable[prefix..]);
+        return 0;
+    }
+
+    // One new reply only needs a membership check. Keep it in place unless
+    // its ID already occurs anywhere in the durable transcript.
+    if prefix == durable.len() && live.len() == prefix + 1 {
+        if durable.iter().any(|saved| saved.id == live[prefix].id) {
+            live.pop();
+            return 0;
+        }
+        return 1;
+    }
+
+    let mut seen = durable
+        .iter()
+        .map(|message| message.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let missing = live
+        .drain(prefix..)
+        .filter(|message| seen.insert(message.id.clone()))
+        .collect::<Vec<_>>();
+    let appended = missing.len();
+    live.extend_from_slice(&durable[prefix..]);
+    live.extend(missing);
     appended
 }
 
@@ -1013,6 +1033,41 @@ mod arc_forwarding_tests {
 mod tests {
     use super::*;
     use crate::{Message, SessionMessageEnvelope};
+
+    #[test]
+    fn checkpoint_without_new_messages_keeps_concurrent_history_and_provider_route() {
+        let mut durable = Session::new("root", "model");
+        durable.messages.push(Message::user("first"));
+        let mut runner = durable.clone();
+        durable.messages.push(Message::assistant("saved", None));
+        durable
+            .activate_provider_transcript_route(
+                crate::ProviderFamily::OpenAi,
+                crate::ProviderProtocol::OpenAiResponsesV1,
+                &"a".repeat(64),
+            )
+            .unwrap();
+        assert_ne!(runner.provider_transcript, durable.provider_transcript);
+
+        for _ in 0..2 {
+            assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+            assert_eq!(runner.messages, durable.messages);
+            assert_eq!(runner.provider_transcript, durable.provider_transcript);
+        }
+    }
+
+    #[test]
+    fn checkpoint_drops_a_single_reply_reusing_an_earlier_id() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("first"), Message::assistant("second", None)];
+        let mut runner = durable.clone();
+        let mut duplicate = runner.messages[0].clone();
+        duplicate.content = "stale".into();
+        runner.messages.push(duplicate);
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+        assert_eq!(runner.messages, durable.messages);
+    }
 
     #[test]
     fn checkpoint_reuses_matching_history_and_moves_new_messages() {

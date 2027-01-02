@@ -1135,6 +1135,15 @@ impl Session {
     }
 
     pub fn merge_provider_transcript_from_durable(&mut self, durable: &Session) -> usize {
+        // Only anchored groups need message IDs. Still reconcile the route,
+        // epoch and revision when both transcripts have no groups.
+        if self.provider_transcript.groups.is_empty()
+            && durable.provider_transcript.groups.is_empty()
+        {
+            return self
+                .provider_transcript
+                .merge_durable_prefix(&durable.provider_transcript, &[]);
+        }
         let ordered_message_ids = self
             .messages
             .iter()
@@ -3841,6 +3850,21 @@ mod tests {
         session
             .append_provider_transcript_group(label, None, items)
             .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_keeps_a_group_present_on_only_one_side() {
+        let mut empty = Session::new("root", "model");
+        activate_openai(&mut empty);
+        let mut grouped = empty.clone();
+        add_retention_group(&mut grouped, "reply", openai_output_items());
+
+        for (mut live, durable) in [(empty.clone(), grouped.clone()), (grouped, empty)] {
+            crate::session::append_missing_runtime_messages(&mut live, &durable);
+            let groups = replayable_openai(&live);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].anchor_message_id(), "reply");
+        }
     }
 
     #[test]
