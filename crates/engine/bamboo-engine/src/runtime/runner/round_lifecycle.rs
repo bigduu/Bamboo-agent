@@ -581,6 +581,8 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub private_delivery_reply: bool,
     /// One round's inspection evidence. Recheck the caller and actual wire at dispatch.
     pub child_batch_wait: bool,
+    /// At most one opportunity per execution, subject to final wire checks.
+    pub solo_recheck: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
 }
 

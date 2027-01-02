@@ -70,6 +70,9 @@ use super::output_limit_split::{SplitRecovery, Stage as SplitStage};
 use crate::runtime::runner::state_bridge;
 use crate::runtime::runner::tool_execution::discovery_tool_fingerprint;
 
+#[path = "solo_recheck.rs"]
+mod solo_recheck;
+
 const MAX_LLM_TURN_ATTEMPTS: usize = 3;
 const STICKY_DISCOVERY_RESULT_START: &str = "<loaded_tools>";
 const STICKY_DISCOVERY_RESULT_END: &str = "</loaded_tools>";
@@ -4257,6 +4260,7 @@ async fn run_pipeline_inner(
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
     let mut team_schedule = bamboo_orchestration::parent_work::TeamSchedule::default();
+    let mut solo = solo_recheck::SoloReview::default();
     let mut mention_continuation_available = true;
     // One runner-local handoff. No detached saves can outlive this owner.
     let mut pending_observation = None;
@@ -4477,6 +4481,7 @@ async fn run_pipeline_inner(
             break;
         }
         if fresh_human_input || resumed_progress_question {
+            solo.reset_evidence(&state.runtime_state.round);
             last_unloaded = None;
             if matches!(correction, Some(DiscoveryCorrection::Unloaded(_))) {
                 correction = None;
@@ -4648,6 +4653,7 @@ async fn run_pipeline_inner(
             )),
             _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
         };
+        solo.pressure |= tool_policy_guard.repeated_file_observations();
 
         let report_hint = if team_check.is_none()
             && !pending_review
@@ -4895,6 +4901,9 @@ async fn run_pipeline_inner(
             };
             let recovery_policy = RoundRecoveryPolicy {
                 desktop: None,
+                solo_recheck: ordinary && delivery_eligible && !buffer_acceptance
+                    && !child_batch_wait && !delivery.pending() && observation_progress_hint.is_none()
+                    && solo.take(session, config, &state.runtime_state),
                 child_batch_wait: child_batch_wait && ordinary && delivery_eligible
                     && !delivery.pending() && session.pending_question.is_none(),
                 observation_tools,
@@ -5884,12 +5893,16 @@ async fn run_pipeline_inner(
             };
 
             let batch = session.messages.get(before_tool..).unwrap_or_default();
+            solo.observe_batch(batch);
             delivery.observe_tool_batch(batch);
             // A same-named foreign tool can return arbitrary JSON. Only native
             // shell receipts can drive host guidance or a reporting-only turn.
             acceptance.observe_tool_batch(if config.native_exec_guidance { batch } else { &[] });
             match handler_result {
                 Ok(ToolTurn { outcome, observation, unloaded }) => {
+                    // A normal tool-capable decision can follow an accepted retry.
+                    // Never alter a retry or the private split/recovery protocol.
+                    solo.pressure |= output_limit_recovery.is_some() && split_request.is_none();
                     pending_observation = observation;
                     if !outcome.should_break() && split_request.is_none()
                         && !max_rounds_summary_used && !budget_summary_used

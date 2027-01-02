@@ -190,6 +190,34 @@ pub(super) fn can_offer_assignment(
     ) && routes.route("SubAgent", Some("chat")) == Callable
 }
 
+/// A late opportunity never grants authority or changes the tool catalog.
+/// Re-evaluate even after a request rebase or projection.
+pub(crate) fn solo_recheck_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    if !orchestration_selected(session)
+        || !session.supports_chat_team()
+        || session.supervisor_management.is_some()
+        || session.has_pending_question()
+        || session.has_pending_injected_messages()
+        || session.has_runtime_wait()
+        || !config.prior_team.is_empty()
+        || config.run_budget.max_subagents == Some(0)
+        || !untargeted_chat(eligible)
+        || !untargeted_chat(wire)
+    {
+        return None;
+    }
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    (routes.policy.role == SessionRole::Root
+        && routes.route("SubAgent", Some("chat")) == Callable)
+        .then(|| "Reuse existing evidence. If user limits and capacity allow, consider SubAgent chat for one independent unassigned check while you advance another. Otherwise take the smallest useful step or finish.".into())
+}
+
 /// A conditional division of reading, never a claim that the user requested
 /// a team. A discoverable tool or a follow-up-only route is insufficient.
 pub(crate) fn input_ownership_advisory(

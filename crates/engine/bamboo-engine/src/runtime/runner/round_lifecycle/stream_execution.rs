@@ -3241,7 +3241,34 @@ async fn execute_prepared_stream(
                 })
         } else {
             None
-        };
+        }
+        .or_else(|| {
+            if may_reply
+                && frame.output_limit_recovery.is_some_and(|p| p.solo_recheck)
+                && !child_batch_wait
+                && config.team_recheck.is_none()
+                && !request_context.truncation_occurred
+            {
+                let receipt =
+                    crate::runtime::managers::lifecycle::root_human_input_receipt(config, session)?;
+                let cursor = session.session_inbox_admission()?;
+                if cursor.latest_admitted_id() != Some(&receipt.id)
+                    || cursor.last_admitted_sequence != receipt.generation
+                    || cursor.last_observed_sequence != receipt.generation
+                {
+                    return None;
+                }
+                capabilities::solo_recheck_advisory(
+                    session,
+                    config,
+                    tool_schemas,
+                    wire_schemas,
+                    loading_mode,
+                )
+            } else {
+                None
+            }
+        });
         let mut draft = RequestDraft::begin(session);
         let session = &mut *draft.session;
         let mut observation_checkpoint = None;

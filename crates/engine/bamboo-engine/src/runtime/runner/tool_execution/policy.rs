@@ -608,6 +608,11 @@ impl ToolPolicyGuard {
         self.child_inspections.take_batch_advice()
     }
 
+    /// Read after feedback_for_next_round finalizes this observation batch.
+    pub(crate) fn repeated_file_observations(&self) -> bool {
+        self.observation_progress.unchanged_rounds >= UNCHANGED_OBSERVATION_ROUNDS
+    }
+
     #[cfg(test)]
     pub(crate) fn observation_progress_hint(&mut self) -> Option<&'static str> {
         self.observation_progress.finish_round()
