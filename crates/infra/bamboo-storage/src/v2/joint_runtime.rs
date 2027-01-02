@@ -73,15 +73,49 @@ fn control(bytes: &[u8]) -> io::Result<Session> {
     Ok(serde_json::from_slice::<SessionControlPlane>(bytes)?.session)
 }
 
+// Main may be atomically replaced while its file is being opened. Only a
+// changed directory entry can justify retrying this current-view read.
+#[cfg(unix)]
+fn open_current_main(
+    path: &Path,
+    mut open: impl FnMut(&Path) -> io::Result<std::fs::File>,
+) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let generation = || {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| (meta.dev(), meta.ino()))
+    };
+    let mut before = generation();
+    for _ in 0..=history_log::MAX_REPLACEMENTS {
+        let error = match open(path) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => e,
+            result => return result,
+        };
+        let current = generation();
+        if before.is_none() || current.is_none() || before == current {
+            return Err(error);
+        }
+        before = current;
+    }
+    // load_session can now wait behind the writer and restart the whole read.
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        history_log::HistoryReplaced,
+    ))
+}
+
 pub(super) fn read_main(
     side: &Path,
     proof: Option<&super::control_main::ProofCache>,
 ) -> io::Result<Session> {
     let path = side.with_file_name("session.json");
     let mut bytes = Vec::new();
-    history_log::open(&path, false)?
-        .take((LIMIT + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    #[cfg(unix)]
+    let file = open_current_main(&path, |path| history_log::open(path, false))?;
+    #[cfg(not(unix))]
+    let file = history_log::open(&path, false)?;
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {
         return Err(invalid());
     }
@@ -180,4 +214,64 @@ pub(super) async fn plan(
         Ok(Publication::Install(marker))
     })
     .await?
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn main_open_follows_replacement_but_preserves_stable_errors() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let main = home.path().join("session.json");
+        let next = home.path().join("next");
+        fs::write(&main, b"old")?;
+        fs::write(&next, b"new")?;
+        let mut attempts = 0;
+        let mut file = open_current_main(&main, |path| {
+            attempts += 1;
+            if attempts == 1 {
+                // The descriptor belongs to the retired Main by the time
+                // the opener reports its error.
+                let _old = fs::File::open(path)?;
+                fs::rename(&next, path)?;
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            history_log::open(path, false)
+        })?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"new");
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let error = open_current_main(&main, |_| {
+            attempts += 1;
+            Err(io::ErrorKind::InvalidData.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_main_replacement_requests_a_stable_read() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let main = home.path().join("session.json");
+        let next = home.path().join("next");
+        fs::write(&main, b"first")?;
+        let mut attempts = 0;
+        let error = open_current_main(&main, |path| {
+            attempts += 1;
+            fs::write(&next, b"new")?;
+            fs::rename(&next, path)?;
+            Err(io::ErrorKind::InvalidData.into())
+        })
+        .unwrap_err();
+        assert!(history_log::history_was_replaced(&error));
+        assert_eq!(attempts, history_log::MAX_REPLACEMENTS + 1);
+        Ok(())
+    }
 }
