@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_state::AppState;
 
 pub(crate) mod category_suggestion;
+pub(crate) mod dubhive;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateProjectRequest {
