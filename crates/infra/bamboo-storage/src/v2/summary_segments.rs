@@ -1,6 +1,8 @@
 //! Optional map results live inside the session directory, outside Main,
 //! runtime snapshots, conversation exports and search indexes.
 use super::*;
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::json_size;
 use bamboo_domain::storage::{SummarySegment, SummarySegmentScope};
 use sha2::{Digest, Sha256};
 
@@ -28,10 +30,8 @@ fn valid(segment: &SummarySegment) -> bool {
 
 fn read(path: &Path, scope: &SummarySegmentScope) -> io::Result<Vec<Record>> {
     use std::io::Read;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+    let Some(meta) = optional_io(std::fs::symlink_metadata(path))? else {
+        return Ok(Vec::new());
     };
     if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
         return Ok(Vec::new());
@@ -79,7 +79,7 @@ impl SessionStoreV2 {
             let mut size = 2;
             let mut keep = 0;
             for row in rows.iter().rev().take(MAX_RECORDS) {
-                size += serde_json::to_vec(row)?.len() + 1;
+                size += json_size::measure(row)? + 1;
                 if size > MAX_BYTES {
                     break;
                 }
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(store.load_summary_segments(&scope).await?.len(), 2);
         let path = store
             .session_json_path(&session.id)
-            .await?
+            .await
             .unwrap()
             .with_file_name(FILE);
         let raw = std::fs::read_to_string(&path)?;

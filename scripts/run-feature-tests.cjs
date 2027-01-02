@@ -713,7 +713,24 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5426 exercises outcome scheduling and restart in the default Storage
 // (packages-0) and Engine (packages-3) suites. Domain (packages-2) adds a
 // defaulted port. No changes to test-utils or the 22 additive cases.
-const FEATURE_SOURCE_SHA256 = "2ec8cd0a4e38c8f1a61f749c54308cb00824c7d5dead27c04dc5cb3bd29d9656";
+// #5497 keeps all test-utils diagnostics in place. The default Server Tools
+// (packages-4) suite covers both chat destinations and the Engine (packages-3)
+// checks guidance. No feature gate or additive case changed.
+// #5506 adds Supervisor history regressions to default Storage (packages-0)
+// and inbox matching and recovery cases to default Domain (packages-2).
+// Storage's test-utils gates and all 22 additive cases are unchanged.
+// #5502 registers goal_dispatch in runner.rs. The dispatch and receipt tests
+// run in default Engine (packages-3). The test-utils gate and additive cases are unchanged.
+// #5495 touches the existing SubAgent diagnostic call site. Brief tests
+// stay in default Engine (packages-3), Server (app-state and tools) and
+// tool suites (packages-2/4). Feature gates and additive cases are unchanged.
+// Consolidate Ticket publication cfg branches in FileStore::publish_operation.
+// The default path still calls publish. The test-utils fault injection and
+// workspace_files cases keep their owners. Feature contexts are unchanged.
+// #5560 keeps Config key resolution in packages-4. The test-utils gates
+// are unchanged. Four ACP isolation cases join the default headless_cli_config
+// target in agent-tests-1. All four feature contexts and 22 additive cases retain their owners.
+const FEATURE_SOURCE_SHA256 = "29ce983ee2be322e0e6cde0730557282aa7b3a26644b582385b03e57ef16bd63";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
     FrameworkSessionToolGuard, FrameworkSessionToolKind, Tool, ToolCall, ToolClass, ToolCtx,
-    ToolError, ToolOutcome, ToolResult,
+    ToolError, ToolOutcome,
 };
 use bamboo_domain::{SessionInboxError, SessionMessageDeliveryIntent};
 use bamboo_engine::session_messaging::CurrentUserPeer;
@@ -50,6 +50,51 @@ enum SessionMessageArgs {
     },
 }
 
+/// Classify only public top-level fields after strict decoding fails. Serde
+/// errors can contain arbitrary keys, values and nested reference details.
+fn invalid_message_arguments(input: &Value) -> ToolError {
+    let generic = || ToolError::invalid_arguments("invalid session_message arguments");
+    let Some(action @ ("list_targets" | "send" | "reply" | "steer")) =
+        input.get("action").and_then(Value::as_str)
+    else {
+        return generic();
+    };
+    for (field, allowed) in [
+        ("target_ref", action == "send"),
+        ("expected_run_id", action == "steer"),
+        ("delivery_intent", matches!(action, "send" | "reply")),
+        ("reply_to", action == "reply"),
+        ("target_session_id", matches!(action, "send" | "steer")),
+        ("operation_id", action != "list_targets"),
+        ("message", action != "list_targets"),
+        // These fields require the separate scope=current_user route.
+        ("peer_ref", false),
+        ("message_fields", false),
+        ("query", false),
+        ("cursor", false),
+        ("limit", false),
+    ] {
+        if !allowed && input.get(field).is_some() {
+            let advice = match (action, field) {
+                ("steer", "target_ref") => " Steer is same-tree only. For an authorized independent Root continuation use session_control.followup.",
+                ("steer", _) => " Steer is same-tree only. Use target_session_id, expected_run_id, operation_id and message.",
+                (_, "target_ref") => " Only Supervisor send uses target_ref.",
+                ("send", "peer_ref") | ("reply", "target_session_id") | ("send" | "reply", "message_fields") | ("list_targets", "query" | "cursor" | "limit") => " This field is only available with scope=current_user.",
+                _ => "",
+            };
+            return ToolError::invalid_arguments(format!(
+                "{action} does not accept {field}.{advice}"
+            ));
+        }
+    }
+    if action == "steer" && !input["expected_run_id"].is_string() {
+        return ToolError::invalid_arguments(
+            "steer requires expected_run_id for the exact active same-tree run.",
+        );
+    }
+    generic()
+}
+
 /// Explicitly separate the current-user namespace from legacy send, reply,
 /// steer and Supervisor followups. Missing intent or mixed selectors fail.
 #[derive(Deserialize)]
@@ -74,6 +119,51 @@ enum CurrentUserMessage {
         message: String,
         delivery_intent: SessionMessageDeliveryIntent,
     },
+}
+
+const MAX_MESSAGE_FIELDS: u64 = 16;
+
+/// An optional sender-side format check, never a routing field or a new
+/// delivery mode. Leave the exact message and durable operation unchanged.
+fn check_message_fields(args: &mut Value) -> Result<(), ToolError> {
+    if !matches!(args["action"].as_str(), Some("send" | "reply")) {
+        // Other actions still reject this key via deny_unknown_fields.
+        return Ok(());
+    }
+    let Some(count) = args
+        .as_object_mut()
+        .and_then(|o| o.remove("message_fields"))
+    else {
+        return Ok(());
+    };
+    let Some(n) = count
+        .as_u64()
+        .filter(|n| (1..=MAX_MESSAGE_FIELDS).contains(n))
+    else {
+        return Err(ToolError::invalid_arguments(
+            "message_fields must be an integer from 1 to 16. Omit it for free text.",
+        ));
+    };
+    let valid = args["message"].as_str().is_some_and(|message| {
+        if message.len() > bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES {
+            return false;
+        }
+        let mut fields = message.split(' ');
+        (0..n).all(|_| {
+            fields.next().is_some_and(|field| {
+                !field.is_empty()
+                    && field
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        }) && fields.next().is_none()
+    });
+    if !valid {
+        return Err(ToolError::invalid_arguments(format!(
+            "This attempt sent nothing. For message_fields={n}, retry with exactly {n} ASCII identifiers ([A-Za-z0-9_-]+), one space between them, no labels or extra text. Maximum 16 KiB. For other required formats omit message_fields and preserve the requested text."
+        )));
+    }
+    Ok(())
 }
 
 // Missing means legacy compatibility; an explicit null is invalid.
@@ -109,15 +199,23 @@ impl SessionMessageTool {
 
     async fn current_user_message(
         &self,
-        args: Value,
+        mut args: Value,
         ctx: &ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let adapter = self
             .current_user_messaging()
             .ok_or_else(|| scoped_send_error(ScopedSessionSendError::AuthorityUnavailable))?;
-        let args: CurrentUserMessage = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("invalid current_user session_message arguments".into())
-        })?;
+        check_message_fields(&mut args)?;
+        let malformed = match args["action"].as_str() {
+            // Explain the original route before the model retries. A malformed
+            // reply has no delivery to recover by switching to a new thread.
+            Some("reply") => "No delivery. Retry reply with scope=current_user, reply_to=message_id, target_session_id=source.session_id, operation_id, message and delivery_intent. Use trigger_turn for a needed answer now when allowed, queue_only if required or for later (no idle wake). Omit peer_ref.",
+            Some("send") => "No delivery. For scope=current_user send, include target_session_id and peer_ref from list_targets, operation_id, message and delivery_intent. Use trigger_turn for immediate work when allowed, queue_only if required or for later (no idle wake).",
+            Some("steer") => "steer does not accept scope. Steer is same-tree only. Use target_session_id, expected_run_id, operation_id and message.",
+            _ => "invalid current_user session_message arguments",
+        };
+        let args: CurrentUserMessage = serde_json::from_value(args)
+            .map_err(|_| ToolError::InvalidArguments(malformed.into()))?;
         let (recipient, operation, message, intent) = match &args {
             CurrentUserMessage::ListTargets {
                 query,
@@ -200,11 +298,10 @@ impl RemoteSessionMessageTool {
         args: &Value,
         ctx: &ToolCtx,
     ) -> Result<Option<RemotePeerSendRequest>, ToolError> {
-        if ctx.session_id() != Some(self.session_id.as_str()) {
-            return Err(ToolError::execution(
-                "session_message requires the active Worker Session",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.session_id() != Some(self.session_id.as_str()),
+            "session_message requires the active Worker Session",
+        )?;
         match serde_json::from_value(args.clone()) {
             Ok(SessionMessageArgs::ListTargets {}) => Ok(None),
             Ok(SessionMessageArgs::Send {
@@ -241,6 +338,14 @@ impl FrameworkSessionToolGuard for RemoteSessionMessageTool {
         ctx: &ToolCtx,
     ) -> Result<(), ToolError> {
         self.request(args, ctx).map(|_| ())
+    }
+}
+
+fn classify_session_message(args: &Value) -> ToolClass {
+    if args.get("action").and_then(Value::as_str) == Some("list_targets") {
+        ToolClass::READONLY_PARALLEL
+    } else {
+        ToolClass::MUTATING_SERIAL
     }
 }
 
@@ -286,11 +391,7 @@ impl Tool for RemoteSessionMessageTool {
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
-            ToolClass::READONLY_PARALLEL
-        } else {
-            ToolClass::MUTATING_SERIAL
-        }
+        classify_session_message(args)
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
@@ -314,10 +415,7 @@ impl Tool for RemoteSessionMessageTool {
             .list_peer_targets()
             .await
             .map_err(ToolError::Execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            true,
-            peers.to_string(),
-        )))
+        Ok(ToolOutcome::text(true, peers.to_string()))
     }
 }
 
@@ -347,12 +445,13 @@ impl Tool for SessionMessageTool {
         let mut schema = json!({
             "type": "object", "additionalProperties": false,
             "properties": {
-                "action": {"type": "string", "enum": ["list_targets", "send", "reply", "steer"]},
+                "action": {"type": "string", "enum": ["list_targets", "send", "reply", "steer"],
+                    "description": "For same-tree steer, include all and only these fields alongside action: target_session_id, expected_run_id, operation_id and message. Omit scope, target_ref and delivery_intent."},
                 "target_session_id": {"type": "string", "minLength": 1, "maxLength": 256,
                     "description": "Send/steer only: logical target Session ID. Send may use an explicitly installed scoped Host sender; steer remains same-tree and expected-run fenced. Knowing an ID or Project never grants delivery authority."},
                 "expected_run_id": {"type": "string", "minLength": 1, "maxLength": 128,
                     "description": "Required for steer only. Exact current registered run; stale/finalizing targets conflict without delivery. An accepted retry reuses its original receipt."},
-                "target_ref": {"type":"object", "description":"send by the canonical Supervisor requires the unchanged current_user_target from session_history list/inspect. It selects the target lifetime/generation; it is not a Project grant. Ordinary callers use their existing Host/same-tree rights."},
+                "target_ref": {"type":"object", "description":"Supervisor send only, never steer. Copy the unchanged current_user_target from session_history list/inspect. It selects the target lifetime/generation; it is not a Project grant. Ordinary callers use their existing Host/same-tree rights."},
                 "reply_to": {"type": "string", "minLength": 1, "maxLength": 256,
                     "description": "Reply only: exact message_id of a peer message received by this Session."},
                 "delivery_intent": {"type": "string", "enum": ["queue_only", "trigger_turn"],
@@ -372,19 +471,17 @@ impl Tool for SessionMessageTool {
                 json!({"type":"string","description":"Copy next_cursor from the previous page."});
             props["limit"] = json!({"type":"integer","minimum":1,"maximum":20});
             props["peer_ref"] = json!({"type":"string","description":"Required for current_user send. Copy from list_targets with scope=current_user."});
+            props["message_fields"] = json!({"type":"integer","minimum":1,"maximum":MAX_MESSAGE_FIELDS,
+                "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for other formats."});
             props["target_session_id"]["description"] = json!("Logical recipient for send or steer. For current_user reply, must equal the received peer sender.");
-            props["target_ref"]["description"] = json!("Legacy Supervisor followup only, without scope. Copy current_user_target from session_history.");
-            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. queue_only never starts an idle receiver, trigger_turn permits activation. Both respect waits. Keep unchanged on retry.");
+            props["target_ref"]["description"] = json!("Supervisor send only, without scope, never steer. Copy current_user_target from session_history.");
+            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. Use trigger_turn when needed now and allowed, queue_only if required or later (no idle wake). Respect waits. Keep unchanged on retry.");
         }
         schema
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
-            ToolClass::READONLY_PARALLEL
-        } else {
-            ToolClass::MUTATING_SERIAL
-        }
+        classify_session_message(args)
     }
 
     async fn invoke(&self, mut args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
@@ -402,8 +499,8 @@ impl Tool for SessionMessageTool {
             }
             return self.current_user_message(args, &ctx).await;
         }
-        let args: SessionMessageArgs = serde_json::from_value(args)
-            .map_err(|_| ToolError::invalid_arguments("invalid session_message arguments"))?;
+        let args =
+            SessionMessageArgs::deserialize(&args).map_err(|_| invalid_message_arguments(&args))?;
         if matches!(args, SessionMessageArgs::ListTargets {}) {
             let listing = self
                 .messenger
@@ -412,11 +509,10 @@ impl Tool for SessionMessageTool {
                 .map_err(peer_error)?;
             return target_listing(&listing);
         }
-        if ctx.plan_read_only {
-            return Err(ToolError::execution(
-                "session_message send/reply/steer is unavailable in Plan/read-only mode",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.plan_read_only,
+            "session_message send/reply/steer is unavailable in Plan/read-only mode",
+        )?;
         let delivery = match args {
             SessionMessageArgs::Send {
                 target_session_id,
@@ -441,11 +537,10 @@ impl Tool for SessionMessageTool {
                     request.validate().map_err(scoped_send_error)?;
                     return scoped_delivery_outcome(sender.send(&ctx, request).await);
                 }
-                if target_ref.is_some() {
-                    return Err(ToolError::execution(
-                        "current-user target sending requires the canonical Host adapter",
-                    ));
-                }
+                ToolError::fail_if(
+                    target_ref.is_some(),
+                    "current-user target sending requires the canonical Host adapter",
+                )?;
                 match delivery_intent {
                     Some(intent) => {
                         self.messenger
@@ -511,7 +606,7 @@ impl Tool for SessionMessageTool {
 fn target_listing(listing: &impl serde::Serialize) -> Result<ToolOutcome, ToolError> {
     let text = serde_json::to_string(listing)
         .map_err(|_| ToolError::Execution("could not format session_message targets".into()))?;
-    Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
+    Ok(ToolOutcome::text(true, text))
 }
 
 fn scoped_delivery_outcome(
@@ -574,10 +669,7 @@ fn steer_outcome(
         Err(error) => return Err(peer_error(error)),
     };
     let accepted = value["accepted"] == true;
-    Ok(ToolOutcome::Completed(ToolResult::text(
-        accepted,
-        value.to_string(),
-    )))
+    Ok(ToolOutcome::text(accepted, value.to_string()))
 }
 
 fn delivery_outcome(
@@ -586,18 +678,9 @@ fn delivery_outcome(
     let (receipt, activation, activation_error, active_delivery_notified) = match delivery {
         Ok(receipt) => (
             receipt.delivery,
-            match receipt.activation {
-                None => "not_requested",
-                Some(bamboo_domain::SessionActivationDisposition::ActiveNotified) => {
-                    "active_notified"
-                }
-                Some(bamboo_domain::SessionActivationDisposition::ActivationReserved) => {
-                    "activation_reserved"
-                }
-                Some(bamboo_domain::SessionActivationDisposition::ActivationCoalesced) => {
-                    "activation_coalesced"
-                }
-            },
+            receipt
+                .activation
+                .map_or("not_requested", |activation| activation.as_str()),
             None,
             receipt.active_delivery_notified,
         ),
@@ -615,7 +698,7 @@ fn delivery_outcome(
         ),
         Err(error) => return Err(peer_error(error)),
     };
-    Ok(ToolOutcome::Completed(ToolResult::text(
+    Ok(ToolOutcome::text(
         activation != "activation_retry_required",
         json!({
             "accepted": true,
@@ -629,7 +712,7 @@ fn delivery_outcome(
             "note": "Accepted means durable Inbox admission, not context consumption, stopped, or completion. Retry uncertainty with the same operation_id and identical arguments."
         })
         .to_string(),
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -646,6 +729,24 @@ mod tests {
         ConfigPermissionChecker, PermissionConfig, PermissionRule, PermissionType,
     };
     use tokio::sync::Mutex;
+
+    #[test]
+    fn message_fields_are_local_optional_and_exact() {
+        for action in ["send", "reply"] {
+            let mut free = json!({"action":action,"message":" 中文 / free text\n"});
+            let original = free.clone();
+            check_message_fields(&mut free).unwrap();
+            assert_eq!(free, original);
+            for text in ["A  B", "A\tB", "A\nB", "A\u{a0}B", "A B C", "A"] {
+                let mut args = json!({"action":action,"message_fields":2,"message":text});
+                assert!(check_message_fields(&mut args).is_err());
+            }
+            let text = ["unit_X-2"; 16].join(" ");
+            let mut args = json!({"action":action,"message_fields":16,"message":text});
+            check_message_fields(&mut args).unwrap();
+            assert_eq!(args, json!({"action":action,"message":text}));
+        }
+    }
 
     #[derive(Default)]
     struct Activation {

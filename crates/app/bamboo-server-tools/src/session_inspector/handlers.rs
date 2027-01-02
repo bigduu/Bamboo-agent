@@ -2,12 +2,11 @@
 
 use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolResult};
 use bamboo_agent_core::{Message, Role, Session, SessionKind};
+use bamboo_storage::search_index::excerpt_around_match;
 use serde_json::json;
 use std::collections::HashSet;
 
-use super::helpers::{
-    excerpt_around_match, extract_image_urls, map_index_entry, normalize_contains, truncate_string,
-};
+use super::helpers::{extract_image_urls, map_index_entry, normalize_contains, truncate_string};
 use super::SessionInspectorTool;
 
 const SEARCH_CURRENT_DEFAULT_LIMIT: usize = 20;
@@ -37,11 +36,7 @@ pub(super) async fn handle_search_current(
 ) -> Result<ToolResult, ToolError> {
     let current_tool_call_id = ctx.tool_call_id.as_ref();
     let query = query.trim();
-    if query.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "query must be a non-empty string",
-        ));
-    }
+    ToolError::invalid_if(query.is_empty(), "query must be a non-empty string")?;
     if query.chars().count() > SEARCH_CURRENT_MAX_QUERY_CHARS {
         return Err(ToolError::InvalidArguments(format!(
             "query must be at most {SEARCH_CURRENT_MAX_QUERY_CHARS} characters"
@@ -289,20 +284,17 @@ pub(super) async fn handle_list(
 
     let mut items = tool.session_store.list_index_entries().await;
 
-    let query = query.as_ref().map(|v| v.trim()).filter(|v| !v.is_empty());
+    let query = query.as_deref().and_then(bamboo_domain::trim_nonempty);
     let kind = kind.as_ref().map(|v| v.trim().to_ascii_lowercase());
     let parent_session_id = parent_session_id
-        .as_ref()
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty());
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty);
     let root_session_id = root_session_id
-        .as_ref()
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty());
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty);
     let created_by_schedule_id = created_by_schedule_id
-        .as_ref()
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty());
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty);
 
     items.retain(|e| {
         if let Some(q) = query {
@@ -363,11 +355,10 @@ pub(super) async fn handle_get_meta(
     session_id: String,
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
-    if session_id.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "session_id must be a non-empty string",
-        ));
-    }
+    ToolError::invalid_if(
+        session_id.is_empty(),
+        "session_id must be a non-empty string",
+    )?;
 
     let Some(entry) = tool.session_store.get_index_entry(&session_id).await else {
         return Err(ToolError::Execution(format!(
@@ -404,11 +395,10 @@ pub(super) async fn handle_read_messages(
     view: MessageReadView,
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
-    if session_id.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "session_id must be a non-empty string",
-        ));
-    }
+    ToolError::invalid_if(
+        session_id.is_empty(),
+        "session_id must be a non-empty string",
+    )?;
 
     let session = match loaded_session {
         Some(session) => session,
@@ -561,11 +551,10 @@ pub(super) async fn handle_read_compressed_cache(
     include_summary: Option<bool>,
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
-    if session_id.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "session_id must be a non-empty string",
-        ));
-    }
+    ToolError::invalid_if(
+        session_id.is_empty(),
+        "session_id must be a non-empty string",
+    )?;
 
     let offset = offset.unwrap_or(0).min(1_000_000);
     let limit = limit.unwrap_or(40).min(200);
@@ -667,11 +656,7 @@ pub(super) async fn handle_search(
     max_matches: Option<usize>,
 ) -> Result<ToolResult, ToolError> {
     let q = query.trim();
-    if q.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "query must be a non-empty string",
-        ));
-    }
+    ToolError::invalid_if(q.is_empty(), "query must be a non-empty string")?;
     let case_sensitive = case_sensitive.unwrap_or(false);
     let mode = mode
         .as_deref()

@@ -1792,6 +1792,7 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
                                     "content":[{"type":"output_text","text":text}]}]}})
                     } else {
                         json!({"type":"response.incomplete","response":{"id":format!("resp_{id}"),
+                            "service_tier":if id == "initial" {"priority"} else {"unexpected-value"},
                             "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
                             "usage":{"input_tokens":31,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":7}},
                             "output":[{"id":format!("rs_{id}"),"type":"reasoning","summary":[]}]}})
@@ -1813,6 +1814,7 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             };
             mock_completion_sse(&[event])
         };
+        let (log, _guard) = request_log();
         let responses = matches!(protocol, Protocol::Responses);
         let mut replies = vec![reply("initial", None)];
         if responses {
@@ -1852,7 +1854,48 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             run.usage.total_completion_tokens,
             7 * run.requests.len() as u64
         );
+        let log = read_log(log);
+        let attempts: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("LLM request attempt"))
+            .collect();
+        assert_eq!(attempts.len(), run.requests.len(), "{log}");
+        for (line, body) in attempts.iter().zip(&run.requests) {
+            assert_eq!(
+                field(line, "logical_request_id="),
+                field(attempts[0], "logical_request_id=")
+            );
+            assert_eq!(
+                field(line, "reasoning_effort="),
+                body.pointer(effort_path)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+            );
+        }
+        assert_eq!(
+            field(attempts[convergence], "recovery_stage="),
+            "convergence"
+        );
         if responses {
+            assert_eq!(field(attempts[1], "recovery_stage="), "lower_effort");
+            let tiers: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("service_tier="))
+                .collect();
+            assert_eq!(tiers.len(), attempts.len(), "{log}");
+            assert_eq!(field(tiers[0], "service_tier="), "priority");
+            assert!(!log.contains("unexpected-value"));
+            for (index, line) in tiers.iter().enumerate() {
+                assert_eq!(
+                    field(line, "provider_call_id="),
+                    field(attempts[index], "provider_call_id=")
+                );
+                if index > 0 {
+                    assert_eq!(field(line, "service_tier="), "unknown");
+                }
+            }
             let mut before = run.requests[0].clone();
             before["reasoning"]["effort"] = json!("low");
             assert_eq!(run.requests[1], before);
@@ -1872,4 +1915,92 @@ async fn pipeline_output_limit_split_runs_after_convergence_on_other_protocols()
             assert!(!input.contains("rs_initial") && !input.contains("rs_lower"));
         }
     }
+}
+
+#[tokio::test]
+async fn logical_request_spans_http_retry_and_split_but_not_an_independent_round() {
+    let (log, _guard) = request_log();
+    let run = run_compatible(
+        vec![
+            ResponseTemplate::new(503),
+            limit(),
+            text("invalid plan content"),
+            text(r#"["Verify the fixture"]"#),
+            text("CHECKPOINT: Verified."),
+            text("Final report."),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert!(run.result.unwrap());
+    assert_eq!(run.requests[0], run.requests[1]);
+    let other = run_compatible(vec![text("Independent answer.")], Default::default()).await;
+    assert!(other.result.unwrap());
+
+    let output = read_log(log);
+    assert!(!output.contains("invalid plan content"));
+    let attempts = output
+        .lines()
+        .filter(|line| line.contains("LLM request attempt"))
+        .collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 7, "{output}");
+    let id = field(attempts[0], "logical_request_id=");
+    assert!(uuid::Uuid::parse_str(&id).is_ok());
+    for (i, stage) in [
+        "initial",
+        "initial",
+        "split_plan",
+        "split_correction",
+        "split_work",
+        "split_report",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(field(attempts[i], "logical_request_id="), id);
+        assert_eq!(field(attempts[i], "recovery_stage="), *stage);
+        assert_eq!(
+            field(attempts[i], "reasoning_effort="),
+            run.requests[i]["output_config"]["effort"].as_str().unwrap()
+        );
+    }
+    assert_eq!(
+        field(attempts[0], "provider_call_id="),
+        field(attempts[1], "provider_call_id=")
+    );
+    assert_ne!(
+        field(attempts[1], "provider_call_id="),
+        field(attempts[2], "provider_call_id=")
+    );
+    assert_ne!(field(attempts[6], "logical_request_id="), id);
+    assert!(output.lines().any(|line| line.contains(&id)
+        && line.contains("status=503")
+        && line.contains("retry_scheduled")));
+}
+
+fn request_log() -> (std::fs::File, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_env_filter("bamboo_llm::request=info")
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+fn read_log(mut log: std::fs::File) -> String {
+    use std::io::{Read, Seek};
+    log.rewind().unwrap();
+    let mut output = String::new();
+    log.read_to_string(&mut output).unwrap();
+    output
+}
+
+fn field(line: &str, name: &str) -> String {
+    line.split_whitespace()
+        .find_map(|s| s.strip_prefix(name))
+        .unwrap()
+        .trim_matches('"')
+        .to_owned()
 }

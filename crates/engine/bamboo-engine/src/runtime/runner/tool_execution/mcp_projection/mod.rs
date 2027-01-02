@@ -20,8 +20,7 @@ use bamboo_tools::permission::{
     PermissionType, RiskLevel,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 const MAX_EVIDENCE_BYTES: usize = 1024 * 1024;
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -259,7 +258,7 @@ impl McpReadProjection {
         };
         let rendered = json!({
             "report":report,
-            "evidence":{"file":evidence.read_path(), "sha256":hex::encode(Sha256::digest(original.as_bytes())),
+            "evidence":{"file":evidence.read_path(), "sha256":bamboo_domain::sha256_hex(original.as_bytes()),
                 "bytes":original.len(), "publication":self.reviewed.publication_id().get()}
         })
         .to_string();
@@ -269,11 +268,10 @@ impl McpReadProjection {
             .into_iter()
             .filter(|n| *n > 0)
             .fold(MAX_REPORT_TOKENS, u32::min);
-        if rendered.len() > MAX_REPORT_BYTES || tokens > limit {
-            return Err(ToolError::execution(
-                "MCP projection exceeds the active output limit",
-            ));
-        }
+        ToolError::fail_if(
+            rendered.len() > MAX_REPORT_BYTES || tokens > limit,
+            "MCP projection exceeds the active output limit",
+        )?;
         // No await between the final gates, publication and returning the report.
         evidence
             .publish()
@@ -305,9 +303,9 @@ impl ToolExecutor for McpReadProjection {
         // Never detach a transport request or log arguments, endpoint or content.
         let mut audit = Audit {
             publication: self.reviewed.publication_id().get(),
-            operation: hex::encode(Sha256::digest(
-                [self.caller.session_id.as_bytes(), &[0], call.id.as_bytes()].concat(),
-            )),
+            operation: bamboo_domain::sha256_hex(
+                &[self.caller.session_id.as_bytes(), &[0], call.id.as_bytes()].concat(),
+            ),
             outcome: "cancelled",
         };
         match tokio::time::timeout(self.timeout, self.run(call, ctx)).await {
@@ -339,21 +337,7 @@ impl Drop for Audit {
 }
 
 fn bounded_evidence(result: &McpCallResult) -> Result<String, ToolError> {
-    struct Limited(Vec<u8>);
-    impl Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > MAX_EVIDENCE_BYTES {
-                return Err(std::io::Error::other("MCP evidence limit"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = Limited(Vec::new());
-    serde_json::to_writer(&mut writer, result)
+    let bytes = bamboo_domain::json_size::encode(result, MAX_EVIDENCE_BYTES)
         .map_err(|_| ToolError::execution("MCP evidence size limit exceeded"))?;
-    String::from_utf8(writer.0).map_err(|_| ToolError::execution("invalid MCP evidence"))
+    String::from_utf8(bytes).map_err(|_| ToolError::execution("invalid MCP evidence"))
 }

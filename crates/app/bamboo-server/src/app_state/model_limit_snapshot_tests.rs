@@ -273,7 +273,12 @@ async fn run_hosted_probe(
         history_commit_barrier,
         image_fallback: None,
         gold_config: None,
-        app_data_dir: Some(state.app_data_dir.clone()),
+        inputs: None,
+        native_binding: None,
+        upstream_retry: Default::default(),
+        live_bootstrap_resume: false,
+        image_fallback_from_config: false,
+        reconsider_title_after_reply: true,
         run_budget: None,
     });
     // Resolved budgets are deliberately not persisted. Observe the actual

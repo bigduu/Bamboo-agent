@@ -5,6 +5,7 @@ mod reasoning;
 use crate::provider::{LLMError, Result};
 use crate::providers::common::sse::sse_error_is_present;
 use crate::types::LLMChunk;
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptGroup,
     ProviderTranscriptItem, ProviderTranscriptOrigin, ReasoningEffort,
@@ -84,19 +85,16 @@ impl ResponsesSseParser {
     }
 
     fn decode_event(&self, event: &str, data: &str) -> Option<(String, Value)> {
+        // Keep the original payload intact. Rebuilding a flattened envelope
+        // moves "type" to the end when JSON insertion order is preserved.
+        let value: Value = serde_json::from_str(data).ok()?;
+        // Some gateways omit the JSON type and supply only an SSE event name.
+        let kind = value.str_field("type").unwrap_or(event);
         #[cfg(feature = "litellm-wire-types")]
         if matches!(self.wire, Wire::LiteLlm) {
-            use bamboo_litellm_llms_types::formats::responses::streaming::ResponsesStreamEvent;
-            if let Ok(typed) = serde_json::from_str::<ResponsesStreamEvent>(data) {
-                let kind = typed.event_type.to_string();
-                let mut payload = typed.data;
-                payload.insert("type".into(), Value::String(kind.clone()));
-                return Some((kind, Value::Object(payload)));
-            }
+            use bamboo_litellm_llms_types::formats::responses::streaming::ResponsesEventType;
+            return Some((ResponsesEventType::from(kind).to_string(), value));
         }
-        // Some gateways omit the JSON type and supply only an SSE event name.
-        let value: Value = serde_json::from_str(data).ok()?;
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or(event);
         Some((kind.to_owned(), value))
     }
 
@@ -157,7 +155,7 @@ impl ResponsesSseParser {
     fn completed_provider_transcript_items(&self, output: &[Value]) -> Vec<LLMChunk> {
         if !output.iter().any(|item| {
             matches!(
-                item.get("type").and_then(Value::as_str),
+                item.str_field("type"),
                 Some("tool_search_call" | "tool_search_output")
             )
         }) {
@@ -171,7 +169,7 @@ impl ResponsesSseParser {
         };
         let mut items = Vec::with_capacity(output.len());
         for payload in output {
-            let author = match payload.get("type").and_then(Value::as_str) {
+            let author = match payload.str_field("type") {
                 Some("tool_search_output") => ProviderTranscriptAuthor::ToolResult,
                 Some("message" | "reasoning" | "function_call" | "tool_search_call") => {
                     ProviderTranscriptAuthor::Model
@@ -232,14 +230,12 @@ impl ResponsesSseParser {
             .or_else(|| value.get("error"))
             .unwrap_or(response);
         let message = error
-            .get("message")
-            .and_then(Value::as_str)
+            .str_field("message")
             .or_else(|| error.as_str())
-            .or_else(|| value.get("message").and_then(Value::as_str));
+            .or_else(|| value.str_field("message"));
         let code = error
-            .get("code")
-            .and_then(Value::as_str)
-            .or_else(|| response.get("status").and_then(Value::as_str));
+            .str_field("code")
+            .or_else(|| response.str_field("status"));
         let incomplete_reason = response
             .get("incomplete_details")
             .or_else(|| value.get("incomplete_details"))
@@ -283,7 +279,7 @@ impl ResponsesSseParser {
         }
 
         let response = v.get("response").unwrap_or(&v);
-        let response_status = response.get("status").and_then(Value::as_str);
+        let response_status = response.str_field("status");
         let top_level_error = v.get("error").is_some_and(sse_error_is_present);
         let output_limited = self.collect_output_limit
             && !self.retain_protocol_events

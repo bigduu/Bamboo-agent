@@ -3,6 +3,21 @@ use super::*;
 use crate::components::left_click;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+/// A one-row click target. The right edge is exclusive even at u16::MAX.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowHitbox<T> {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub target: T,
+}
+
+impl<T> RowHitbox<T> {
+    fn contains(&self, column: u16, row: u16) -> bool {
+        row == self.y && (self.x..self.x.saturating_add(self.width)).contains(&column)
+    }
+}
+
 fn wheel(kind: MouseEventKind) -> Option<i32> {
     match kind {
         MouseEventKind::ScrollUp => Some(-3),
@@ -34,7 +49,7 @@ impl ModelPicker {
                 .borrow()
                 .iter()
                 .find(|hitbox| hitbox.contains(mouse.column, mouse.row))
-                .map(|hitbox| hitbox.kind.clone())
+                .map(|hitbox| hitbox.target.clone())
         })?;
         match target {
             ModelPickerHitboxKind::Model(model_index) => {
@@ -53,7 +68,7 @@ impl ModelPicker {
 
 impl CommandPalette {
     fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
-        if self.resolving {
+        if self.resolving_key.is_some() {
             return false;
         }
         if let Some(delta) = wheel(mouse.kind) {
@@ -118,7 +133,7 @@ impl ActiveQuestion {
                 .borrow()
                 .iter()
                 .find(|hitbox| hitbox.contains(mouse.column, mouse.row))
-                .map(|hitbox| hitbox.index)
+                .map(|hitbox| hitbox.target)
         })
     }
 }
@@ -161,20 +176,26 @@ impl App {
     // A delete confirmation, for example, must not let the wheel move
     // the session row hidden behind it.
     fn modal_blocks_mouse(&self) -> bool {
-        self.serve_offer.is_some()
-            || self.pending_delete.is_some()
-            || self.pending_schedule_delete.is_some()
-            || self.schedule_form.is_some()
-            || self.schedule_rename.is_some()
-            || self.schedule_cadence.is_some()
-            || self.schedule_prompt.is_some()
-            || self.schedule_runs.is_some()
-            || self.schedule_sessions.is_some()
-            || self.config_editor.is_some()
-            || self.permission_editor.is_some()
-            || self.permission_rule_confirm.is_some()
-            || self.permission_delete.is_some()
-            || self.permission_mode_confirm.is_some()
+        use ActionContext::*;
+        self.open_dialogs().any(|context| {
+            matches!(
+                context,
+                ServeOffer
+                    | PermissionRuleConfirm
+                    | PermissionDeleteConfirm
+                    | PermissionModeConfirm
+                    | SessionDeleteConfirm
+                    | ScheduleDeleteConfirm
+                    | ScheduleRename
+                    | ScheduleInterval
+                    | SchedulePrompt
+                    | ScheduleForm
+                    | ScheduleSessions
+                    | ScheduleRuns
+                    | ConfigEditor
+                    | PermissionEditor
+            )
+        })
     }
 
     /// Route a gesture to the topmost receiver. A modal can consume it even
@@ -220,7 +241,7 @@ impl App {
             return;
         }
         if let Some(picker) = self.session_picker.as_mut() {
-            if matches!(picker.mode, SessionPickerMode::Browse) {
+            if picker.edit.is_none() {
                 if let Some(id) = picker.session_rows.handle_mouse(mouse) {
                     self.close_session_picker();
                     self.resume_session(id);

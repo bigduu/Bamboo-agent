@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{web, HttpResponse, Result};
 
 use super::shared::{commit_message_change, editable_session, missing_message};
@@ -22,10 +23,7 @@ pub async fn patch_message(
         })));
     }
 
-    let mut session = match editable_session(&state, &session_id).await? {
-        Ok(session) => session,
-        Err(response) => return Ok(*response),
-    };
+    let mut session = or_respond!(editable_session(&state, &session_id).await?);
 
     let Some(message) = session
         .messages
@@ -35,10 +33,7 @@ pub async fn patch_message(
         return Ok(missing_message(&session_id, &message_id));
     };
 
-    let has_tool_calls = message
-        .tool_calls
-        .as_ref()
-        .is_some_and(|calls| !calls.is_empty());
+    let has_tool_calls = message.has_tool_calls();
 
     if !matches!(message.role, Role::Assistant) || has_tool_calls {
         return Ok(HttpResponse::BadRequest().json(serde_json::json!({

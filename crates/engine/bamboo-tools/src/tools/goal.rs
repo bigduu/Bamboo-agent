@@ -13,7 +13,7 @@
 //! ordinary sessions.
 
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use serde::Deserialize;
 
 use super::parameter_schema;
@@ -65,15 +65,12 @@ pub fn parse_update_goal_status(arguments: &str) -> Result<String, String> {
 
 #[async_trait]
 impl Tool for UpdateGoalTool {
-    fn name(&self) -> &str {
-        UPDATE_GOAL_TOOL_NAME
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        UPDATE_GOAL_TOOL_NAME,
         "Report the active session goal's status for an independent review.\n\
          Set `complete` only when current evidence proves the full objective is achieved and no required work remains. The runtime verifies completion before ending the run.\n\
-         Set `blocked` only when a specific missing input or external change prevents all useful independent progress. Explain the prerequisite and the evidence for it. Continue whenever a useful independent step remains."
-    }
+         Set `blocked` only when a specific missing input or external change prevents all useful independent progress. Explain the prerequisite and the evidence for it. Continue whenever a useful independent step remains.",
+    );
 
     /// Treated as read-only for approval/scheduling purposes: it touches no
     /// filesystem or external state. The durable goal-state mutation happens in
@@ -104,7 +101,7 @@ impl Tool for UpdateGoalTool {
             _ => "Recorded the reported status as blocked. The runtime will check whether useful work can continue.",
         };
 
-        Ok(ToolOutcome::Completed(ToolResult::text(true, message)))
+        Ok(ToolOutcome::text(true, message))
     }
 }
 

@@ -1,6 +1,6 @@
 use super::super::shadow::tests::fixture;
 use super::*;
-use actix_web::test;
+use actix_web::{http::StatusCode, test};
 use bamboo_domain::{Message, ProjectId};
 use bamboo_memory::memory_store::{
     Feedback, LessonCheck, LessonExamples, MemoryScope::Project, MemoryStore, OutputComparison,

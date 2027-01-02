@@ -1,8 +1,9 @@
 //! Authenticated transport admission; client references never select a role.
 use crate::error::ResponseResult;
+use bamboo_domain::JsonFields;
 
 use super::{ChatRequest, SessionCreateOperationRecord};
-use crate::{app_state::AppState, handlers::agent::tickets};
+use crate::{app_state::AppState, handlers::agent::tickets, handlers::owner_access::require_owner};
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
     RootChatModePrecondition, Session, SessionActivationPolicy, SessionInboxError,
@@ -29,14 +30,11 @@ pub(super) fn has_input_references(request: &ChatRequest) -> bool {
 }
 
 pub(super) fn root_chat_mode_conflict(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "root_chat_mode_conflict",
-            "message": "The Root mode or lifetime changed before chat admission",
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "root_chat_mode_conflict",
+        "The Root mode or lifetime changed before chat admission",
         "session_id": session_id,
-    }))
+    ))
 }
 
 pub(super) enum ChatInputCommitError {
@@ -201,6 +199,7 @@ pub(super) async fn construct_user_envelope(
                 parts,
                 skill_request: None,
                 root_orchestration_prompt: None,
+                goal_tasks: None,
             });
     }
     if let bamboo_domain::SessionMessageBody::Content(content) = &mut envelope.body {
@@ -230,9 +229,9 @@ pub(super) async fn queue_task_retry(
     http: &HttpRequest,
     retry: &bamboo_domain::TaskRequestGuard,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
-    tickets::user(state, http)
+    require_owner(state, http)
         .await
-        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
+        .map_err(|e| e.error_response())?;
     let envelope =
         construct_user_envelope(state, session, request, effective_message, None).await?;
     match state
@@ -261,11 +260,7 @@ pub(super) async fn queue(
     first_chat: Option<&mut SessionCreateOperationRecord>,
     queued_delegation: Option<bool>,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
-    let bound_work_scope = state.config.read().await.features.ticket_mutation
-        && state.tickets.service().ok().is_some_and(|s| {
-            s.published()
-                .is_ok_and(|(_, snapshot)| snapshot.binding.supervisor_session_id == session.id)
-        });
+    let bound_work_scope = state.tickets.is_chat_ingress_target(&session.id).await;
     // Work authority is narrower than the Supervisor's Session-management
     // role. An opened Work store must not make a plain Standard turn require
     // Ultra. Stable message_id is delivery identity, not a Work reference.
@@ -334,9 +329,9 @@ pub(super) async fn queue(
     if !ticket && !plain_standard && !has_input_references(request) {
         return Ok(None);
     }
-    let principal = tickets::user(state, http)
+    let owner = require_owner(state, http)
         .await
-        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
+        .map_err(|e| e.error_response())?;
     if [
         &request.thread_id,
         &request.in_reply_to,
@@ -400,6 +395,7 @@ pub(super) async fn queue(
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
     if ticket {
+        let principal = tickets::owner_principal(owner);
         let Principal::User { user_id } = &principal else {
             unreachable!("verified owner")
         };
@@ -509,16 +505,13 @@ impl ExecuteAdmissionCheck {
                 session_id,
                 receipt,
             } => Err(HttpResponse::Conflict()
-                .json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "root_chat_mode_conflict",
-                        "message": "The Root mode changed before the queued chat entered execution",
-                    },
+                .json(crate::error::api_error_body!(
+                    "root_chat_mode_conflict",
+                    "The Root mode changed before the queued chat entered execution",
                     "session_id": session_id,
                     "message_id": receipt.id,
                     "ingress_seq": receipt.generation,
-                }))
+                ))
                 .into()),
         }
     }
@@ -530,9 +523,31 @@ pub(crate) async fn admit_for_execute(
     id: &str,
 ) -> ResponseResult<Option<bamboo_engine::config::UntrustedExecutionInputs>> {
     state
-        .admit_chat_for_execute_inner(id, None)
+        .admit_chat_for_execute(id)
         .await
         .map(|admission| admission.inputs)
+}
+
+#[cfg(test)]
+impl AppState {
+    /// Keep the existing runner/startup owner and SDK checkpoint/ACK boundary.
+    pub(crate) async fn admit_chat_for_execute(
+        &self,
+        id: &str,
+    ) -> ResponseResult<ExecuteAdmission> {
+        self.admit_chat_for_execute_with_reservation(id, None).await
+    }
+
+    pub(crate) async fn admit_chat_for_execute_with_reservation(
+        &self,
+        id: &str,
+        reservation: Option<&SessionExecutionReservation>,
+    ) -> ResponseResult<ExecuteAdmission> {
+        self.check_chat_for_execute(id, reservation, false, false)
+            .await?
+            .into_admission()
+            .map(|admission| *admission)
+    }
 }
 
 impl AppState {
@@ -595,22 +610,6 @@ impl AppState {
         Ok(Some(reservation))
     }
 
-    /// Keep the existing runner/startup owner and SDK checkpoint/ACK boundary.
-    pub(crate) async fn admit_chat_for_execute(
-        &self,
-        id: &str,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.admit_chat_for_execute_with_reservation(id, None).await
-    }
-
-    pub(crate) async fn admit_chat_for_execute_with_reservation(
-        &self,
-        id: &str,
-        reservation: Option<&SessionExecutionReservation>,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.admit_chat_for_execute_inner(id, reservation).await
-    }
-
     pub(crate) async fn admit_chat_for_execute_with_http_reservation(
         &self,
         id: &str,
@@ -619,29 +618,18 @@ impl AppState {
     ) -> ResponseResult<HttpExecuteAdmission> {
         // The admission snapshot and its storage futures are large on the
         // HTTP worker's bounded stack.
-        let mut checked = Box::pin(self.check_chat_for_execute_inner(
-            id,
-            reservation.as_ref(),
-            true,
-            protect_failed_user,
-        ))
-        .await?;
+        let check = async |owner: Option<&SessionExecutionReservation>| {
+            Box::pin(self.check_chat_for_execute(id, owner, true, protect_failed_user)).await
+        };
+        let mut checked = check(reservation.as_ref()).await?;
         if let ExecuteAdmissionCheck::NeedsRootReservation { session_created_at } = checked {
             #[cfg(test)]
             self.before_http_root_reservation_retry_for_test(id).await;
-            // Reuse the existing reserve/bind protocol exactly once, retaining
-            // the acquired owner even if the second validation fails.
             *reservation = self.reserve_root_chat_for_execute(id).await?;
             if reservation.is_none() {
                 return Ok(HttpExecuteAdmission::RootReservationChanged { session_created_at });
             }
-            checked = Box::pin(self.check_chat_for_execute_inner(
-                id,
-                reservation.as_ref(),
-                true,
-                protect_failed_user,
-            ))
-            .await?;
+            checked = check(reservation.as_ref()).await?;
         }
         if matches!(checked, ExecuteAdmissionCheck::RootChatModeConflict { .. }) {
             if let Some(owner) = reservation.as_mut() {
@@ -651,18 +639,7 @@ impl AppState {
         checked.into_admission().map(HttpExecuteAdmission::Checked)
     }
 
-    async fn admit_chat_for_execute_inner(
-        &self,
-        id: &str,
-        reservation: Option<&SessionExecutionReservation>,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.check_chat_for_execute_inner(id, reservation, false, false)
-            .await?
-            .into_admission()
-            .map(|admission| *admission)
-    }
-
-    async fn check_chat_for_execute_inner(
+    async fn check_chat_for_execute(
         &self,
         id: &str,
         reservation: Option<&SessionExecutionReservation>,
@@ -973,8 +950,8 @@ fn checked_user_envelope(
         .and_then(|s| s.get("type"))
         .and_then(|s| s.as_str())
         != Some("user")
-        || proof.get("kind").and_then(|s| s.as_str()) != Some("user_input")
-        || proof.get("target_session_id").and_then(|s| s.as_str()) != Some(id)
+        || proof.str_field("kind") != Some("user_input")
+        || proof.str_field("target_session_id") != Some(id)
     {
         return None;
     }

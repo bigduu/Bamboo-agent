@@ -65,31 +65,21 @@ impl<'de> Deserialize<'de> for RecordKind {
     }
 }
 
-/// Lifecycle status of a ledger record.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordStatus {
-    #[default]
-    Open,
-    InProgress,
-    Blocked,
-    Done,
-    Cancelled,
-    Expired,
+crate::wire_enum! {
+    /// Lifecycle status of a ledger record.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+    pub enum RecordStatus {
+        #[default]
+        Open => "open",
+        InProgress => "in_progress",
+        Blocked => "blocked",
+        Done => "done",
+        Cancelled => "cancelled",
+        Expired => "expired",
+    }
 }
 
 impl RecordStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::InProgress => "in_progress",
-            Self::Blocked => "blocked",
-            Self::Done => "done",
-            Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "open" => Some(Self::Open),
@@ -109,24 +99,18 @@ impl RecordStatus {
     }
 }
 
-/// Where a record lives. Personal-life records are `Global` (the default);
-/// project work items are `Project` and carry a `project_key`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LedgerScope {
-    #[default]
-    Global,
-    Project,
+crate::wire_enum! {
+    /// Where a record lives. Personal-life records are `Global` (the default);
+    /// project work items are `Project` and carry a `project_key`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+    pub enum LedgerScope {
+        #[default]
+        Global => "global",
+        Project => "project",
+    }
 }
 
 impl LedgerScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Project => "project",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "global" => Some(Self::Global),
@@ -216,29 +200,19 @@ impl RecordRelations {
     }
 }
 
-/// Who created or last touched the record.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordActor {
-    #[default]
-    User,
-    /// Written by the agent during a conversation on the user's behalf.
-    Agent,
-    /// Proposed by a background extraction pass; treated as a suggestion until
-    /// confirmed.
-    Extractor,
-    /// Written by system machinery (schedule bridge, gardener).
-    System,
-}
-
-impl RecordActor {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Agent => "agent",
-            Self::Extractor => "extractor",
-            Self::System => "system",
-        }
+crate::wire_enum! {
+    /// Who created or last touched the record.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+    pub enum RecordActor {
+        #[default]
+        User => "user",
+        /// Written by the agent during a conversation on the user's behalf.
+        Agent => "agent",
+        /// Proposed by a background extraction pass; treated as a suggestion until
+        /// confirmed.
+        Extractor => "extractor",
+        /// Written by system machinery (schedule bridge, gardener).
+        System => "system",
     }
 }
 

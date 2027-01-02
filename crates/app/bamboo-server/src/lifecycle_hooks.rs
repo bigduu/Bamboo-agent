@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::app_state::update_admission::UntrackedUpdateAdmission;
 use bamboo_agent_core::Session;
 use bamboo_config::LifecycleHooksConfig;
-use bamboo_domain::{AgentHookPoint, AgentRuntimeState, HookPayload, HookResult};
+use bamboo_domain::{AgentHookPoint, AgentRuntimeState, HookPayload, HookResult, ResultContext};
 use bamboo_engine::HookRunner;
 
 const USER_PROMPT_CONTEXT_START: &str = "<user_prompt_submit_context>";
@@ -39,10 +39,7 @@ pub(crate) async fn apply_user_prompt_submit_hooks(
     // These effects can start before a Root owns the prompt or even when the
     // prompt is rejected and no Root ever starts.
     if let Some(admission) = update_admission {
-        admission
-            .record_dispatch()
-            .await
-            .map_err(|error| error.to_string())?;
+        admission.record_dispatch().await.stringify_err()?;
     }
     let outcome = runner
         .run_hooks(
@@ -77,8 +74,7 @@ pub(crate) async fn apply_user_prompt_submit_hooks(
     let mut contexts = outcome
         .injected_contexts
         .into_iter()
-        .map(|context| context.trim().to_string())
-        .filter(|context| !context.is_empty())
+        .filter_map(|context| bamboo_domain::trim_nonempty_owned(&context))
         .collect::<Vec<_>>();
     contexts.extend(
         outcome

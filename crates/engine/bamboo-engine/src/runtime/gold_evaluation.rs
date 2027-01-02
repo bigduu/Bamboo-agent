@@ -1,12 +1,13 @@
 mod completion;
 
+use bamboo_domain::JsonFields;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 
 use super::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
-use crate::gold_auto_answer::format_recent_messages;
+use crate::gold_auto_answer::{format_recent_messages, gold_instructions, gold_task_summary};
 use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, GoldCheckpoint, GoldConfidence, GoldDecision};
 use bamboo_agent_core::{Message, Session};
@@ -61,9 +62,7 @@ pub(crate) struct AsyncGoldEvaluationRequest {
     pub(crate) timeout_context: StreamTimeoutContext,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) checkpoint: GoldCheckpoint,
-    pub(crate) session_snapshot: Session,
-    pub(crate) task_context_snapshot: Option<TaskLoopContext>,
-    pub(crate) gold_config: GoldConfig,
+    pub(crate) prompt: GoldPrompt,
 }
 
 #[derive(Debug, Clone)]
@@ -132,9 +131,7 @@ pub(crate) fn build_async_gold_evaluation_request(
         timeout_context,
         reasoning_effort,
         checkpoint,
-        session_snapshot: session.clone(),
-        task_context_snapshot: task_context.clone(),
-        gold_config: gold_config.clone(),
+        prompt: gold_prompt(session, task_context.as_ref(), gold_config, checkpoint),
     }))
 }
 
@@ -164,26 +161,19 @@ pub(crate) async fn execute_async_gold_evaluation_with_terminal(
     configured_limit: usize,
     terminal_claimed: Arc<GoldEvaluationTerminal>,
 ) -> Result<AsyncGoldEvaluationResult, AgentError> {
-    let budget_provider = llm.clone();
-    let budget_model = request.model_name.clone();
-    let acquire_dispatch_guard = async move {
-        crate::runtime::runner::auxiliary_budget::acquire(
-            &budget_provider,
-            &budget_model,
-            configured_limit,
-        )
-        .await
-    };
+    let acquire_dispatch_guard = crate::runtime::runner::auxiliary_budget::acquire(
+        &llm,
+        &request.model_name,
+        configured_limit,
+    );
     let evaluation_result = match evaluate_gold_with_dispatch_and_terminal(
-        &request.session_snapshot,
-        request.task_context_snapshot.as_ref(),
-        &request.gold_config,
-        llm,
+        || request.prompt,
+        llm.as_ref(),
         &GoldEvalFrame {
             event_tx: &event_tx,
             session_id: &request.session_id,
             model: &request.model_name,
-            timeout_context: request.timeout_context.clone(),
+            timeout_context: request.timeout_context,
             reasoning_effort: request.reasoning_effort,
             checkpoint: request.checkpoint,
             iteration: request.round_number as u32,
@@ -226,7 +216,7 @@ pub async fn evaluate_gold(
         session,
         task_context,
         config,
-        llm,
+        llm.as_ref(),
         frame,
         std::future::ready(()),
     )
@@ -238,7 +228,7 @@ pub(crate) async fn evaluate_gold_with_dispatch<G, Fut>(
     session: &Session,
     task_context: Option<&TaskLoopContext>,
     config: &GoldConfig,
-    llm: Arc<dyn LLMProvider>,
+    llm: &dyn LLMProvider,
     frame: &GoldEvalFrame<'_>,
     acquire_dispatch_guard: Fut,
 ) -> Result<GoldEvaluationResult, GoldEvaluationError>
@@ -246,9 +236,7 @@ where
     Fut: std::future::Future<Output = G>,
 {
     evaluate_gold_with_dispatch_and_terminal(
-        session,
-        task_context,
-        config,
+        || gold_prompt(session, task_context, config, frame.checkpoint),
         llm,
         frame,
         acquire_dispatch_guard,
@@ -306,14 +294,12 @@ pub(crate) async fn emit_gold_cancelled_once(
 pub(crate) enum ReviewMode<'a> {
     Standalone,
     Async(&'a GoldEvaluationTerminal),
-    Goal(&'a super::config::AgentLoopConfig),
+    Goal(&'a Session, &'a super::config::AgentLoopConfig),
 }
 
 pub(crate) async fn evaluate_gold_with_dispatch_and_terminal<G, Fut>(
-    session: &Session,
-    task_context: Option<&TaskLoopContext>,
-    config: &GoldConfig,
-    llm: Arc<dyn LLMProvider>,
+    prepare: impl FnOnce() -> GoldPrompt,
+    llm: &dyn LLMProvider,
     frame: &GoldEvalFrame<'_>,
     acquire_dispatch_guard: Fut,
     mode: ReviewMode<'_>,
@@ -327,7 +313,6 @@ where
         )));
     }
 
-    // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
     let session_id = frame.session_id;
     let model = frame.model;
@@ -343,13 +328,15 @@ where
         })
         .await;
 
-    let mut messages = build_gold_messages(session, task_context, config, checkpoint);
+    let prompt = prepare();
+    let max_output_tokens = prompt.max_output_tokens;
+    let mut messages = prompt.messages();
     let mut tools = get_gold_evaluation_tools();
     let review = match mode {
-        ReviewMode::Goal(owner) => {
+        ReviewMode::Goal(session, owner) => {
             let review = completion::Review::collect(session);
             review.prepare(&mut messages, &mut tools);
-            Some((owner, review))
+            Some((session, owner, review))
         }
         _ => None,
     };
@@ -369,7 +356,7 @@ where
         llm.chat_stream_with_options(
             &messages,
             &tools,
-            Some(config.max_output_tokens),
+            Some(max_output_tokens),
             model,
             Some(&request_options),
         ),
@@ -418,7 +405,7 @@ where
         prompt_tokens,
     );
 
-    if let Some((owner, review)) = review {
+    if let Some((session, owner, review)) = review {
         review
             .reconcile(session, owner, &stream_output.tool_calls, &mut result)
             .await;
@@ -443,32 +430,38 @@ pub fn build_gold_messages(
     config: &GoldConfig,
     checkpoint: GoldCheckpoint,
 ) -> Vec<Message> {
-    let mut messages = Vec::new();
+    gold_prompt(session, task_context, config, checkpoint).messages()
+}
 
-    let mut system_prompt = String::from(
-        "You are a gold progress evaluator. Judge whether the agent has already achieved the user's goal, should continue execution, needs user input, is blocked, or is exhausted.\n\nRules:\n1. This phase is observe-only: do not mutate state or invent actions.\n2. Call report_gold_evaluation exactly once.\n3. Use achieved only when the user's actual goal is satisfied.\n4. Use continue when the agent can check available evidence, use a reasonable and reversible assumption, or do other useful work. Give a concrete next_action.\n5. Use need_input only when no safe, useful work can proceed without a specific answer from the user. Name the required input in missing_information and omit next_action.\n6. Use blocked only when a specific external condition must change before any useful work can continue. Name the prerequisite in missing_information and omit next_action.\n7. Use exhausted for loops, budget exhaustion, or clear inability to make progress.\n8. Keep reasoning short, concrete, and evidence-based."
-    );
+// Freeze the textual evidence at enqueue time. Message IDs and timestamps
+// still belong to the dispatch, after GoldEvaluationStarted.
+#[derive(Debug, Clone)]
+pub(crate) struct GoldPrompt {
+    system: String,
+    user: String,
+    max_output_tokens: u32,
+}
 
-    if let Some(extra) = config
-        .evaluation_prompt
-        .as_deref()
-        .and_then(bamboo_domain::trim_nonempty)
-    {
-        system_prompt.push_str("\n\nAdditional instructions:\n");
-        system_prompt.push_str(extra);
+impl GoldPrompt {
+    fn messages(self) -> Vec<Message> {
+        vec![Message::system(self.system), Message::user(self.user)]
     }
+}
 
-    messages.push(Message::system(system_prompt));
+pub(crate) fn gold_prompt(
+    session: &Session,
+    task_context: Option<&TaskLoopContext>,
+    config: &GoldConfig,
+    checkpoint: GoldCheckpoint,
+) -> GoldPrompt {
+    let system_prompt=gold_instructions(config,
+"You are a gold progress evaluator. Judge whether the agent has already achieved the user's goal, should continue execution, needs user input, is blocked, or is exhausted.\n\nRules:\n1. This phase is observe-only: do not mutate state or invent actions.\n2. Call report_gold_evaluation exactly once.\n3. Use achieved only when the user's actual goal is satisfied.\n4. Use continue when the agent can check available evidence, use a reasonable and reversible assumption, or do other useful work. Give a concrete next_action.\n5. Use need_input only when no safe, useful work can proceed without a specific answer from the user. Name the required input in missing_information and omit next_action.\n6. Use blocked only when a specific external condition must change before any useful work can continue. Name the prerequisite in missing_information and omit next_action.\n7. Use exhausted for loops, budget exhaustion, or clear inability to make progress.\n8. Keep reasoning short, concrete, and evidence-based.",
+);
+    let task_summary = gold_task_summary(task_context);
 
-    let task_summary = task_context
-        .map(TaskLoopContext::format_for_prompt)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "## Current Task List\nNo task list available.".to_string());
-
-    let pending_question_summary = session
-        .pending_question
-        .as_ref()
-        .map(|question| {
+    let pending_question_summary = session.pending_question.as_ref().map_or_else(
+        || "none".to_string(),
+        |question| {
             let options = if question.options.is_empty() {
                 "none".to_string()
             } else {
@@ -483,31 +476,25 @@ pub fn build_gold_messages(
                 "question={} | options={} | tool={} | source={:?}",
                 question.question, options, tool_name, question.source
             )
-        })
-        .unwrap_or_else(|| "none".to_string());
+        },
+    );
 
     let runtime_summary = session
         .agent_runtime_state
-        .as_ref()
-        .map(|state| {
+        .as_ref().map_or_else(|| "runtime_state=none".to_string(), |state| {
             format!(
                 "status={:?} | current_round={} | round_cap={} | suspend_reason={} | waiting_for_children={}",
                 state.status,
                 state.round.current_round,
                 state
                     .round
-                    .max_rounds
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "unlimited".to_string()),
+                    .max_rounds.map_or_else(|| "unlimited".to_string(), |value| value.to_string()),
                 state
                     .suspension
-                    .as_ref()
-                    .map(|s| s.reason.clone())
-                    .unwrap_or_else(|| "none".to_string()),
+                    .as_ref().map_or_else(|| "none".to_string(), |s| s.reason.clone()),
                 state.waiting_for_children.is_some()
             )
-        })
-        .unwrap_or_else(|| "runtime_state=none".to_string());
+        });
 
     let recent_messages = format_recent_messages(session, 6);
 
@@ -528,8 +515,11 @@ pub fn build_gold_messages(
         recent_messages,
     );
 
-    messages.push(Message::user(user_prompt));
-    messages
+    GoldPrompt {
+        system: system_prompt,
+        user: user_prompt,
+        max_output_tokens: config.max_output_tokens,
+    }
 }
 
 pub fn get_gold_evaluation_tools() -> Vec<ToolSchema> {
@@ -624,7 +614,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
             continue;
         };
 
-        let decision = match args.get("decision").and_then(|value| value.as_str()) {
+        let decision = match args.str_field("decision") {
             Some("continue") => GoldDecision::Continue,
             Some("achieved") => GoldDecision::Achieved,
             Some("blocked") => GoldDecision::Blocked,
@@ -633,7 +623,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
             _ => continue,
         };
 
-        let confidence = match args.get("confidence").and_then(|value| value.as_str()) {
+        let confidence = match args.str_field("confidence") {
             Some("low") => GoldConfidence::Low,
             Some("medium") => GoldConfidence::Medium,
             Some("high") => GoldConfidence::High,
@@ -641,15 +631,13 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
         };
 
         let reasoning = args
-            .get("reasoning")
-            .and_then(|value| value.as_str())
+            .str_field("reasoning")
             .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or("Gold evaluation produced no reasoning")
             .to_string();
 
         let missing_information = args
-            .get("missing_information")
-            .and_then(|value| value.as_array())
+            .array_field("missing_information")
             .map(|items| {
                 items
                     .iter()
@@ -660,8 +648,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
             .unwrap_or_default();
 
         let next_action = args
-            .get("next_action")
-            .and_then(|value| value.as_str())
+            .str_field("next_action")
             .and_then(bamboo_domain::trim_nonempty_owned);
 
         return Some(ParsedGoldResult {
@@ -696,32 +683,19 @@ pub(crate) fn apply_gold_evaluation_result(
         "recorded_at": Utc::now().to_rfc3339(),
     });
 
-    session
-        .metadata
-        .insert("gold.last_evaluation".to_string(), summary.to_string());
-    session.metadata.insert(
-        "gold.last_decision".to_string(),
-        result.decision.as_str().to_string(),
-    );
-    session.metadata.insert(
-        "gold.last_confidence".to_string(),
+    session.set_raw_metadata("gold.last_evaluation", summary.to_string());
+    session.set_raw_metadata("gold.last_decision", result.decision.as_str().to_string());
+    session.set_raw_metadata(
+        "gold.last_confidence",
         result.confidence.as_str().to_string(),
     );
-    session
-        .metadata
-        .insert("gold.last_reasoning".to_string(), result.reasoning.clone());
-    session.metadata.insert(
-        "gold.last_checkpoint".to_string(),
+    session.set_raw_metadata("gold.last_reasoning", result.reasoning.clone());
+    session.set_raw_metadata(
+        "gold.last_checkpoint",
         result.checkpoint.as_str().to_string(),
     );
-    session.metadata.insert(
-        "gold.last_iteration".to_string(),
-        result.iteration.to_string(),
-    );
-    session.metadata.insert(
-        "gold.evaluation_count".to_string(),
-        evaluation_count.to_string(),
-    );
+    session.set_raw_metadata("gold.last_iteration", result.iteration.to_string());
+    session.set_raw_metadata("gold.evaluation_count", evaluation_count.to_string());
     session.updated_at = Utc::now();
 
     let mut usage = MetricsTokenUsage {
@@ -772,12 +746,15 @@ mod tests {
             timeout_context: StreamTimeoutContext::default(),
             reasoning_effort: None,
             checkpoint: GoldCheckpoint::PostRound,
-            session_snapshot: Session::new("gold-preflight-fixture", model),
-            task_context_snapshot: None,
-            gold_config: GoldConfig {
-                enabled: true,
-                ..Default::default()
-            },
+            prompt: super::gold_prompt(
+                &Session::new("gold-preflight-fixture", model),
+                None,
+                &GoldConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                GoldCheckpoint::PostRound,
+            ),
         }
     }
 

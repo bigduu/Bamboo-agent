@@ -40,11 +40,7 @@ fn verified_answer(child: &Session, resolved: &ParentQuestionResolution) -> Opti
     // original Tool occurrence, including its timestamp and metadata.
     let mut original = pair.clone();
     original.content = format!("Clarification needed: {}", q.question);
-    if SessionMessageId::stable(
-        "direct-parent-question-result-v1",
-        &serde_json::to_value(&original).ok()?,
-    ) != q.paired_result_digest
-    {
+    if bamboo_domain::ParentQuestion::result_digest(&original)? != q.paired_result_digest {
         return None;
     }
     let (prefix, batch) = before.split_at(before.iter().position(|m| m.role == Role::Assistant)?);
@@ -59,9 +55,7 @@ fn verified_answer(child: &Session, resolved: &ParentQuestionResolution) -> Opti
             !complete(m)
                 || m.id == pair.id
                 || m.id == resumed.id
-                || m.metadata
-                    .as_ref()
-                    .is_some_and(|v| v.get("session_message").is_some())
+                || m.metadata_value("session_message").is_some()
         })
         || ask.created_at > pair.created_at
     {

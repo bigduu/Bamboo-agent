@@ -1,4 +1,9 @@
-use std::collections::HashMap;
+#[path = "frontend_archive.rs"]
+mod frontend_archive;
+
+#[cfg(windows)]
+pub(crate) use frontend_archive::is_windows_reserved_name;
+use frontend_archive::{validate_archive_path, ArchiveEntryKind, ArchivePaths};
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -134,8 +139,7 @@ pub fn read_bundled_manifest(
         let embedded_manifest = read_bundled_manifest_bytes_from_zip(package_path)?;
         let sidecar_manifest = package_path.with_file_name("frontend-manifest.json");
         if sidecar_manifest.exists() {
-            let sidecar_bytes =
-                std::fs::read(sidecar_manifest).map_err(FrontendPackageError::Io)?;
+            let sidecar_bytes = std::fs::read(sidecar_manifest)?;
             if sidecar_bytes != embedded_manifest {
                 return Err(FrontendPackageError::ManifestMismatch);
             }
@@ -164,8 +168,7 @@ pub fn read_bundled_manifest_from_zip(
 fn parse_frontend_package_manifest(
     bytes: &[u8],
 ) -> Result<FrontendPackageManifest, FrontendPackageError> {
-    let manifest: FrontendPackageManifest =
-        serde_json::from_slice(bytes).map_err(FrontendPackageError::Json)?;
+    let manifest: FrontendPackageManifest = serde_json::from_slice(bytes)?;
     if manifest.schema_version != 1 {
         return Err(FrontendPackageError::InvalidManifest(format!(
             "unsupported schema_version {}; expected 1",
@@ -199,22 +202,12 @@ fn parse_frontend_package_manifest(
 fn read_bundled_manifest_bytes_from_zip(
     package_path: &Path,
 ) -> Result<Vec<u8>, FrontendPackageError> {
-    let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
-    let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
-    let mut manifest_file = archive
-        .by_name("frontend-manifest.json")
-        .map_err(FrontendPackageError::Zip)?;
+    let file = File::open(package_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut manifest_file = archive.by_name("frontend-manifest.json")?;
     let mut bytes = Vec::new();
-    manifest_file
-        .read_to_end(&mut bytes)
-        .map_err(FrontendPackageError::Io)?;
+    manifest_file.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExternalArchiveEntryKind {
-    File,
-    Directory,
 }
 
 #[derive(Debug)]
@@ -223,114 +216,50 @@ struct ExternalArchiveFile {
     path: String,
 }
 
-pub(crate) fn is_windows_reserved_name(component: &str) -> bool {
-    let stem = component
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let numbered_device = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || matches!(
-        numbered_device,
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-    )
-}
-
 fn validate_external_archive_path(
     raw_name: &str,
-    kind: ExternalArchiveEntryKind,
+    kind: ArchiveEntryKind,
 ) -> Result<String, FrontendPackageError> {
+    let invalid = || FrontendPackageError::InvalidArchivePath(raw_name.to_owned());
     let path = match kind {
-        ExternalArchiveEntryKind::Directory => raw_name
-            .strip_suffix('/')
-            .ok_or_else(|| FrontendPackageError::InvalidArchivePath(raw_name.to_string()))?,
-        ExternalArchiveEntryKind::File if raw_name.ends_with('/') => {
-            return Err(FrontendPackageError::InvalidArchivePath(
-                raw_name.to_string(),
-            ));
-        }
-        ExternalArchiveEntryKind::File => raw_name,
+        ArchiveEntryKind::Directory => raw_name.strip_suffix('/').ok_or_else(invalid)?,
+        ArchiveEntryKind::File => raw_name,
     };
-
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains(['\\', ':', '\0'])
-        || path.chars().any(char::is_control)
-    {
-        return Err(FrontendPackageError::InvalidArchivePath(
-            raw_name.to_string(),
-        ));
+    // External archives additionally reject non-ASCII control characters and DEL.
+    if path.chars().any(char::is_control) || validate_archive_path(path).is_err() {
+        return Err(invalid());
     }
-
-    for component in path.split('/') {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.ends_with(['.', ' '])
-            || component
-                .chars()
-                .any(|character| matches!(character, '<' | '>' | '"' | '|' | '?' | '*'))
-            || is_windows_reserved_name(component)
-        {
-            return Err(FrontendPackageError::InvalidArchivePath(
-                raw_name.to_string(),
-            ));
-        }
-    }
-
-    Ok(path.to_string())
+    Ok(path.to_owned())
 }
 
 fn register_external_archive_path(
     path: &str,
-    kind: ExternalArchiveEntryKind,
-    entries: &mut HashMap<String, (String, ExternalArchiveEntryKind)>,
+    kind: ArchiveEntryKind,
+    entries: &mut ArchivePaths,
 ) -> Result<(), FrontendPackageError> {
-    use ExternalArchiveEntryKind::Directory;
-
-    let parents = path
-        .match_indices('/')
-        .map(|(end, _)| (&path[..end], Directory));
-    for (name, kind) in parents.chain([(path, kind)]) {
-        let key = name.to_lowercase();
-        if let Some((existing, existing_kind)) = entries.get(&key) {
-            if existing != name || *existing_kind != Directory || kind != Directory {
-                return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-            }
-        } else {
-            entries.insert(key, (name.to_string(), kind));
-        }
-    }
-    Ok(())
+    entries
+        .register(path, kind)
+        .map_err(|_| FrontendPackageError::InvalidArchivePath(path.to_owned()))
 }
 
 fn validate_external_frontend_archive(
     package_path: &Path,
     manifest: &FrontendPackageManifest,
 ) -> Result<(), FrontendPackageError> {
-    let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
-    let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
+    let file = File::open(package_path)?;
+    let mut archive = ZipArchive::new(file)?;
     let mut contains_entry = false;
-    let mut entries = HashMap::new();
+    let mut entries = ArchivePaths::default();
     let mut content_files = Vec::new();
 
     for index in 0..archive.len() {
-        let entry = archive.by_index(index).map_err(FrontendPackageError::Zip)?;
+        let entry = archive.by_index(index)?;
         let kind = if entry.is_dir() {
-            ExternalArchiveEntryKind::Directory
+            ArchiveEntryKind::Directory
         } else {
-            ExternalArchiveEntryKind::File
+            ArchiveEntryKind::File
         };
-        let raw_name = entry
-            .name()
-            .map_err(FrontendPackageError::Zip)?
-            .into_owned();
+        let raw_name = entry.name()?.into_owned();
         let normalized = validate_external_archive_path(&raw_name, kind)?;
         let enclosed = entry
             .enclosed_name()
@@ -346,10 +275,10 @@ fn validate_external_frontend_archive(
         }
         register_external_archive_path(&normalized, kind, &mut entries)?;
 
-        if kind == ExternalArchiveEntryKind::File && normalized == manifest.entry {
+        if kind == ArchiveEntryKind::File && normalized == manifest.entry {
             contains_entry = true;
         }
-        if kind == ExternalArchiveEntryKind::File && normalized != "frontend-manifest.json" {
+        if kind == ArchiveEntryKind::File && normalized != "frontend-manifest.json" {
             content_files.push(ExternalArchiveFile {
                 index,
                 path: normalized,
@@ -369,11 +298,9 @@ fn validate_external_frontend_archive(
     for content_file in content_files {
         hasher.update(content_file.path.as_bytes());
         hasher.update([0]);
-        let mut entry = archive
-            .by_index(content_file.index)
-            .map_err(FrontendPackageError::Zip)?;
+        let mut entry = archive.by_index(content_file.index)?;
         loop {
-            let read = entry.read(&mut buffer).map_err(FrontendPackageError::Io)?;
+            let read = entry.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
@@ -397,8 +324,8 @@ pub fn read_local_manifest(
     if !manifest_path.exists() {
         return Ok(None);
     }
-    let file = File::open(manifest_path).map_err(FrontendPackageError::Io)?;
-    let manifest = serde_json::from_reader(file).map_err(FrontendPackageError::Json)?;
+    let file = File::open(manifest_path)?;
+    let manifest = serde_json::from_reader(file)?;
     Ok(Some(manifest))
 }
 
@@ -469,7 +396,7 @@ fn refresh_frontend_dir(
     let parent = frontend_dir
         .parent()
         .ok_or_else(|| FrontendPackageError::InvalidTarget(frontend_dir.to_path_buf()))?;
-    std::fs::create_dir_all(parent).map_err(FrontendPackageError::Io)?;
+    std::fs::create_dir_all(parent)?;
 
     let temp_dir = parent.join(format!(
         ".{}-tmp-{}",
@@ -477,12 +404,12 @@ fn refresh_frontend_dir(
         bundled_manifest.frontend_version.replace('/', "-")
     ));
     if temp_dir.exists() {
-        std::fs::remove_dir_all(&temp_dir).map_err(FrontendPackageError::Io)?;
+        std::fs::remove_dir_all(&temp_dir)?;
     }
-    std::fs::create_dir_all(&temp_dir).map_err(FrontendPackageError::Io)?;
+    std::fs::create_dir_all(&temp_dir)?;
 
     if let Some(package_path) = package_path {
-        let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
+        let file = File::open(package_path)?;
         extract_frontend_zip(file, &temp_dir)?;
     } else if let Some(bytes) = DUPLICATE_FRONTEND_PACKAGE_ZIP {
         extract_frontend_zip(Cursor::new(bytes), &temp_dir)?;
@@ -496,20 +423,19 @@ fn refresh_frontend_dir(
     }
 
     let manifest_path = temp_dir.join(DUPLICATE_FRONTEND_MANIFEST_NAME);
-    let manifest_file = File::create(&manifest_path).map_err(FrontendPackageError::Io)?;
-    serde_json::to_writer_pretty(manifest_file, bundled_manifest)
-        .map_err(FrontendPackageError::Json)?;
+    let manifest_file = File::create(&manifest_path)?;
+    serde_json::to_writer_pretty(manifest_file, bundled_manifest)?;
 
     let old_dir = parent.join(format!("{}.old", DUPLICATE_FRONTEND_DIR_NAME));
     if old_dir.exists() {
-        std::fs::remove_dir_all(&old_dir).map_err(FrontendPackageError::Io)?;
+        std::fs::remove_dir_all(&old_dir)?;
     }
     if frontend_dir.exists() {
-        std::fs::rename(frontend_dir, &old_dir).map_err(FrontendPackageError::Io)?;
+        std::fs::rename(frontend_dir, &old_dir)?;
     }
-    std::fs::rename(&temp_dir, frontend_dir).map_err(FrontendPackageError::Io)?;
+    std::fs::rename(&temp_dir, frontend_dir)?;
     if old_dir.exists() {
-        std::fs::remove_dir_all(&old_dir).map_err(FrontendPackageError::Io)?;
+        std::fs::remove_dir_all(&old_dir)?;
     }
 
     Ok(())
@@ -519,13 +445,10 @@ fn extract_frontend_zip(
     reader: impl Read + io::Seek,
     target_dir: &Path,
 ) -> Result<(), FrontendPackageError> {
-    let mut archive = ZipArchive::new(reader).map_err(FrontendPackageError::Zip)?;
+    let mut archive = ZipArchive::new(reader)?;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(FrontendPackageError::Zip)?;
-        let raw_name = entry
-            .name()
-            .map_err(FrontendPackageError::Zip)?
-            .into_owned();
+        let mut entry = archive.by_index(index)?;
+        let raw_name = entry.name()?.into_owned();
         let enclosed = entry
             .enclosed_name()
             .filter(|_| {
@@ -539,79 +462,66 @@ fn extract_frontend_zip(
         let out_path = target_dir.join(enclosed);
 
         if entry.is_dir() {
-            std::fs::create_dir_all(&out_path).map_err(FrontendPackageError::Io)?;
+            std::fs::create_dir_all(&out_path)?;
             continue;
         }
 
         if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent).map_err(FrontendPackageError::Io)?;
+            std::fs::create_dir_all(parent)?;
         }
 
-        let mut out_file = File::create(&out_path).map_err(FrontendPackageError::Io)?;
-        io::copy(&mut entry, &mut out_file).map_err(FrontendPackageError::Io)?;
+        let mut out_file = File::create(&out_path)?;
+        io::copy(&mut entry, &mut out_file)?;
     }
 
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum FrontendPackageError {
+    #[error("duplicate frontend package not found")]
     PackageNotFound,
+    #[error("configured duplicate frontend package does not exist or is not a file: {}", .0.display())]
     ConfiguredPackageNotFound(PathBuf),
+    #[error("invalid duplicate frontend package configuration: {0}")]
     InvalidConfiguredPackagePath(String),
+    #[error("frontend sidecar manifest does not match frontend-manifest.json in the archive byte-for-byte")]
     ManifestMismatch,
+    #[error("invalid duplicate frontend manifest: {0}")]
     InvalidManifest(String),
+    #[error("frontend archive bundle hash {actual} does not match manifest value {expected}")]
     BundleHashMismatch { expected: String, actual: String },
+    #[error("invalid duplicate frontend target path: {}", .0.display())]
     InvalidTarget(PathBuf),
+    #[error("missing extracted frontend entry: {}", .0.display())]
     MissingEntry(PathBuf),
+    #[error("invalid archive path: {0}")]
     InvalidArchivePath(String),
+    #[error("i/o error: {0}")]
     Io(io::Error),
+    #[error("json error: {0}")]
     Json(serde_json::Error),
+    #[error("zip error: {0}")]
     Zip(zip::result::ZipError),
 }
 
-impl std::fmt::Display for FrontendPackageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PackageNotFound => write!(f, "duplicate frontend package not found"),
-            Self::ConfiguredPackageNotFound(path) => write!(
-                f,
-                "configured duplicate frontend package does not exist or is not a file: {}",
-                path.display()
-            ),
-            Self::InvalidConfiguredPackagePath(message) => {
-                write!(f, "invalid duplicate frontend package configuration: {message}")
-            }
-            Self::ManifestMismatch => write!(
-                f,
-                "frontend sidecar manifest does not match frontend-manifest.json in the archive byte-for-byte"
-            ),
-            Self::InvalidManifest(message) => {
-                write!(f, "invalid duplicate frontend manifest: {message}")
-            }
-            Self::BundleHashMismatch { expected, actual } => write!(
-                f,
-                "frontend archive bundle hash {actual} does not match manifest value {expected}"
-            ),
-            Self::InvalidTarget(path) => {
-                write!(
-                    f,
-                    "invalid duplicate frontend target path: {}",
-                    path.display()
-                )
-            }
-            Self::MissingEntry(path) => {
-                write!(f, "missing extracted frontend entry: {}", path.display())
-            }
-            Self::InvalidArchivePath(path) => write!(f, "invalid archive path: {}", path),
-            Self::Io(error) => write!(f, "i/o error: {}", error),
-            Self::Json(error) => write!(f, "json error: {}", error),
-            Self::Zip(error) => write!(f, "zip error: {}", error),
-        }
+impl From<io::Error> for FrontendPackageError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
-impl std::error::Error for FrontendPackageError {}
+impl From<serde_json::Error> for FrontendPackageError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+impl From<zip::result::ZipError> for FrontendPackageError {
+    fn from(error: zip::result::ZipError) -> Self {
+        Self::Zip(error)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -748,7 +658,7 @@ mod tests {
         }
         let manifest = read_bundled_manifest(None).expect("embedded manifest should be valid");
         assert_eq!(manifest.frontend_name, "lotus-next");
-        assert_eq!(manifest.frontend_version, "2026.12.4");
+        assert_eq!(manifest.frontend_version, "2026.12.42");
 
         let package_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend_package/lotus-frontend.zip");
@@ -764,16 +674,18 @@ mod tests {
                 .expect("universal manifest should be embedded"),
         )
         .expect("universal manifest should parse");
+        assert_eq!(universal["packageVersion"], manifest.frontend_version);
+        assert_eq!(universal["entrypoint"], manifest.entry);
         assert_eq!(
             universal["sourceRevision"],
-            "54e8f15ab1c15fdd24d85104d66a637f528a311d"
+            "6e2c3b130ed2358848f2b6e3b6b4b47b9236762c"
         );
         assert_eq!(universal["sourceDirty"], false);
         assert_eq!(
             universal["resourcesSha256"],
-            "4245665c588ce772665c15abf833134b0030d5efd484ad565fec4ce2e7c77942"
+            "4647fa4e0af53e61c8636ce5a28312de0a212ff55450094d6b77e0188b619a17"
         );
-        assert_eq!(universal["resources"].as_array().unwrap().len(), 691);
+        assert_eq!(universal["resources"].as_array().unwrap().len(), 860);
     }
 
     #[test]
@@ -912,10 +824,10 @@ mod tests {
     #[test]
     fn external_archive_paths_reject_nonportable_and_case_colliding_layouts() {
         for path in ["../escape.js", "/absolute.js", "assets\\app.js", "CON"] {
-            assert!(validate_external_archive_path(path, ExternalArchiveEntryKind::File).is_err());
+            assert!(validate_external_archive_path(path, ArchiveEntryKind::File).is_err());
         }
 
-        use ExternalArchiveEntryKind::{Directory, File};
+        use ArchiveEntryKind::{Directory, File};
 
         for ((first, first_kind), (second, second_kind)) in [
             (("Assets/app.js", File), ("assets/other.js", File)),
@@ -924,14 +836,14 @@ mod tests {
             (("assets", File), ("assets/app.js", File)),
             (("app.js", File), ("app.js", File)),
         ] {
-            let mut entries = HashMap::new();
+            let mut entries = ArchivePaths::default();
             register_external_archive_path(first, first_kind, &mut entries).unwrap();
             let error =
                 register_external_archive_path(second, second_kind, &mut entries).unwrap_err();
             assert!(matches!(error, FrontendPackageError::InvalidArchivePath(p) if p == second));
         }
 
-        let mut entries = HashMap::new();
+        let mut entries = ArchivePaths::default();
         for (path, kind) in [
             ("assets", Directory),
             ("assets/app.js", File),

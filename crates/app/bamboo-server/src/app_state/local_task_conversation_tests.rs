@@ -85,10 +85,19 @@ impl Request {
 
 struct ConversationProvider {
     requests: mpsc::UnboundedSender<Request>,
+    loading: bamboo_domain::CapabilityLoadingMode,
 }
 
 #[async_trait]
 impl LLMProvider for ConversationProvider {
+    async fn capability_loading_mode(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> bamboo_domain::CapabilityLoadingMode {
+        self.loading
+    }
+
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -237,7 +246,10 @@ async fn wait_until_finished(
 async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_without_broker() {
     let home = tempfile::tempdir().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(ConversationProvider { requests: send });
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+    });
     let mut config = Config::from_data_dir(Some(home.path().to_path_buf()));
     config.provider = PROVIDER.into();
     config.subagents_mut().max_concurrent = Some(2);
@@ -574,15 +586,27 @@ async fn installed_root_subagent(
 
 #[tokio::test]
 async fn native_subagent_installed_root_surface_creates_inspects_and_cancels_real_child() {
-    assert_installed_root_child_lifecycle(false).await;
+    assert_installed_root_child_lifecycle(None).await;
 }
 
 #[tokio::test]
 async fn native_subagent_named_profile_preflight_creates_inspects_and_cancels_real_child() {
-    assert_installed_root_child_lifecycle(true).await;
+    assert_installed_root_child_lifecycle(Some("native-profile")).await;
 }
 
-async fn assert_installed_root_child_lifecycle(named_profile: bool) {
+#[tokio::test]
+async fn native_subagent_shared_brief_worker_and_read_only_explorer() {
+    for role in ["worker", "explorer"] {
+        assert_installed_root_child_lifecycle(Some(role)).await;
+    }
+}
+
+async fn assert_installed_root_child_lifecycle(role: Option<&str>) {
+    const BRIEF: &str = "release code = 测试-7249";
+    const PRIVATE: &str = "PRIVATE-PARENT-NOT-FOR-CHILD";
+    const READER: &str = "read_assignment_brief";
+    let named_profile = role == Some("native-profile");
+    let with_brief = matches!(role, Some("worker" | "explorer"));
     let home = tempfile::tempdir().unwrap();
     // The profile catalog deliberately rejects symlink ancestors. In particular,
     // macOS's default /var temp prefix is an alias, not a valid catalog root.
@@ -590,7 +614,10 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     // fixtures do; do not relax the production no-follow boundary.
     let home_dir = home.path().canonicalize().unwrap();
     let (send, mut requests) = mpsc::unbounded_channel();
-    let provider = Arc::new(ConversationProvider { requests: send });
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+    });
     let mut config = Config::from_data_dir(Some(home_dir.clone()));
     config.provider = PROVIDER.into();
     config.subagents_mut().max_concurrent = Some(1);
@@ -682,11 +709,31 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     // Only the Root is a fixture. The installed facade, canonical adapter,
     // admission scheduler and native backend own the Child's entire lifecycle.
     let mut arguments = json!({"intent":"chat", "message":CHILD_INPUT});
-    if named_profile {
-        arguments["role"] = json!("native-profile");
+    if let Some(role) = role {
+        arguments["role"] = json!(role);
     }
-    let created =
-        installed_root_subagent(&state, &parent_id, "native-entry-create", arguments).await;
+    let created = if with_brief {
+        use bamboo_agent_core::tools::context::{
+            with_executing_session_caller, AssistantToolCallBatch,
+        };
+        arguments["shared_brief"] = json!({"title":"Release table","text":BRIEF});
+        let call = ToolCall::function("native-entry-create", "SubAgent", arguments.to_string());
+        parent.add_message(Message::assistant(PRIVATE, Some(vec![call.clone()])));
+        state.storage.save_session(&parent).await.unwrap();
+        let batch = AssistantToolCallBatch::capture(&parent, &[call], |name| Some(name.to_owned()))
+            .unwrap();
+        let caller = Arc::new(bamboo_domain::SessionCallerReference::from(&parent));
+        AssistantToolCallBatch::scope(
+            Some(batch),
+            with_executing_session_caller(
+                Some(caller),
+                installed_root_subagent(&state, &parent_id, "native-entry-create", arguments),
+            ),
+        )
+        .await
+    } else {
+        installed_root_subagent(&state, &parent_id, "native-entry-create", arguments).await
+    };
     let child_id = created["actor_id"].as_str().unwrap().to_owned();
     assert_eq!(created["observed_status"], "running_in_background");
     let child_call = next_request(&mut requests, &state, &parent_id, &child_id).await;
@@ -711,7 +758,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert_eq!(running.metadata["assignment_prompt"], CHILD_INPUT);
     assert_eq!(
         running.metadata.contains_key("child.named_profile.v1"),
-        named_profile,
+        named_profile || role == Some("explorer"),
         "named-profile creation must retain its canonical profile binding"
     );
     if named_profile {
@@ -754,8 +801,59 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert_eq!(inspected["observed_status"], "running");
     // Hold the first provider call across an actual direct-parent correction.
     // One read-only tool round gives the same owner a natural admission point.
+    assert_eq!(
+        child_call
+            .tools
+            .iter()
+            .any(|tool| tool.function.name == READER),
+        with_brief
+    );
+    let child_call = if with_brief {
+        for value in [&created, &inspected] {
+            assert!(!value.to_string().contains(BRIEF));
+        }
+        assert!(!serde_json::to_string(&running).unwrap().contains(BRIEF));
+        for data in [
+            serde_json::to_string(&child_call.messages).unwrap(),
+            serde_json::to_string(&child_call.tools).unwrap(),
+        ] {
+            assert!(!data.contains(BRIEF) && !data.contains(PRIVATE));
+        }
+        assert!(child_call
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Release table")
+                && m.content.contains(&format!("{} bytes", BRIEF.len()))));
+        if role == Some("explorer") {
+            assert!(!child_call.tools.iter().any(|schema| matches!(
+                schema.function.name.as_str(),
+                "SubAgent" | "Write" | "session_history"
+            )));
+        }
+        child_call
+            .reply
+            .send(Reply::Tool(ToolCall::function("brief-read", READER, "{}")))
+            .unwrap();
+        let next = next_request(&mut requests, &state, &parent_id, &child_id).await;
+        assert!(
+            next.messages.iter().any(|m| m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some("brief-read")
+                && m.content.contains(BRIEF)),
+            "{:?}",
+            next.messages
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .collect::<Vec<_>>()
+        );
+        assert!(!serde_json::to_string(&next.messages)
+            .unwrap()
+            .contains(PRIVATE));
+        next
+    } else {
+        child_call
+    };
     let child_call =
-        if named_profile {
+        if named_profile || role == Some("explorer") {
             child_call
         } else {
             let receipt = installed_root_subagent(
@@ -809,6 +907,31 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
             assert_eq!(owner.activation.unwrap().run_id, activation.run_id);
             next
         };
+    let child_call = if with_brief && role == Some("worker") {
+        // A live follow-up keeps the Worker and prior results. It must revoke
+        // even a stale model's attempt to issue one more read in the same run.
+        child_call
+            .reply
+            .send(Reply::Tool(ToolCall::function(
+                "brief-after-update",
+                READER,
+                "{}",
+            )))
+            .unwrap();
+        let next = next_request(&mut requests, &state, &parent_id, &child_id).await;
+        let denied = next
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::Tool && m.tool_call_id.as_deref() == Some("brief-after-update")
+            })
+            .expect("a stale reader must receive a tool response");
+        assert_ne!(denied.tool_success, Some(true));
+        assert!(!denied.content.contains(BRIEF));
+        next
+    } else {
+        child_call
+    };
     let cancelled = installed_root_subagent(
         &state,
         &parent_id,
@@ -869,4 +992,132 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert!(!home.path().join("broker.json").exists());
     assert!(!home.path().join("subagents").exists());
     tokio::time::timeout(WAIT, state.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn active_sibling_workers_on_real_native_assignments_without_granting_steer() {
+    use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let (send, mut requests) = mpsc::unbounded_channel();
+    let provider = Arc::new(ConversationProvider {
+        requests: send,
+        loading: bamboo_domain::CapabilityLoadingMode::StickyFallback,
+    });
+    let mut config = Config::from_data_dir(Some(dir.clone()));
+    config.provider = PROVIDER.into();
+    config.subagents_mut().max_concurrent = Some(2);
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(2);
+    let state = AppState::new_with_provider(dir.clone(), config, provider.clone())
+        .await
+        .unwrap();
+    state.provider_registry.replace_with(ProviderRegistry::new(
+        HashMap::from([(PROVIDER.into(), provider as Arc<dyn LLMProvider>)]),
+        PROVIDER.into(),
+    ));
+    let mut parent = Session::new("sibling-root", MODEL);
+    parent.model_ref = Some(ProviderModelRef::new(PROVIDER, MODEL));
+    parent.set_provider_name(PROVIDER);
+    parent.title_generated = true;
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    parent.workspace = Some(workspace.to_string_lossy().into());
+    parent.set_workspace_path_meta(workspace.to_string_lossy());
+    parent.add_message(Message::user("Check two independent sources."));
+    state.storage.save_session(&parent).await.unwrap();
+    for (kind, resource) in [
+        (PermissionType::ExecuteCommand, "SubAgent create"),
+        (PermissionType::WriteFile, "SubAgent cancel"),
+    ] {
+        state
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .grant_typed_scoped_session_permission(
+                &parent.id,
+                kind,
+                PermissionMatcher {
+                    id: format!("native-{resource}"),
+                    kind: PermissionMatcherKind::ExactResource,
+                    value: resource.into(),
+                },
+            )
+            .unwrap();
+    }
+    let mut active = Vec::new();
+    for (call, task) in [
+        ("create-first", "PRIVATE-SOURCE-A"),
+        ("create-second", "SOURCE-B"),
+    ] {
+        let created = installed_root_subagent(
+            &state,
+            &parent.id,
+            call,
+            json!({"intent":"chat", "message":task}),
+        )
+        .await;
+        let id = created["actor_id"].as_str().unwrap().to_owned();
+        let request = next_request(&mut requests, &state, &parent.id, &id).await;
+        assert!(request.messages.iter().any(|m| m.content.contains(task)));
+        active.push((id, request));
+    }
+    let (first, second) = (&active[0], &active[1]);
+    let guide = |req: &Request| {
+        req.messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let prompt = guide(&second.1);
+    assert!(
+        prompt.contains("session_coordination") && prompt.contains("As Worker")
+            || prompt.contains("Active sibling workers"),
+        "{prompt}"
+    );
+    assert!(!guide(&first.1).contains("Active sibling workers"));
+    assert!(!prompt.contains("PRIVATE-SOURCE-A"));
+    let target = state.storage.expect_session(&first.0).await;
+    let router = state.session_activation_router.clone();
+    let run_id = router.current_run_id(&target.id).await.unwrap();
+    let conflict = tokio::task::spawn_blocking(move || {
+        use bamboo_domain::SessionActivationPort;
+        router
+            .retain_expected_run_blocking(&target.id, target.created_at, &run_id)
+            .err()
+            .unwrap()
+            .reason
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        conflict,
+        bamboo_domain::SessionRunConflictReason::UnboundLifetime
+    );
+    let exposed = prompt.contains("Active sibling workers") && prompt.contains(&first.0);
+    let caller = state.storage.expect_session(&second.0).await;
+    let proof = state
+        .tools_for(crate::tools::ToolSurface::Child)
+        .framework_session_tool_for_exact("session_coordination")
+        .unwrap();
+    for (i, (id, request)) in active.into_iter().enumerate() {
+        let cancelled = installed_root_subagent(
+            &state,
+            &parent.id,
+            &format!("cancel-{i}"),
+            json!({"intent":"control","target":id,"message":"cancel"}),
+        )
+        .await;
+        assert_eq!(cancelled["observed_status"], "cancelled");
+        assert!(request.reply.is_closed());
+        assert!(proof
+            .active_sibling_workers(&(&caller).into())
+            .await
+            .is_empty());
+    }
+    tokio::time::timeout(WAIT, state.shutdown()).await.unwrap();
+    assert!(
+        exposed,
+        "second native Worker never saw the first on the wire: {prompt}"
+    );
 }

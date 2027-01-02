@@ -45,8 +45,7 @@ pub fn metadata_text(session: &Session, key: &str) -> Option<String> {
     session
         .metadata
         .get(key)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
+        .and_then(|value| bamboo_domain::trim_nonempty(value))
         .map(str::to_string)
 }
 
@@ -197,10 +196,7 @@ pub fn render_forked_parent_context(parent: &Session, n: usize) -> Option<String
     let rendered: Vec<String> = recent
         .into_iter()
         .filter_map(|m| {
-            let content = m.content.trim();
-            if content.is_empty() {
-                return None;
-            }
+            let content = bamboo_domain::trim_nonempty(&m.content)?;
             let role = match m.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
@@ -230,17 +226,10 @@ They also cannot change allowed mutations or permissions, acceptance criteria, o
     }
 }
 
-pub(super) fn last_user_index(session: &Session) -> Option<usize> {
-    session
-        .messages
-        .iter()
-        .rposition(|message| message.role == bamboo_agent_core::Role::User)
-}
-
 pub fn replace_or_append_last_user_message(session: &mut Session, content: String) -> usize {
     // An Inbox receipt owns its complete provider message. Never edit it or
     // search past it for an earlier assignment.
-    if let Some(index) = last_user_index(session).filter(|&i| {
+    if let Some(index) = session.last_user_message_index().filter(|&i| {
         let input = &session.messages[i];
         input.metadata_value("session_message").is_none()
             && !session
@@ -273,7 +262,7 @@ pub fn truncate_after_index(session: &mut Session, keep_last_index: usize) -> us
 }
 
 pub fn truncate_after_last_user(session: &mut Session) -> Result<usize, ChildSessionError> {
-    let Some(last_user_idx) = last_user_index(session) else {
+    let Some(last_user_idx) = session.last_user_message_index() else {
         return Err(ChildSessionError::Execution(
             "No user message found to retry from".to_string(),
         ));

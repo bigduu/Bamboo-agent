@@ -3,11 +3,11 @@
 //! This module provides the core agent execution loop that orchestrates LLM interactions,
 //! tool execution, and event streaming for conversational AI agents.
 
-use bamboo_agent_core::TokenUsage;
-use bamboo_agent_core::{AgentError, Session};
+use bamboo_agent_core::{AgentError, TokenUsage};
 
 pub(crate) mod auxiliary_budget;
 mod desktop;
+pub(crate) mod goal_dispatch;
 pub mod image_fallback;
 mod logging;
 mod loop_execution;
@@ -47,13 +47,7 @@ pub use bamboo_agent_core::PromptSnapshot;
 pub(crate) use loop_execution::run_agent_loop_with_config;
 pub use state_bridge::{refresh_turn_boundary_with_inbox, TurnBoundaryRefresh};
 
-pub fn read_prompt_snapshot(session: &Session) -> Option<PromptSnapshot> {
-    session_setup::read_prompt_snapshot(session)
-}
-
-pub fn refresh_prompt_snapshot(session: &mut Session) {
-    session_setup::refresh_prompt_snapshot(session)
-}
+pub use session_setup::{read_prompt_snapshot, refresh_prompt_snapshot};
 
 pub(super) fn to_event_token_usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
     let mut usage = TokenUsage {

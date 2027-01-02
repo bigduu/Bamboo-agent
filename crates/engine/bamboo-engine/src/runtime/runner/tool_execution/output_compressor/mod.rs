@@ -9,7 +9,10 @@ pub(crate) mod scenarios;
 pub(crate) mod tee;
 
 use super::per_call::ToolExecutionOutcome;
+use bamboo_agent_core::agent::tool_event_display::is_browser_tool_name;
 use bamboo_agent_core::tools::parse_tool_args_best_effort;
+use bamboo_domain::JsonFields;
+use scenarios::apply_light_compression;
 
 // ── Context Pressure ─────────────────────────────────────────────────────────
 
@@ -30,7 +33,7 @@ pub(crate) struct ContextPressure {
 /// - `Passthrough`: output is small enough to keep as-is
 /// - `Light`: ANSI strip + blank collapse + duplicate line collapse
 /// - `Standard`: scenario-aware semantic compression
-/// - `Aggressive`: Standard + tighter line limits
+/// - `Aggressive`: high token count, currently uses the same scenario limits
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompressionTier {
     Passthrough,
@@ -96,66 +99,6 @@ fn adjust_tier_for_pressure(
     }
 }
 
-/// Apply light-weight compression (ANSI strip + blank collapse + dedup).
-fn apply_light_compression(raw_result: &str) -> CompressionResult {
-    // For JSON Bash envelopes, apply to stdout/stderr separately
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => {
-            // Plain text
-            let clean = filters::strip_ansi(raw_result);
-            let collapsed = filters::collapse_blank_lines(&clean);
-            let deduped = filters::collapse_duplicate_lines(&collapsed, 3);
-            let was_compressed = deduped.len() != raw_result.len();
-            return CompressionResult {
-                compressed: deduped,
-                was_compressed,
-            };
-        }
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-    let collapsed_stdout = filters::collapse_blank_lines(&clean_stdout);
-    let collapsed_stderr = filters::collapse_blank_lines(&clean_stderr);
-    let deduped_stdout = filters::collapse_duplicate_lines(&collapsed_stdout, 3);
-    let deduped_stderr = filters::collapse_duplicate_lines(&collapsed_stderr, 3);
-
-    let was_compressed = deduped_stdout.len() != stdout.len()
-        || deduped_stderr.len() != stderr.len()
-        || clean_stdout.len() != stdout.len()
-        || clean_stderr.len() != stderr.len();
-
-    if !was_compressed {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    // Rebuild JSON
-    let mut obj = parsed.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(deduped_stdout),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(deduped_stderr),
-        );
-    }
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| raw_result.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
-}
-
 // ── Scenario Detection ──────────────────────────────────────────────────────
 
 /// High-level classification of a tool's output so the correct compression
@@ -216,7 +159,7 @@ fn detect_bash_scenario(args_json: &str) -> OutputScenario {
 fn extract_command(args_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(args_json)
         .ok()
-        .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(String::from))
+        .and_then(|v| v.str_field("command").map(String::from))
         .unwrap_or_default()
 }
 
@@ -363,6 +306,15 @@ pub(crate) struct CompressionResult {
     pub was_compressed: bool,
 }
 
+impl CompressionResult {
+    fn unchanged(raw: &str) -> Self {
+        Self {
+            compressed: raw.to_owned(),
+            was_compressed: false,
+        }
+    }
+}
+
 /// Terminal handles and final status are protocol fields. A global output cap
 /// may shrink captured text, but must never make the next poll impossible.
 pub(super) fn truncate_exec_session_output(
@@ -375,16 +327,13 @@ pub(super) fn truncate_exec_session_output(
     let mut payload = serde_json::from_str::<serde_json::Value>(raw_result).ok()?;
     let object = payload.as_object_mut()?;
     if !matches!(
-        object.get("status").and_then(serde_json::Value::as_str),
+        object.str_field("status"),
         Some("running" | "completed" | "killed" | "error")
     ) {
         return None;
     }
     let output = object.get("output")?.as_str()?.to_owned();
-    let prior_omitted = object
-        .get("output_omitted_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let prior_omitted = object.u64_field("output_omitted_bytes").unwrap_or(0);
     let page_offset = object
         .get("output_log")
         .and_then(|log| log.get("next_offset"))
@@ -416,10 +365,7 @@ pub(super) fn truncate_exec_session_output(
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
                 .fold(0_u64, |bytes, text| bytes.saturating_add(text.len() as u64));
-            let prior = object
-                .get("hook_feedback_omitted_bytes")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
+            let prior = object.u64_field("hook_feedback_omitted_bytes").unwrap_or(0);
             object.insert(
                 "hook_feedback_omitted_bytes".into(),
                 serde_json::json!(prior.saturating_add(omitted)),
@@ -475,11 +421,8 @@ fn compressed_text(
     text: &str,
     pressure: Option<&ContextPressure>,
 ) -> Option<String> {
-    let compressed = match adjust_tier_for_pressure(classify_tier(text), pressure) {
-        CompressionTier::Passthrough => return None,
-        CompressionTier::Light => apply_light_compression(text),
-        tier => compress_by_scenario(scenario, text, tier),
-    };
+    let tier = adjust_tier_for_pressure(classify_tier(text), pressure);
+    let compressed = compress_at_tier(scenario, text, tier)?;
     compressed.was_compressed.then_some(compressed.compressed)
 }
 
@@ -554,11 +497,7 @@ pub(super) async fn finish_compression(
         .unwrap_or(tool_name);
     let reads_history_slice = outcome.portable_tool.as_ref().is_some_and(|tool| {
         tool.execution_name() == "session_history_current"
-            && tool
-                .input()
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                == Some("read_slice")
+            && tool.input().str_field("action") == Some("read_slice")
     });
     let exec_session = matches!(execution_name, "exec_command" | "write_stdin");
     let result = match outcome.result {
@@ -601,12 +540,8 @@ pub(super) async fn finish_compression(
                 let unavailable = serde_json::from_str::<serde_json::Value>(&result.result)
                     .ok()
                     .is_some_and(|payload| {
-                        payload.get("action").and_then(serde_json::Value::as_str)
-                            == Some("read_slice")
-                            && payload
-                                .get("available")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(false)
+                        payload.str_field("action") == Some("read_slice")
+                            && payload.bool_field("available") == Some(false)
                     });
                 let (error, retry) = if unavailable {
                     ("message_unavailable", "Message unavailable.")
@@ -645,10 +580,7 @@ pub(super) async fn finish_compression(
                 && serde_json::from_str::<serde_json::Value>(&result.result)
                     .ok()
                     .is_some_and(|payload| {
-                        matches!(
-                            payload.get("view").and_then(serde_json::Value::as_str),
-                            Some("message" | "result")
-                        )
+                        matches!(payload.str_field("view"), Some("message" | "result"))
                     });
             if subagent_content_page {
                 // Never return a successful page whose cursor advances past
@@ -671,26 +603,13 @@ pub(super) async fn finish_compression(
                     return outcome;
                 }
             }
-            let browser_download = tool_name
-                .trim()
-                .rsplit("::")
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
-                && parse_tool_args_best_effort(args_json)
-                    .0
-                    .get("action")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("download");
+            let browser_download = is_browser_tool_name(tool_name)
+                && parse_tool_args_best_effort(args_json).0.str_field("action") == Some("download");
             if result.success
                 && browser_download
                 && serde_json::from_str::<serde_json::Value>(&result.result)
                     .ok()
-                    .is_some_and(|payload| {
-                        payload
-                            .get("data_base64")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some()
-                    })
+                    .is_some_and(|payload| payload.str_field("data_base64").is_some())
             {
                 // A generic textual truncation corrupts the Base64 and can
                 // leave a successful download with invalid JSON. The bytes
@@ -882,26 +801,26 @@ fn find_suffix_within_tokens(
     counter.truncate_to_token_suffix(text, max_tokens)
 }
 
-/// Dispatch to the appropriate scenario compressor.
-fn compress_by_scenario(
+// Standard and Aggressive have the same scenario limits.
+fn compress_at_tier(
     scenario: OutputScenario,
-    raw_result: &str,
+    raw: &str,
     tier: CompressionTier,
-) -> CompressionResult {
-    match scenario {
-        OutputScenario::BashTest => scenarios::bash_test::compress(raw_result, tier),
-        OutputScenario::BashBuild => scenarios::bash_build::compress(raw_result, tier),
-        OutputScenario::BashGit => scenarios::bash_git::compress(raw_result, tier),
-        OutputScenario::BashPackage => scenarios::bash_package::compress(raw_result, tier),
-        OutputScenario::BashGeneric => scenarios::bash_generic::compress(raw_result, tier),
-        OutputScenario::ReadCode => scenarios::read_code::compress(raw_result, tier),
-        OutputScenario::GrepResults => scenarios::grep_results::compress(raw_result, tier),
-        OutputScenario::WebFetchHtml => scenarios::web_fetch::compress(raw_result, tier),
-        OutputScenario::PassThrough => CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        },
-    }
+) -> Option<CompressionResult> {
+    use OutputScenario::*;
+    Some(match (tier, scenario) {
+        (CompressionTier::Passthrough, _) => return None,
+        (CompressionTier::Light, _) => apply_light_compression(raw),
+        (_, BashTest) => scenarios::bash_test::compress(raw),
+        (_, BashBuild) => scenarios::bash_build::compress(raw),
+        (_, BashGit) => scenarios::bash_git::compress(raw),
+        (_, BashPackage) => scenarios::bash_package::compress(raw),
+        (_, BashGeneric) => scenarios::bash_generic::compress(raw),
+        (_, ReadCode) => scenarios::read_code::compress(raw),
+        (_, GrepResults) => scenarios::grep_results::compress(raw),
+        (_, WebFetchHtml) => scenarios::web_fetch::compress(raw),
+        (_, PassThrough) => return None,
+    })
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_http::TestApp as _;
 use actix_web::{http::StatusCode, test, web, App};
-use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor, ToolResult};
 use bamboo_agent_core::Session;
 use bamboo_engine::WorkflowRunRepository;
 use bamboo_infrastructure::test_support::within_secs;

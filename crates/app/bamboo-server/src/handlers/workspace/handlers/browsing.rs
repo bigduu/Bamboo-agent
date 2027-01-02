@@ -94,8 +94,7 @@ pub async fn browse_folder(
                 name: path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| display(path)),
+                    .map_or_else(|| display(path), str::to_owned),
                 path: display(path),
             })
             .collect();

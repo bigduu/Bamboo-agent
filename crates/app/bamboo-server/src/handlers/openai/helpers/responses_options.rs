@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -9,7 +10,7 @@ pub(in crate::handlers::openai) fn has_responses_prompt_cache_breakpoint(value: 
         Value::Array(values) => values.iter().any(has_responses_prompt_cache_breakpoint),
         Value::Object(object) => {
             let supported_block = matches!(
-                object.get("type").and_then(Value::as_str),
+                object.str_field("type"),
                 Some("input_text" | "input_image" | "input_file")
             );
             supported_block && object.contains_key("prompt_cache_breakpoint")
@@ -22,13 +23,8 @@ pub(in crate::handlers::openai) fn has_responses_prompt_cache_breakpoint(value: 
 fn parse_reasoning_summary(parameters: &HashMap<String, Value>) -> Option<String> {
     parameters
         .get("reasoning")
-        .and_then(|value| value.get("summary"))
-        .and_then(|value| value.as_str())
-        .or_else(|| {
-            parameters
-                .get("reasoning_summary")
-                .and_then(|value| value.as_str())
-        })
+        .and_then(|value| value.str_field("summary"))
+        .or_else(|| parameters.str_field("reasoning_summary"))
         .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
@@ -48,17 +44,12 @@ fn parse_include(parameters: &HashMap<String, Value>) -> Option<Vec<String>> {
         }
     }
 
-    if values.is_empty() {
-        None
-    } else {
-        Some(values)
-    }
+    (!values.is_empty()).then_some(values)
 }
 
 fn parse_truncation(parameters: &HashMap<String, Value>) -> Option<String> {
     let raw = parameters
-        .get("truncation")
-        .and_then(|value| value.as_str())
+        .str_field("truncation")
         .and_then(bamboo_domain::trim_nonempty)?;
     let normalized = raw.to_ascii_lowercase();
     match normalized.as_str() {
@@ -70,13 +61,8 @@ fn parse_truncation(parameters: &HashMap<String, Value>) -> Option<String> {
 fn parse_text_verbosity(parameters: &HashMap<String, Value>) -> Option<String> {
     let raw = parameters
         .get("text")
-        .and_then(|value| value.get("verbosity"))
-        .and_then(|value| value.as_str())
-        .or_else(|| {
-            parameters
-                .get("text_verbosity")
-                .and_then(|value| value.as_str())
-        })
+        .and_then(|value| value.str_field("verbosity"))
+        .or_else(|| parameters.str_field("text_verbosity"))
         .and_then(bamboo_domain::trim_nonempty)?;
 
     let normalized = raw.to_ascii_lowercase();
@@ -104,16 +90,14 @@ pub(crate) fn parse_responses_request_options(
     ResponsesRequestOptions {
         reasoning_summary: parse_reasoning_summary(parameters),
         include,
-        store: parameters.get("store").and_then(|value| value.as_bool()),
+        store: parameters.bool_field("store"),
         previous_response_id: parameters
-            .get("previous_response_id")
-            .and_then(|value| value.as_str())
+            .str_field("previous_response_id")
             .and_then(bamboo_domain::trim_nonempty_owned),
         truncation: parse_truncation(parameters),
         text_verbosity,
         prompt_cache_key: parameters
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
+            .str_field("prompt_cache_key")
             .and_then(bamboo_domain::trim_nonempty_owned),
         prompt_cache_options: parameters
             .get("prompt_cache_options")

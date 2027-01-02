@@ -15,7 +15,10 @@ use crate::runtime::context::{
     TASK_LIST_END_MARKER, TASK_LIST_START_MARKER, TOOL_GUIDE_END_MARKER, TOOL_GUIDE_START_MARKER,
     WORKSPACE_CONTEXT_END_MARKER, WORKSPACE_CONTEXT_START_MARKER,
 };
-use bamboo_agent_core::{parse_prompt_external_memory_sections, Session};
+use crate::runtime::runner::session_setup::prompt_setup::{
+    first_system_prompt, set_snapshot_memory,
+};
+use bamboo_agent_core::Session;
 use bamboo_domain::{
     types::PromptSnapshot, LEGACY_TODO_LIST_END_MARKER, LEGACY_TODO_LIST_START_MARKER,
 };
@@ -55,7 +58,6 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
         EXTERNAL_MEMORY_START_MARKER,
         EXTERNAL_MEMORY_END_MARKER,
     );
-    let external_memory_parts = parse_prompt_external_memory_sections(external_memory.as_deref());
     let task_list = extract_wrapped_section(
         &effective_system_prompt,
         TASK_LIST_START_MARKER,
@@ -70,13 +72,23 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
     });
 
     let prompt_without_generated_sections = strip_generated_sections(&effective_system_prompt);
-    let (prompt_without_project, project_context) =
-        split_project_context(&prompt_without_generated_sections);
+    let (prompt_without_project, project_context) = split_context(
+        &prompt_without_generated_sections,
+        PROJECT_CONTEXT_START_MARKER,
+        PROJECT_CONTEXT_END_MARKER,
+    );
     let (prompt_without_workspace, workspace_from_prompt) =
         split_workspace_context(&prompt_without_project);
-    let (prompt_without_instruction, instruction_from_prompt) =
-        split_instruction_context(&prompt_without_workspace);
-    let (prompt_without_env, env_context) = split_env_context(&prompt_without_instruction);
+    let (prompt_without_instruction, instruction_from_prompt) = split_context(
+        &prompt_without_workspace,
+        INSTRUCTION_CONTEXT_START_MARKER,
+        INSTRUCTION_CONTEXT_END_MARKER,
+    );
+    let (prompt_without_env, env_context) = split_context(
+        &prompt_without_instruction,
+        ENV_CONTEXT_START_MARKER,
+        ENV_CONTEXT_END_MARKER,
+    );
 
     let base_system_prompt = metadata_value(session, "base_system_prompt").unwrap_or_else(|| {
         let derived = prompt_without_env.trim();
@@ -87,16 +99,10 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
         }
     });
 
-    let enhancement_prompt = session
-        .enhance_prompt()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    let enhancement_prompt = bamboo_domain::trim_optional_string(session.enhance_prompt())
         .or_else(|| derive_enhancement_prompt_legacy(&base_system_prompt, &prompt_without_env));
 
-    let workspace_path_meta = session
-        .workspace_path_meta()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let workspace_path_meta = bamboo_domain::trim_optional_string(session.workspace_path_meta());
 
     let workspace_context = workspace_path_meta
         .as_deref()
@@ -110,7 +116,7 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
         })
         .or(instruction_from_prompt);
 
-    PromptSnapshot {
+    let mut snapshot = PromptSnapshot {
         base_system_prompt,
         enhancement_prompt,
         project_context,
@@ -119,17 +125,12 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
         env_context,
         skill_context,
         tool_guide_context,
-        dream_notebook: external_memory_parts.dream_notebook,
-        session_memory_note: external_memory_parts.session_memory_note,
-        project_memory_index: external_memory_parts.project_memory_index,
-        relevant_durable_memories: external_memory_parts.relevant_durable_memories,
-        project_dream: external_memory_parts.project_dream,
-        global_dream_fallback: external_memory_parts.global_dream_fallback,
-        prompt_memory_observability: None,
-        external_memory,
         task_list,
         effective_system_prompt,
-    }
+        ..PromptSnapshot::default()
+    };
+    set_snapshot_memory(&mut snapshot, external_memory);
+    snapshot
 }
 
 // ---------------------------------------------------------------------------
@@ -137,39 +138,22 @@ pub fn build_system_prompt_snapshot(session: &Session, default_prompt: &str) -> 
 // ---------------------------------------------------------------------------
 
 fn resolve_effective_system_prompt(session: &Session, default_prompt: &str) -> String {
-    use bamboo_agent_core::Role;
-
-    let system_message = session
-        .messages
-        .iter()
-        .find(|message| matches!(message.role, Role::System))
-        .map(|message| message.content.trim().to_string())
-        .filter(|content| !content.is_empty());
-
-    system_message
+    first_system_prompt(session)
+        .and_then(bamboo_domain::trim_nonempty_owned)
         .or_else(|| metadata_value(session, "base_system_prompt"))
         .unwrap_or_else(|| default_prompt.to_string())
 }
 
 fn metadata_value(session: &Session, key: &str) -> Option<String> {
     session
-        .metadata
-        .get(key)
-        .map(String::as_str)
+        .raw_metadata(key)
         .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn extract_wrapped_section(prompt: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let start_idx = prompt.find(start_marker)?;
-    let section_start = start_idx + start_marker.len();
-    let end_rel_idx = prompt[section_start..].find(end_marker)?;
-    let end_idx = section_start + end_rel_idx;
-    let section = prompt[section_start..end_idx].trim();
-    if section.is_empty() {
-        None
-    } else {
-        Some(section.to_string())
-    }
+    let (_, rest) = prompt.split_once(start_marker)?;
+    let (section, _) = rest.split_once(end_marker)?;
+    bamboo_domain::trim_nonempty_owned(section)
 }
 
 fn strip_generated_sections(prompt: &str) -> String {
@@ -214,49 +198,16 @@ fn split_workspace_context(prompt: &str) -> (String, Option<String>) {
     split_legacy_workspace_context(prompt)
 }
 
-fn split_project_context(prompt: &str) -> (String, Option<String>) {
-    let project_context = extract_wrapped_section(
-        prompt,
-        PROJECT_CONTEXT_START_MARKER,
-        PROJECT_CONTEXT_END_MARKER,
-    );
-    if project_context.is_some() {
-        let stripped = strip_wrapped_sections(
-            prompt,
-            PROJECT_CONTEXT_START_MARKER,
-            PROJECT_CONTEXT_END_MARKER,
-        );
-        return (stripped.trim().to_string(), project_context);
-    }
-    (prompt.trim().to_string(), None)
-}
-
-fn split_instruction_context(prompt: &str) -> (String, Option<String>) {
-    let instruction_context = extract_wrapped_section(
-        prompt,
-        INSTRUCTION_CONTEXT_START_MARKER,
-        INSTRUCTION_CONTEXT_END_MARKER,
-    );
-    if instruction_context.is_some() {
-        let stripped = strip_wrapped_sections(
-            prompt,
-            INSTRUCTION_CONTEXT_START_MARKER,
-            INSTRUCTION_CONTEXT_END_MARKER,
-        );
-        return (stripped.trim().to_string(), instruction_context);
-    }
-    (prompt.trim().to_string(), None)
-}
-
-fn split_env_context(prompt: &str) -> (String, Option<String>) {
-    let env_context =
-        extract_wrapped_section(prompt, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER);
-    if env_context.is_some() {
-        let stripped =
-            strip_wrapped_sections(prompt, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER);
-        return (stripped.trim().to_string(), env_context);
-    }
-    (prompt.trim().to_string(), None)
+fn split_context(prompt: &str, start: &str, end: &str) -> (String, Option<String>) {
+    let Some(section) = extract_wrapped_section(prompt, start, end) else {
+        return (prompt.trim().to_string(), None);
+    };
+    (
+        strip_wrapped_sections(prompt, start, end)
+            .trim()
+            .to_string(),
+        Some(section),
+    )
 }
 
 fn split_legacy_workspace_context(prompt: &str) -> (String, Option<String>) {

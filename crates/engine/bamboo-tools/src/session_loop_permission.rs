@@ -36,13 +36,11 @@ pub async fn with_framework_session_loop_permission<F, T>(
 where
     F: Future<Output = Result<T, ToolError>>,
 {
-    if execution_contract != Some(SESSION_LOOP_EXECUTION_CONTRACT)
-        || !is_session_loop_mutation(args)
-    {
-        return Err(ToolError::execution(
-            "Current-session loop permission owner unavailable",
-        ));
-    }
+    ToolError::fail_if(
+        execution_contract != Some(SESSION_LOOP_EXECUTION_CONTRACT)
+            || !is_session_loop_mutation(args),
+        "Current-session loop permission owner unavailable",
+    )?;
     SELECTED_LOOP
         .scope(
             SelectedLoop {
@@ -52,11 +50,10 @@ where
             },
             async {
                 let result = check.await?;
-                if !SELECTED_LOOP.with(|selection| selection.evaluated.load(Ordering::SeqCst)) {
-                    return Err(ToolError::execution(
-                        "Current-session loop requires the Host permission policy",
-                    ));
-                }
+                ToolError::fail_if(
+                    !SELECTED_LOOP.with(|selection| selection.evaluated.load(Ordering::SeqCst)),
+                    "Current-session loop requires the Host permission policy",
+                )?;
                 Ok(result)
             },
         )

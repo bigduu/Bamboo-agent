@@ -96,14 +96,35 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         list.session_id.clone_from(&session.id);
         (list, feedback)
     });
-    let (task_list, feedback) = match candidate {
+    let (mut task_list, feedback) = match candidate {
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
+    };
+    use crate::runtime::runner::goal_dispatch;
+    use bamboo_orchestration::managed_session::goal;
+    if !goal_dispatch::validate(session, &args, &task_list, tool_call) {
+        return Some(ToolResult::text(false, goal_dispatch::INVALID_PLAN));
+    }
+    let reopened = match (
+        args["updates"].as_array(),
+        tracked_plan.as_ref().or(existing_task_list),
+    ) {
+        (Some(updates), Some(before)) if !revision && goal::active(session) => {
+            goal::invalidate(before, &mut task_list, updates)
+        }
+        _ => Vec::new(),
     };
     if let Err(error) = crate::runtime::runner::task_lifecycle::validate_task_progress(&task_list) {
         return Some(ToolResult::text(false, error));
     }
     if status_update {
+        if !revision {
+            if let Err(error) =
+                goal_dispatch::validate_review(session, config, tool_call, &task_list).await
+            {
+                return Some(ToolResult::text(false, error));
+            }
+        }
         let outcome = apply_status_updates(
             config,
             session,
@@ -120,7 +141,11 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
                 "Replanned {total} steps. Current version {}.",
                 session.task_list_version_meta().unwrap_or_default()
             ),
-            Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
+            Ok(_) if !reopened.is_empty() => format!(
+                "Task updates saved. Recheck invalidated dependents before accepting them. {}",
+                serde_json::json!(reopened)
+            ),
+            Ok(total) => goal_dispatch::status_receipt(session, tool_call, total),
             Err(message) => message,
         };
         return Some(resolved);
@@ -160,11 +185,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     if let Some(persistence) = &config.persistence {
         if let Err(error) = persistence.save_task_plan(session).await {
             tracing::warn!(%session_id, %error, "failed to save Task control plane");
-            crate::session_repository::replace_task_control_plane(
-                session,
-                previous_plan,
-                previous_version,
-            );
+            session.replace_task_control_plane(previous_plan, previous_version);
             session.updated_at = previous_updated_at;
             return Some(ToolResult::text(
                 false,
@@ -190,13 +211,19 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         reinitialize_task_context(task_context, session, session_id, false);
     }
     // A saved list may have generated or reused IDs. Return its actual references.
-    let receipt = feedback.receipt(session.task_list.as_ref()?)?;
+    let plan = session.task_list.as_ref()?;
+    let receipt = goal_dispatch::creation_receipt(
+        tool_call,
+        plan,
+        feedback.receipt(plan),
+        args.get("dispatch").is_some() && config.persistence.is_some(),
+    )?;
     let mut resolved = result.clone();
     resolved.result = format!("{}\n{receipt}", resolved.result);
     Some(resolved)
 }
 
-async fn apply_status_updates(
+pub(in crate::runtime::runner) async fn apply_status_updates(
     config: &AgentLoopConfig,
     session: &mut Session,
     task_list: TaskList,

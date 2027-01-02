@@ -19,6 +19,7 @@ struct State {
     successes: usize,
     fail_opens: usize,
     panic_round: Option<String>,
+    decision_read: Option<(tokio::sync::oneshot::Sender<()>, mpsc::Receiver<()>)>,
     pause: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
@@ -64,6 +65,14 @@ impl Probe {
     }
     pub(super) fn panic_after_round_update(&self, round: &str) {
         self.0.lock().unwrap().panic_round = Some(round.into());
+    }
+    pub(super) fn pause_after_decision_read(
+        &self,
+    ) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        self.0.lock().unwrap().decision_read = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
     }
     pub(super) fn pause_after(&self, successes: usize) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -136,6 +145,15 @@ pub(super) fn after_round_update(connection: &Connection, round_id: &str) {
         }
     });
     assert!(!panic_now, "injected panic after metrics child update");
+}
+
+pub(super) fn after_decision_read(connection: &Connection) {
+    let pause =
+        for_connection(connection).and_then(|probe| probe.0.lock().unwrap().decision_read.take());
+    if let Some((entered, release)) = pause {
+        entered.send(()).unwrap();
+        release.recv().unwrap();
+    }
 }
 
 pub(super) fn after_item(connection: &Connection) {

@@ -353,6 +353,16 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 "ordinary Child can delegate"
             );
         }
+        // This fixture deliberately omits an assignment brief. Even a
+        // delegating Worker cannot offer the Root-only field to its children.
+        assert!(!tool_names.contains("read_assignment_brief"));
+        for tool in body["tools"].as_array().unwrap() {
+            if tool["function"]["name"] == "SubAgent" {
+                assert!(tool["function"]["parameters"]["properties"]
+                    .get("shared_brief")
+                    .is_none());
+            }
+        }
         for physical in ["ask_agent", "deploy_agent", "cluster"] {
             assert!(!tool_names.contains(physical), "Child model saw {physical}");
         }
@@ -579,7 +589,32 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 let properties = schema["function"]["parameters"]["properties"]
                     .as_object()
                     .unwrap();
-                assert_eq!(properties.len(), 10);
+                let expected = [
+                    "intent",
+                    "max_total_secs",
+                    "message",
+                    "model",
+                    "reasoning_effort",
+                    "reply_to",
+                    "role",
+                    "shared_brief",
+                    "target",
+                    "until",
+                    "write_paths",
+                ];
+                assert_eq!(
+                    properties
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    std::collections::BTreeSet::from(expected),
+                );
+                let brief = &properties["shared_brief"];
+                assert_eq!(brief["type"], "object");
+                assert_eq!(brief["additionalProperties"], false);
+                assert_eq!(brief["required"], json!(["title", "text"]));
+                assert_eq!(brief["properties"]["title"]["maxLength"], 80);
+                assert_eq!(brief["properties"]["text"]["maxLength"], 4096);
                 assert_eq!(properties["max_total_secs"]["type"], "integer");
                 assert_eq!(properties["until"]["type"], "object");
                 assert_eq!(properties["write_paths"]["type"], "array");
@@ -1024,9 +1059,17 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         .iter()
         .find(|m| m.role == Role::User)
         .unwrap();
-    assert_eq!(opening.content.matches("compact-marker.txt").count(), 1);
+    assert_eq!(opening.content, TASK);
+    assert_eq!(child.metadata["child.chat_opening"], "v3");
+    let packet = bamboo_domain::ChildContextBinding::from_session(&child).unwrap();
+    assert_eq!(packet.is_some(), role.is_some());
+    if let Some(packet) = packet {
+        assert_eq!(packet.payload.required_assignment, TASK);
+        assert_eq!(opening.id, packet.assignment_message().id);
+        assert!(opening.never_compress);
+    }
     let system = &child.metadata["base_system_prompt"];
-    assert_eq!(system.matches("subagent-chat.v2").count(), 1);
+    assert_eq!(system.matches("subagent-chat.v3").count(), 1);
     assert_eq!(system.contains("SubAgent.create"), role.is_none());
     if let Some(role) = role {
         let binding: Value =
@@ -1098,76 +1141,13 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         })
         .sum();
     assert_eq!(mentions, 1, "one task across the complete first request");
-    let matched = requests
-        .iter()
-        .filter(|r| r["model"] == "compact-child")
-        .any(|r| {
-            r["messages"].as_array().unwrap().iter().any(|m| {
-                m["content"].as_str().is_some_and(|content| {
-                    if role.is_some() {
-                        content.matches("<task-brief>").count() == 1
-                            && content.matches("</task-brief>").count() == 1
-                            && content
-                                .split_once("<task-brief>")
-                                .and_then(|(_, tail)| tail.split_once("</task-brief>"))
-                                .and_then(|(payload, _)| {
-                                    serde_json::from_str::<Value>(payload).ok()
-                                })
-                                .is_some_and(|packet| {
-                                    packet["task_brief"] == TASK
-                                        && packet["objective"].as_str().is_some_and(|objective| {
-                                            !objective.trim().is_empty() && objective != TASK
-                                        })
-                                })
-                    } else {
-                        content.contains(TASK)
-                    }
-                })
-            })
-        });
-    if !matched {
-        // Only fixture-authored User bodies, never full requests/config/secrets.
-        let mut users: Vec<_> = requests
-            .iter()
-            .filter(|r| r["model"] == "compact-child")
-            .flat_map(|r| r["messages"].as_array().unwrap())
-            .filter(|m| m["role"] == "user")
-            .map(|m| {
-                let shape = if m["content"].is_string() {
-                    "string"
-                } else {
-                    "other"
-                };
-                let content = m["content"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| m["content"].to_string());
-                let task =
-                    content.contains("compact-marker.txt") || content.contains("<task-brief>");
-                (task, shape, content)
-            })
-            .collect();
-        users.sort_by_key(|(task, _, _)| !task);
-        const HEADER: &str = "actual compact-child User wire (bounded): ";
-        let mut diagnostic = String::new();
-        for (task, shape, content) in users {
-            let prefix: String = content.chars().take(if task { 4096 } else { 80 }).collect();
-            let line = format!(
-                "\nrole=user shape={shape} bytes={} content={prefix}",
-                content.len()
-            );
-            for ch in line.chars() {
-                if diagnostic.len() + ch.len_utf8() + HEADER.len() + 1 > 8192 {
-                    break;
-                }
-                diagnostic.push(ch);
-            }
-        }
-        eprintln!("{HEADER}{diagnostic}");
-    }
     assert!(
-        matched,
-        "actual child provider must receive the complete task"
+        initial_request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"].as_str() == Some(TASK)),
+        "the first provider request must preserve the original task byte for byte"
     );
     for message in parent
         .messages

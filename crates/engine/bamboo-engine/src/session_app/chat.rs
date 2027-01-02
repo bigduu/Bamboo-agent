@@ -2,6 +2,7 @@
 
 use crate::context::build_env_prompt_context;
 use crate::runner::refresh_prompt_snapshot;
+use crate::runtime::runner::session_setup::prompt_setup::first_system_prompt;
 use bamboo_agent_core::{Role, Session};
 use bamboo_config::paths::path_to_display_string;
 use bamboo_domain::Message;
@@ -162,8 +163,8 @@ pub fn prepare_chat_turn_from_authoritative_session_with_workspace_policy(
         | crate::project_context::SessionProjectIdentity::Unassigned => {}
     }
     crate::runtime::runner::session_setup::migrate_legacy_workspace_prompt(&mut session);
-    session.metadata.insert(
-        SESSION_START_SOURCE_METADATA_KEY.to_string(),
+    session.set_raw_metadata(
+        SESSION_START_SOURCE_METADATA_KEY,
         session_start_source.to_string(),
     );
     if session_start_source == "startup" {
@@ -245,8 +246,8 @@ pub fn prepare_chat_turn_from_authoritative_session_with_workspace_policy(
         }
     }
     if let Some(opted_in) = input.orchestration_opt_in {
-        session.metadata.insert(
-            WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY,
             opted_in.to_string(),
         );
     }
@@ -258,20 +259,17 @@ pub fn prepare_chat_turn_from_authoritative_session_with_workspace_policy(
         workspace_path.as_deref(),
     );
 
-    session.metadata.insert(
-        PROMPT_COMPOSER_VERSION_KEY.to_string(),
+    session.set_raw_metadata(
+        PROMPT_COMPOSER_VERSION_KEY,
         prompt_profile.version.to_string(),
     );
-    session.metadata.insert(
-        PROMPT_FINGERPRINT_KEY.to_string(),
-        prompt_profile.fingerprint.clone(),
-    );
-    session.metadata.insert(
-        PROMPT_COMPONENT_FLAGS_KEY.to_string(),
+    session.set_raw_metadata(PROMPT_FINGERPRINT_KEY, prompt_profile.fingerprint.clone());
+    session.set_raw_metadata(
+        PROMPT_COMPONENT_FLAGS_KEY,
         prompt_profile.component_flags_value(),
     );
-    session.metadata.insert(
-        PROMPT_COMPONENT_LENGTHS_KEY.to_string(),
+    session.set_raw_metadata(
+        PROMPT_COMPONENT_LENGTHS_KEY,
         prompt_profile.component_lengths_value(),
     );
 
@@ -333,33 +331,19 @@ pub fn resolve_base_prompt(
         .map(ToString::to_string)
         .or_else(|| {
             session
-                .metadata
-                .get(BASE_SYSTEM_PROMPT_KEY)
-                .map(String::as_str)
+                .raw_metadata(BASE_SYSTEM_PROMPT_KEY)
                 .and_then(bamboo_domain::trim_nonempty_owned)
         })
-        .or_else(|| {
-            session
-                .messages
-                .iter()
-                .find(|message| matches!(message.role, Role::System))
-                .map(|message| message.content.trim().to_string())
-                .filter(|value| !value.is_empty())
-        })
+        .or_else(|| first_system_prompt(session).and_then(bamboo_domain::trim_nonempty_owned))
         .unwrap_or_else(|| {
-            let trimmed = global_default_template.trim();
-            if trimmed.is_empty() {
-                builtin_fallback.to_string()
-            } else {
-                trimmed.to_string()
-            }
+            bamboo_domain::trim_nonempty(global_default_template)
+                .unwrap_or(builtin_fallback)
+                .to_owned()
         });
     let resolved =
         crate::runtime::runner::session_setup::prompt_setup::normalize_base_prompt(&resolved);
 
-    session
-        .metadata
-        .insert(BASE_SYSTEM_PROMPT_KEY.to_string(), resolved.clone());
+    session.set_raw_metadata(BASE_SYSTEM_PROMPT_KEY, resolved.clone());
     resolved
 }
 
@@ -420,10 +404,7 @@ fn resolve_workspace_path_with_default(
         (
             Some(workspace),
             crate::project_context::WorkspaceSource::from_metadata(
-                session
-                    .metadata
-                    .get(crate::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                    .map(String::as_str),
+                session.raw_metadata(crate::project_context::WORKSPACE_SOURCE_METADATA_KEY),
             ),
             false,
         )
@@ -446,13 +427,13 @@ fn resolve_workspace_path_with_default(
         // would see no metadata and independently pick a different global
         // fallback.
         session.set_workspace_path_meta(workspace.clone());
-        session.metadata.insert(
-            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
             source.as_str().to_string(),
         );
         if binding_reset {
-            session.metadata.insert(
-                crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY,
                 crate::project_context::WorkspaceBindingStatus::Unregistered
                     .as_str()
                     .to_string(),
@@ -536,13 +517,10 @@ pub fn resolve_workflow_selection(
                     .to_string(),
             ));
         }
-        let previous = session
-            .metadata
-            .get(WORKFLOW_SELECTION_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<WorkflowSelection>(raw).ok());
+        let previous = session.metadata_json::<WorkflowSelection>(WORKFLOW_SELECTION_METADATA_KEY);
         let selection_changed = previous.as_ref() != Some(selection);
-        session.metadata.insert(
-            WORKFLOW_SELECTION_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            WORKFLOW_SELECTION_METADATA_KEY,
             serde_json::to_string(selection).map_err(|_| {
                 ChatError::InvalidWorkflowSelection("selection cannot be serialized".to_string())
             })?,
@@ -570,14 +548,11 @@ pub fn resolve_workflow_selection(
     // Keep its visible selected id aligned with the retained immutable
     // snapshot; only an explicit replacement/deactivation may cancel it.
     if let Some(pending) = session
-        .metadata
-        .get(WORKFLOW_SELECTION_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<WorkflowSelection>(raw).ok())
+        .metadata_json::<WorkflowSelection>(WORKFLOW_SELECTION_METADATA_KEY)
         .filter(|_| {
             session
-                .metadata
-                .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-                .is_some_and(|source| source == "explicit")
+                .raw_metadata(bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY)
+                == Some("explicit")
                 && session.metadata.contains_key(
                     bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
                 )
@@ -588,9 +563,7 @@ pub fn resolve_workflow_selection(
     }
 
     if let Some(active) = session
-        .metadata
-        .get(ACTIVE_WORKFLOW_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<ActiveWorkflow>(raw).ok())
+        .metadata_json::<ActiveWorkflow>(ACTIVE_WORKFLOW_METADATA_KEY)
         .filter(|active| active.status == WorkflowActivationStatus::Active)
     {
         persist_selected_skill_ids_metadata(session, Some(&[active.id]));
@@ -605,13 +578,11 @@ pub fn resolve_workflow_selection(
 
 fn deactivate_active_workflow(session: &mut Session) {
     if let Some(active) = session
-        .metadata
-        .get(ACTIVE_WORKFLOW_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<ActiveWorkflow>(raw).ok())
+        .metadata_json::<ActiveWorkflow>(ACTIVE_WORKFLOW_METADATA_KEY)
         .filter(|active| active.status == WorkflowActivationStatus::Active)
     {
-        session.metadata.insert(
-            WORKFLOW_ACTIVATION_EVENT_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            WORKFLOW_ACTIVATION_EVENT_METADATA_KEY,
             serde_json::json!({
                 "type": "workflow.deactivated",
                 "workflow_id": active.id,
@@ -638,15 +609,11 @@ pub fn clear_skill_runtime_state(session: &mut Session) {
 /// would widen the Native execution ceiling. No new snapshot format is required.
 pub fn clear_workflow_authority_for_resource_scope_change(session: &mut Session) {
     let identity = session
-        .metadata
-        .get(ACTIVE_WORKFLOW_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<ActiveWorkflow>(raw).ok())
+        .metadata_json::<ActiveWorkflow>(ACTIVE_WORKFLOW_METADATA_KEY)
         .map(|active| (active.id, active.revision))
         .or_else(|| {
             session
-                .metadata
-                .get(WORKFLOW_SELECTION_METADATA_KEY)
-                .and_then(|raw| serde_json::from_str::<WorkflowSelection>(raw).ok())
+                .metadata_json::<WorkflowSelection>(WORKFLOW_SELECTION_METADATA_KEY)
                 .map(|selection| (selection.id, selection.revision))
         });
     session.metadata.retain(|key, _| {
@@ -664,8 +631,8 @@ pub fn clear_workflow_authority_for_resource_scope_change(session: &mut Session)
             )
     });
     if let Some((workflow_id, revision)) = identity {
-        session.metadata.insert(
-            WORKFLOW_ACTIVATION_EVENT_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            WORKFLOW_ACTIVATION_EVENT_METADATA_KEY,
             serde_json::json!({
                 "type": "workflow.deactivated",
                 "workflow_id": workflow_id,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use bamboo_domain::session::{inbox::PACED_LOOP_INSTRUCTION, PACED_LOOP_METADATA_KEY};
 use bamboo_domain::{
     is_matching_session_message, ActorDirectoryPort, ActorLogicalState, AgentStatusState, Session,
-    SessionInboxPort, SessionKind, SessionMessageEnvelope, SessionMessageId, Storage,
+    SessionInboxPort, SessionMessageEnvelope, SessionMessageId, Storage,
 };
 use bamboo_engine::{ChildCompletionCoordinator, SessionCache};
 use bamboo_storage::{LockedSessionStore, SessionStoreV2};
@@ -327,8 +327,7 @@ fn validate_start(interval_seconds: u64, prompt: &str) -> Result<(), PacedLoopEr
 }
 
 pub(crate) fn supported_root(session: &Session) -> bool {
-    session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+    session.has_ordinary_root_authority()
         && session.parent_session_id.is_none()
         && !session
             .metadata

@@ -71,9 +71,7 @@ pub fn reserve_retry(
     }
     record.attempts += 1;
     record.next_attempt_at_ms = now_ms.saturating_add(delay_ms as i64);
-    session
-        .metadata
-        .insert(KEY.into(), serde_json::to_string(&record).ok()?);
+    session.set_raw_metadata(KEY, serde_json::to_string(&record).ok()?);
     Some(delay_ms)
 }
 

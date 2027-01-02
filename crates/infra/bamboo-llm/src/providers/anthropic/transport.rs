@@ -6,6 +6,7 @@ use super::{
 };
 use crate::provider::{required_tool_from_options, LLMError, LLMRequestOptions, LLMStream, Result};
 use crate::providers::common::{log_identity, request_overrides};
+use bamboo_domain::JsonFields;
 use bamboo_domain::{ReasoningEffort, DEFAULT_REASONING_EFFORT};
 use serde_json::{json, Value};
 
@@ -18,8 +19,7 @@ pub(super) fn remove_legacy_thinking_budget(
     };
     let had_legacy_budget = fields.remove("thinking_budget").is_some();
     let had_nested_budget = fields
-        .get_mut("thinking")
-        .and_then(Value::as_object_mut)
+        .object_field_mut("thinking")
         .and_then(|thinking| thinking.remove("budget_tokens"))
         .is_some();
     if !had_legacy_budget && !had_nested_budget {
@@ -258,20 +258,17 @@ impl AnthropicProvider {
         // dropped before send. image_blocks_on_wire=0 with a screenshot in the
         // conversation means the image never left bamboo.
         let (image_blocks_on_wire, cache_message_breakpoints) = body
-            .get("messages")
-            .and_then(|m| m.as_array())
+            .array_field("messages")
             .map(|msgs| {
                 msgs.iter()
-                    .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+                    .filter_map(|m| m.array_field("content"))
                     .flatten()
                     .fold((0, 0), |(images, breakpoints), block| {
-                        let mut n = usize::from(
-                            block.get("type").and_then(|t| t.as_str()) == Some("image"),
-                        );
-                        if let Some(inner) = block.get("content").and_then(|c| c.as_array()) {
+                        let mut n = usize::from(block.str_field("type") == Some("image"));
+                        if let Some(inner) = block.array_field("content") {
                             n += inner
                                 .iter()
-                                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("image"))
+                                .filter(|b| b.str_field("type") == Some("image"))
                                 .count();
                         }
                         (

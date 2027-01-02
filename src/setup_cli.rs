@@ -158,10 +158,10 @@ pub fn run_init(args: InitArgs) -> Result<()> {
     });
     if has_saved_credential && !args.force {
         if interactive {
-            if !prompt_yes_no(
-                &format!("Provider '{provider}' already has a saved credential. Overwrite?"),
-                false,
-            )? {
+            let answer = prompt_line(&format!(
+                "Provider '{provider}' already has a saved credential. Overwrite? [y/N] "
+            ))?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 println!("Aborted; existing configuration left unchanged.");
                 return Ok(());
             }
@@ -216,10 +216,11 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         instance_intents.insert(provider.clone());
     } else {
         config.default_provider_instance = None;
-        configure_provider_credential(&mut config, &provider, &api_key)?;
-        set_provider_model(&mut config, &provider, &model)?;
-        if let Some(base_url) = base_url.as_ref() {
-            set_provider_base_url(&mut config, &provider, base_url)?;
+        let settings = keyed_provider(&mut config, &provider)?;
+        *settings.api_key = api_key;
+        *settings.model = Some(model.clone());
+        if base_url.is_some() {
+            settings.base_url.clone_from(&base_url);
         }
         legacy_intents.insert(provider.clone());
     }
@@ -472,25 +473,24 @@ fn run_config_set_before_persist(
             config.provider = normalize_known_provider(value)?;
             None
         }
-        // Bodhi's static key is secret-aware too, but is not a keyed provider
-        // for `init` — handled before the legacy keyed-provider arm.
-        ["providers", "bodhi", "api_key"] => {
-            let v = value.trim();
-            if v.is_empty() {
-                bail!("api_key must not be empty");
-            }
-            configure_provider_credential(&mut config, "bodhi", v)?;
-            provider_credential_intents.insert("bodhi".to_string());
-            None
-        }
         ["providers", p, "api_key"] => {
-            let p = normalize_provider(p)?;
+            // Bodhi has a static credential but is not a keyed provider for init.
+            let provider = if *p == "bodhi" {
+                "bodhi".to_owned()
+            } else {
+                normalize_provider(p)?
+            };
             let v = value.trim();
             if v.is_empty() {
                 bail!("api_key must not be empty");
             }
-            configure_provider_credential(&mut config, &p, v)?;
-            provider_credential_intents.insert(p);
+            let key = if provider == "bodhi" {
+                &mut config.providers_mut().bodhi.get_or_insert_default().api_key
+            } else {
+                keyed_provider(&mut config, &provider)?.api_key
+            };
+            v.clone_into(key);
+            provider_credential_intents.insert(provider);
             None
         }
         ["providers", p, "model"] => {
@@ -499,7 +499,7 @@ fn run_config_set_before_persist(
             if v.is_empty() {
                 bail!("model must not be empty");
             }
-            set_provider_model(&mut config, &p, v)?;
+            *keyed_provider(&mut config, &p)?.model = Some(v.to_owned());
             None
         }
         ["provider_instances", id, "api_key"] => {
@@ -728,99 +728,14 @@ fn normalize_known_provider(provider: &str) -> Result<String> {
     }
 }
 
-/// Construct an empty provider-config struct via serde (these structs don't
-/// derive `Default`; every field is either serde-`default` or `Option`, so an
-/// empty JSON object deserializes cleanly).
-fn empty_provider<T: serde::de::DeserializeOwned>() -> T {
-    serde_json::from_value(serde_json::json!({}))
-        .expect("an empty provider config always deserializes")
-}
-
-fn set_provider_api_key(config: &mut Config, provider: &str, key: &str) -> Result<()> {
-    match provider {
-        "anthropic" => {
-            config
-                .providers_mut()
-                .anthropic
-                .get_or_insert_with(empty_provider)
-                .api_key = key.to_string()
-        }
-        "openai" => {
-            config
-                .providers_mut()
-                .openai
-                .get_or_insert_with(empty_provider)
-                .api_key = key.to_string()
-        }
-        "gemini" => {
-            config
-                .providers_mut()
-                .gemini
-                .get_or_insert_with(empty_provider)
-                .api_key = key.to_string()
-        }
-        _ => bail!("unsupported provider '{provider}'"),
-    }
-    Ok(())
-}
-
-fn configure_provider_credential(config: &mut Config, provider: &str, key: &str) -> Result<()> {
-    if provider == "bodhi" {
-        config
-            .providers_mut()
-            .bodhi
-            .get_or_insert_with(empty_provider)
-            .api_key = key.to_string();
-    } else {
-        set_provider_api_key(config, provider, key)?;
-    }
-    Ok(())
-}
-
-fn set_provider_model(config: &mut Config, provider: &str, model: &str) -> Result<()> {
-    let model = Some(model.to_string());
-    match provider {
-        "anthropic" => {
-            config
-                .providers_mut()
-                .anthropic
-                .get_or_insert_with(empty_provider)
-                .model = model
-        }
-        "openai" => {
-            config
-                .providers_mut()
-                .openai
-                .get_or_insert_with(empty_provider)
-                .model = model
-        }
-        "gemini" => {
-            config
-                .providers_mut()
-                .gemini
-                .get_or_insert_with(empty_provider)
-                .model = model
-        }
-        _ => bail!("unsupported provider '{provider}'"),
-    }
-    Ok(())
-}
-
-fn set_provider_base_url(config: &mut Config, provider: &str, url: &str) -> Result<()> {
-    let providers = config.providers_mut();
-    let base_url = match provider {
-        "anthropic" => {
-            &mut providers
-                .anthropic
-                .get_or_insert_with(empty_provider)
-                .base_url
-        }
-        "openai" => &mut providers.openai.get_or_insert_with(empty_provider).base_url,
-        "gemini" => &mut providers.gemini.get_or_insert_with(empty_provider).base_url,
-        _ => bail!("unsupported provider '{provider}'"),
-    };
-    *base_url = Some(url.to_string());
-    Ok(())
+fn keyed_provider<'a>(
+    config: &'a mut Config,
+    provider: &str,
+) -> Result<bamboo_config::provider_configs::KeyedProviderMut<'a>> {
+    config
+        .providers_mut()
+        .keyed_or_insert_default(provider)
+        .ok_or_else(|| anyhow::anyhow!("unsupported provider '{provider}'"))
 }
 
 enum CredentialStatus {
@@ -836,37 +751,15 @@ fn provider_credential_status(config: &Config, provider: &str) -> CredentialStat
             instance.api_key_encrypted.as_deref(),
         )));
     }
-    match provider {
-        "anthropic" => key_status(
-            config
-                .providers()
-                .anthropic
-                .as_ref()
-                .map(|c| (c.api_key.as_str(), c.api_key_encrypted.as_deref())),
-        ),
-        "openai" => key_status(
-            config
-                .providers()
-                .openai
-                .as_ref()
-                .map(|c| (c.api_key.as_str(), c.api_key_encrypted.as_deref())),
-        ),
-        "gemini" => key_status(
-            config
-                .providers()
-                .gemini
-                .as_ref()
-                .map(|c| (c.api_key.as_str(), c.api_key_encrypted.as_deref())),
-        ),
-        "bodhi" => key_status(
-            config
-                .providers()
-                .bodhi
-                .as_ref()
-                .map(|c| (c.api_key.as_str(), c.api_key_encrypted.as_deref())),
-        ),
-        _ => CredentialStatus::Unknown,
+    if !bamboo_config::provider_instance::is_provider_alias(provider) {
+        return CredentialStatus::Unknown;
     }
+    key_status(
+        config
+            .providers()
+            .builtin(provider)
+            .map(|p| (p.api_key, p.api_key_encrypted)),
+    )
 }
 
 /// A credential is present if either the in-memory plaintext key or the on-disk
@@ -932,16 +825,6 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(s.trim_end_matches(['\n', '\r']).to_string())
 }
 
-fn prompt_yes_no(question: &str, default_yes: bool) -> Result<bool> {
-    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
-    let ans = prompt_line(&format!("{question} {hint} "))?;
-    Ok(match ans.trim().to_ascii_lowercase().as_str() {
-        "" => default_yes,
-        "y" | "yes" => true,
-        _ => false,
-    })
-}
-
 fn ok(msg: &str) {
     println!("  ✓ {msg}");
 }
@@ -988,14 +871,14 @@ mod tests {
     #[test]
     fn set_key_and_model_preserve_the_other_field() {
         let mut config = default_config();
-        set_provider_api_key(&mut config, "anthropic", "sk-ant-xyz").unwrap();
-        set_provider_model(&mut config, "anthropic", "claude-x").unwrap();
+        *keyed_provider(&mut config, "anthropic").unwrap().api_key = "sk-ant-xyz".into();
+        *keyed_provider(&mut config, "anthropic").unwrap().model = Some("claude-x".into());
         let a = config.providers().anthropic.as_ref().unwrap();
         assert_eq!(a.api_key, "sk-ant-xyz");
         assert_eq!(a.model.as_deref(), Some("claude-x"));
 
         // Setting the model again must not wipe the key.
-        set_provider_model(&mut config, "anthropic", "claude-y").unwrap();
+        *keyed_provider(&mut config, "anthropic").unwrap().model = Some("claude-y".into());
         let a = config.providers().anthropic.as_ref().unwrap();
         assert_eq!(a.api_key, "sk-ant-xyz");
         assert_eq!(a.model.as_deref(), Some("claude-y"));
@@ -1008,7 +891,7 @@ mod tests {
             provider_credential_status(&config, "openai"),
             CredentialStatus::Missing
         ));
-        set_provider_api_key(&mut config, "openai", "sk-openai").unwrap();
+        *keyed_provider(&mut config, "openai").unwrap().api_key = "sk-openai".into();
         assert!(matches!(
             provider_credential_status(&config, "openai"),
             CredentialStatus::Present

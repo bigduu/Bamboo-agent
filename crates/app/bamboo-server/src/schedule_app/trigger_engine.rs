@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use TriggerComputationError::InvalidTrigger;
 
 use chrono::{
     DateTime, Datelike, Days, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
@@ -171,9 +172,9 @@ impl TriggerEngine for NativeTriggerEngine {
 
 fn parse_timezone(timezone: Option<&str>) -> Result<Tz, TriggerComputationError> {
     match timezone {
-        Some(value) => value.parse::<Tz>().map_err(|_| {
-            TriggerComputationError::InvalidTrigger(format!("invalid timezone: {value}"))
-        }),
+        Some(value) => value
+            .parse::<Tz>()
+            .map_err(|_| InvalidTrigger(format!("invalid timezone: {value}"))),
         None => Ok(chrono_tz::UTC),
     }
 }
@@ -185,7 +186,7 @@ fn resolve_local_datetime(
     match timezone.from_local_datetime(&local) {
         LocalResult::Single(dt) => Ok(dt.with_timezone(&Utc)),
         LocalResult::Ambiguous(first, second) => Ok(first.min(second).with_timezone(&Utc)),
-        LocalResult::None => Err(TriggerComputationError::InvalidTrigger(format!(
+        LocalResult::None => Err(InvalidTrigger(format!(
             "local datetime does not exist in timezone {}: {}",
             timezone, local
         ))),
@@ -201,7 +202,7 @@ fn local_candidate_utc(
 ) -> Result<DateTime<Utc>, TriggerComputationError> {
     let time =
         NaiveTime::from_hms_opt(hour as u32, minute as u32, second as u32).ok_or_else(|| {
-            TriggerComputationError::InvalidTrigger(format!(
+            InvalidTrigger(format!(
                 "invalid time components: {:02}:{:02}:{:02}",
                 hour, minute, second
             ))
@@ -225,14 +226,12 @@ fn compute_daily_next(
         if candidate > after {
             return Ok(Some(candidate));
         }
-        date = date.checked_add_days(Days::new(1)).ok_or_else(|| {
-            TriggerComputationError::InvalidTrigger(
-                "daily schedule overflowed date range".to_string(),
-            )
-        })?;
+        date = date
+            .checked_add_days(Days::new(1))
+            .ok_or_else(|| InvalidTrigger("daily schedule overflowed date range".to_string()))?;
     }
 
-    Err(TriggerComputationError::InvalidTrigger(
+    Err(InvalidTrigger(
         "daily schedule failed to produce next occurrence".to_string(),
     ))
 }
@@ -258,7 +257,7 @@ fn compute_weekly_next(
     after: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, TriggerComputationError> {
     if weekdays.is_empty() {
-        return Err(TriggerComputationError::InvalidTrigger(
+        return Err(InvalidTrigger(
             "weekly.weekdays must not be empty".to_string(),
         ));
     }
@@ -275,32 +274,25 @@ fn compute_weekly_next(
                 return Ok(Some(candidate));
             }
         }
-        date = date.checked_add_days(Days::new(1)).ok_or_else(|| {
-            TriggerComputationError::InvalidTrigger(
-                "weekly schedule overflowed date range".to_string(),
-            )
-        })?;
+        date = date
+            .checked_add_days(Days::new(1))
+            .ok_or_else(|| InvalidTrigger("weekly schedule overflowed date range".to_string()))?;
     }
 
-    Err(TriggerComputationError::InvalidTrigger(
+    Err(InvalidTrigger(
         "weekly schedule failed to produce next occurrence".to_string(),
     ))
 }
 
 fn days_in_month(year: i32, month: u32) -> Result<u32, TriggerComputationError> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).ok_or_else(|| {
-        TriggerComputationError::InvalidTrigger(format!("invalid year-month: {year}-{month}"))
-    })?;
+    let first = NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| InvalidTrigger(format!("invalid year-month: {year}-{month}")))?;
     let next_month = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(year, month + 1, 1)
     }
-    .ok_or_else(|| {
-        TriggerComputationError::InvalidTrigger(format!(
-            "invalid next year-month from {year}-{month}"
-        ))
-    })?;
+    .ok_or_else(|| InvalidTrigger(format!("invalid next year-month from {year}-{month}")))?;
     Ok(next_month.signed_duration_since(first).num_days() as u32)
 }
 
@@ -313,12 +305,10 @@ fn compute_monthly_next(
     after: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, TriggerComputationError> {
     if days.is_empty() {
-        return Err(TriggerComputationError::InvalidTrigger(
-            "monthly.days must not be empty".to_string(),
-        ));
+        return Err(InvalidTrigger("monthly.days must not be empty".to_string()));
     }
     if days.iter().any(|day| *day == 0 || *day > 31) {
-        return Err(TriggerComputationError::InvalidTrigger(
+        return Err(InvalidTrigger(
             "monthly.days values must be between 1 and 31".to_string(),
         ));
     }
@@ -338,7 +328,7 @@ fn compute_monthly_next(
                 continue;
             }
             let date = NaiveDate::from_ymd_opt(year, month, *day).ok_or_else(|| {
-                TriggerComputationError::InvalidTrigger(format!(
+                InvalidTrigger(format!(
                     "invalid monthly occurrence date: {year}-{month}-{day}"
                 ))
             })?;
@@ -356,7 +346,7 @@ fn compute_monthly_next(
         }
     }
 
-    Err(TriggerComputationError::InvalidTrigger(
+    Err(InvalidTrigger(
         "monthly schedule failed to produce next occurrence".to_string(),
     ))
 }
@@ -375,7 +365,7 @@ fn compute_interval_next(
     after: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, TriggerComputationError> {
     let duration = interval_duration(every_seconds).ok_or_else(|| {
-        TriggerComputationError::InvalidTrigger(
+        InvalidTrigger(
             "interval.every_seconds must be a positive representable duration".to_string(),
         )
     })?;
@@ -496,10 +486,7 @@ impl TriggerEngine for CronBackedTriggerEngine {
         };
 
         let schedule = expr.parse::<CronSchedule>().map_err(|error| {
-            TriggerComputationError::InvalidTrigger(format!(
-                "invalid cron expression '{}': {}",
-                expr, error
-            ))
+            InvalidTrigger(format!("invalid cron expression '{}': {}", expr, error))
         })?;
 
         let timezone = parse_timezone(timezone)?;

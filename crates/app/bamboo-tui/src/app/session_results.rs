@@ -81,9 +81,7 @@ impl App {
             let unrelated_opening_task = if unrelated_opening.is_some() {
                 self.opening_session_task.take()
             } else {
-                if let Some(task) = self.opening_session_task.take() {
-                    task.abort();
-                }
+                abort_task(&mut self.opening_session_task);
                 None
             };
             let unrelated_schedule_session = self
@@ -272,8 +270,7 @@ impl App {
                     } else {
                         self.session_views
                             .get(&session_id)
-                            .map(|context| context.chat.latest_summary_observation_epoch)
-                            .unwrap_or(0)
+                            .map_or(0, |context| context.chat.latest_summary_observation_epoch)
                     };
                 if latest_observation_epoch > epoch {
                     if schedule_origin.is_none() {

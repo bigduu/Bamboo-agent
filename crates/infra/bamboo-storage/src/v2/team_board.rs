@@ -1,10 +1,12 @@
 //! Small current-state board for one durable task tree. It never grants work,
 //! tools or approval. Writes serialize with ancestry changes and preserve a
 //! bounded audit trail without copying board text into Session snapshots.
+mod finding_index;
 mod lifecycle;
 use super::*;
 use bamboo_domain::{ActorSession, SessionCallerReference};
 pub use lifecycle::Member;
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +116,9 @@ struct Scope {
 
 #[derive(Serialize, Deserialize)]
 struct Board {
+    // Keep first for the bounded optional probe. Never trust an old projection on writes.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    finding_index: Option<finding_index::FindingIndex>,
     scope: Scope,
     revision: u64,
     current: BTreeMap<String, Note>,
@@ -127,18 +132,18 @@ fn valid_key(key: &str) -> bool {
 }
 
 fn denied() -> io::Error {
-    other_io_error("Team board identity or scope changed")
+    Error::other("Team board identity or scope changed")
 }
 
 impl Board {
     // Recruitment stays a second, independently authorized SubAgent call.
     // Never copy a peer's free-form instructions into the proposed launch.
-    fn recruitment(&self, key: &str, revision: u64) -> io::Result<serde_json::Value> {
+    fn recruitment(&self, key: &str, revision: u64) -> io::Result<Value> {
         let n = self
             .current
             .get(key)
             .filter(|n| n.kind == Kind::Offer && n.revision == revision)
-            .ok_or_else(|| other_io_error("Expected a current offer"))?;
+            .ok_or_else(|| Error::other("Expected a current offer"))?;
         let selector = serde_json::json!({"key":n.key,"revision":revision});
         Ok(
             serde_json::json!({"launched":false,"offer":selector,"next_tool":"SubAgent",
@@ -153,11 +158,11 @@ impl Board {
         key: String,
         revision: u64,
         parts: Vec<String>,
-    ) -> io::Result<serde_json::Value> {
+    ) -> io::Result<Value> {
         if !(2..=8).contains(&parts.len())
             || self.current.get(&key).is_none_or(|n| n.kind != Kind::Claim)
         {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Split your own claim into 2 to 8 independent offers",
             ));
         }
@@ -180,11 +185,7 @@ impl Board {
         Ok(serde_json::json!({"offers":offers}))
     }
 
-    fn apply(
-        &mut self,
-        actor: &SessionCallerReference,
-        action: Action,
-    ) -> io::Result<serde_json::Value> {
+    fn apply(&mut self, actor: &SessionCallerReference, action: Action) -> io::Result<Value> {
         let claiming = matches!(action, Action::Claim { .. });
         let (key, expected, kind, text) = match action {
             Action::Receive { .. } => return Err(denied()), // Handled by the read-only path.
@@ -209,14 +210,14 @@ impl Board {
                     .get(&key)
                     .filter(|n| n.kind == from)
                     .ok_or_else(|| {
-                        other_io_error("Expected an open offer to claim or a held claim to release")
+                        Error::other("Expected an open offer to claim or a held claim to release")
                     })?;
                 (key, Some(revision), Some(to), Some(note.text.clone()))
             }
             Action::Search { kind, query, after } => {
                 let q = query.unwrap_or_default();
                 if q.len() > 256 {
-                    return Err(other_io_error("Query exceeds 256 bytes"));
+                    return Err(Error::other("Query exceeds 256 bytes"));
                 }
                 let q = q.to_lowercase();
                 return Ok(page(
@@ -241,7 +242,7 @@ impl Board {
                             && n.author_created_at == actor.created_at
                     })
                 {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "Board revision conflict. You already posted a handoff at this key. Stop posting. Use a different key for independent evidence.",
                     ));
                 }
@@ -260,7 +261,7 @@ impl Board {
                         .get(&key)
                         .is_some_and(|n| n.revision == revision && n.kind != expected)
                 }) {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "Board kind conflict. Stop. Edit cannot change a note's kind.",
                     ));
                 }
@@ -278,31 +279,31 @@ impl Board {
         expected: Option<u64>,
         kind: Option<Kind>,
         text: Option<String>,
-    ) -> io::Result<serde_json::Value> {
+    ) -> io::Result<Value> {
         use serde_json::json;
         if !valid_key(&key)
             || text
                 .as_ref()
                 .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
         {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Expected a key (1-128 bytes) and nonempty text up to 2048 bytes",
             ));
         }
         let old = self.current.get(&key);
         if old.map(|n| n.revision) != expected {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Board revision conflict. Search again before changing this key",
             ));
         }
         if old.is_none() && self.current.len() >= 512 {
-            return Err(other_io_error("Withdraw obsolete notes before adding more"));
+            return Err(Error::other("Withdraw obsolete notes before adding more"));
         }
         if old.is_some_and(|n| {
             (n.kind == Kind::Claim || (n.kind == Kind::Offer && kind != Some(Kind::Claim)))
                 && (n.author != actor.session_id || n.author_created_at != actor.created_at)
         }) {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Only the holder can change a claim or revise an offer",
             ));
         }
@@ -330,7 +331,7 @@ impl Board {
     }
 }
 
-fn page<'a>(notes: impl Iterator<Item = &'a Note>, after: Option<u64>) -> serde_json::Value {
+fn page<'a>(notes: impl Iterator<Item = &'a Note>, after: Option<u64>) -> Value {
     let mut entries: Vec<_> = notes.filter(|n| n.revision > after.unwrap_or(0)).collect();
     entries.sort_by_key(|n| n.revision);
     let next = (entries.len() > 8).then(|| entries[7].revision);
@@ -384,8 +385,7 @@ impl SessionStoreV2 {
     ) -> io::Result<R> {
         let root = &caller.root_session_id;
         validate_session_id(root)?;
-        let life = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (life, task) = self.lock_lifecycle_and_task().await?;
         let tree = self.acquire_actor_tree_write_guard(root).await?;
         let scope = self.board_scope(caller).await?;
         let path = self
@@ -404,6 +404,7 @@ impl SessionStoreV2 {
             let mut board = loaded
                 .filter(|b| b.scope == scope)
                 .unwrap_or_else(|| Board {
+                    finding_index: None,
                     scope,
                     revision: 0,
                     current: BTreeMap::new(),
@@ -412,6 +413,7 @@ impl SessionStoreV2 {
                 });
             let result = apply(&mut board)?;
             if write {
+                board.finding_index = finding_index::FindingIndex::project(&board);
                 durable_atomic_write_blocking(&path, &serde_json::to_vec(&board)?, |_| Ok(()))?;
             }
             Ok(result)
@@ -437,15 +439,15 @@ impl SessionStoreV2 {
         kind: Option<Kind>,
         after: u64,
         seconds: u32,
-    ) -> io::Result<serde_json::Value> {
+    ) -> io::Result<Value> {
         use tokio::time::{sleep_until, Duration, Instant};
         if kind.is_some_and(|expected| !expected.handoff()) {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Receive requires a handoff kind. Search for offers or claims.",
             ));
         }
         if !valid_key(&key) || !(1..=60).contains(&seconds) {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Expected a key of 1–128 bytes and 1–60 seconds",
             ));
         }
@@ -501,7 +503,7 @@ impl SessionStoreV2 {
         &self,
         caller: &SessionCallerReference,
         action: Action,
-    ) -> io::Result<serde_json::Value> {
+    ) -> io::Result<Value> {
         if let Action::Receive {
             key,
             kind,
@@ -529,7 +531,7 @@ impl SessionStoreV2 {
         let result = self
             .with_board(caller, write, move |b| {
                 if (write || matches!(action, Action::Recruit { .. })) && b.unavailable(&actor) {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "Waiting or retired members cannot organize work",
                     ));
                 }

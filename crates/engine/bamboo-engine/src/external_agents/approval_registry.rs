@@ -1,5 +1,6 @@
 //! Durable state machine for human-loop child approvals.
 
+use bamboo_domain::io_error::{already_exists, invalid_data};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -99,13 +100,10 @@ impl ApprovalRegistry {
         match loaded {
             Ok(file) => {
                 if file.schema_version != SCHEMA_VERSION {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "unsupported approval registry schema {}",
-                            file.schema_version
-                        ),
-                    ));
+                    return Err(invalid_data(format!(
+                        "unsupported approval registry schema {}",
+                        file.schema_version
+                    )));
                 }
                 Ok(Self {
                     scope_id: next_scope_id(),
@@ -146,10 +144,7 @@ impl ApprovalRegistry {
             record.request_id.clone(),
         );
         if self.records.contains_key(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "approval request already registered",
-            ));
+            return Err(already_exists("approval request already registered"));
         }
         record.state = ApprovalState::Pending;
         record.approved = None;
@@ -384,8 +379,7 @@ fn bump(record: &mut DurableApproval) {
 
 fn load_file(path: &Path) -> io::Result<RegistryFile> {
     let bytes = std::fs::read(path)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    serde_json::from_slice(&bytes).map_err(invalid_data)
 }
 
 fn backup_path(path: &Path) -> PathBuf {

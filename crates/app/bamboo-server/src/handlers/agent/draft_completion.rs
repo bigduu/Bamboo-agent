@@ -101,9 +101,9 @@ async fn complete(
             None
         };
 
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({ "suffix": suffix })))
+    Ok(crate::handlers::no_store_json(
+        serde_json::json!({ "suffix": suffix }),
+    ))
 }
 
 async fn predict(state: &AppState, request: CompletionRequest) -> Option<String> {
@@ -175,8 +175,7 @@ fn session_prediction_input(
 ) -> Option<PredictionInput> {
     let summary = session
         .summary_for_prompt()
-        .map(|summary| summary.content.trim())
-        .filter(|summary| !summary.is_empty())
+        .and_then(|summary| bamboo_domain::trim_nonempty(&summary.content))
         .map(|summary| summary[..summary.floor_char_boundary(MAX_SUMMARY_BYTES)].to_owned());
 
     let dialogue = session.messages.iter().rev().filter_map(dialogue_message);
@@ -222,10 +221,7 @@ fn session_prediction_input(
 fn dialogue_message(message: &Message) -> Option<(ContextRole, &Message)> {
     if is_hidden_from_ui(message)
         || is_system_resume_message(message)
-        || message
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.get("bamboo_context_block").is_some())
+        || message.metadata_value("bamboo_context_block").is_some()
     {
         return None;
     }

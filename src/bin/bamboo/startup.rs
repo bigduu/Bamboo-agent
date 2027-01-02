@@ -138,6 +138,10 @@ fn init_logging(cli: &Cli) {
 // Call at the original startup point, before handing work to the command.
 pub(super) fn bind_data_dir(home: &std::path::Path) {
     bamboo_config::paths::init_bamboo_dir(home.to_path_buf());
+    bind_data_env(home);
+}
+
+pub(super) fn bind_data_env(home: &std::path::Path) {
     // SAFETY: the binary serializes its startup environment overrides before
     // dispatching the chosen server, ACP or headless action.
     unsafe {
@@ -227,7 +231,9 @@ pub(super) async fn quick(cli: Cli, headless_json_output: bool, telemetry: &mut 
         recovery_dir: cli.recovery_dir,
         recovery_roots: cli.recovery_root,
     };
-    let result = if cli.headless_json {
+    let result = if let Some(id) = cli.request_id {
+        bamboo_agent::headless::run_with_request_id(args, &id, cli.headless_json).await
+    } else if cli.headless_json {
         bamboo_agent::headless::run_json(args).await
     } else {
         bamboo_agent::headless::run(args).await

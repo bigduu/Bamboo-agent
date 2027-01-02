@@ -37,10 +37,7 @@ impl Pass<'_> {
             .max(
                 summary_boundary_fixed_tokens(
                     session,
-                    config,
-                    model_name,
-                    tool_schemas,
-                    llm,
+                    RequestProjection::new(config, model_name, tool_schemas, llm),
                     budget,
                     counter,
                     projection_context_hashes,

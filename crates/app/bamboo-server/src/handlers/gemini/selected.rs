@@ -1,25 +1,17 @@
 //! Gemini response projection for a receipt-selected Root run.
 
-use std::time::Duration;
-
-use actix_web::{
-    http::{header, StatusCode},
-    web, Error, HttpRequest, HttpResponse,
-};
+use actix_web::{http::StatusCode, web, Error, HttpRequest, HttpResponse};
 use bamboo_domain::TokenUsage;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
-use tokio::time::Instant;
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     app_state::AppState,
     handlers::llm_compat::{
         activation,
-        selected_output::{
-            check_finish, response, visible_text, Observation, OutputError, MODEL, REVISED,
-            UNAVAILABLE,
-        },
+        selected_output::{response, visible_text, Observation, OutputError, OutputEvent, MODEL},
     },
 };
 
@@ -76,13 +68,7 @@ fn output_error(error: OutputError) -> Value {
 }
 
 pub(super) fn invalid_body() -> HttpResponse {
-    HttpResponse::BadRequest()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(error_body(
-            StatusCode::BAD_REQUEST,
-            Some("unsupported_bamboo_activation_body"),
-            "Selected Gemini completion requires URL model=bamboo-agent, empty contents or one user content with empty parts, and optional empty tools",
-        ))
+    activation::invalid_completion(error_body, "Selected Gemini completion requires URL model=bamboo-agent, empty contents or one user content with empty parts, and optional empty tools")
 }
 
 fn frame(body: Value) -> Bytes {
@@ -91,45 +77,16 @@ fn frame(body: Value) -> Bytes {
 
 fn stream(observation: Observation, run_id: String) -> impl Stream<Item = Result<Bytes, Error>> {
     async_stream::stream! {
-        let mut updates = Box::pin(observation.updates(true));
-        let mut sent = String::new();
-        let mut heartbeat = tokio::time::interval_at(
-            Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        loop {
-            let update = tokio::select! {
-                update = updates.next() => update.unwrap_or(Err(UNAVAILABLE)),
-                _ = heartbeat.tick() => {
-                    // Some Gemini SDKs attempt to parse SSE comment lines as JSON.
-                    yield Ok(frame(response_body(&run_id, "", false, None)));
-                    continue;
+        let mut events = Box::pin(observation.events(MissedTickBehavior::Burst));
+        while let Some(event) = events.next().await {
+            match event {
+                OutputEvent::Heartbeat => {
+    // Some Gemini SDKs attempt to parse SSE comment lines as JSON.
+                        yield Ok(frame(response_body(&run_id, "", false, None)));
                 }
-            };
-            let snapshot = match update {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    yield Ok(frame(output_error(error)));
-                    return;
-                }
-            };
-            let finish = snapshot.final_status.map(|_| check_finish(&snapshot));
-            let text = visible_text(&snapshot);
-            let Some(delta) = text.strip_prefix(sent.as_str()) else {
-                yield Ok(frame(output_error(finish.and_then(Result::err).unwrap_or(REVISED))));
-                return;
-            };
-            if !delta.is_empty() {
-                yield Ok(frame(response_body(&run_id, delta, false, None)));
-                sent = text;
-            }
-            if let Some(finish) = finish {
-                let terminal = match finish {
-                    Ok(()) => response_body(&run_id, "", true, snapshot.provider_usage),
-                    Err(error) => output_error(error),
-                };
-                yield Ok(frame(terminal));
-                return;
+                OutputEvent::Delta { delta, .. } =>                 yield Ok(frame(response_body(&run_id, &delta, false, None))),
+                OutputEvent::Completed { snapshot, .. } =>                 yield Ok(frame(response_body(&run_id, "", true, snapshot.provider_usage))),
+                OutputEvent::Failed { error, .. } => yield Ok(frame(output_error(error))),
             }
         }
     }

@@ -171,14 +171,14 @@ mod tests {
             .is_empty());
         assert!(!store
             .session_json_path(&fork.id)
-            .await?
+            .await
             .unwrap()
             .with_file_name(FILE)
             .exists());
 
         let path = store
             .session_json_path(&root.id)
-            .await?
+            .await
             .unwrap()
             .with_file_name(FILE);
         let original = std::fs::read_to_string(&path)?;

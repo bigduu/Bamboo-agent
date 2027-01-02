@@ -1,3 +1,6 @@
+use crate::app_state::mutation_idempotency::invalid_idempotency_key_response;
+use crate::error::json_internal_server_error;
+use bamboo_domain::ResultContext;
 use std::time::Instant;
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Result};
@@ -6,7 +9,7 @@ use uuid::Uuid;
 
 use crate::app_state::session_create_operations::{
     correlation_id, key_digest, payload_fingerprint, validate_key, SessionCreateOperationRecord,
-    SessionCreateOperationStore, StoredOperationError, StoredOperationStatus,
+    StoredOperationError, StoredOperationStatus,
 };
 use crate::app_state::AppState;
 use bamboo_agent_core::Session;
@@ -134,10 +137,10 @@ fn sync_runtime_workspace(
                     "idempotent session-create workspace projection was unusable"
                 );
             } else {
-                let workspace_root_display = workspace_root
-                    .as_deref()
-                    .map(bamboo_config::paths::path_to_display_string)
-                    .unwrap_or_else(|| "<unregistered>".to_string());
+                let workspace_root_display = workspace_root.as_deref().map_or_else(
+                    || "<unregistered>".to_string(),
+                    bamboo_config::paths::path_to_display_string,
+                );
                 tracing::warn!(
                     session_id,
                     path = %published.display(),
@@ -167,9 +170,8 @@ pub async fn create_session(
     // Drop the caller-controlled value before any durable operation or trace.
     drop(raw_key);
     let correlation_id = correlation_id(&key_digest).to_string();
-    let fingerprint = payload_fingerprint(&*req).map_err(|_| {
-        crate::error::json_internal_server_error("Failed to fingerprint session-create request")
-    })?;
+    let fingerprint = payload_fingerprint(&*req)
+        .map_err(|_| json_internal_server_error("Failed to fingerprint session-create request"))?;
     let started = Instant::now();
     tracing::info!(
         target: "bamboo.session_create",
@@ -192,7 +194,7 @@ pub async fn create_session(
     ));
     let result = match core.await {
         Ok(result) => result,
-        Err(error) => Err(crate::error::json_internal_server_error(format!(
+        Err(error) => Err(json_internal_server_error(format!(
             "Detached session-create task failed: {error}"
         ))),
     };
@@ -210,9 +212,10 @@ async fn create_session_idempotent_core(
 ) -> Result<HttpResponse> {
     let store = state.session_create_operations.clone();
     let lock_started = Instant::now();
-    let _guard = store.lock(&key_digest).await.map_err(|_| {
-        crate::error::json_internal_server_error("Failed to lock session-create operation")
-    })?;
+    let _guard = store
+        .lock(&key_digest)
+        .await
+        .map_err(|_| json_internal_server_error("Failed to lock session-create operation"))?;
     tracing::info!(
         target: "bamboo.session_create",
         correlation_id,
@@ -221,15 +224,16 @@ async fn create_session_idempotent_core(
         lock_wait_ms = lock_started.elapsed().as_millis() as u64,
         "session-create operation claim acquired"
     );
-    let existing = store.load_claimed(&key_digest).await.map_err(|_| {
-        crate::error::json_internal_server_error("Failed to load session-create operation")
-    })?;
+    let existing = store
+        .load_claimed(&key_digest)
+        .await
+        .map_err(|_| json_internal_server_error("Failed to load session-create operation"))?;
 
     let save_operation = async |record: &SessionCreateOperationRecord, failure: &'static str| {
         store
             .save(record)
             .await
-            .map_err(|_| crate::error::json_internal_server_error(failure))
+            .map_err(|_| json_internal_server_error(failure))
     };
 
     let (mut operation, is_new) = match existing {
@@ -285,9 +289,7 @@ async fn create_session_idempotent_core(
             load_succeeded_session_summary(state.get_ref(), &operation.session_id)
                 .await
                 .map_err(|_| {
-                    crate::error::json_internal_server_error(
-                        "Failed to load completed session-create result",
-                    )
+                    json_internal_server_error("Failed to load completed session-create result")
                 })?
         {
             tracing::info!(
@@ -338,7 +340,7 @@ async fn create_session_idempotent_core(
         Err(_) => {
             // Keep pending truth intact; a later retry can repair the
             // authoritative index or projections when dependencies recover.
-            return Err(crate::error::json_internal_server_error(
+            return Err(json_internal_server_error(
                 "Failed to recover committed session-create operation",
             ));
         }
@@ -403,8 +405,7 @@ async fn create_session_idempotent_core(
                 Ok(None) => {
                     let status = failed
                         .as_ref()
-                        .map(HttpResponse::status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        .map_or(StatusCode::INTERNAL_SERVER_ERROR, HttpResponse::status);
                     operation.mark_failed(safe_error_for_status(status));
                     save_operation(
                         &operation,
@@ -413,7 +414,7 @@ async fn create_session_idempotent_core(
                     .await?;
                     failed
                 }
-                Err(_) => Err(crate::error::json_internal_server_error(
+                Err(_) => Err(json_internal_server_error(
                     "Failed to reconcile ambiguous session-create operation",
                 )),
             }
@@ -433,195 +434,102 @@ pub async fn get_session_create_operation(
     let correlation_id = correlation_id(&key_digest).to_string();
     let started = Instant::now();
     let store = state.session_create_operations.clone();
-    let Some(operation) = store.load_for_status(&key_digest).await.map_err(|_| {
-        crate::error::json_internal_server_error("Failed to load session-create operation")
-    })?
-    else {
-        return Ok(status_http_response(
-            &correlation_id,
-            started,
-            "unknown",
-            unknown_operation_status_response(),
-        ));
+    let respond = |outcome: &'static str, response: SessionCreateOperationResponse| {
+        tracing::info!(
+            target: "bamboo.session_create",
+            correlation_id = correlation_id.as_str(),
+            phase = "status_lookup",
+            outcome,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "session-create operation status recovered"
+        );
+        Ok(crate::handlers::no_store_json(response))
     };
-
-    if operation.is_expired(Utc::now()) {
-        return Ok(status_http_response(
-            &correlation_id,
-            started,
-            "expired",
-            expired_operation_status_response(),
-        ));
-    }
-
-    match operation.status {
-        StoredOperationStatus::Failed => Ok(status_http_response(
-            &correlation_id,
-            started,
-            "failed",
-            operation_status_response(&operation, None),
-        )),
-        StoredOperationStatus::Succeeded => {
-            if let Some(session) =
-                load_succeeded_session_summary(state.get_ref(), &operation.session_id)
-                    .await
-                    .map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to load completed session-create result",
-                        )
-                    })?
-            {
-                return Ok(status_http_response(
-                    &correlation_id,
-                    started,
-                    "succeeded",
-                    operation_status_response(&operation, Some(session)),
-                ));
+    // Only a pending receipt or missing result needs a claim. Re-read
+    // under that claim since the creator may have finished or failed.
+    let mut claim = None;
+    loop {
+        let Some(mut operation) = store.load_for_status(&key_digest).await.map_err(|_| {
+            json_internal_server_error(if claim.is_some() {
+                "Failed to reload session-create operation"
+            } else {
+                "Failed to load session-create operation"
+            })
+        })?
+        else {
+            return respond("unknown", unknown_operation_status_response());
+        };
+        if operation.is_expired(Utc::now()) {
+            return respond("expired", expired_operation_status_response());
+        }
+        match operation.status {
+            StoredOperationStatus::Failed => {
+                return respond("failed", operation_status_response(&operation, None));
             }
-            // A missing succeeded target needs a claim before terminalizing the
-            // receipt. If another claimant is active, report the safe observed
-            // gone result without racing its re-read/update.
-            let Some(_claim) = store.try_lock(&key_digest).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to try-lock session-create operation",
-                )
-            })?
-            else {
-                return Ok(status_http_response(
-                    &correlation_id,
-                    started,
-                    "gone",
-                    gone_operation_status_response(),
-                ));
-            };
-            status_under_claim(
-                state.get_ref(),
-                store.as_ref(),
-                &key_digest,
-                &correlation_id,
-                started,
-            )
-            .await
-        }
-        StoredOperationStatus::Pending => {
-            // Never wait for the active POST's exclusive claim. Busy means the
-            // detached core still owns recovery/projection finalization, so the
-            // durable pending snapshot is immediately observable.
-            let Some(_claim) = store.try_lock(&key_digest).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to try-lock session-create operation",
-                )
-            })?
-            else {
-                return Ok(status_http_response(
-                    &correlation_id,
-                    started,
-                    "pending_claimed",
-                    operation_status_response(&operation, None),
-                ));
-            };
-            status_under_claim(
-                state.get_ref(),
-                store.as_ref(),
-                &key_digest,
-                &correlation_id,
-                started,
-            )
-            .await
-        }
-    }
-}
-
-async fn status_under_claim(
-    state: &AppState,
-    store: &SessionCreateOperationStore,
-    key_digest: &str,
-    correlation_id: &str,
-    started: Instant,
-) -> Result<HttpResponse> {
-    // The receipt may have changed while try_lock raced the detached POST.
-    let Some(mut operation) = store.load_for_status(key_digest).await.map_err(|_| {
-        crate::error::json_internal_server_error("Failed to reload session-create operation")
-    })?
-    else {
-        return Ok(status_http_response(
-            correlation_id,
-            started,
-            "unknown",
-            unknown_operation_status_response(),
-        ));
-    };
-    if operation.is_expired(Utc::now()) {
-        return Ok(status_http_response(
-            correlation_id,
-            started,
-            "expired",
-            expired_operation_status_response(),
-        ));
-    }
-
-    match operation.status {
-        StoredOperationStatus::Failed => Ok(status_http_response(
-            correlation_id,
-            started,
-            "failed",
-            operation_status_response(&operation, None),
-        )),
-        StoredOperationStatus::Succeeded => {
-            if let Some(session) = load_succeeded_session_summary(state, &operation.session_id)
-                .await
-                .map_err(|_| {
-                    crate::error::json_internal_server_error(
-                        "Failed to load completed session-create result",
-                    )
-                })?
-            {
-                return Ok(status_http_response(
-                    correlation_id,
-                    started,
-                    "succeeded",
-                    operation_status_response(&operation, Some(session)),
-                ));
-            }
-            operation.mark_failed(result_gone_error());
-            store.save(&operation).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to finalize missing session-create result",
-                )
-            })?;
-            Ok(status_http_response(
-                correlation_id,
-                started,
-                "gone",
-                operation_status_response(&operation, None),
-            ))
-        }
-        StoredOperationStatus::Pending => {
-            match recover_pending_committed_session(state, &operation.session_id).await {
-                Ok(Some(session)) => {
-                    operation.mark_succeeded();
-                    store.save(&operation).await.map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to finalize recovered session-create operation",
-                        )
-                    })?;
-                    Ok(status_http_response(
-                        correlation_id,
-                        started,
+            StoredOperationStatus::Succeeded => {
+                if let Some(session) =
+                    load_succeeded_session_summary(state.get_ref(), &operation.session_id)
+                        .await
+                        .map_err(|_| {
+                            json_internal_server_error(
+                                "Failed to load completed session-create result",
+                            )
+                        })?
+                {
+                    return respond(
                         "succeeded",
                         operation_status_response(&operation, Some(session)),
-                    ))
+                    );
                 }
-                Ok(None) => Ok(status_http_response(
-                    correlation_id,
-                    started,
-                    "pending",
-                    operation_status_response(&operation, None),
-                )),
-                Err(_) => Err(crate::error::json_internal_server_error(
-                    "Failed to recover committed session-create operation",
-                )),
+                if claim.is_some() {
+                    operation.mark_failed(result_gone_error());
+                    store.save(&operation).await.map_err(|_| {
+                        json_internal_server_error(
+                            "Failed to finalize missing session-create result",
+                        )
+                    })?;
+                    return respond("gone", operation_status_response(&operation, None));
+                }
             }
+            StoredOperationStatus::Pending if claim.is_some() => {
+                let Some(session) =
+                    recover_pending_committed_session(state.get_ref(), &operation.session_id)
+                        .await
+                        .map_err(|_| {
+                            json_internal_server_error(
+                                "Failed to recover committed session-create operation",
+                            )
+                        })?
+                else {
+                    return respond("pending", operation_status_response(&operation, None));
+                };
+                operation.mark_succeeded();
+                store.save(&operation).await.map_err(|_| {
+                    json_internal_server_error(
+                        "Failed to finalize recovered session-create operation",
+                    )
+                })?;
+                return respond(
+                    "succeeded",
+                    operation_status_response(&operation, Some(session)),
+                );
+            }
+            StoredOperationStatus::Pending => {}
+        }
+        claim = store.try_lock(&key_digest).await.map_err(|_| {
+            json_internal_server_error("Failed to try-lock session-create operation")
+        })?;
+        if claim.is_none() {
+            // A busy POST owns finalization. Report pending or gone without
+            // writing the stale receipt or waiting for the creator.
+            return if operation.status == StoredOperationStatus::Pending {
+                respond(
+                    "pending_claimed",
+                    operation_status_response(&operation, None),
+                )
+            } else {
+                respond("gone", gone_operation_status_response())
+            };
         }
     }
 }
@@ -647,24 +555,11 @@ fn extract_idempotency_key(request: &HttpRequest) -> Result<Option<String>> {
     Ok(Some(raw.to_string()))
 }
 
-fn invalid_idempotency_key_response(message: &str) -> HttpResponse {
-    HttpResponse::BadRequest().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "invalid_idempotency_key",
-            "message": message,
-        }
-    }))
-}
-
 fn idempotency_conflict_response() -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "idempotency_key_conflict",
-            "message": "Idempotency-Key was already used with a different session-create payload",
-        }
-    }))
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "idempotency_key_conflict",
+        "Idempotency-Key was already used with a different session-create payload",
+    ))
 }
 
 fn safe_error_for_status(status: StatusCode) -> StoredOperationError {
@@ -706,13 +601,7 @@ fn stored_failure_response(error: Option<&StoredOperationError>) -> HttpResponse
     let error = error.unwrap_or(&fallback);
     let status =
         StatusCode::from_u16(error.http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    HttpResponse::build(status).json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": error.code,
-            "message": error.message,
-        }
-    }))
+    HttpResponse::build(status).json(crate::error::api_error_body!(error.code, error.message))
 }
 
 fn operation_status_response(
@@ -766,25 +655,6 @@ fn gone_operation_status_response() -> SessionCreateOperationResponse {
             message: error.message,
         }),
     }
-}
-
-fn status_http_response(
-    correlation_id: &str,
-    started: Instant,
-    outcome: &'static str,
-    response: SessionCreateOperationResponse,
-) -> HttpResponse {
-    tracing::info!(
-        target: "bamboo.session_create",
-        correlation_id,
-        phase = "status_lookup",
-        outcome,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "session-create operation status recovered"
-    );
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(response)
 }
 
 fn session_created_event(session: &Session) -> bamboo_agent_core::AgentEvent {
@@ -870,8 +740,7 @@ async fn recover_pending_committed_session(
     let workspace_source = session
         .metadata
         .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str)
-        .unwrap_or("session_create_recovery");
+        .map_or("session_create_recovery", String::as_str);
     sync_runtime_workspace(
         state,
         session_id,
@@ -906,14 +775,11 @@ async fn create_session_once(
         match state.project_store.get(project_id) {
             Ok(project) if project.status == bamboo_domain::ProjectStatus::Active => {}
             Ok(_) => {
-                return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "project_archived",
-                        "message": "Sessions can only be created in an active Project"
-                    },
+                return Ok(HttpResponse::Conflict().json(crate::error::api_error_body!(
+                    "project_archived",
+                    "Sessions can only be created in an active Project",
                     "project_id": project_id,
-                })));
+                )));
             }
             Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {
                 return Ok(crate::error::json_error(
@@ -922,7 +788,7 @@ async fn create_session_once(
                 ));
             }
             Err(error) => {
-                return Err(crate::error::json_internal_server_error(format!(
+                return Err(json_internal_server_error(format!(
                     "Failed to validate target Project: {error}"
                 )));
             }
@@ -940,21 +806,20 @@ async fn create_session_once(
             workspace,
             message,
         }) if code.starts_with("project_path_") => {
-            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                "error": { "type": "api_error", "code": code, "message": message },
+            return Ok(HttpResponse::Conflict().json(crate::error::api_error_body!(
+                code,
+                message,
                 "workspace": workspace,
                 "project_id": req.project_id,
                 "project_path": workspace,
-            })));
+            )));
         }
         Err(error) => {
-            return crate::project_context::project_workspace_error_response(error).map_err(
-                |error| {
-                    crate::error::json_internal_server_error(format!(
-                        "Failed to validate workspace Project ownership: {error}"
-                    ))
-                },
-            );
+            return crate::project_context::project_workspace_error_response(error)
+                .map_err_context(
+                    "Failed to validate workspace Project ownership",
+                    json_internal_server_error,
+                );
         }
     };
     let category = match req
@@ -1019,8 +884,8 @@ async fn create_session_once(
         } else {
             bamboo_engine::project_context::WorkspaceSource::Session
         };
-        session.metadata.insert(
-            bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY,
             source.as_str().to_string(),
         );
         source.as_str()
@@ -1045,7 +910,7 @@ async fn create_session_once(
             | ProjectContextError::ProjectPathUnavailable { .. } => Ok(
                 crate::project_context::project_context_error_response(error),
             ),
-            _ => Err(crate::error::json_internal_server_error(format!(
+            _ => Err(json_internal_server_error(format!(
                 "Failed to initialize Project prompt context: {error}"
             ))),
         };
@@ -1056,7 +921,7 @@ async fn create_session_once(
     // the JoinHandle must not stop a save between session.json and its index.
     if correlation_id.is_none() {
         let fingerprint = payload_fingerprint(req).map_err(|_| {
-            crate::error::json_internal_server_error("Failed to fingerprint session-create request")
+            json_internal_server_error("Failed to fingerprint session-create request")
         })?;
         let state = state.clone();
         return actix_web::rt::spawn(async move {
@@ -1067,7 +932,7 @@ async fn create_session_once(
         .map_err(|_| {
             tracing::error!(target: "bamboo.session_create", session_id = %id,
                 phase = "commit_task_failed", "session-create commit task failed");
-            crate::error::json_internal_server_error("Session-create commit task failed")
+            json_internal_server_error("Session-create commit task failed")
         })?;
     }
 
@@ -1085,9 +950,7 @@ async fn create_session_once(
         .storage
         .save_session(&session)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to save session: {error}"))
-        })?;
+        .map_err_context("Failed to save session", json_internal_server_error)?;
     if let Some(correlation_id) = correlation_id {
         tracing::info!(
             target: "bamboo.session_create",
@@ -1120,7 +983,7 @@ async fn save_unkeyed_session(
         tracing::error!(target: "bamboo.session_create", session_id = %session.id,
             phase = "reservation_failed", error_kind = ?error.kind(),
             "could not reserve initial session save");
-        crate::error::json_internal_server_error("Failed to reserve session-create operation")
+        json_internal_server_error("Failed to reserve session-create operation")
     })?;
 
     let outcome = match state.storage.save_session(&session).await {
@@ -1136,7 +999,7 @@ async fn save_unkeyed_session(
                 .await
             {
                 Ok(Some(committed)) => Ok(committed),
-                Ok(None) => Err(crate::error::json_internal_server_error(format!(
+                Ok(None) => Err(json_internal_server_error(format!(
                     "Failed to save session: {error}"
                 ))),
                 Err(recovery_error) => {
@@ -1144,7 +1007,7 @@ async fn save_unkeyed_session(
                     tracing::error!(target: "bamboo.session_create", session_id = %session.id,
                         phase = "recovery_pending", error_kind = ?recovery_error.kind(),
                         "could not reconcile initial session save");
-                    return Err(crate::error::json_internal_server_error(
+                    return Err(json_internal_server_error(
                         "Failed to reconcile session-create operation",
                     ));
                 }
@@ -1199,7 +1062,7 @@ async fn publish_new_session(
             .record_confirmed(Some(&id), &created_event)
             .await
         {
-            return Err(crate::error::json_internal_server_error(
+            return Err(json_internal_server_error(
                 "Failed to durably publish SessionCreated",
             ));
         }
@@ -1215,10 +1078,12 @@ async fn publish_new_session(
         Some(entry) => Ok(HttpResponse::Created().json(CreateSessionResponse {
             session: SessionSummary::from_entry(entry, false),
         })),
-        None => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value("Session created but missing from index"),
-            "session_id": id
-        }))),
+        None => Ok(
+            HttpResponse::InternalServerError().json(crate::error::session_error_body(
+                "Session created but missing from index",
+                &id,
+            )),
+        ),
     }
 }
 

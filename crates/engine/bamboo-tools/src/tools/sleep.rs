@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use serde::Deserialize;
 use tokio::time::{sleep, Duration};
 
@@ -36,17 +36,11 @@ impl Default for SleepTool {
 
 #[async_trait]
 impl Tool for SleepTool {
-    fn name(&self) -> &str {
-        "Sleep"
-    }
-
-    fn description(&self) -> &str {
-        "Pause execution for a specified number of seconds (max 300s)"
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL.promotable()
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Sleep",
+        "Pause execution for a specified number of seconds (max 300s)",
+        ToolClass::READONLY_PARALLEL.promotable(),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<SleepArgs>()
@@ -60,9 +54,7 @@ impl Tool for SleepTool {
         let parsed: SleepArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid sleep args: {e}")))?;
 
-        if parsed.seconds < 0.0 {
-            return Err(ToolError::invalid_arguments("seconds cannot be negative"));
-        }
+        ToolError::invalid_if(parsed.seconds < 0.0, "seconds cannot be negative")?;
         if parsed.seconds > MAX_SLEEP_SECONDS {
             return Err(ToolError::InvalidArguments(format!(
                 "seconds cannot exceed {MAX_SLEEP_SECONDS}"
@@ -77,7 +69,7 @@ impl Tool for SleepTool {
 
         sleep(Duration::from_secs_f64(parsed.seconds)).await;
 
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             format!(
                 "Slept for {} seconds{}",
@@ -88,13 +80,14 @@ impl Tool for SleepTool {
                     .map(|r| format!(" ({r})"))
                     .unwrap_or_default()
             ),
-        )))
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_agent_core::ToolResult;
     use serde_json::json;
     use std::time::Instant;
 

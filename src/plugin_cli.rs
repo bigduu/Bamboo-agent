@@ -77,13 +77,15 @@
 //! `plugin_trust.enforcement` is `off`) and records the aggregate in
 //! provenance, visible via `bamboo plugin list --json`.
 
+use bamboo_domain::JsonFields;
 use std::path::Path;
 use std::time::Duration;
 
 use colored::Colorize;
 
 use crate::admin_cli::{
-    confirm, guard_id_segment, read_json, send_json, server_error_message, truncate, ConnArgs,
+    confirm, guard_id_segment, read_json, send_json, server_error_message, table_rows, truncate,
+    ConnArgs,
 };
 
 /// Install/update can copy a local archive, unpack a `.tar.gz`/`.zip`, or
@@ -258,50 +260,7 @@ pub async fn install(
         allow_unsigned,
         insecure,
     )?;
-    let base = conn.api_base();
-    let url = format!("{base}/plugins/install");
-
-    let request = reqwest::Client::new()
-        .post(&url)
-        .json(&serde_json::json!({"source":source}));
-    let (status, body) = send_json(&base, request, PLUGIN_MUTATE_TIMEOUT).await?;
-    if status.is_success() {
-        let id_suffix = body
-            .get("id")
-            .and_then(|s| s.as_str())
-            .or_else(|| {
-                body.get("plugin")
-                    .and_then(|p| p.get("id"))
-                    .and_then(|s| s.as_str())
-            })
-            .map(|id| format!(" '{id}'"))
-            .unwrap_or_default();
-        println!(
-            "{} plugin{id_suffix} installed from '{source_spec}'",
-            "✓".green()
-        );
-        Ok(())
-    } else if status.as_u16() == 409 {
-        anyhow::bail!(
-            "plugin already installed {} — use `bamboo plugin update <id> <path-or-url>` to reinstall/upgrade it",
-            server_error_message(&body)
-        );
-    } else if status.as_u16() == 422 {
-        anyhow::bail!("unsupported platform {}", server_error_message(&body));
-    } else if status.as_u16() == 403 {
-        anyhow::bail!(
-            "install refused (source trust) {} — for an untrusted host, add it to \
-             `plugin_trust.trusted_hosts` in config.json or pass --allow-untrusted-host; for an \
-             unsigned/untrusted-signature bundle, pass --allow-unsigned; or skip all three trust \
-             checks at once with --insecure (only for sources you fully trust)",
-            server_error_message(&body)
-        );
-    } else {
-        anyhow::bail!(
-            "install failed: HTTP {status} {}",
-            server_error_message(&body)
-        );
-    }
+    submit_source(conn, None, source_spec, source).await
 }
 
 /// Inspect local plugin transaction directories without invoking the server.
@@ -342,18 +301,8 @@ pub async fn list(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
     let url = format!("{base}/plugins");
 
     let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&v)?);
+    let Some(plugins) = table_rows(&v, "plugins", json, "(no plugins installed)")? else {
         return Ok(());
-    }
-
-    let plugins = v.get("plugins").and_then(|p| p.as_array());
-    let plugins = match plugins {
-        Some(p) if !p.is_empty() => p,
-        _ => {
-            println!("(no plugins installed)");
-            return Ok(());
-        }
     };
 
     println!(
@@ -361,9 +310,9 @@ pub async fn list(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
         "ID", "VERSION", "STATUS", "MCP", "SKL", "PST", "WFL"
     );
     for p in plugins {
-        let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        let version = p.get("version").and_then(|x| x.as_str()).unwrap_or("-");
-        let status = p.get("status").and_then(|x| x.as_str()).unwrap_or("?");
+        let id = p.str_field("id").unwrap_or("?");
+        let version = p.str_field("version").unwrap_or("-");
+        let status = p.str_field("status").unwrap_or("?");
         let registered = p.get("registered");
         let count = |key: &str| {
             registered
@@ -393,29 +342,16 @@ fn format_source(source: Option<&serde_json::Value>) -> String {
     let Some(source) = source else {
         return "-".to_string();
     };
-    match source.get("type").and_then(|t| t.as_str()) {
-        Some("local_dir") => format!(
-            "local_dir:{}",
-            source.get("path").and_then(|p| p.as_str()).unwrap_or("?")
-        ),
-        Some("local_archive") => format!(
-            "local_archive:{}",
-            source.get("path").and_then(|p| p.as_str()).unwrap_or("?")
-        ),
-        Some("url") => format!(
-            "url:{}",
-            source.get("url").and_then(|u| u.as_str()).unwrap_or("?")
-        ),
+    match source.str_field("type") {
+        Some("local_dir") => format!("local_dir:{}", source.str_field("path").unwrap_or("?")),
+        Some("local_archive") => {
+            format!("local_archive:{}", source.str_field("path").unwrap_or("?"))
+        }
+        Some("url") => format!("url:{}", source.str_field("url").unwrap_or("?")),
         Some("npm") => format!(
             "npm:{}@{}",
-            source
-                .get("package")
-                .and_then(|p| p.as_str())
-                .unwrap_or("?"),
-            source
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?")
+            source.str_field("package").unwrap_or("?"),
+            source.str_field("version").unwrap_or("?")
         ),
         _ => source.to_string(),
     }
@@ -482,33 +418,55 @@ pub async fn update(
         allow_unsigned,
         insecure,
     )?;
+    submit_source(conn, Some(id), source_spec, source).await
+}
+
+async fn submit_source(
+    conn: ConnArgs,
+    target: Option<&str>,
+    source_spec: &str,
+    source: serde_json::Value,
+) -> anyhow::Result<()> {
     let base = conn.api_base();
-    let url = format!("{base}/plugins/{id}/update");
+    let (verb, url) = match target {
+        None => ("install", format!("{base}/plugins/install")),
+        Some(id) => ("update", format!("{base}/plugins/{id}/update")),
+    };
 
     let request = reqwest::Client::new()
         .post(&url)
         .json(&serde_json::json!({"source":source}));
     let (status, body) = send_json(&base, request, PLUGIN_MUTATE_TIMEOUT).await?;
     if status.is_success() {
-        println!("{} plugin '{id}' updated from '{source_spec}'", "✓".green());
-        Ok(())
-    } else if status.as_u16() == 404 {
-        anyhow::bail!("plugin '{id}' not found (check `bamboo plugin list`)");
-    } else if status.as_u16() == 422 {
-        anyhow::bail!("unsupported platform {}", server_error_message(&body));
-    } else if status.as_u16() == 403 {
-        anyhow::bail!(
-            "update refused (source trust) {} — for an untrusted host, add it to \
+        if let Some(id) = target {
+            println!("{} plugin '{id}' updated from '{source_spec}'", "✓".green());
+            return Ok(());
+        }
+        let id_suffix = body
+            .str_field("id")
+            .or_else(|| body.get("plugin")?.str_field("id"))
+            .map(|id| format!(" '{id}'"))
+            .unwrap_or_default();
+        println!(
+            "{} plugin{id_suffix} installed from '{source_spec}'",
+            "✓".green()
+        );
+        return Ok(());
+    }
+    let detail = server_error_message(&body);
+    match (target, status.as_u16()) {
+        (Some(id), 404) => anyhow::bail!("plugin '{id}' not found (check `bamboo plugin list`)"),
+        (None, 409) => anyhow::bail!(
+            "plugin already installed {detail} — use `bamboo plugin update <id> <path-or-url>` to reinstall/upgrade it"
+        ),
+        (_, 422) => anyhow::bail!("unsupported platform {detail}"),
+        (_, 403) => anyhow::bail!(
+            "{verb} refused (source trust) {detail} — for an untrusted host, add it to \
              `plugin_trust.trusted_hosts` in config.json or pass --allow-untrusted-host; for an \
              unsigned/untrusted-signature bundle, pass --allow-unsigned; or skip all three trust \
-             checks at once with --insecure (only for sources you fully trust)",
-            server_error_message(&body)
-        );
-    } else {
-        anyhow::bail!(
-            "update failed: HTTP {status} {}",
-            server_error_message(&body)
-        );
+             checks at once with --insecure (only for sources you fully trust)"
+        ),
+        _ => anyhow::bail!("{verb} failed: HTTP {status} {detail}"),
     }
 }
 

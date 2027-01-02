@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use tokio::sync::RwLock;
 use bamboo_llm::Config;
 use bamboo_skills::access_control::{SkillAccessError, SkillSessionPort};
 use bamboo_skills::runtime_metadata::validate_pinned_activation_metadata;
-use bamboo_skills::{SkillError, SkillManager, SkillResult, SkillStore};
+use bamboo_skills::{SessionSkillScope, SkillError, SkillManager, SkillStore};
 
 use bamboo_agent_core::tools::ToolError;
 use bamboo_agent_core::Session;
@@ -31,6 +32,76 @@ pub use catalog::{
 pub use load_skill::LoadSkillTool;
 pub use output_budget::skill_response_byte_budget;
 pub use read_resource::ReadSkillResourceTool;
+
+/// Shared calling conventions for scoped skill executors. Each host supplies
+/// name resolution, ownership and dispatch. A child also supplies all three
+/// permission methods so caller identity is checked before forwarding.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_skill_executor {
+    ($executor:ty, forward_permissions; $($method:item)*) => {
+        $crate::impl_skill_executor! {
+            $executor, checked_permissions;
+            async fn check_permissions_for(
+                &self,
+                call: &ToolCall,
+                ctx: &ToolExecutionContext<'_>,
+            ) -> Result<Option<ToolOutcome>, ToolError> {
+                self.tools.check_permissions_for(call, ctx).await
+            }
+            async fn check_permissions_for_exact(
+                &self,
+                call: &ToolCall,
+                name: &str,
+                ctx: &ToolExecutionContext<'_>,
+            ) -> Result<Option<ToolOutcome>, ToolError> {
+                self.tools
+                    .check_permissions_for_exact(call, name, ctx)
+                    .await
+            }
+            async fn check_permissions_for_resolved(
+                &self,
+                call: &ToolCall,
+                name: &str,
+                args: &serde_json::Value,
+                ctx: &ToolExecutionContext<'_>,
+            ) -> Result<Option<ToolOutcome>, ToolError> {
+                self.tools
+                    .check_permissions_for_resolved(call, name, args, ctx)
+                    .await
+            }
+            $($method)*
+        }
+    };
+    ($executor:ty, checked_permissions; $($method:item)*) => {
+        #[::async_trait::async_trait]
+        impl ::bamboo_agent_core::tools::ToolExecutor for $executor {
+            async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
+                self.execute_with_context(call, ToolExecutionContext::none(&call.id))
+                    .await
+            }
+            async fn execute_with_context(
+                &self,
+                call: &ToolCall,
+                ctx: ToolExecutionContext<'_>,
+            ) -> Result<ToolResult, ToolError> {
+                self.execute_with_context_outcome(call, ctx)
+                    .await
+                    .map(ToolOutcome::into_tool_result)
+            }
+            async fn execute_exact_with_context_outcome(
+                &self,
+                call: &ToolCall,
+                name: &str,
+                ctx: ToolExecutionContext<'_>,
+            ) -> Result<ToolOutcome, ToolError> {
+                self.dispatch(call, name, ctx).await
+            }
+            $($method)*
+            $crate::forward_skill_tool_metadata!(tools);
+        }
+    };
+}
 
 /// Forward only synchronous metadata. Each Skill wrapper retains its own
 /// caller checks, tool visibility and exact-owner routing.
@@ -143,11 +214,6 @@ pub(super) struct SkillToolAccess {
     project_store: Option<Arc<bamboo_projects::ProjectStore>>,
 }
 
-struct SessionSkillScope {
-    workspace: Option<PathBuf>,
-    project: Option<(ProjectId, PathBuf)>,
-}
-
 fn skill_store_error(error: SkillError) -> ToolError {
     ToolError::Execution(format!("Failed to resolve session skill store: {error}"))
 }
@@ -183,7 +249,10 @@ impl SkillToolAccess {
         session_id: Option<&str>,
     ) -> Result<Arc<SkillStore>, ToolError> {
         let scope = self.session_skill_scope(session_id).await?;
-        self.store_for_scope(scope).await.map_err(skill_store_error)
+        scope
+            .store(&self.skill_manager)
+            .await
+            .map_err(skill_store_error)
     }
 
     /// Resolve using the same owned Session already validated by the caller.
@@ -193,26 +262,10 @@ impl SkillToolAccess {
         session: &Session,
     ) -> Result<Arc<SkillStore>, ToolError> {
         let scope = self.skill_scope_for_session(session)?;
-        self.store_for_scope(scope).await.map_err(skill_store_error)
-    }
-
-    async fn store_for_scope(&self, scope: SessionSkillScope) -> SkillResult<Arc<SkillStore>> {
-        match scope.project {
-            Some((project_id, project_home)) => {
-                self.skill_manager
-                    .store_for_project_workspace(
-                        &project_id,
-                        &project_home,
-                        scope.workspace.as_deref(),
-                    )
-                    .await
-            }
-            None => {
-                self.skill_manager
-                    .store_for_workspace(scope.workspace.as_deref())
-                    .await
-            }
-        }
+        scope
+            .store(&self.skill_manager)
+            .await
+            .map_err(skill_store_error)
     }
 
     async fn session_skill_scope(
@@ -246,9 +299,9 @@ impl SkillToolAccess {
                 let project_store = self.project_store.as_ref().ok_or_else(|| {
                     ToolError::execution("Assigned Project skill resolution is unavailable")
                 })?;
-                project_store.get(&project_id).map_err(|error| {
-                    ToolError::Execution(format!("Assigned Project is unavailable: {error}"))
-                })?;
+                project_store
+                    .get(&project_id)
+                    .map_err_context("Assigned Project is unavailable", ToolError::Execution)?;
                 Some((
                     project_id.clone(),
                     project_store.paths().project_home(&project_id),
@@ -290,9 +343,9 @@ impl SkillToolAccess {
                     .await
             }
         };
-        result.map(|_| ()).map_err(|error| {
-            ToolError::Execution(format!("Failed to pin workflow activation: {error}"))
-        })
+        result
+            .map(|_| ())
+            .map_err_context("Failed to pin workflow activation", ToolError::Execution)
     }
 }
 
@@ -352,7 +405,7 @@ impl SkillSessionPort for SkillToolAccess {
             .session_repo
             .try_load(session_id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or_else(|| format!("Session '{session_id}' not found"))?;
 
         for (key, value) in updates {
@@ -363,10 +416,7 @@ impl SkillSessionPort for SkillToolAccess {
             }
         }
 
-        self.session_repo
-            .save(&mut session)
-            .await
-            .map_err(|e| e.to_string())?;
+        self.session_repo.save(&mut session).await.stringify_err()?;
 
         Ok(())
     }

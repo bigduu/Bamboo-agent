@@ -1,5 +1,6 @@
 //! Stage the existing decision intent without granting model activation.
 
+use bamboo_domain::json_size;
 use bamboo_domain::{
     SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionRuntimeInstruction,
     SupervisorReference,
@@ -68,7 +69,7 @@ fn envelope(
         None,
     );
     notice.validate().map_err(Error::unavailable)?;
-    if serde_json::to_vec(&notice)?.len() > 16 * 1024 {
+    if json_size::measure(&notice)? > 16 * 1024 {
         return Err(Error::ContextBudgetExceeded);
     }
     Ok(notice)
@@ -84,7 +85,7 @@ impl TicketApplication {
     ) -> Result<bool> {
         fence.check()?;
         let (service, authority) = self.authority(Principal::Runtime).await?;
-        if &service.published()?.1.binding != expected {
+        if &service.published_binding()? != expected {
             return Err(Error::RevisionConflict);
         }
         // Scope selectors and a recovered checkpoint are never read grants.
@@ -125,7 +126,7 @@ impl TicketApplication {
         };
         fence.check()?;
         let (fresh, fresh_authority) = self.authority(Principal::Runtime).await?;
-        if !std::sync::Arc::ptr_eq(&fresh, &service) || &fresh.published()?.1.binding != expected {
+        if !std::sync::Arc::ptr_eq(&fresh, &service) || &fresh.published_binding()? != expected {
             return Err(Error::RevisionConflict);
         }
         host::read_observation(

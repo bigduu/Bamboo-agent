@@ -4,6 +4,7 @@
 use super::*;
 use crate::config_store::invalid_config;
 use crate::CredentialSource;
+use bamboo_domain::JsonFields;
 
 #[derive(Clone, Copy)]
 pub(super) enum ExistingCredentials<'a> {
@@ -87,8 +88,7 @@ impl ExistingCredentials<'_> {
                 )?,
                 Self::Snapshot(_) => {
                     let reference = object
-                        .get("proxy_auth_credential_ref")
-                        .and_then(Value::as_str)
+                        .str_field("proxy_auth_credential_ref")
                         .map(|value| CredentialRef::parse(value.to_string()))
                         .transpose()?
                         .unwrap_or(credential_ref("proxy", "default", "auth")?);
@@ -252,7 +252,10 @@ mod tests {
         authority.discard_shadowed(&mut root, SecretDocument::Root);
         assert!(root.is_empty());
         let mut backup = inputs();
-        authority.discard_shadowed(&mut backup, SecretDocument::SidecarBackup);
+        authority.discard_shadowed(
+            &mut backup,
+            SecretDocument::SidecarBackup(CredentialSidecar::Mcp),
+        );
         assert_eq!(backup.len(), 1);
         assert_eq!(backup[0].kind, ExtractedSecretKind::Mcp("backup".into()));
     }

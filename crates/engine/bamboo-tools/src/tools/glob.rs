@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -87,11 +88,11 @@ impl GlobTool {
         let glob = GlobBuilder::new(pattern)
             .literal_separator(false)
             .build()
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid glob pattern: {}", e)))?;
+            .map_err_context("Invalid glob pattern", ToolError::InvalidArguments)?;
         glob_builder.add(glob);
         let glob_set = glob_builder
             .build()
-            .map_err(|e| ToolError::Execution(format!("Failed to compile glob: {}", e)))?;
+            .map_err_context("Failed to compile glob", ToolError::Execution)?;
 
         let mut matches: Vec<(String, u64)> = Vec::new();
         let mut total_matches = 0usize;
@@ -100,9 +101,7 @@ impl GlobTool {
 
         let entries = search_traversal::walk(&root, parsed.include_ignored, Some(pattern), cancel);
         for entry in entries {
-            if cancel.is_cancelled() {
-                return Err(ToolError::execution("Glob cancelled"));
-            }
+            ToolError::fail_if(cancel.is_cancelled(), "Glob cancelled")?;
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
@@ -126,17 +125,14 @@ impl GlobTool {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
+                .map_or(0, |duration| duration.as_secs());
             matches.push((
                 bamboo_config::paths::path_to_display_string(Path::new(path)),
                 modified,
             ));
         }
 
-        if cancel.is_cancelled() {
-            return Err(ToolError::execution("Glob cancelled"));
-        }
+        ToolError::fail_if(cancel.is_cancelled(), "Glob cancelled")?;
         matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut result_lines: Vec<String> = matches
@@ -158,8 +154,10 @@ impl GlobTool {
             ));
         }
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, result_lines.join("\n")).with_display_preference("Collapsible"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            result_lines.join("\n"),
+            "Collapsible",
         ))
     }
 }
@@ -172,17 +170,11 @@ impl Default for GlobTool {
 
 #[async_trait]
 impl Tool for GlobTool {
-    fn name(&self) -> &str {
-        "Glob"
-    }
-
-    fn description(&self) -> &str {
-        "Fast file pattern matching tool. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Use it to find candidate files before deeper Read or Grep steps. Avoid unbounded root patterns without narrowing path or pattern."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Glob",
+        "Fast file pattern matching tool. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Use it to find candidate files before deeper Read or Grep steps. Avoid unbounded root patterns without narrowing path or pattern.",
+        ToolClass::READONLY_PARALLEL,
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<GlobArgs>()
@@ -194,13 +186,12 @@ impl Tool for GlobTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: GlobArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Glob args: {}", e)))?;
+            .map_err_context("Invalid Glob args", ToolError::InvalidArguments)?;
 
-        if parsed.include_ignored && parsed.path.is_none() {
-            return Err(ToolError::invalid_arguments(
-                "include_ignored requires an explicit path.",
-            ));
-        }
+        ToolError::invalid_if(
+            parsed.include_ignored && parsed.path.is_none(),
+            "include_ignored requires an explicit path.",
+        )?;
 
         if parsed.path.is_none() && Self::is_unbounded_pattern(&parsed.pattern) {
             return Err(ToolError::InvalidArguments(
@@ -217,7 +208,7 @@ impl Tool for GlobTool {
             Self::scan(parsed, session_id.as_deref(), &cancel)
         })
         .await
-        .map_err(|error| ToolError::Execution(format!("Glob worker failed: {error}")))?
+        .map_err_context("Glob worker failed", ToolError::Execution)?
     }
 }
 

@@ -41,6 +41,11 @@ impl ToolResult {
         }
     }
 
+    /// A successful structured result with the JSON display hint.
+    pub fn json(value: serde_json::Value) -> Self {
+        Self::text(true, value.to_string()).with_display_preference("json")
+    }
+
     /// Attach the caller's display hint without changing the result payload.
     pub fn with_display_preference(mut self, preference: impl Into<String>) -> Self {
         self.display_preference = Some(preference.into());

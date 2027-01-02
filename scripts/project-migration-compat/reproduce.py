@@ -5,10 +5,10 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 OLD_COMMIT = "48e1283fe6ce94078a2cb9554e75f0552c3fc52c"
 ID = "interrupted-migration"
@@ -33,6 +33,27 @@ def encode(value):
 def files_at(data):
     home = data / "projects" / ID
     return {name: (home / name).read_text() for name in [PRIMARY, BACKUP, FLOOR, FORENSIC]}
+
+
+def migration_files(stage):
+    legacy_manifest = {
+        "schema_version": 2, "id": ID, "name": "original legacy metadata",
+        "revision": 1, "resource_revision": 1,
+        "created_at": "2026-10-15T00:00:00Z", "updated_at": "2026-10-15T00:00:00Z",
+        "project_path": None, "project_path_status": "needs_configuration",
+        "sidebar": {"sections": [{"id": "section:2d567c47-a081-4a8d-9c9e-246bce470c9f", "name": "Preserve me"}], "session_sections": {"root": None}, "hidden_legacy": False},
+        "experimental_unknown_field": {"must_retain_raw_bytes": [1, "value"]},
+    }
+    original = encode(legacy_manifest)
+    candidate = dict(legacy_manifest, schema_version=3, revision=2)
+    # The current DTO knows sidebar but not arbitrary experimental fields;
+    # those raw bytes belong in the forensic snapshot, not its schema-3 DTO.
+    candidate.pop("experimental_unknown_field")
+    return {
+        PRIMARY: encode(candidate) if stage == "published" else original,
+        BACKUP: encode(candidate), FLOOR: "1\n" if stage == "after_backup" else "2\n",
+        FORENSIC: original,
+    }
 
 
 def main():
@@ -85,35 +106,18 @@ def main():
         drivers[name] = args.target.resolve() / "debug" / ("project-migration-" + name + "-driver")
         lock = run(["cargo", "generate-lockfile", "--offline", "--manifest-path", str(project / "Cargo.toml")], env=env)
         (root / (name + "-lock.log")).write_text(lock.stdout + lock.stderr)
-        build = subprocess.run(["cargo", "build", "--locked", "--offline", "--manifest-path", str(project / "Cargo.toml")], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        build = subprocess.run(["cargo", "build", "--locked", "--offline", "--manifest-path", str(project / "Cargo.toml")], env=env, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (root / (name + "-build.log")).write_text(build.stdout)
         build.check_returncode()
         assert drivers[name].is_file(), drivers[name]
 
-    legacy_manifest = {
-        "schema_version": 2, "id": ID, "name": "original legacy metadata",
-        "revision": 1, "resource_revision": 1,
-        "created_at": "2026-10-15T00:00:00Z", "updated_at": "2026-10-15T00:00:00Z",
-        "project_path": None, "project_path_status": "needs_configuration",
-        "sidebar": {"sections": [{"id": "section:2d567c47-a081-4a8d-9c9e-246bce470c9f", "name": "Preserve me"}], "session_sections": {"root": None}, "hidden_legacy": False},
-        "experimental_unknown_field": {"must_retain_raw_bytes": [1, "value"]},
-    }
-    original = encode(legacy_manifest)
-    candidate = dict(legacy_manifest, schema_version=3, revision=2)
-    # The current DTO knows sidebar but not arbitrary experimental fields;
-    # those raw bytes belong in the forensic snapshot, not its schema-3 DTO.
-    candidate.pop("experimental_unknown_field")
-    completed = dict(candidate)
     case_results = []
     for stage in ["after_backup", "after_floor", "published"]:
         for operation in ["get", "update"]:
             case = root / f"{stage}-{operation}"
             case.mkdir()
-            files = {
-                PRIMARY: encode(completed) if stage == "published" else original,
-                BACKUP: encode(candidate), FLOOR: "1\n" if stage == "after_backup" else "2\n",
-                FORENSIC: original,
-            }
+            files = migration_files(stage)
+            original = files[FORENSIC]
             seed = case / "seed.json"
             seed.write_text(encode(files))
             before = {k: digest(v) for k, v in files.items()}
@@ -139,7 +143,7 @@ def main():
                 protected = protected and not restarted["ok"] and final == after
             else:
                 protected = protected and restarted["ok"]
-                assert json.loads(final[PRIMARY])["sidebar"] == legacy_manifest["sidebar"]
+                assert json.loads(final[PRIMARY])["sidebar"] == json.loads(original)["sidebar"]
             record = {"stage": stage, "operation": operation, "old": result, "current": restarted, "old_lost_sidebar": expected_loss, "original_forensic_preserved_after_old": after[FORENSIC] == original, "original_forensic_preserved_after_restart": final[FORENSIC] == original, "retry_contract_passed": protected, "hashes_before": before, "hashes_after_old": {k: digest(v) for k, v in after.items()}, "hashes_after_restart": {k: digest(v) for k, v in final.items()}}
             case_results.append(record)
             print(encode({k: record[k] for k in ["stage", "operation", "old_lost_sidebar", "original_forensic_preserved_after_restart"]}).strip(), flush=True)

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{ProviderTranscriptError, ProviderTranscriptState};
 
@@ -77,7 +77,7 @@ impl ProviderTranscriptState {
     }
 
     pub fn compact_json_bytes(&self) -> serde_json::Result<usize> {
-        compact_json_bytes(self)
+        crate::json_size::measure(self)
     }
 
     /// Evict complete historical epochs, oldest first. If preserving the active
@@ -89,7 +89,7 @@ impl ProviderTranscriptState {
         let group_bytes = self
             .groups
             .iter()
-            .map(compact_json_bytes)
+            .map(crate::json_size::measure)
             .collect::<serde_json::Result<Vec<_>>>()?;
         // Serialize the state header without copying any payloads.
         let groups = std::mem::take(&mut self.groups);
@@ -195,24 +195,4 @@ fn groups_member_bytes(groups: usize, group_bytes: usize) -> usize {
     }
     // The state omits the groups field entirely for an empty vector.
     r#","groups":[]"#.len() + group_bytes + (groups - 1)
-}
-
-fn compact_json_bytes(value: &impl Serialize) -> serde_json::Result<usize> {
-    let mut counter = ByteCount::default();
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
-}
-
-#[derive(Default)]
-struct ByteCount(usize);
-
-impl io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

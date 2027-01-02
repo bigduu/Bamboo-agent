@@ -686,6 +686,11 @@ async fn expired_slot_can_be_reused_but_old_owner_cannot_renew_or_release_it() {
     let mut short = request(now);
     short.lease_expires_at = now + Duration::seconds(1);
     let old = registry.reserve_slot(short).await.unwrap();
+    registry.validate_slot(&old, now).await.unwrap();
+    assert!(matches!(
+        registry.validate_slot(&old, old.expires_at).await,
+        Err(HostRegistryError::StaleLease)
+    ));
     let later = now + Duration::seconds(2);
     let mut retry = request(later);
     retry.run_id = "run-b".into();

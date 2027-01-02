@@ -3,12 +3,13 @@
 //! This contract describes an undecided request. It grants no permission and
 //! cannot reconstruct the live Host scope that created a forced approval ask.
 
+use crate::json_size;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    is_matching_session_message, ActorSession, Session, SessionKind, SessionMessageBody,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+    is_matching_session_message, ActorSession, Message, Session, SessionKind, SessionMessageBody,
+    SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
 };
 
 pub const PARENT_REQUEST_VERSION: u32 = 1;
@@ -94,6 +95,13 @@ pub struct ParentResolution {
 }
 
 impl ParentResolution {
+    fn forced_permission_id(request: &SessionMessageId) -> SessionMessageId {
+        SessionMessageId::stable(
+            "direct-parent-forced-terminal-v1",
+            &serde_json::json!(request),
+        )
+    }
+
     pub fn for_forced_permission(
         request: &ParentRequest,
         resolved_at: DateTime<Utc>,
@@ -106,10 +114,7 @@ impl ParentResolution {
         } = &request.kind;
         Self {
             version: PARENT_REQUEST_VERSION,
-            id: SessionMessageId::stable(
-                "direct-parent-forced-terminal-v1",
-                &serde_json::json!(request.id),
-            ),
+            id: Self::forced_permission_id(&request.id),
             request_id: request.id.clone(),
             child: request.child.clone(),
             parent: request.parent.clone(),
@@ -138,7 +143,7 @@ impl ParentResolution {
             || terminal.thread_id.is_some()
             || terminal.attempt.is_some()
             || terminal.correlation_id.is_some()
-            || serde_json::to_vec(terminal).ok()?.len() > PARENT_REQUEST_MAX_BYTES
+            || !json_size::fits(terminal, PARENT_REQUEST_MAX_BYTES)
         {
             return None;
         }
@@ -170,21 +175,76 @@ impl ParentResolution {
     }
 }
 
+/// Ordered transcript slots only. Both messages still require independent
+/// provider rendering, lifetime, and policy validation by the caller.
+#[derive(Default)]
+pub struct ForcedPermissionMessages<'a> {
+    pub request: Option<&'a Message>,
+    pub terminal: Option<&'a Message>,
+}
+
 impl ParentRequest {
+    /// Reject duplicate or out-of-order proofs, including other IDs claiming
+    /// the same request generation or referring to this request.
+    pub fn forced_permission_messages<'a>(
+        &self,
+        session: &'a Session,
+    ) -> Option<ForcedPermissionMessages<'a>> {
+        let end = ParentResolution::forced_permission_id(&self.id);
+        let mut found = ForcedPermissionMessages::default();
+        for message in &session.messages {
+            if message.id == self.id.as_str() {
+                if found.request.replace(message).is_some() {
+                    return None;
+                }
+            } else if message.id == end.as_str() {
+                if found.request.is_none() || found.terminal.replace(message).is_some() {
+                    return None;
+                }
+            } else if let Some(marker) = message.metadata_value("session_message") {
+                if marker
+                    .pointer("/body/data/request_generation")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(self.generation.as_str())
+                    || marker
+                        .pointer("/body/data/request")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(self.id.as_str())
+                {
+                    return None;
+                }
+            }
+        }
+        Some(found)
+    }
+
+    pub fn forced_permission_id(
+        child: &str,
+        birth: DateTime<Utc>,
+        parent: &str,
+        parent_birth: DateTime<Utc>,
+        generation: &str,
+    ) -> SessionMessageId {
+        SessionMessageId::stable(
+            "direct-parent-forced-approval-v1",
+            &serde_json::json!({
+                "child": child, "birth": birth, "parent": parent,
+                "parent_birth": parent_birth, "generation": generation,
+            }),
+        )
+    }
+
     /// Validate the complete durable forced-ask record, including the legacy
     /// fields still consumed by the live reviewer. This is a parser, not an
     /// authorization or grant-consumption API.
     pub fn from_forced_permission_envelope(envelope: &SessionMessageEnvelope) -> Option<Self> {
         if envelope.kind != SessionMessageKind::RuntimeInstruction
-            || envelope.source
-                != (SessionMessageSource::Runtime {
-                    subsystem: FORCED_PERMISSION_SUBSYSTEM.into(),
-                })
+            || !envelope.source.is_runtime(FORCED_PERMISSION_SUBSYSTEM)
             || envelope.in_reply_to.is_some()
             || envelope.thread_id.is_some()
             || envelope.attempt.is_some()
             || envelope.correlation_id.is_some()
-            || serde_json::to_vec(envelope).ok()?.len() > PARENT_REQUEST_MAX_BYTES
+            || !json_size::fits(envelope, PARENT_REQUEST_MAX_BYTES)
         {
             return None;
         }
@@ -216,15 +276,12 @@ impl ParentRequest {
                 && !value.contains('\\')
                 && !value.contains("..")
         };
-        let expected_id = SessionMessageId::stable(
-            "direct-parent-forced-approval-v1",
-            &serde_json::json!({
-                "child": request.child.session_id,
-                "birth": request.child.created_at,
-                "parent": request.parent.session_id,
-                "parent_birth": request.parent.created_at,
-                "generation": request.generation,
-            }),
+        let expected_id = ParentRequest::forced_permission_id(
+            &request.child.session_id,
+            request.child.created_at,
+            &request.parent.session_id,
+            request.parent.created_at,
+            &request.generation,
         );
         if request.version != PARENT_REQUEST_VERSION
             || request.id != envelope.id
@@ -282,12 +339,7 @@ impl ParentRequest {
     ) -> Option<Self> {
         let parent_actor = ActorSession::from_session(parent).ok()?;
         let child_actor = ActorSession::from_session(child).ok()?;
-        if child.kind != SessionKind::Child
-            || child_actor.parent_actor_id.as_deref() != Some(parent.id.as_str())
-            || parent_actor.root_actor_id != child_actor.root_actor_id
-            || parent_actor.project_id != child_actor.project_id
-            || parent_actor.spawn_depth.checked_add(1) != Some(child_actor.spawn_depth)
-        {
+        if child.kind != SessionKind::Child || !child_actor.is_direct_child_of(&parent_actor) {
             return None;
         }
         let mut found = None;

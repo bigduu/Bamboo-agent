@@ -181,8 +181,7 @@ impl PersonalFollowups {
             source: local
                 .book
                 .watch(due)
-                .map(|w| w.source.clone())
-                .unwrap_or(Source::Agenda),
+                .map_or(Source::Agenda, |w| w.source.clone()),
             snapshot: local.book.clone(),
         });
         drop(guard);

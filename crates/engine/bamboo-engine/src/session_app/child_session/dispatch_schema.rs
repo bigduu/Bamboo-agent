@@ -16,42 +16,42 @@ pub fn parameters() -> Value {
                 "type": "string",
                 "description": concat!(
                     "New chat. Omit for worker (no builtin role is implicitly selected). ",
-                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail closed. ",
-                    "Unmatched labels lack profile limits. Profiles set model, prompt and tools. ",
-                    "Named local roles are leaves. explorer reads only, implementer edits. Use reviewer for independent review. ",
+                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail. ",
+                    "Unmatched labels lack profile limits. Profiles set model/prompt/tools. ",
+                    "Named local roles are leaves by default. explorer reads only, implementer edits. Use reviewer for independent review. ",
                     "Roles can use shell tools when permitted by the runtime. ",
                     "Use what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task/correction: files, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
+            "message": {"type":"string", "description":"First task or follow-up. Give paths if known. Ask plainly. Set a reply format only when required. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
 }
 
+pub fn shared_brief_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["title","text"],
+        "description":"New local Root chat only. Optional data on demand. UTF-8 bytes: title 1-80, text 1-4096.",
+        "properties":{"title":{"type":"string","maxLength":80},"text":{"type":"string","maxLength":4096}}})
+}
+
 pub fn description() -> &'static str {
     concat!(
-        "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
-        "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
-        "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
-        "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
-        "Shared worktree. Missing or policy-redirected workspaces block creation. ",
-        "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each assignment receipt and match follow-up actor_id to the intended Child. ",
-        "Work first. Wait only for unfinished work. Completion resumes parent. ",
-        "Untargeted waits may signal work_available/results_available once per ready Task/new result even without a plan. ",
-        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Finished targets return now. Never poll already_delivered. Verify delivery separately. ",
-        "For missing or clipped replies from a finished Child use intent=inspect with its target and message=result. Never guess.",
+        "Delegate parallel or context-heavy work. Prefer matching reusable_targets. ",
+        "For new children use default workers (omit role) for subprojects needing a team. Ask peers directly or share a fresh team_board key when authorized. Use role=explorer for independent read-only investigation. Pass assigned paths directly. ",
+        "Handle simple work locally. Supervisors only coordinate, read and delegate, reporting blockers if unauthorized. ",
+        "Each Child uses only tools and permissions exposed to it by the runtime. Authorize nesting explicitly. ",
+        "Shared worktree. Other checkouts/Roots need Host approval. No physical IDs. Check receipts and follow-up actor_id. ",
+        "Wait only for unfinished work. Completion resumes parent. Untargeted waits may signal work_available/results_available once per ready Task/result. ",
+        "Check failed_targets and assignments. Reassign null targets. Never poll already_delivered. Verify delivery. ",
+        "Missing/clipped final reply? Use intent=inspect with target and message=result. Never guess.",
     )
 }
 
 const READ_DESCRIPTION: &str = concat!(
-    "Delegate independent Reads in one parallel batch. New chat: send just message unless a profile is requested. ",
+    "Delegate independent Reads in parallel. Send message alone to start a member unless a profile is requested. ",
     "Use exact paths, no probes, writes or nested delegation. Check receipts. Reuse actor_id as target for follow-ups. ",
     "Only authorized tools and workspaces. Completions resume you. Wait only for unfinished work. ",
     "For missing replies inspect target with message=result unless Host handles redelivery. Never guess."
@@ -76,7 +76,7 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
         ("target", "Child ActorId. Omit to start a new child. Never use Host or mailbox IDs."),
         ("role", "Omit for worker. Use reviewer for independent review. Unmatched names have no profile limits."),
         ("model", "New worker only. Copy provider:model from inspect models, omit target, role and reply_to."),
-        ("message", "Chat assignment or correction, inspect view, or control cancel/retry."),
+        ("message", "Complete assignment or correction, inspect view, or control cancel/retry."),
         ("reply_to", "Exact pending ParentRequest ID. Omit role and target. Host checks authority."),
         ("write_paths", "Omit for read-only tasks. No permission grant."),
     ] {
@@ -235,10 +235,7 @@ pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSc
         SKILL_RUNTIME_SELECTION_SOURCE_KEY,
     };
     is_read_projection(wire)
-        && session
-            .metadata
-            .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-            .is_some_and(|v| v == "auto")
+        && session.raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY) == Some("auto")
         && ![
             LOADED_SKILL_IDS_METADATA_KEY,
             SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
@@ -283,12 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn branch_reply_format_is_guidance_only_on_full_chat() {
+    fn ordinary_chat_accepts_plain_messages_and_keeps_host_templates_separate() {
         let mut agent = original();
-        let marker = "exact reply fields for that part only. Preserve order and delimiters.";
+        let marker = "Set a reply format only when required.";
         let message = &agent.function.parameters["properties"]["message"];
         assert_eq!(message["type"], "string");
-        assert!(message["description"].as_str().unwrap().contains(marker));
+        let text = message["description"].as_str().unwrap();
+        assert!(text.contains(marker));
+        assert!(text.contains("Give paths if known. Ask plainly."));
+        assert!(!text.contains("exact reply fields"));
         assert!(message.get("enum").is_none());
         assert!(message.get("maxLength").is_none());
 

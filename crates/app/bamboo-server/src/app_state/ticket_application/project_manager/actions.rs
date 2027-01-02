@@ -98,16 +98,16 @@ impl TicketApplication {
                 if contract == ticket.contract {
                     return Err(Error::invalid("The Ticket already has this contract"));
                 }
-                if !contract.allowed_tools.contains("Task")
+                Error::invalid_if(
+                    !contract.allowed_tools.contains("Task")
                     || contract
                         .allowed_tools
                         .iter()
                         .any(|t| !matches!(t.as_str(), "Task" | "Read" | "Write"))
                     || contract.allowed_tools.contains("Write")
-                        == ticket.required_new_files.is_empty()
-                {
-                    return Err(Error::invalid("Require Task, optional Read and Write only for user-declared outputs. Ask the user to configure output paths first."));
-                }
+                        == ticket.required_new_files.is_empty(),
+                    "Require Task, optional Read and Write only for user-declared outputs. Ask the user to configure output paths first.",
+                )?;
                 Operation::UpdateContract {
                     work_id: id,
                     contract,

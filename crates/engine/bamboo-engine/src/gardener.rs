@@ -17,14 +17,11 @@
 //! each scope's recallable size by archiving the lowest-value overflow. Both are
 //! non-destructive (Stale/Archived, never deleted) and on by default.
 
+use crate::project_context::ProjectContextResolver;
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
-
-use bamboo_agent_core::Message;
-use bamboo_domain::reasoning::ReasoningEffort;
-use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions};
 use bamboo_memory::auto_dream::{
     build_blob_split_prompt, build_dedup_prompt, parse_dedup_decision, parse_split_pieces,
 };
@@ -32,10 +29,11 @@ use bamboo_memory::memory_store::{
     BlobScanItem, DurableMemoryStatus, DurableMemoryType, MemoryScope, MemoryStore,
 };
 
-use crate::auto_dream::{AutoDreamContext, MemoryMaintenanceAdmission};
+use crate::auto_dream::{
+    AutoDreamContext, MemoryMaintenanceAdmission, MemoryTask, GARDENER_RUNTIME_SESSION_ID,
+};
 
 const GARDENER_TRACING_TARGET: &str = "bamboo.gardener";
-const GARDENER_RUNTIME_SESSION_ID: &str = "__gardener__";
 /// Upper bound on how many memories the dedup gardener feeds to the model per
 /// cluster, to bound prompt size and avoid over-merging a large fuzzy group.
 const DEDUP_MAX_MEMBERS_PER_CLUSTER: usize = 5;
@@ -72,56 +70,15 @@ pub struct FreshnessGardenerRunResult {
     pub marked_stale: usize,
 }
 
-pub(crate) async fn collect_model_json(
-    provider: Arc<dyn LLMProvider>,
-    model: &str,
-    system_instruction: &str,
-    prompt: String,
-) -> Result<String, String> {
-    let messages = vec![Message::system(system_instruction), Message::user(prompt)];
-    let options = LLMRequestOptions {
-        session_id: Some(GARDENER_RUNTIME_SESSION_ID.to_string()),
-        reasoning_effort: Some(ReasoningEffort::High),
-        request_purpose: Some("memory_gardener".to_string()),
-        ..Default::default()
-    };
-
-    let mut stream = provider
-        .chat_stream_with_options(&messages, &[], Some(8192), model, Some(&options))
-        .await
-        .map_err(|error| format!("gardener provider call failed: {error}"))?;
-
-    let mut content = String::new();
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(LLMChunk::Token(text)) => content.push_str(&text),
-            Ok(LLMChunk::Done) => break,
-            Ok(_) => {}
-            Err(error) => {
-                if !content.is_empty() {
-                    break;
-                }
-                return Err(format!("gardener stream failed: {error}"));
-            }
-        }
-    }
-    Ok(content)
-}
-
-/// Resolve the shared background role, including its fast/chat fallback and
-/// optional role-level reasoning effort.
-pub(crate) use crate::auto_dream::resolve_background_target as resolve_background_model;
-
 pub async fn run_gardener_once(
     ctx: &AutoDreamContext,
 ) -> Result<Option<GardenerRunResult>, String> {
-    let memory = ctx.memory.clone();
-    run_gardener_once_with_store(ctx, &memory).await
+    run_blob_pass(ctx, &ctx.memory, None).await
 }
 
 async fn gardener_targets(
     memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> Vec<(MemoryScope, Option<String>, MemoryStore)> {
     let mut targets = vec![(MemoryScope::Global, None, memory.clone())];
     if let Some(resolver) = project_context_resolver {
@@ -146,7 +103,7 @@ async fn gardener_targets(
 
 async fn count_gardener_memories(
     memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> usize {
     let mut total = 0;
     for (scope, project_key, target_store) in
@@ -160,20 +117,12 @@ async fn count_gardener_memories(
     total
 }
 
-async fn run_gardener_once_with_store(
+async fn run_blob_pass(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> Result<Option<GardenerRunResult>, String> {
-    run_gardener_once_with_store_and_resolver(ctx, memory, None).await
-}
-
-async fn run_gardener_once_with_store_and_resolver(
-    ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
-) -> Result<Option<GardenerRunResult>, String> {
-    let config_snapshot = ctx.config.read().await.clone();
-    let memory_cfg = config_snapshot.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.memory_config().await;
     if !memory_cfg.gardener_enabled {
         return Ok(None);
     }
@@ -190,7 +139,7 @@ async fn run_gardener_once_with_store_and_resolver(
         let report = target_store
             .scan_blob_candidates(*scope, project_key.as_deref(), min_sections, max_splits)
             .await
-            .map_err(|error| format!("gardener scan failed: {error}"))?;
+            .error_context("gardener scan failed")?;
         result.scanned += report.scanned;
         result.flagged += report.flagged;
         for item in report.items {
@@ -211,11 +160,7 @@ async fn run_gardener_once_with_store_and_resolver(
         return Ok(Some(result));
     }
 
-    let resolved_background = {
-        let current_config = ctx.config.read().await;
-        resolve_background_model(ctx, &current_config)?
-    };
-    let Some((provider, model)) = resolved_background else {
+    let Some((provider, model)) = ctx.background_target().await? else {
         tracing::warn!(
             target: GARDENER_TRACING_TARGET,
             event = "run_skip",
@@ -230,18 +175,14 @@ async fn run_gardener_once_with_store_and_resolver(
         let Some(doc) = target_store
             .get_memory(&item.id, project_key)
             .await
-            .map_err(|error| format!("gardener get failed: {error}"))?
+            .error_context("gardener get failed")?
         else {
             continue;
         };
         let prompt = build_blob_split_prompt(&doc.frontmatter.title, &doc.body);
-        let raw = match collect_model_json(
-            provider.clone(),
-            &model,
-            BLOB_SYSTEM_INSTRUCTION,
-            prompt,
-        )
-        .await
+        let raw = match MemoryTask::Gardener
+            .collect(provider.as_ref(), &model, BLOB_SYSTEM_INSTRUCTION, prompt)
+            .await
         {
             Ok(text) => text,
             Err(error) => {
@@ -297,15 +238,7 @@ async fn run_gardener_once_with_store_and_resolver(
 pub async fn run_dedup_gardener_once(
     ctx: &AutoDreamContext,
 ) -> Result<Option<DedupGardenerRunResult>, String> {
-    let memory = ctx.memory.clone();
-    run_dedup_gardener_once_with_store(ctx, &memory).await
-}
-
-async fn run_dedup_gardener_once_with_store(
-    ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-) -> Result<Option<DedupGardenerRunResult>, String> {
-    run_dedup_gardener_once_with_store_and_resolver(ctx, memory, None).await
+    run_dedup_pass(ctx, &ctx.memory, None).await
 }
 
 fn dedup_type_fits_scope(scope: MemoryScope, kind: DurableMemoryType) -> bool {
@@ -327,13 +260,12 @@ fn log_dedup_run_result(result: &DedupGardenerRunResult, skipped_unscoped: usize
     );
 }
 
-async fn run_dedup_gardener_once_with_store_and_resolver(
+async fn run_dedup_pass(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> Result<Option<DedupGardenerRunResult>, String> {
-    let config_snapshot = ctx.config.read().await.clone();
-    let memory_cfg = config_snapshot.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.memory_config().await;
     if !memory_cfg.dedup_gardener_enabled {
         return Ok(None);
     }
@@ -369,7 +301,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
                 .await
                 .map(|report| (report, 0)),
         }
-        .map_err(|error| format!("dedup scan failed: {error}"))?;
+        .error_context("dedup scan failed")?;
         result.scanned += report.scanned;
         result.clustered += report.clusters.len();
         skipped_unscoped += skipped;
@@ -395,11 +327,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
         return Ok(Some(result));
     }
 
-    let resolved_background = {
-        let current_config = ctx.config.read().await;
-        resolve_background_model(ctx, &current_config)?
-    };
-    let Some((provider, model)) = resolved_background else {
+    let Some((provider, model)) = ctx.background_target().await? else {
         tracing::warn!(
             target: GARDENER_TRACING_TARGET,
             event = "dedup_run_skip",
@@ -418,7 +346,7 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
             if let Some(doc) = target_store
                 .get_memory(&member.id, project_key)
                 .await
-                .map_err(|error| format!("dedup get failed: {error}"))?
+                .error_context("dedup get failed")?
             {
                 if doc.frontmatter.status != DurableMemoryStatus::Active
                     || doc.frontmatter.scope != scope
@@ -446,13 +374,9 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
             .map(|(_, title, body)| (title.clone(), body.clone()))
             .collect();
         let prompt = build_dedup_prompt(&prompt_members);
-        let raw = match collect_model_json(
-            provider.clone(),
-            &model,
-            DEDUP_SYSTEM_INSTRUCTION,
-            prompt,
-        )
-        .await
+        let raw = match MemoryTask::Gardener
+            .collect(provider.as_ref(), &model, DEDUP_SYSTEM_INSTRUCTION, prompt)
+            .await
         {
             Ok(text) => text,
             Err(error) => {
@@ -516,23 +440,15 @@ async fn run_dedup_gardener_once_with_store_and_resolver(
 pub async fn run_capacity_gardener_once(
     ctx: &AutoDreamContext,
 ) -> Result<Option<CapacityGardenerRunResult>, String> {
-    let memory = ctx.memory.clone();
-    run_capacity_gardener_once_with_store(ctx, &memory).await
+    run_capacity_pass(ctx, &ctx.memory, None).await
 }
 
-async fn run_capacity_gardener_once_with_store(
+async fn run_capacity_pass(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> Result<Option<CapacityGardenerRunResult>, String> {
-    run_capacity_gardener_once_with_store_and_resolver(ctx, memory, None).await
-}
-
-async fn run_capacity_gardener_once_with_store_and_resolver(
-    ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
-) -> Result<Option<CapacityGardenerRunResult>, String> {
-    let memory_cfg = ctx.config.read().await.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.memory_config().await;
     let capacity = memory_cfg.memory_active_capacity;
     if capacity == 0 {
         return Ok(None);
@@ -546,7 +462,7 @@ async fn run_capacity_gardener_once_with_store_and_resolver(
         let archived = target_store
             .enforce_scope_capacity(*scope, project_key.as_deref(), capacity, max_archivals)
             .await
-            .map_err(|error| format!("capacity enforcement failed: {error}"))?;
+            .error_context("capacity enforcement failed")?;
         result.scopes_scanned += 1;
         result.archived += archived.len();
     }
@@ -575,23 +491,15 @@ async fn run_capacity_gardener_once_with_store_and_resolver(
 pub async fn run_freshness_gardener_once(
     ctx: &AutoDreamContext,
 ) -> Result<Option<FreshnessGardenerRunResult>, String> {
-    let memory = ctx.memory.clone();
-    run_freshness_gardener_once_with_store(ctx, &memory).await
+    run_freshness_pass(ctx, &ctx.memory, None).await
 }
 
-async fn run_freshness_gardener_once_with_store(
+async fn run_freshness_pass(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
+    project_context_resolver: Option<&ProjectContextResolver>,
 ) -> Result<Option<FreshnessGardenerRunResult>, String> {
-    run_freshness_gardener_once_with_store_and_resolver(ctx, memory, None).await
-}
-
-async fn run_freshness_gardener_once_with_store_and_resolver(
-    ctx: &AutoDreamContext,
-    memory: &MemoryStore,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
-) -> Result<Option<FreshnessGardenerRunResult>, String> {
-    let memory_cfg = ctx.config.read().await.memory().clone().unwrap_or_default();
+    let memory_cfg = ctx.memory_config().await;
     if !memory_cfg.granularity_freshness_gardener_enabled {
         return Ok(None);
     }
@@ -603,12 +511,12 @@ async fn run_freshness_gardener_once_with_store_and_resolver(
         let retention = target_store
             .maintain_learning(*scope)
             .await
-            .map_err(|error| format!("lesson maintenance failed: {error}"))?;
+            .error_context("lesson maintenance failed")?;
         result.marked_stale += retention.stale;
         let expired = target_store
             .expire_stale_granularity(*scope, project_key.as_deref())
             .await
-            .map_err(|error| format!("granularity freshness pass failed: {error}"))?;
+            .error_context("granularity freshness pass failed")?;
         result.scopes_scanned += 1;
         result.marked_stale += expired.len();
     }
@@ -648,62 +556,39 @@ fn should_run_gardener_pass(
     volume_trigger > 0 && current_count.saturating_sub(last_run_count) >= volume_trigger
 }
 
-/// Run both gardener passes in order. Blob remediation first, then dedup: splitting
-/// a blob can expose fresh duplicates, and superseded blob sources drop out of the
-/// dedup scan.
-async fn run_gardener_passes(
-    ctx: &AutoDreamContext,
-    project_context_resolver: Option<&crate::project_context::ProjectContextResolver>,
-) {
-    let memory = ctx.memory.clone();
-    if let Err(error) =
-        run_gardener_once_with_store_and_resolver(ctx, &memory, project_context_resolver).await
-    {
-        tracing::warn!(
-            target: GARDENER_TRACING_TARGET,
-            event = "run_failed",
-            "[gardener] run failed: {}",
-            error
-        );
+/// Split blobs first to expose fresh duplicates, then demote stale memories
+/// before capacity scoring. Failure in one pass must not suppress later passes.
+async fn run_gardener_passes(ctx: &AutoDreamContext, resolver: Option<&ProjectContextResolver>) {
+    fn report<T>(result: Result<T, String>, event: &'static str, name: &'static str) {
+        if let Err(error) = result {
+            tracing::warn!(
+                target: GARDENER_TRACING_TARGET,
+                event = event,
+                "[{name}] run failed: {error}"
+            );
+        }
     }
-    if let Err(error) =
-        run_dedup_gardener_once_with_store_and_resolver(ctx, &memory, project_context_resolver)
-            .await
-    {
-        tracing::warn!(
-            target: GARDENER_TRACING_TARGET,
-            event = "dedup_run_failed",
-            "[dedup-gardener] run failed: {}",
-            error
-        );
-    }
-    // Freshness pass before capacity: memories it demotes to Stale in this same
-    // run are then discounted by `memory_value`'s stale_penalty, so the capacity
-    // gardener's overflow scoring (if it runs right after) already reflects any
-    // granularity-driven staleness from this pass.
-    if let Err(error) =
-        run_freshness_gardener_once_with_store_and_resolver(ctx, &memory, project_context_resolver)
-            .await
-    {
-        tracing::warn!(
-            target: GARDENER_TRACING_TARGET,
-            event = "freshness_run_failed",
-            "[freshness-gardener] run failed: {}",
-            error
-        );
-    }
-    // Capacity enforcement last, so it counts the post-consolidation library.
-    if let Err(error) =
-        run_capacity_gardener_once_with_store_and_resolver(ctx, &memory, project_context_resolver)
-            .await
-    {
-        tracing::warn!(
-            target: GARDENER_TRACING_TARGET,
-            event = "capacity_run_failed",
-            "[capacity-gardener] run failed: {}",
-            error
-        );
-    }
+    let memory = &ctx.memory;
+    report(
+        run_blob_pass(ctx, memory, resolver).await,
+        "run_failed",
+        "gardener",
+    );
+    report(
+        run_dedup_pass(ctx, memory, resolver).await,
+        "dedup_run_failed",
+        "dedup-gardener",
+    );
+    report(
+        run_freshness_pass(ctx, memory, resolver).await,
+        "freshness_run_failed",
+        "freshness-gardener",
+    );
+    report(
+        run_capacity_pass(ctx, memory, resolver).await,
+        "capacity_run_failed",
+        "capacity-gardener",
+    );
 }
 
 /// Spawn the recurring gardener loop. Time- AND volume-triggered (L4): it polls on
@@ -717,7 +602,7 @@ pub fn spawn_gardener_task(ctx: AutoDreamContext) {
 
 pub fn spawn_gardener_task_with_project_resolver(
     ctx: AutoDreamContext,
-    project_context_resolver: std::sync::Arc<crate::project_context::ProjectContextResolver>,
+    project_context_resolver: Arc<ProjectContextResolver>,
 ) {
     spawn_gardener_task_inner(
         ctx,
@@ -728,7 +613,7 @@ pub fn spawn_gardener_task_with_project_resolver(
 
 pub fn spawn_guarded_gardener_task(
     ctx: AutoDreamContext,
-    project_context_resolver: std::sync::Arc<crate::project_context::ProjectContextResolver>,
+    project_context_resolver: Arc<ProjectContextResolver>,
     admission: MemoryMaintenanceAdmission,
 ) {
     spawn_gardener_task_inner(ctx, Some(project_context_resolver), admission);
@@ -736,9 +621,7 @@ pub fn spawn_guarded_gardener_task(
 
 fn spawn_gardener_task_inner(
     ctx: AutoDreamContext,
-    project_context_resolver: Option<
-        std::sync::Arc<crate::project_context::ProjectContextResolver>,
-    >,
+    project_context_resolver: Option<Arc<ProjectContextResolver>>,
     admission: MemoryMaintenanceAdmission,
 ) {
     tokio::spawn(async move {
@@ -771,7 +654,6 @@ fn spawn_gardener_task_inner(
         // time interval itself.
         let poll_secs = GARDENER_VOLUME_POLL_SECS.min(interval_secs.max(1));
 
-        let memory = ctx.memory.clone();
         let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
         let mut previous_run: Option<(Instant, usize)> = None;
         while admission.while_running(ticker.tick()).await.is_some() {
@@ -780,7 +662,7 @@ fn spawn_gardener_task_inner(
             };
             if let Some((last_run, last_count)) = previous_run {
                 let count =
-                    count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
+                    count_gardener_memories(&ctx.memory, project_context_resolver.as_deref()).await;
                 if !should_run_gardener_pass(
                     last_run.elapsed().as_secs(),
                     interval_secs,
@@ -798,7 +680,8 @@ fn spawn_gardener_task_inner(
             // files, so a split or a dedup-consolidation actually GROWS the topic-file
             // count (a new canonical is written, sources retained); only a hard purge
             // shrinks it. Re-baselining absorbs all of that.
-            let count = count_gardener_memories(&memory, project_context_resolver.as_deref()).await;
+            let count =
+                count_gardener_memories(&ctx.memory, project_context_resolver.as_deref()).await;
             previous_run = Some((finished, count));
         }
     });
@@ -807,7 +690,8 @@ fn spawn_gardener_task_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_llm::Config;
+    use bamboo_agent_core::Message;
+    use bamboo_llm::{Config, LLMChunk, LLMProvider};
 
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -993,11 +877,11 @@ mod tests {
             let resolver = crate::project_context::ProjectContextResolver::new(paused.clone());
             let run = async {
                 if dedup {
-                    run_dedup_gardener_once_with_store_and_resolver(&ctx, &memory, Some(&resolver))
+                    run_dedup_pass(&ctx, &memory, Some(&resolver))
                         .await
                         .map(|_| ())
                 } else {
-                    run_gardener_once_with_store_and_resolver(&ctx, &memory, Some(&resolver))
+                    run_blob_pass(&ctx, &memory, Some(&resolver))
                         .await
                         .map(|_| ())
                 }
@@ -1130,10 +1014,7 @@ mod tests {
                 .unwrap();
         }
 
-        let result = run_gardener_once_with_store(&ctx, &memory)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = run_blob_pass(&ctx, &memory, None).await.unwrap().unwrap();
         assert_eq!(result.split, 1);
 
         let source = memory
@@ -1172,10 +1053,7 @@ mod tests {
             provider_registry,
         };
         let memory = MemoryStore::new(temp.path().join("jiandu"));
-        assert_eq!(
-            run_gardener_once_with_store(&ctx, &memory).await.unwrap(),
-            None
-        );
+        assert_eq!(run_blob_pass(&ctx, &memory, None).await.unwrap(), None);
     }
 
     struct DedupProject(crate::project_context::ProjectDescriptor);
@@ -1325,12 +1203,11 @@ mod tests {
             .with_test_writer()
             .with_max_level(tracing::Level::WARN)
             .finish();
-        let result =
-            run_dedup_gardener_once_with_store_and_resolver(&ctx, &memory, resolver.as_ref())
-                .with_subscriber(subscriber)
-                .await
-                .unwrap()
-                .unwrap();
+        let result = run_dedup_pass(&ctx, &memory, resolver.as_ref())
+            .with_subscriber(subscriber)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(result.failed, 0, "{result:?}");
         assert_eq!(result.consolidated, 1);
         assert_eq!(result.superseded, 2);
@@ -1373,11 +1250,10 @@ mod tests {
                 .is_empty());
         }
 
-        let next =
-            run_dedup_gardener_once_with_store_and_resolver(&ctx, &memory, resolver.as_ref())
-                .await
-                .unwrap()
-                .unwrap();
+        let next = run_dedup_pass(&ctx, &memory, resolver.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(next.clustered, 0);
         assert_eq!(next.failed, 0);
         assert_eq!(provider.responses.lock().unwrap().len(), 1);
@@ -1407,12 +1283,7 @@ mod tests {
             provider_registry,
         };
         let memory = MemoryStore::new(temp.path().join("jiandu"));
-        assert_eq!(
-            run_dedup_gardener_once_with_store(&ctx, &memory)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(run_dedup_pass(&ctx, &memory, None).await.unwrap(), None);
     }
 
     /// L5: the capacity gardener is off (Ok(None)) unless `memory_active_capacity`
@@ -1470,9 +1341,7 @@ mod tests {
             provider_registry: provider_registry.clone(),
         };
         assert_eq!(
-            run_capacity_gardener_once_with_store(&ctx_off, &memory)
-                .await
-                .unwrap(),
+            run_capacity_pass(&ctx_off, &memory, None).await.unwrap(),
             None
         );
 
@@ -1491,7 +1360,7 @@ mod tests {
             config: on_config,
             provider_registry,
         };
-        let result = run_capacity_gardener_once_with_store(&ctx_on, &memory)
+        let result = run_capacity_pass(&ctx_on, &memory, None)
             .await
             .unwrap()
             .expect("capacity pass should run when enabled");
@@ -1533,12 +1402,7 @@ mod tests {
             provider_registry,
         };
         let memory = MemoryStore::new(temp.path().join("jiandu"));
-        assert_eq!(
-            run_freshness_gardener_once_with_store(&ctx, &memory)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(run_freshness_pass(&ctx, &memory, None).await.unwrap(), None);
     }
 
     /// When enabled (the default), the freshness gardener scans every scope
@@ -1585,7 +1449,7 @@ mod tests {
             provider_registry,
         };
 
-        let result = run_freshness_gardener_once_with_store(&ctx, &memory)
+        let result = run_freshness_pass(&ctx, &memory, None)
             .await
             .unwrap()
             .expect("freshness pass should run when enabled");

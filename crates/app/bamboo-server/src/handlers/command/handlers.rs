@@ -1,3 +1,5 @@
+use bamboo_domain::ResultContext;
+use bamboo_skills::SessionSkillScope;
 use std::path::PathBuf;
 
 use actix_web::{web, HttpResponse};
@@ -12,34 +14,28 @@ use super::sources::{
 };
 use super::types::{CommandItem, CommandListResponse, GetCommandQuery, ListCommandsQuery};
 
-struct SessionResourceContext {
-    workspace: Option<PathBuf>,
-    project_id: Option<bamboo_domain::ProjectId>,
-    project_home: Option<PathBuf>,
-}
-
-impl SessionResourceContext {
-    fn markdown_sources(&self, app_state: &AppState) -> Vec<(PathBuf, &'static str)> {
-        let mut sources = Vec::new();
-        if let Some(workspace_path) = self.workspace.as_ref() {
-            if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref())
-            {
-                sources.push((dir, "workspace"));
-            }
+fn markdown_sources(
+    scope: &SessionSkillScope,
+    app_state: &AppState,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut sources = Vec::new();
+    if let Some(workspace_path) = scope.workspace.as_ref() {
+        if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref()) {
+            sources.push((dir, "workspace"));
         }
-        if let Some(project_id) = self.project_id.as_ref() {
-            sources.push((
-                app_state.project_store.paths().commands_dir(project_id),
-                "project",
-            ));
-        }
-        sources.push((
-            bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
-            "global",
-        ));
-
-        sources
     }
+    if let Some((project_id, _)) = scope.project.as_ref() {
+        sources.push((
+            app_state.project_store.paths().commands_dir(project_id),
+            "project",
+        ));
+    }
+    sources.push((
+        bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
+        "global",
+    ));
+
+    sources
 }
 
 fn prompt_response(command: CommandItem, arguments: &str) -> HttpResponse {
@@ -57,17 +53,15 @@ async fn session_resource_context(
     app_state: &AppState,
     session_id: Option<&str>,
     legacy_workspace_path: Option<&str>,
-) -> Result<SessionResourceContext, AppError> {
-    if legacy_workspace_path.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(AppError::bad_request(
-            "workspace_path is deprecated; provide session_id so workspace access is session-bound",
-        ));
-    }
+) -> Result<SessionSkillScope, AppError> {
+    AppError::bad_request_if(
+        legacy_workspace_path.is_some_and(|value| !value.trim().is_empty()),
+        "workspace_path is deprecated; provide session_id so workspace access is session-bound",
+    )?;
     let Some(session_id) = session_id.and_then(bamboo_domain::trim_nonempty) else {
-        return Ok(SessionResourceContext {
+        return Ok(SessionSkillScope {
             workspace: None,
-            project_id: None,
-            project_home: None,
+            project: None,
         });
     };
     let session = app_state
@@ -83,39 +77,27 @@ async fn session_resource_context(
         &app_state.workspace_resolver,
     )
     .map_err(crate::project_context::ProjectWorkspaceValidationError::into_resource_error)?;
-    let project_home = if let Some(project_id) = project_id.as_ref() {
-        app_state.project_store.get(project_id).map_err(|error| {
-            AppError::BadRequest(format!("Assigned Project is unavailable: {error}"))
-        })?;
-        Some(app_state.project_store.paths().project_home(project_id))
+    let project = if let Some(id) = project_id {
+        app_state
+            .project_store
+            .get(&id)
+            .map_err_context("Assigned Project is unavailable", AppError::BadRequest)?;
+        let home = app_state.project_store.paths().project_home(&id);
+        Some((id, home))
     } else {
         None
     };
-    Ok(SessionResourceContext {
-        workspace,
-        project_id,
-        project_home,
-    })
+    Ok(SessionSkillScope { workspace, project })
 }
 
 async fn scoped_skill_store(
     app_state: &AppState,
-    context: &SessionResourceContext,
+    context: &SessionSkillScope,
 ) -> Result<std::sync::Arc<bamboo_skills::SkillStore>, AppError> {
-    if let (Some(project_id), Some(project_home)) =
-        (context.project_id.as_ref(), context.project_home.as_ref())
-    {
-        app_state
-            .skill_manager
-            .store_for_project_workspace(project_id, project_home, context.workspace.as_deref())
-            .await
-    } else {
-        app_state
-            .skill_manager
-            .store_for_workspace(context.workspace.as_deref())
-            .await
-    }
-    .map_err(|error| AppError::BadRequest(format!("Invalid session resource scope: {error}")))
+    context
+        .store(&app_state.skill_manager)
+        .await
+        .map_err_context("Invalid session resource scope", AppError::BadRequest)
 }
 
 /// Lists all available commands from workflows, skills, and MCP tools.
@@ -131,7 +113,7 @@ pub async fn list_commands(
     .await?;
 
     let mut commands = Vec::new();
-    for (dir, source) in context.markdown_sources(&app_state) {
+    for (dir, source) in markdown_sources(&context, &app_state) {
         commands.extend(list_markdown_commands(&dir, source).await);
     }
     commands.extend(list_prompt_presets_as_commands(&app_state.app_data_dir).await);
@@ -181,7 +163,7 @@ pub async fn get_command(
     match command_type.as_str() {
         "prompt" => {
             let arguments = query.arguments.as_deref().unwrap_or_default();
-            for (dir, source) in context.markdown_sources(&app_state) {
+            for (dir, source) in markdown_sources(&context, &app_state) {
                 if let Some(command) = list_markdown_commands(&dir, source)
                     .await
                     .into_iter()
@@ -198,9 +180,7 @@ pub async fn get_command(
                 .ok_or_else(|| AppError::NotFound(format!("Prompt command {id} not found")))
         }
         "workflow" => {
-            if !is_safe_workflow_name(&id) {
-                return Err(AppError::bad_request("Invalid workflow name"));
-            }
+            AppError::bad_request_if(!is_safe_workflow_name(&id), "Invalid workflow name")?;
 
             let store = scoped_skill_store(app_state.get_ref(), &context).await?;
             let filepath = store

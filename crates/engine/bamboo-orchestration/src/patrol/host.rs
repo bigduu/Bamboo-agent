@@ -158,8 +158,7 @@ fn yielded_question<'a>(
         && assignment.process_stopped
         && request.work_id == work.id
         && request.assignment_id.as_deref() == Some(&assignment.id)
-        && request.generation == work.generation
-        && request.contract_revision == work.contract_revision
+        && request.matches_work_revision(work)
         && request.status == bamboo_tickets::RequestStatus::Open
         && request.kind == bamboo_tickets::RequestKind::Question
         && request.prompt_revision > 0
@@ -368,7 +367,7 @@ fn current(service: &TicketService, commit: &str) -> Result<(), PortError> {
     if service.health() != Health::Writable {
         return Err(PortError::Unavailable);
     }
-    if service.published().map_err(ticket_error)?.0 != commit {
+    if service.published_commit().map_err(ticket_error)? != commit {
         return Err(PortError::Conflict);
     }
     Ok(())

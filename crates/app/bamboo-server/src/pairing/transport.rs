@@ -12,7 +12,6 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -61,7 +60,7 @@ pub(super) fn target(link: &str) -> Result<Ipv4Addr, String> {
 }
 
 fn expected_pin<'a>(full: Option<&'a str>, short: Option<&'a str>) -> Result<&'a str, String> {
-    let short = short.map(str::trim).filter(|s| !s.is_empty());
+    let short = short.and_then(bamboo_domain::trim_nonempty);
     if let Some(pin) = short {
         if pin.len() != SHORT_PIN || !pin.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(BAD_PIN.into());
@@ -112,7 +111,7 @@ fn bind(address: Ipv4Addr) -> Result<Invitation, String> {
     let identity =
         rcgen::generate_simple_self_signed(vec![address.to_string()]).map_err(|_| TLS_ERROR)?;
     let certificate = identity.cert.der().clone();
-    let pin = hex::encode(Sha256::digest(&certificate));
+    let pin = bamboo_domain::sha256_hex(certificate.as_ref());
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
     let config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -160,7 +159,7 @@ pub(super) async fn connect(link: &str, fingerprint: Option<&str>) -> Result<Con
 async fn dial(address: SocketAddrV4, pin: &str) -> Result<Connection, String> {
     let mut socket = TcpStream::connect(address).await.map_err(|_| IO_ERROR)?;
     let cert = CertificateDer::from(read_frame(&mut socket, CERT_LIMIT).await?);
-    let actual = hex::encode(Sha256::digest(&cert));
+    let actual = bamboo_domain::sha256_hex(cert.as_ref());
     if !actual[..pin.len()].eq_ignore_ascii_case(pin) {
         return Err(BAD_PIN.into());
     }

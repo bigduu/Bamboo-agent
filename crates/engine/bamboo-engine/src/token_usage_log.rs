@@ -141,9 +141,7 @@ impl TokenUsageRecord {
             max_context_tokens: usage.map(|u| u.max_context_tokens).unwrap_or(0),
             budget_limit: usage.map(|u| u.budget_limit).unwrap_or(0),
             prompt_cached_tool_outputs: usage.map(|u| u.prompt_cached_tool_outputs).unwrap_or(0),
-            prompt_cached_tool_tokens_saved: usage
-                .map(|u| u.prompt_cached_tool_tokens_saved)
-                .unwrap_or(0),
+            prompt_cached_tool_tokens_saved: usage.map_or(0, |u| u.prompt_cached_tool_tokens_saved),
             truncation_occurred: usage.map(|u| u.truncation_occurred).unwrap_or(false),
             segments_removed: usage.map(|u| u.segments_removed).unwrap_or(0),
             context_management_strategy: context_management.strategy,

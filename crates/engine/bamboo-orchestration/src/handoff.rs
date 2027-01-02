@@ -2,6 +2,7 @@
 //! Task progress and recorded source hashes are evidence for the reviewer.
 pub mod continuation;
 
+use bamboo_domain::json_size;
 use std::{
     collections::HashSet,
     path::{Component, Path, PathBuf},
@@ -238,7 +239,7 @@ pub fn project(
         })),
         "source_reads": source_reads,
     });
-    if serde_json::to_vec(&value)?.len() > budget_bytes {
+    if json_size::measure(&value)? > budget_bytes {
         return Err(Error::ContextBudgetExceeded);
     }
     Ok(value)

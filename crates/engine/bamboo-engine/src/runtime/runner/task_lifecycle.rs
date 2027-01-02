@@ -6,6 +6,7 @@ mod finalize;
 pub(in crate::runtime::runner) use evaluation::{
     apply_task_evaluation_result, build_async_task_evaluation_request,
     execute_async_task_evaluation, AsyncTaskEvaluationRequest, AsyncTaskEvaluationResult,
+    TaskEvaluationMetrics,
 };
 pub(super) use finalize::finalize_task_context;
 

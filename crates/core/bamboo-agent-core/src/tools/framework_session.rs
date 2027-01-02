@@ -53,6 +53,14 @@ impl FrameworkSessionToolKind {
 /// Restriction-only checks, separate from the one native permission evaluation.
 #[async_trait]
 pub trait FrameworkSessionToolGuard: Send + Sync {
+    /// Observed sibling IDs for a new assignment. Never authorizes contact.
+    async fn active_sibling_workers(
+        &self,
+        _caller: &bamboo_domain::SessionCallerReference,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Read-only route hint for an ordinary caller. Unknown Hosts fail closed.
     async fn root_creation_available(
         &self,
@@ -92,11 +100,10 @@ impl HostFrameworkSessionTool {
             permissions,
             guard,
         };
-        if proof.tool.name() != kind.execution_name() || !proof.is_current() {
-            return Err(ToolError::execution(
-                "framework_session_instance_unavailable",
-            ));
-        }
+        ToolError::fail_if(
+            proof.tool.name() != kind.execution_name() || !proof.is_current(),
+            "framework_session_instance_unavailable",
+        )?;
         Ok(proof)
     }
     pub fn kind(&self) -> FrameworkSessionToolKind {
@@ -136,24 +143,33 @@ impl HostFrameworkSessionTool {
             && self.guard.root_creation_available(caller).await
             && self.is_current()
     }
+    pub async fn active_sibling_workers(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+    ) -> Vec<String> {
+        if self.kind != FrameworkSessionToolKind::Coordination || !self.is_current() {
+            return Vec::new();
+        }
+        let ids = self.guard.active_sibling_workers(caller).await;
+        if self.is_current() {
+            ids
+        } else {
+            Vec::new()
+        }
+    }
     pub async fn check_restrictions(
         &self,
         call: &ToolCall,
         args: &Value,
         ctx: &ToolCtx,
     ) -> Result<(), ToolError> {
-        if !self.is_current() {
-            return Err(ToolError::execution("framework_session_instance_changed"));
-        }
-        if ctx.plan_read_only && self.classify(args).mutability == super::ToolMutability::Mutating {
-            return Err(ToolError::execution(
-                "framework_session_read_only: mutating Session operation is blocked",
-            ));
-        }
+        ToolError::fail_if(!self.is_current(), "framework_session_instance_changed")?;
+        ToolError::fail_if(
+            ctx.plan_read_only && self.classify(args).mutability == super::ToolMutability::Mutating,
+            "framework_session_read_only: mutating Session operation is blocked",
+        )?;
         self.guard.check(self.kind, call, args, ctx).await?;
-        if !self.is_current() {
-            return Err(ToolError::execution("framework_session_instance_changed"));
-        }
+        ToolError::fail_if(!self.is_current(), "framework_session_instance_changed")?;
         Ok(())
     }
     pub async fn check_permissions(
@@ -176,9 +192,7 @@ impl HostFrameworkSessionTool {
         args: Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        if !self.is_current() {
-            return Err(ToolError::execution("framework_session_instance_changed"));
-        }
+        ToolError::fail_if(!self.is_current(), "framework_session_instance_changed")?;
         self.tool.invoke(args, ctx).await
     }
 }

@@ -8,6 +8,8 @@
 //! workstreams without clobbering each other.
 
 use async_trait::async_trait;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use serde_json::json;
 
 use crate::tools::session_memory::{
@@ -44,18 +46,11 @@ impl Default for SessionMemoryTool {
 
 #[async_trait]
 impl Tool for SessionMemoryTool {
-    fn name(&self) -> &str {
-        TOOL_NAME
-    }
-
-    fn description(&self) -> &str {
-        TOOL_DESCRIPTION
-    }
+    bamboo_agent_core::static_tool_metadata!(TOOL_NAME, TOOL_DESCRIPTION,);
 
     fn classify(&self, args: &serde_json::Value) -> ToolClass {
         let action = args
-            .get("action")
-            .and_then(|v| v.as_str())
+            .str_field("action")
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
@@ -103,17 +98,15 @@ impl Tool for SessionMemoryTool {
             return Err(ToolError::execution("missing session_id in tool context"));
         };
 
-        let action_raw = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let action_raw = args.str_field("action").unwrap_or("");
         let action = parse_memory_session_action(action_raw)?;
-        let topic = args.get("topic").and_then(|v| v.as_str());
-        let content = args.get("content").and_then(|v| v.as_str());
+        let topic = args.str_field("topic");
+        let content = args.str_field("content");
         let max_chars = args
             .pointer("/options/max_chars")
             .map(|value| serde_json::from_value::<usize>(value.clone()))
             .transpose()
-            .map_err(|error| {
-                ToolError::InvalidArguments(format!("Invalid options.max_chars: {error}"))
-            })?;
+            .map_err_context("Invalid options.max_chars", ToolError::InvalidArguments)?;
 
         let result = execute_session_memory_action(
             &self.memory_store,

@@ -56,7 +56,7 @@ impl Base {
         );
         result?;
         if SessionStoreV2::ordinary_task_write_would_regress(session, &self.effective)? {
-            crate::session_merge::adopt_durable_task_control_plane(session, &self.effective);
+            session.adopt_task_control_plane(&self.effective);
         }
         Ok(())
     }
@@ -72,8 +72,7 @@ impl RootCheckpointWriter for SessionStoreV2 {
     ) -> io::Result<Box<Session>> {
         let session = candidate.as_ref();
         if session.id != owner.fence.actor_id
-            || session.kind != SessionKind::Root
-            || !session.authority_identity.is_ordinary()
+            || !session.has_ordinary_root_authority()
             || session.created_at != owner.created_at
             || !session
                 .agent_runtime_state

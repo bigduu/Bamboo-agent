@@ -3,7 +3,7 @@
 
 use super::*;
 use bamboo_domain::{
-    RootModeOperationOutcome, RootModeOperationReceipt, SessionAuthorityConflict,
+    ResultContext, RootModeOperationOutcome, RootModeOperationReceipt, SessionAuthorityConflict,
     ROOT_MODE_OPERATION_HISTORY_LIMIT,
 };
 
@@ -74,7 +74,7 @@ impl ConversationResetProof {
                     sha256,
                 })
             })
-            .map_err(|error| conflict(error.to_string()))
+            .map_err_text(conflict)
     }
 }
 
@@ -108,52 +108,34 @@ impl RootToolAuthorityProof {
     }
 }
 
-/// Deserialize only the Root authority fields. Tool boundaries compare the
-/// canonical pair without allocating the possibly large message transcript.
-#[derive(Deserialize)]
-struct RootToolAuthorityMain {
-    id: String,
-    created_at: DateTime<Utc>,
-    #[serde(default)]
-    kind: SessionKind,
-    #[serde(default)]
-    root_session_id: String,
-    #[serde(default)]
-    parent_session_id: Option<String>,
-    #[serde(default)]
-    spawn_depth: u32,
-    #[serde(default)]
-    authority_identity: SessionAuthorityIdentity,
-    #[serde(default)]
-    root_orchestration_only: bool,
-    #[serde(default)]
-    root_tool_authority_revision: u64,
-    #[serde(default)]
-    root_mode_transition_epoch: u64,
-    #[serde(default)]
-    root_mode_operations: Vec<RootModeOperationReceipt>,
-    #[serde(default)]
-    conversation_reset: Option<bamboo_domain::ConversationResetState>,
+// Full sessions and the bounded MainIdentity projection must apply the
+// same rule without cloning operation history or loading a transcript.
+macro_rules! has_root_tool_identity {
+    ($root:ident) => {
+        $root.kind == SessionKind::Root
+            && $root.parent_session_id.is_none()
+            && $root.spawn_depth == 0
+            && ($root.root_session_id.is_empty() || $root.root_session_id == $root.id)
+            && (!$root.root_orchestration_only || $root.root_tool_authority_revision != 0)
+    };
 }
+pub(super) use has_root_tool_identity;
 
-impl From<&Session> for RootToolAuthorityMain {
-    fn from(session: &Session) -> Self {
-        Self {
-            id: session.id.clone(),
-            created_at: session.created_at,
-            kind: session.kind,
-            root_session_id: session.root_session_id.clone(),
-            parent_session_id: session.parent_session_id.clone(),
-            spawn_depth: session.spawn_depth,
-            authority_identity: session.authority_identity.clone(),
-            root_orchestration_only: session.root_orchestration_only,
-            root_tool_authority_revision: session.root_tool_authority_revision,
-            root_mode_transition_epoch: session.root_mode_transition_epoch,
-            root_mode_operations: session.root_mode_operations.clone(),
-            conversation_reset: session.conversation_reset.clone(),
-        }
-    }
+// Reset validation stays with the caller. A full load additionally checks
+// the conversation generation before comparing the two authorities.
+macro_rules! main_matches_sidecar {
+    ($main:ident, $side:ident) => {
+        has_root_tool_identity!($main)
+            && $main.created_at == $side.created_at
+            && $main.authority_identity == $side.authority_identity
+            && ($side.root_tool_authority_revision > $main.root_tool_authority_revision
+                || ($side.root_tool_authority_revision == $main.root_tool_authority_revision
+                    && $side.root_orchestration_only == $main.root_orchestration_only))
+            && $side.root_mode_transition_epoch == $main.root_mode_transition_epoch
+            && $side.root_mode_operations == $main.root_mode_operations
+    };
 }
+pub(super) use main_matches_sidecar;
 
 fn conflict(message: impl Into<String>) -> io::Error {
     SessionAuthorityConflict::would_block(format!(
@@ -180,7 +162,7 @@ impl RootModeContextWrite {
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_file() => std::fs::read(path)
                 .map(Some)
-                .map_err(|error| conflict(format!("Root mode Actor witness: {error}"))),
+                .map_err_context("Root mode Actor witness", conflict),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             _ => Err(conflict(
                 "Root mode Actor witness is unavailable or invalid",
@@ -193,10 +175,7 @@ impl RootModeContextWrite {
         original: &Session,
         candidate: &Session,
     ) -> io::Result<Self> {
-        if original.kind != SessionKind::Root
-            || original.parent_session_id.is_some()
-            || !original.authority_identity.is_ordinary()
-        {
+        if !original.has_ordinary_root_authority() || original.parent_session_id.is_some() {
             return Err(conflict("mode context reset requires an ordinary Root"));
         }
         let receipt = candidate
@@ -213,16 +192,14 @@ impl RootModeContextWrite {
         let mut expected = original.clone();
         expected
             .set_root_orchestration_only(receipt.requested_enabled)
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         expected
             .record_root_mode_operation(receipt.clone())
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         // The operation assigns its timestamp once. It is not Actor context.
         expected.updated_at = candidate.updated_at;
-        let expected =
-            serde_json::to_value(expected).map_err(|error| conflict(error.to_string()))?;
-        let candidate =
-            serde_json::to_value(candidate).map_err(|error| conflict(error.to_string()))?;
+        let expected = serde_json::to_value(expected).map_err_text(conflict)?;
+        let candidate = serde_json::to_value(candidate).map_err_text(conflict)?;
         if expected != candidate {
             return Err(conflict(
                 "mode operation changed fields outside its authorized reset",
@@ -237,14 +214,14 @@ impl RootModeContextWrite {
                     .project_id_meta()
                     .map(bamboo_domain::ProjectId::parse)
                     .transpose()
-                    .map_err(|error| conflict(error.to_string()))?;
+                    .map_err_text(conflict)?;
                 actor_directory::validate_census_witnesses(
                     record,
                     marker,
                     original,
                     project.as_ref(),
                 )
-                .map_err(|error| conflict(format!("Root mode Actor witness: {error}")))?;
+                .map_err_context("Root mode Actor witness", conflict)?;
             }
             _ => return Err(conflict("Root mode Actor authority is incomplete")),
         }
@@ -269,10 +246,7 @@ impl RootModeContextWrite {
     }
 
     pub(super) fn validate_candidate(&self, incoming: &Session, full: bool) -> io::Result<()> {
-        if !full
-            || serde_json::to_value(incoming).map_err(|error| conflict(error.to_string()))?
-                != self.candidate
-        {
+        if !full || serde_json::to_value(incoming).map_err_text(conflict)? != self.candidate {
             return Err(conflict(
                 "mode context capability does not authorize this save",
             ));
@@ -337,15 +311,11 @@ impl SessionStoreV2 {
         // reconciliation. Its ordinary lifetime helper reads the full main
         // transcript, so use the bounded sidecar and committed proof here.
         // Missing authority beside a retained main remains a recovery error.
-        if let Some(cutoff) = self
-            .root_revocation(id)
-            .await
-            .map_err(|error| conflict(error.to_string()))?
-        {
+        if let Some(cutoff) = self.root_revocation(id).await.map_err_text(conflict)? {
             let main_exists = regular_file_exists(&directory.join("session.json")).await?;
             let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), id)
                 .await
-                .map_err(|error| conflict(error.to_string()))?;
+                .map_err_text(conflict)?;
             if let Some(side) = side {
                 if side.id != id {
                     return Err(conflict("revoked Root sidecar identity mismatch"));
@@ -371,7 +341,7 @@ impl SessionStoreV2 {
                 .expect("Root tool proof fault lock");
             if pending.as_ref() == Some(&fault) {
                 *pending = None;
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "injected Root tool proof fault: {fault:?}"
                 )));
             }
@@ -395,7 +365,7 @@ impl SessionStoreV2 {
         main: &Session,
         side: &Session,
     ) -> io::Result<()> {
-        Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)?;
+        Self::validate_root_tool_authority_pair(main, side)?;
         Self::check_tool_proof_at(directory, side)
     }
 
@@ -406,25 +376,20 @@ impl SessionStoreV2 {
 
     fn read_tool_proof_at(path: &Path) -> io::Result<RootToolAuthorityProof> {
         let metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| conflict(format!("canonical Root authority proof: {error}")))?;
+            .map_err_context("canonical Root authority proof", conflict)?;
         if !metadata.file_type().is_file() || metadata.len() > ROOT_TOOL_AUTHORITY_PROOF_MAX_BYTES {
             return Err(conflict("canonical Root authority proof is invalid"));
         }
-        let bytes = std::fs::read(path)
-            .map_err(|error| conflict(format!("canonical Root authority proof: {error}")))?;
+        let bytes =
+            std::fs::read(path).map_err_context("canonical Root authority proof", conflict)?;
         serde_json::from_slice(&bytes)
-            .map_err(|error| conflict(format!("invalid canonical Root authority proof: {error}")))
+            .map_err_context("invalid canonical Root authority proof", conflict)
     }
 
     pub(super) async fn validate_root_tool_proof(&self, side: &Session) -> io::Result<()> {
         Self::validate_root_tool_proof_identity(side)?;
         let proof = self.read_root_tool_proof(&side.id).await?;
         Self::validate_root_tool_proof_value(side, proof)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(super) fn validate_snapshot_root_pair(main: &Session, side: &Session) -> io::Result<()> {
-        Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)
     }
 
     /// Pure validation for callers that already read the proof under their own
@@ -449,12 +414,7 @@ impl SessionStoreV2 {
     }
 
     fn validate_root_tool_proof_identity(side: &Session) -> io::Result<()> {
-        if side.kind != SessionKind::Root
-            || side.parent_session_id.is_some()
-            || side.spawn_depth != 0
-            || (!side.root_session_id.is_empty() && side.root_session_id != side.id)
-            || (side.root_orchestration_only && side.root_tool_authority_revision == 0)
-        {
+        if !has_root_tool_identity!(side) {
             return Err(conflict("canonical Root authority proof identity mismatch"));
         }
         Ok(())
@@ -466,7 +426,7 @@ impl SessionStoreV2 {
         state: ProofState,
     ) -> io::Result<()> {
         let bytes = serde_json::to_vec(&RootToolAuthorityProof::from_session(session, state)?)
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         durable_atomic_write(&directory.join(ROOT_TOOL_AUTHORITY_PROOF_FILE), &bytes).await
     }
 
@@ -490,7 +450,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
         let bytes = serde_json::to_vec(&RootToolAuthorityProof::from_session(session, state)?)
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         self.write_default_bytes(
             &directory.join(ROOT_TOOL_AUTHORITY_PROOF_FILE),
             bytes,
@@ -587,10 +547,7 @@ impl SessionStoreV2 {
                         "nonzero conversation proof cannot be reconstructed by migration",
                     ));
                 }
-                Self::validate_root_tool_authority_pair(
-                    &RootToolAuthorityMain::from(&main),
-                    &side,
-                )?;
+                Self::validate_root_tool_authority_pair(&main, &side)?;
                 // An old sidecar-first full save may have stopped before main
                 // publication. Do not turn that incomplete selection, especially
                 // an explicit disable, into a committed proof during upgrade.
@@ -651,36 +608,20 @@ impl SessionStoreV2 {
             return Ok(());
         }
         let side = side.ok_or_else(|| conflict("canonical runtime file is missing or corrupt"))?;
-        Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)?;
+        Self::validate_root_tool_authority_pair(main, side)?;
         self.validate_root_tool_proof(side).await?;
         self.validate_supervisor_proof(side).await
     }
 
-    fn validate_root_tool_authority_pair(
-        main: &RootToolAuthorityMain,
+    pub(super) fn validate_root_tool_authority_pair(
+        main: &Session,
         side: &Session,
     ) -> io::Result<()> {
-        side.validate_conversation_state()
-            .map_err(|error| conflict(error.to_string()))?;
-        if main.kind != SessionKind::Root
-            || main.parent_session_id.is_some()
-            || main.spawn_depth != 0
-            || (!main.root_session_id.is_empty() && main.root_session_id != main.id)
-            || (main.root_orchestration_only && main.root_tool_authority_revision == 0)
-            || side.id != main.id
-            || side.kind != SessionKind::Root
-            || side.parent_session_id.is_some()
-            || side.spawn_depth != 0
-            || (!side.root_session_id.is_empty() && side.root_session_id != side.id)
-            || side.created_at != main.created_at
-            || side.authority_identity != main.authority_identity
-            || side.root_tool_authority_revision < main.root_tool_authority_revision
-            || (side.root_tool_authority_revision == main.root_tool_authority_revision
-                && side.root_orchestration_only != main.root_orchestration_only)
-            || side.root_mode_transition_epoch != main.root_mode_transition_epoch
-            || side.root_mode_operations != main.root_mode_operations
+        side.validate_conversation_state().map_err_text(conflict)?;
+        if side.id != main.id
+            || !has_root_tool_identity!(side)
+            || !main_matches_sidecar!(main, side)
             || side.conversation_reset != main.conversation_reset
-            || (side.root_orchestration_only && side.root_tool_authority_revision == 0)
         {
             return Err(conflict(
                 "canonical Root tool authority is stale or inconsistent",
@@ -697,7 +638,7 @@ impl SessionStoreV2 {
         main: &Session,
         side: &Session,
     ) -> io::Result<()> {
-        Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)?;
+        Self::validate_root_tool_authority_pair(main, side)?;
         self.validate_root_tool_proof(side).await
     }
 
@@ -800,7 +741,7 @@ impl SessionStoreV2 {
             if !has_runtime
                 && empty_creation_layout(&directory)
                     .await
-                    .map_err(|error| conflict(error.to_string()))?
+                    .map_err_text(conflict)?
             {
                 return Ok(None);
             }
@@ -813,31 +754,47 @@ impl SessionStoreV2 {
                 // A full save already serializes the transcript and must not
                 // replace damaged or stale canonical history from a caller's
                 // snapshot. Only runtime-only paths skip this large read.
-                let raw = cold_main::read_text(directory.join("session.json"))
-                    .await
-                    .map_err(|error| conflict(format!("canonical main file: {error}")))?;
-                compact_main::validate_full_main(raw.as_bytes())
-                    .map_err(|error| conflict(error.to_string()))?;
-                let main: Session = serde_json::from_str(&raw)
-                    .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
+                let path = directory.join("session.json");
+                let main = if incoming.id == DEFAULT_SUPERVISOR_SESSION_ID {
+                    self.supervisor_history
+                        .read_mapped(
+                            &path,
+                            |bytes| {
+                                let raw =
+                                    std::str::from_utf8(bytes).map_err(crate::invalid_data)?;
+                                serde_json::from_str(raw).map_err(|error| {
+                                    io::Error::other(format!("invalid canonical main: {error}"))
+                                })
+                            },
+                            |error| io::Error::other(format!("canonical main file: {error}")),
+                        )
+                        .await
+                        .map_err_text(conflict)?
+                } else {
+                    let raw = cold_main::read_text(path)
+                        .await
+                        .map_err_context("canonical main file", conflict)?;
+                    compact_main::validate_full_main(raw.as_bytes()).map_err_text(conflict)?;
+                    serde_json::from_str(&raw)
+                        .map_err_context("invalid canonical main", conflict)?
+                };
                 Some(Box::new(main))
             } else {
                 None
             };
-            let bytes = fs::read(&runtime)
-                .await
-                .map_err(|error| conflict(error.to_string()))?;
+            let bytes = fs::read(&runtime).await.map_err_text(conflict)?;
             let current: Session = if super::joint_runtime::linked(&bytes) {
                 match validated_main.as_deref() {
-                    Some(main) => super::joint_runtime::project(main, &bytes)
-                        .map_err(|e| conflict(e.to_string()))?,
+                    Some(main) => {
+                        super::joint_runtime::project(main, &bytes).map_err_text(conflict)?
+                    }
                     None => *super::joint_runtime::projected(&runtime, bytes)
                         .await
-                        .map_err(|e| conflict(e.to_string()))?,
+                        .map_err_text(conflict)?,
                 }
             } else {
                 serde_json::from_slice(&bytes)
-                    .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?
+                    .map_err_context("invalid canonical runtime", conflict)?
             };
             (validated_main, current)
         };
@@ -845,13 +802,12 @@ impl SessionStoreV2 {
         self.validate_root_tool_proof(&current).await?;
         self.validate_supervisor_proof(&current).await?;
         if let Some(main) = validated_main.as_deref() {
-            supervisor::validate_overlay(main, Some(&current))
-                .map_err(|error| conflict(error.to_string()))?;
-            Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), &current)?;
+            supervisor::validate_overlay(main, Some(&current)).map_err_text(conflict)?;
+            Self::validate_root_tool_authority_pair(main, &current)?;
         }
         session_metadata::overlay(&directory, &mut current)
             .await
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         Self::validate_root_transition(incoming, &current, full, has_main)?;
         Ok(validated_main)
     }
@@ -876,19 +832,19 @@ impl SessionStoreV2 {
         validate_session_id(&incoming.id)?;
         incoming
             .validate_conversation_state()
-            .map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
         if incoming.root_orchestration_only && incoming.root_tool_authority_revision == 0 {
             return Err(conflict("Root tool authority has no selection revision"));
         }
-        supervisor::validate_identity(incoming).map_err(|error| conflict(error.to_string()))?;
+        supervisor::validate_identity(incoming).map_err_text(conflict)?;
         Ok(())
     }
 
     fn validate_root_ownership(incoming: &Session, current: &Session) -> io::Result<()> {
         incoming
             .check_conversation_generation(current)
-            .map_err(|error| conflict(error.to_string()))?;
-        supervisor::validate_identity(current).map_err(|error| conflict(error.to_string()))?;
+            .map_err_text(conflict)?;
+        supervisor::validate_identity(current).map_err_text(conflict)?;
         if current.supervisor_management != incoming.supervisor_management {
             return Err(conflict(
                 "Supervisor management changed; reload before saving",

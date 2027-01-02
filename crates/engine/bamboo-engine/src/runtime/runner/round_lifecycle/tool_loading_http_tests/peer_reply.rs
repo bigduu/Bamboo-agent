@@ -246,7 +246,7 @@ fn peer_reply_preserves_same_tree_and_read_only_limits() {
 #[test]
 fn peer_reply_survives_reload_and_a_reply_on_the_original_thread() {
     let tools = [reply()];
-    let check_restored = |child: &Session| {
+    let check_restored = |child: &Session, is_reply: bool| {
         let saved = serde_json::to_vec(child).unwrap();
         let mut restored: Session = serde_json::from_slice(&saved).unwrap();
         restored.session_inbox_admission_mut().rebuild_index();
@@ -261,9 +261,12 @@ fn peer_reply_survives_reload_and_a_reply_on_the_original_thread() {
         )
         .unwrap();
         assert!(hint.contains("reply_to=message_id"));
+        assert_eq!(hint.contains("unresolved gap"), is_reply);
+        assert_eq!(hint.contains("brief evidence"), !is_reply);
+        assert!(hint.contains("If authorized") && hint.contains("Avoid acknowledgment loops"));
     };
     let mut child = received();
-    check_restored(&child);
+    check_restored(&child, false);
     admit(&mut child, 2, Some("original-request"));
     let marker = child
         .messages
@@ -273,7 +276,7 @@ fn peer_reply_survives_reload_and_a_reply_on_the_original_thread() {
         .unwrap();
     assert_eq!(marker["in_reply_to"], marker["thread_id"]);
     assert_ne!(marker["id"], marker["thread_id"]);
-    check_restored(&child);
+    check_restored(&child, true);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::{service::validate_authority, *};
+use bamboo_domain::json_size;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -164,24 +165,24 @@ fn largest_inspect_section(rows: &[TicketView]) -> Result<&'static str> {
     let mut submissions = 0usize;
     let mut controls = 0usize;
     for row in rows {
-        ticket += serde_json::to_vec(&row.ticket)?.len();
+        ticket += json_size::measure(&row.ticket)?;
         if !row.assignments.is_empty() {
-            assignments += serde_json::to_vec(&row.assignments)?.len();
+            assignments += json_size::measure(&row.assignments)?;
         }
         if !row.managed_admissions.is_empty() {
-            assignments += serde_json::to_vec(&row.managed_admissions)?.len();
+            assignments += json_size::measure(&row.managed_admissions)?;
         }
         if !row.dispatch_authority_epochs.is_empty() {
-            assignments += serde_json::to_vec(&row.dispatch_authority_epochs)?.len();
+            assignments += json_size::measure(&row.dispatch_authority_epochs)?;
         }
         if !row.requests.is_empty() {
-            requests += serde_json::to_vec(&row.requests)?.len();
+            requests += json_size::measure(&row.requests)?;
         }
         if !row.submissions.is_empty() {
-            submissions += serde_json::to_vec(&row.submissions)?.len();
+            submissions += json_size::measure(&row.submissions)?;
         }
         if let Some(facts) = &row.controls {
-            controls += serde_json::to_vec(facts)?.len();
+            controls += json_size::measure(facts)?;
         }
     }
     Ok([
@@ -419,10 +420,16 @@ impl TicketService {
                         || t.contract.title.to_lowercase().contains(&query)
                         || t.contract.objective.to_lowercase().contains(&query))
             })
-            .map(TicketSummary::from)
             .collect();
         page(
-            commit, &snapshot, authority, &rows, limit, cursor, query_hash,
+            commit,
+            &snapshot,
+            authority,
+            rows,
+            limit,
+            cursor,
+            query_hash,
+            |rows| rows.into_iter().map(TicketSummary::from).collect(),
         )
     }
 
@@ -562,12 +569,12 @@ impl TicketService {
             options.budget_bytes,
             options.fixed_commit.as_deref(),
         );
-        if ids.len() > 32 || depth > 4 || !(128..=WORK_CONTEXT_BYTES_LIMIT).contains(&budget_bytes)
-        {
-            return Err(Error::invalid(
-                "inspect <=32 IDs, depth<=4, budget 128..65536",
-            ));
-        }
+        Error::invalid_if(
+            ids.len() > 32
+                || depth > 4
+                || !(128..=WORK_CONTEXT_BYTES_LIMIT).contains(&budget_bytes),
+            "inspect <=32 IDs, depth<=4, budget 128..65536",
+        )?;
         if options.sections.contains(&InspectSection::Controls) {
             authority.user()?;
         }
@@ -591,7 +598,7 @@ impl TicketService {
             let mut ticket = snapshot
                 .tickets
                 .get(&id)
-                .ok_or_else(|| Error::invalid("inspect ID absent at snapshot"))?
+                .or_invalid("inspect ID absent at snapshot")?
                 .clone();
             let assignments: Vec<_> = snapshot
                 .assignments
@@ -689,9 +696,7 @@ impl TicketService {
         limit: usize,
         cursor: Option<&ReadCursor>,
     ) -> Result<ReadEnvelope<Vec<WorkChange>>> {
-        if !(1..=100).contains(&limit) {
-            return Err(Error::invalid("changes limit 1..100"));
-        }
+        Error::invalid_if(!(1..=100).contains(&limit), "changes limit 1..100")?;
         // Old cursor offsets cannot survive adding Sprint rows to historical commits.
         let hash = content_hash(&canonical_bytes(
             &serde_json::json!({"changes_since":since_seq,"changes_projection":2}),
@@ -716,69 +721,55 @@ impl TicketService {
             if scanned > 256 {
                 return Err(Error::ResyncRequired);
             }
-            for ticket in state
-                .tickets
-                .values()
-                .filter(|t| refs.contains(&t.id) && t.updated_seq == state.seq)
-            {
-                changes.push(WorkChange {
-                    seq: state.seq,
-                    entity: "ticket".into(),
-                    id: ticket.id.clone(),
-                });
-            }
-            if include_sprints {
-                for sprint in state
-                    .sprint
-                    .sprints
-                    .values()
-                    .filter(|s| s.updated_seq == state.seq)
-                {
+            let mut record = |entity: &str, id: &str, updated_seq: u64| {
+                if updated_seq == state.seq {
                     changes.push(WorkChange {
                         seq: state.seq,
-                        entity: "sprint".into(),
-                        id: sprint.id.as_str().into(),
+                        entity: entity.into(),
+                        id: id.into(),
                     });
                 }
+            };
+            for ticket in state.tickets.values() {
+                if refs.contains(&ticket.id) {
+                    record("ticket", &ticket.id, ticket.updated_seq);
+                }
             }
-            for a in state.assignments.values().filter(|a| {
-                refs.contains(&a.work_id)
-                    && can_read_private(authority, &a.id)
-                    && a.updated_seq == state.seq
-            }) {
-                changes.push(WorkChange {
-                    seq: state.seq,
-                    entity: "assignment".into(),
-                    id: a.id.clone(),
-                });
+            if include_sprints {
+                for sprint in state.sprint.sprints.values() {
+                    record("sprint", sprint.id.as_str(), sprint.updated_seq);
+                }
             }
-            for r in state.requests.values().filter(|r| {
-                can_read_work_private(authority, &snapshot, &r.work_id)
-                    && r.updated_seq == state.seq
-            }) {
-                changes.push(WorkChange {
-                    seq: state.seq,
-                    entity: "request".into(),
-                    id: r.id.clone(),
-                });
+            for a in state.assignments.values() {
+                if refs.contains(&a.work_id) && can_read_private(authority, &a.id) {
+                    record("assignment", &a.id, a.updated_seq);
+                }
             }
-            for s in state.submissions.values().filter(|s| {
-                refs.contains(&s.work_id)
-                    && can_read_private(authority, &s.assignment_id)
-                    && s.updated_seq == state.seq
-            }) {
-                changes.push(WorkChange {
-                    seq: state.seq,
-                    entity: "submission".into(),
-                    id: s.id.clone(),
-                });
+            for r in state.requests.values() {
+                if can_read_work_private(authority, &snapshot, &r.work_id) {
+                    record("request", &r.id, r.updated_seq);
+                }
+            }
+            for s in state.submissions.values() {
+                if refs.contains(&s.work_id) && can_read_private(authority, &s.assignment_id) {
+                    record("submission", &s.id, s.updated_seq);
+                }
             }
             next = self
                 .snapshot_parent(&current)
                 .map_err(|_| Error::ResyncRequired)?;
         }
         changes.sort_by(|a, b| (&a.seq, &a.entity, &a.id).cmp(&(&b.seq, &b.entity, &b.id)));
-        page(commit, &snapshot, authority, &changes, limit, cursor, hash)
+        page(
+            commit,
+            &snapshot,
+            authority,
+            changes,
+            limit,
+            cursor,
+            hash,
+            std::convert::identity,
+        )
     }
 
     pub fn child_context_packet(
@@ -792,7 +783,7 @@ impl TicketService {
         let assignment = snapshot
             .assignments
             .get(assignment_id)
-            .ok_or_else(|| Error::invalid("assignment absent"))?;
+            .or_invalid("assignment absent")?;
         if !can_read_private(authority, assignment_id) {
             return Err(Error::denied("sibling context denied"));
         }
@@ -862,15 +853,16 @@ impl TicketService {
     }
 }
 
-pub(crate) fn page<T: Clone>(
+pub(crate) fn page<T, O>(
     commit: String,
     snapshot: &Snapshot,
     authority: &Authority,
-    rows: &[T],
+    mut rows: Vec<T>,
     limit: usize,
     cursor: Option<&ReadCursor>,
     query_hash: String,
-) -> Result<ReadEnvelope<Vec<T>>> {
+    present: impl FnOnce(Vec<T>) -> O,
+) -> Result<ReadEnvelope<O>> {
     let offset = cursor.map_or(0, |c| c.offset);
     if offset > rows.len() {
         return Err(Error::ResyncRequired);
@@ -882,14 +874,8 @@ pub(crate) fn page<T: Clone>(
         query_hash,
         offset: end,
     });
-    Ok(envelope(
-        commit,
-        snapshot,
-        authority,
-        rows[offset..end].to_vec(),
-        omitted,
-        next,
-    ))
+    let data = present(rows.drain(offset..end).collect());
+    Ok(envelope(commit, snapshot, authority, data, omitted, next))
 }
 
 /// The same complete packet is checked before Start publication and before

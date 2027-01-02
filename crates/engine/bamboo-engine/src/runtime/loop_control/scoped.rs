@@ -10,7 +10,6 @@ use bamboo_domain::{
     SupervisorReference, MAX_SCOPED_LOOP_CONSUMPTIONS, SCOPED_LOOP_CONSUMPTION_KEY,
     SCOPED_LOOP_UNCERTAIN_KEY,
 };
-use sha2::{Digest, Sha256};
 
 use super::{
     counted_loop, AgentLoopConfig, LoopControlConfig, LoopControlRequest, LoopState, LoopStatus,
@@ -196,9 +195,9 @@ async fn checkpoint_scoped(
                 session.metadata.remove(SCOPED_LOOP_UNCERTAIN_KEY);
             }
             _ => {
-                session.metadata.insert(
-                    SCOPED_LOOP_UNCERTAIN_KEY.into(),
-                    "unconfirmed checkpoint; strict reload failed".into(),
+                session.set_raw_metadata(
+                    SCOPED_LOOP_UNCERTAIN_KEY,
+                    "unconfirmed checkpoint; strict reload failed",
                 );
             }
         }
@@ -393,9 +392,9 @@ async fn apply_input(
         };
         records.push(ScopedLoopControlConsumption {
             input_id: envelope.id.clone(),
-            input_sha256: hex::encode(Sha256::digest(canonical_json_bytes(
+            input_sha256: bamboo_domain::sha256_hex(&canonical_json_bytes(
                 &envelope.idempotency_semantics(),
-            ))),
+            )),
             binding: binding.clone(),
             operation_id: input.operation_id().into(),
             configured: receipt.is_some(),
@@ -407,9 +406,7 @@ async fn apply_input(
         if encoded.len() > 64 * 1024 {
             return Err(super::fatal("Loop consumption checkpoint exceeds bound"));
         }
-        staged
-            .metadata
-            .insert(SCOPED_LOOP_CONSUMPTION_KEY.into(), encoded);
+        staged.set_raw_metadata(SCOPED_LOOP_CONSUMPTION_KEY, encoded);
     }
     staged
         .session_inbox_admission_mut()

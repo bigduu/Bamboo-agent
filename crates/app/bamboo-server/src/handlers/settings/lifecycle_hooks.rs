@@ -4,6 +4,7 @@ use bamboo_config::{
     DEFAULT_LIFECYCLE_HOOK_TIMEOUT_MS, LIFECYCLE_HOOK_EVENT_NAMES, MAX_LIFECYCLE_HOOK_TIMEOUT_MS,
     MIN_LIFECYCLE_HOOK_TIMEOUT_MS,
 };
+use bamboo_domain::ResultContext;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -60,9 +61,8 @@ pub async fn test_lifecycle_hook(
         )));
     }
     if let Some(matcher) = payload.matcher.as_deref() {
-        Regex::new(matcher).map_err(|error| {
-            AppError::BadRequest(format!("invalid lifecycle hook matcher regex: {error}"))
-        })?;
+        Regex::new(matcher)
+            .map_err_context("invalid lifecycle hook matcher regex", AppError::BadRequest)?;
     }
 
     let fallback_cwd = app_state
@@ -74,24 +74,20 @@ pub async fn test_lifecycle_hook(
     let handler = match payload.hook_type {
         LifecycleHookTestType::Command => {
             let command = payload.command.unwrap_or_default();
-            if command.trim().is_empty() {
-                return Err(AppError::bad_request(
-                    "lifecycle hook command must not be empty",
-                ));
-            }
+            AppError::bad_request_if(
+                command.trim().is_empty(),
+                "lifecycle hook command must not be empty",
+            )?;
             LifecycleHookHandler::command(command, timeout_ms)
         }
         LifecycleHookTestType::Script => {
             let path = payload.path.unwrap_or_default();
             let path = path.trim();
-            if path.is_empty() {
-                return Err(AppError::bad_request(
-                    "lifecycle script path must not be empty",
-                ));
-            }
-            if lifecycle_script_extension(path).is_none() {
-                return Err(AppError::bad_request("lifecycle script path must end in .js, .mjs, .cjs, .py, .sh, .ps1, .bat, or .cmd"));
-            }
+            AppError::bad_request_if(path.is_empty(), "lifecycle script path must not be empty")?;
+            AppError::bad_request_if(
+                lifecycle_script_extension(path).is_none(),
+                "lifecycle script path must end in .js, .mjs, .cjs, .py, .sh, .ps1, .bat, or .cmd",
+            )?;
             let runner = payload.runner.unwrap_or_default();
             if !runner.supports_path(path) {
                 return Err(AppError::BadRequest(format!(
@@ -106,7 +102,7 @@ pub async fn test_lifecycle_hook(
         admission
             .record_dispatch()
             .await
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
+            .map_err_text(AppError::BadRequest)?;
     }
     let output = bamboo_engine::test_lifecycle_handler(&payload.event, &handler, fallback_cwd)
         .await

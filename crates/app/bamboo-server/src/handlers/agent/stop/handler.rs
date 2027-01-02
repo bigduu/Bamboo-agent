@@ -2,6 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Responder, ResponseError};
 
 use super::{types::StopResponse, BackgroundCommandStopRequest};
 use crate::app_state::{AgentStatus, AppState};
+use crate::handlers::owner_access::require_owner;
 
 /// Stop a running agent execution.
 ///
@@ -59,15 +60,10 @@ async fn stop_http(
 ) -> HttpResponse {
     // Canonical Supervisor identity is bound to this reserved ID. Gate its
     // cancellation before selecting either request form.
-    let owner_check = if path.as_str() == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID {
-        crate::handlers::agent::tickets::user(&state, &http)
-            .await
-            .map(|_| ())
-    } else {
-        Ok(())
-    };
-    if let Err(error) = owner_check {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if path.as_str() == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID {
+        if let Err(error) = require_owner(&state, &http).await {
+            return error.error_response();
+        }
     }
     let Some(header) = http.headers().get("Bamboo-Run-Id") else {
         if require_run_id {
@@ -123,8 +119,8 @@ pub async fn cancel_background_command_wait(
     use actix_web::http::StatusCode;
     use bamboo_engine::session_app::child_completion_coordinator::BackgroundExecStopOutcome;
 
-    if let Err(error) = crate::handlers::agent::tickets::user(&state, &request).await {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Err(error) = require_owner(&state, &request).await {
+        return error.error_response();
     }
     let session_id = path.into_inner();
     let exec_session_id = body.into_inner().exec_session_id;

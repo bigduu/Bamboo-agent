@@ -5,6 +5,8 @@
 //!   trips the run's token (out-of-band, never queued behind events).
 //! - Parent side: [`ChildClient`] sends [`ParentFrame`]s and reads [`ChildFrame`]s.
 
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -376,7 +378,7 @@ async fn accept_and_handle<E: ChildExecutor + ?Sized>(
             let tls_stream = acceptor
                 .accept(stream)
                 .await
-                .map_err(|e| TransportError::Tls(format!("accept handshake: {e}")))?;
+                .map_err_context("accept handshake", TransportError::Tls)?;
             let ws = ws_upgrade(tls_stream, expected_token).await?;
             handle_conn(ws, executor).await
         }
@@ -502,7 +504,7 @@ pub fn build_server_config(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("protocol versions: {e}"))?
+        .error_context("protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| {
@@ -563,7 +565,7 @@ fn client_config_with_roots(roots: rustls::RootCertStore) -> Result<rustls::Clie
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("protocol versions: {e}"))?
+        .error_context("protocol versions")?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(cfg)
@@ -858,18 +860,13 @@ fn start_run<E: ChildExecutor + ?Sized>(
                 HostRequestKind::Approval => ChildFrame::ApprovalRequest { id, body: req.body },
                 HostRequestKind::OwnedTree => ChildFrame::OwnedTreeRequest {
                     id,
-                    cursor: req
-                        .body
-                        .get("cursor")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
+                    cursor: req.body.str_field("cursor").map(str::to_owned),
                 },
                 HostRequestKind::SubAgent => ChildFrame::SubAgentRequest {
                     id,
                     tool_call_id: req
                         .body
-                        .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)
+                        .str_field("tool_call_id")
                         .unwrap_or_default()
                         .to_owned(),
                     args: req.body.get("args").cloned().unwrap_or_default(),
@@ -984,7 +981,7 @@ impl ChildClient {
         if let Some(token) = token {
             let value = format!("Bearer {token}")
                 .parse()
-                .map_err(|e| TransportError::Protocol(format!("bad bearer header: {e}")))?;
+                .map_err_context("bad bearer header", TransportError::Protocol)?;
             request.headers_mut().insert(
                 tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
                 value,

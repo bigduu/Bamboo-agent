@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeSet, HashMap};
 
 use bamboo_agent_core::tools::{
@@ -326,7 +327,7 @@ pub(super) fn tool_policy_key(
     let Some(object) = args.as_object() else {
         return ToolCircuitKey::Tool(name);
     };
-    let compact_inspection = object.get("intent").and_then(|value| value.as_str())
+    let compact_inspection = object.str_field("intent")
         == Some("inspect")
         // Match the compact facade's exact omission sentinels. Providers
         // can materialize unused fields even on a read-only request.
@@ -337,12 +338,10 @@ pub(super) fn tool_policy_key(
             "until" | "write_paths" => value.is_null(),
             _ => false,
         });
-    let legacy_inspection = matches!(
-        object.get("action").and_then(|value| value.as_str()),
-        Some("get" | "list_models")
-    ) && ["intent", "target", "role", "reply_to"]
-        .iter()
-        .all(|key| !object.contains_key(*key));
+    let legacy_inspection = matches!(object.str_field("action"), Some("get" | "list_models"))
+        && ["intent", "target", "role", "reply_to"]
+            .iter()
+            .all(|key| !object.contains_key(*key));
     if compact_inspection || legacy_inspection {
         ToolCircuitKey::SubAgentInspection
     } else {
@@ -376,12 +375,7 @@ pub(super) fn validate_tool_call_arguments_for_execution(
 
     if normalized_tool_name.eq_ignore_ascii_case("memory") {
         let (parsed, parse_warning) = parse_tool_args_best_effort(&tool_call.function.arguments);
-        if parse_warning.is_some()
-            && parsed
-                .as_object()
-                .map(|map| map.is_empty())
-                .unwrap_or(false)
-        {
+        if parse_warning.is_some() && parsed.as_object().is_some_and(|map| map.is_empty()) {
             return Err(format!(
                 "Tool policy blocked '{}' due to invalid JSON arguments: unable to recover arguments. Rewrite the {} call with a valid JSON object, for example {{\"action\":\"session_read\",\"topic\":\"default\"}}.",
                 normalized_tool_name, normalized_tool_name,
@@ -400,6 +394,14 @@ pub(super) fn validate_tool_call_arguments_for_execution(
     Ok(())
 }
 
+/// Only retain the last counted cause. Never retain command text or output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecFailure {
+    Exit(i64),
+    Process,
+    Executor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ToolPolicyPrecheckViolation {
     Stalled,
@@ -413,6 +415,7 @@ pub(super) enum ToolPolicyPrecheckViolation {
         consecutive_failures: usize,
         limit: usize,
         scope: &'static str,
+        last_exec_failure: Option<ExecFailure>,
     },
 }
 
@@ -434,9 +437,23 @@ impl ToolPolicyPrecheckViolation {
                 consecutive_failures,
                 limit,
                 scope,
-            } => format!(
-                "Tool policy blocked '{tool_name}': {consecutive_failures} consecutive failures reached circuit limit ({limit}) {scope}"
-            ),
+                last_exec_failure,
+            } => {
+                let message = format!(
+                    "Tool policy blocked '{tool_name}': {consecutive_failures} consecutive failures reached circuit limit ({limit}) {scope}"
+                );
+                let cause = match last_exec_failure {
+                    Some(ExecFailure::Exit(code)) => format!("a completed process with exit code {code}"),
+                    Some(ExecFailure::Process) => "an unsuccessful process result".into(),
+                    Some(ExecFailure::Executor) => "an executor error".into(),
+                    None => return message,
+                };
+                format!(
+                    "{message}. This call did not start. The last failure counted against the shared \
+                     limit was {cause}. Check prior results and reconsider skipped calls next round. \
+                     Use Grep for file searches where no matches are expected."
+                )
+            }
         }
     }
 }
@@ -447,6 +464,7 @@ pub(crate) struct ToolPolicyGuard {
     max_consecutive_failures_per_tool: usize,
     executed_calls: usize,
     consecutive_failures: HashMap<ToolCircuitKey, usize>,
+    last_exec_failure: Option<ExecFailure>,
     inspection_cooling_down: bool,
     pub(super) observations: super::observation_guard::Guard,
     pub(super) learning: super::learning::Learning,
@@ -469,6 +487,7 @@ impl ToolPolicyGuard {
             max_consecutive_failures_per_tool,
             executed_calls: 0,
             consecutive_failures: HashMap::new(),
+            last_exec_failure: None,
             inspection_cooling_down: false,
             observations: Default::default(),
             learning: Default::default(),
@@ -496,6 +515,7 @@ impl ToolPolicyGuard {
         self.max_tool_calls_per_round = max_tool_calls_per_round;
         self.max_consecutive_failures_per_tool = max_consecutive_failures_per_tool;
         self.executed_calls = 0;
+        self.last_exec_failure = None;
         // Inspection streaks span turns, but an open read circuit only blocks
         // the rest of the failing round and one full subsequent tool round.
         // Advance here so neither a blocked call nor a different projection
@@ -695,6 +715,9 @@ impl ToolPolicyGuard {
                 consecutive_failures: failures,
                 limit: self.max_consecutive_failures_per_tool,
                 scope: key.scope(self.inspection_cooling_down),
+                last_exec_failure: self
+                    .last_exec_failure
+                    .filter(|_| admitted_execution_name == Some("exec_command")),
             });
         }
 
@@ -762,8 +785,22 @@ impl ToolPolicyGuard {
                 self.observation_progress.current = None;
                 return;
             }
-            super::per_call::ShellAccountingOutcome::Terminal(success) => success,
+            super::per_call::ShellAccountingOutcome::Terminal(exit) => exit == Some(0),
         };
+
+        if admitted_execution_name == Some("exec_command") {
+            self.last_exec_failure = if succeeded {
+                None
+            } else {
+                Some(match shell_accounting {
+                    super::per_call::ShellAccountingOutcome::Terminal(Some(code)) => {
+                        ExecFailure::Exit(code)
+                    }
+                    _ if outcome.is_err() => ExecFailure::Executor,
+                    _ => ExecFailure::Process,
+                })
+            };
+        }
 
         // Compression/budget enforcement can turn raw success into failure.
         // Such a round must not produce a successful-observation advisory.
@@ -1498,3 +1535,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shell_feedback_tests;

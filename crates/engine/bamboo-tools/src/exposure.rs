@@ -25,16 +25,13 @@ pub enum ToolExposure {
     Discoverable,
 }
 
-pub fn canonical_tool_name(name: &str) -> String {
-    bamboo_domain::canonical_tool_name(name)
-}
+pub use bamboo_domain::canonical_tool_name;
 
 pub fn guide_exposure_for_tool_name(name: &str) -> ToolGuideExposure {
-    match canonical_tool_name(name).as_str() {
-        // Lower-frequency or specialized tools stay discoverable by default.
-        "Sleep" | "ViewImage" | "WebFetch" | "memory" | "scheduler" | "SubAgent"
-        | "session_history" | "ExitPlanMode" => ToolGuideExposure::Expandable,
-        _ => ToolGuideExposure::Full,
+    if has_expandable_tool_guide(name) {
+        ToolGuideExposure::Expandable
+    } else {
+        ToolGuideExposure::Full
     }
 }
 
@@ -48,7 +45,7 @@ pub fn exposure_for_tool_name(name: &str) -> ToolExposure {
 }
 
 pub fn has_full_tool_guide(name: &str) -> bool {
-    matches!(guide_exposure_for_tool_name(name), ToolGuideExposure::Full)
+    !has_expandable_tool_guide(name)
 }
 
 #[deprecated(note = "use has_full_tool_guide; this predicate is not callable Core policy")]
@@ -57,10 +54,7 @@ pub fn is_core_tool(name: &str) -> bool {
 }
 
 pub fn has_expandable_tool_guide(name: &str) -> bool {
-    matches!(
-        guide_exposure_for_tool_name(name),
-        ToolGuideExposure::Expandable
-    )
+    expandable_tool_short_description(name).is_some()
 }
 
 #[deprecated(note = "use has_expandable_tool_guide for legacy guide detail policy")]
@@ -98,20 +92,7 @@ where
         }
     }
 
-    if activated.is_empty() {
-        session
-            .metadata
-            .remove(ACTIVATED_DISCOVERABLE_TOOLS_METADATA_KEY);
-        return;
-    }
-
-    let mut names: Vec<String> = activated.into_iter().collect();
-    names.truncate(MAX_ACTIVATED_DISCOVERABLE_TOOLS);
-    if let Ok(raw) = serde_json::to_string(&names) {
-        session
-            .metadata
-            .insert(ACTIVATED_DISCOVERABLE_TOOLS_METADATA_KEY.to_string(), raw);
-    }
+    save_activated_tools(session, activated);
 }
 
 /// Deactivate discoverable tools by canonical name.
@@ -128,6 +109,10 @@ where
         activated.remove(&canonical);
     }
 
+    save_activated_tools(session, activated);
+}
+
+fn save_activated_tools(session: &mut Session, activated: BTreeSet<String>) {
     if activated.is_empty() {
         session
             .metadata
@@ -135,28 +120,33 @@ where
         return;
     }
 
-    let mut names: Vec<String> = activated.into_iter().collect();
-    names.truncate(MAX_ACTIVATED_DISCOVERABLE_TOOLS);
+    let names: Vec<_> = activated
+        .into_iter()
+        .take(MAX_ACTIVATED_DISCOVERABLE_TOOLS)
+        .collect();
     if let Ok(raw) = serde_json::to_string(&names) {
-        session
-            .metadata
-            .insert(ACTIVATED_DISCOVERABLE_TOOLS_METADATA_KEY.to_string(), raw);
+        session.set_raw_metadata(ACTIVATED_DISCOVERABLE_TOOLS_METADATA_KEY, raw);
     }
 }
 
+// Compatibility order is also the order returned by list_discoverable_tools.
+const EXPANDABLE_GUIDES: &[(&str, &str)] = &[
+    ("Sleep", "Pause briefly when waiting for an external state change before polling again."),
+    ("ViewImage", "Inspect a local PNG, JPEG, GIF, WebP, or retained conversation image reference; an optional prompt can focus the Vision-model description on the user's question."),
+    ("WebFetch", "Fetch a webpage by URL when you need cleaned page text from a known target."),
+    ("memory", "Recall past decisions and preferences, keep session notes, and handle explicit requests to remember or forget."),
+    ("scheduler", "Manage Bamboo scheduled automation jobs for recurring or delayed work."),
+    ("SubAgent", "Create, inspect, and manage child sessions for explicitly requested delegated, parallel, or sub-agent work."),
+    ("session_history", "Read stored Session history, including archived messages. When the Host allows current-user peer history, an ordinary Root can use inspect or read_messages with another Session ID."),
+    ("ExitPlanMode", "Ask for confirmation before leaving plan mode."),
+];
+
 /// Short summary for a legacy expandable guide shown before activation.
 pub fn expandable_tool_short_description(name: &str) -> Option<&'static str> {
-    match canonical_tool_name(name).as_str() {
-        "Sleep" => Some("Pause briefly when waiting for an external state change before polling again."),
-        "ViewImage" => Some("Inspect a local PNG, JPEG, GIF, WebP, or retained conversation image reference; an optional prompt can focus the Vision-model description on the user's question."),
-        "WebFetch" => Some("Fetch a webpage by URL when you need cleaned page text from a known target."),
-        "memory" => Some("Recall past decisions and preferences, keep session notes, and handle explicit requests to remember or forget."),
-        "scheduler" => Some("Manage Bamboo scheduled automation jobs for recurring or delayed work."),
-        "SubAgent" => Some("Create, inspect, and manage child sessions for explicitly requested delegated, parallel, or sub-agent work."),
-        "session_history" => Some("Read stored Session history, including archived messages. When the Host allows current-user peer history, an ordinary Root can use inspect or read_messages with another Session ID."),
-        "ExitPlanMode" => Some("Ask for confirmation before leaving plan mode."),
-        _ => None,
-    }
+    let name = canonical_tool_name(name);
+    EXPANDABLE_GUIDES
+        .iter()
+        .find_map(|&(tool, summary)| (name == tool).then_some(summary))
 }
 
 #[deprecated(note = "use expandable_tool_short_description for legacy guide summaries")]
@@ -167,16 +157,7 @@ pub fn discoverable_tool_short_description(name: &str) -> Option<&'static str> {
 /// Return the legacy expandable-guide names used by the compatibility API.
 /// This is not the complete typed capability discovery catalog.
 pub fn list_discoverable_tools() -> Vec<&'static str> {
-    vec![
-        "Sleep",
-        "ViewImage",
-        "WebFetch",
-        "memory",
-        "scheduler",
-        "SubAgent",
-        "session_history",
-        "ExitPlanMode",
-    ]
+    EXPANDABLE_GUIDES.iter().map(|&(tool, _)| tool).collect()
 }
 
 #[cfg(test)]

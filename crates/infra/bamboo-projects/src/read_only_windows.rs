@@ -1,43 +1,27 @@
 //! Read existing local-drive Project names relative to owned directory handles.
 use super::{invalid, ProjectStoreResult};
+use bamboo_domain::io_error::{not_found, unsupported};
+use bamboo_domain::windows_path::{
+    check_disk_entry, file_id_info, literal_component, standard_info, DiskEntryError, RelativeOpen,
+};
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, ErrorKind},
-    mem::size_of,
+    io,
     ops::Deref,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
+    os::windows::io::{AsRawHandle, FromRawHandle},
     path::{Component, Path, Prefix},
 };
-use windows_sys::Wdk::{
-    Foundation::OBJECT_ATTRIBUTES,
-    Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    },
-};
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
 use windows_sys::Win32::{
-    Foundation::{
-        HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_NO_SUCH_FILE,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
-    },
+    Foundation::{INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE},
     Storage::FileSystem::{
-        CreateFileW, FileAttributeTagInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
-        GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
-        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TYPE_DISK, OPEN_EXISTING, SYNCHRONIZE,
-        VOLUME_NAME_DOS,
+        CreateFileW, GetDriveTypeW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        SYNCHRONIZE, VOLUME_NAME_DOS,
     },
-    System::{
-        WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
-        IO::IO_STATUS_BLOCK,
-    },
+    System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
 };
 
 const DIRECTORY_READ: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -59,45 +43,16 @@ impl Deref for Root {
 }
 
 fn unsupported_root() -> io::Error {
-    io::Error::new(
-        ErrorKind::Unsupported,
-        "read-only Project proof requires a local drive root",
-    )
-}
-
-// Callers pair each information class with its corresponding output type.
-fn file_info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
-    let mut value = T::default();
-    // SAFETY: file owns a live handle and the output size matches the C struct
-    // identified by class at each call site.
-    let succeeded = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            class,
-            (&mut value as *mut T).cast(),
-            size_of::<T>() as u32,
-        )
-    };
-    if succeeded == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(value)
+    unsupported("read-only Project proof requires a local drive root")
 }
 
 fn validate_object(file: &File, directory: bool) -> ProjectStoreResult<()> {
-    // SAFETY: file owns a live handle.
-    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-        return Err(invalid());
-    }
-    let attrs = file_info::<FILE_ATTRIBUTE_TAG_INFO>(file, FileAttributeTagInfo)?;
-    let flags = attrs.FileAttributes;
-    if flags & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || (flags & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
-    {
-        return Err(invalid());
-    }
+    check_disk_entry(file, directory).map_err(|err| match err {
+        DiskEntryError::Query(err) => err.into(),
+        _ => invalid(),
+    })?;
     if !directory {
-        let standard = file_info::<FILE_STANDARD_INFO>(file, FileStandardInfo)?;
+        let standard = standard_info(file)?;
         if standard.Directory != 0 || standard.DeletePending != 0 || standard.NumberOfLinks != 1 {
             return Err(invalid());
         }
@@ -107,7 +62,7 @@ fn validate_object(file: &File, directory: bool) -> ProjectStoreResult<()> {
 
 fn identity(file: &File, directory: bool) -> ProjectStoreResult<FileIdentity> {
     validate_object(file, directory)?;
-    let result = file_info::<FILE_ID_INFO>(file, FileIdInfo)?;
+    let result = file_id_info(file)?;
     Ok(FileIdentity(
         result.VolumeSerialNumber,
         result.FileId.Identifier,
@@ -115,69 +70,30 @@ fn identity(file: &File, directory: bool) -> ProjectStoreResult<FileIdentity> {
 }
 
 fn open_component(parent: &File, component: &OsStr, directory: bool) -> ProjectStoreResult<File> {
-    let units: Vec<u16> = component.encode_wide().collect();
-    if units.is_empty()
-        || units == [u16::from(b'.')]
-        || units == [u16::from(b'.'), u16::from(b'.')]
-        || units
-            .iter()
-            .any(|&unit| matches!(unit, 0 | 0x2f | 0x3a | 0x5c))
-    {
-        return Err(invalid());
+    let file = RelativeOpen {
+        access: if directory {
+            DIRECTORY_READ
+        } else {
+            FILE_GENERIC_READ
+        },
+        disposition: FILE_OPEN,
+        sharing: SHARE,
+        object_flags: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        file_attributes: 0,
+        backup_intent: false,
     }
-    let length = units
-        .len()
-        .checked_mul(size_of::<u16>())
-        .and_then(|length| u16::try_from(length).ok())
-        .ok_or_else(invalid)?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: units.as_ptr().cast_mut(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: std::ptr::null(),
-        SecurityQualityOfService: std::ptr::null(),
-    };
-    let mut status_block = IO_STATUS_BLOCK::default();
-    let mut handle: HANDLE = std::ptr::null_mut();
-    let (access, kind) = if directory {
-        (DIRECTORY_READ, FILE_DIRECTORY_FILE)
-    } else {
-        (FILE_GENERIC_READ, FILE_NON_DIRECTORY_FILE)
-    };
-    // SAFETY: the live parent, component and buffers outlive this synchronous
-    // open. FILE_OPEN only opens an existing literal child.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access,
-            &attributes,
-            &mut status_block,
-            std::ptr::null(),
-            0,
-            SHARE,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if matches!(
-        status,
-        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND | STATUS_NO_SUCH_FILE
-    ) {
-        return Err(io::Error::new(ErrorKind::NotFound, "Project proof name is absent").into());
-    }
-    if status < 0 || handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(invalid());
-    }
-    // SAFETY: the successful call returned a new owned handle.
-    let file = unsafe { File::from_raw_handle(handle) };
+    .open(
+        parent,
+        literal_component(component).ok_or_else(invalid)?,
+        directory,
+    )
+    .map_err(|err| {
+        if err.is_missing() {
+            not_found("Project proof name is absent").into()
+        } else {
+            invalid()
+        }
+    })?;
     validate_object(&file, directory)?;
     Ok(file)
 }

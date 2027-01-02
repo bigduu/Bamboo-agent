@@ -1,12 +1,13 @@
 //! Supervisor-owned, read-only log checks on the existing Scheduler.
 
+use bamboo_domain::io_error::{invalid_input, permission_denied};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::workspace_read::{file_metadata, open_regular_file, open_workspace, FileIdentity};
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome};
 use bamboo_agent_core::workspace_state::WorkspaceResolver;
 use bamboo_domain::{
     ProjectId, ProjectStatus, Session, SessionActivationPolicy, SessionCallerReference,
@@ -91,7 +92,7 @@ pub(crate) struct LogMonitor {
 }
 
 fn denied(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+    permission_denied(message)
 }
 
 fn monitor_request_valid(request: &MonitorRequest) -> bool {
@@ -415,8 +416,7 @@ impl SupervisorLogMonitorTool {
         request: MonitorRequest,
     ) -> io::Result<ScheduleEntry> {
         if operation_id.is_nil() || !monitor_request_valid(&request) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "Invalid log monitor operation, interval, path or match text",
             ));
         }
@@ -513,11 +513,9 @@ impl SupervisorLogMonitorTool {
         let workspace = bamboo_config::paths::path_to_display_string(workspace);
         session.workspace = Some(workspace.clone());
         session.set_workspace_path_meta(workspace);
-        session
-            .metadata
-            .insert("created_by_schedule_id".into(), id.to_owned());
-        session.metadata.insert(
-            "log_monitor_supervisor".into(),
+        session.set_raw_metadata("created_by_schedule_id", id.to_owned());
+        session.set_raw_metadata(
+            "log_monitor_supervisor",
             owner.supervisor.incarnation_id.to_string(),
         );
         self.storage.save_session(&session).await?;
@@ -591,13 +589,10 @@ fn monitor_view(entry: ScheduleEntry) -> Value {
 
 #[async_trait]
 impl Tool for SupervisorLogMonitorTool {
-    fn name(&self) -> &str {
-        TOOL_NAME
-    }
-
-    fn description(&self) -> &str {
-        "Start, list, stop or resume a read-only scheduled log monitor in a registered Project. The monitor starts at the current end of the file and sends anomalies to this Supervisor."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        TOOL_NAME,
+        "Start, list, stop or resume a read-only scheduled log monitor in a registered Project. The monitor starts at the current end of the file and sends anomalies to this Supervisor.",
+    );
 
     fn parameters_schema(&self) -> Value {
         json!({
@@ -616,11 +611,10 @@ impl Tool for SupervisorLogMonitorTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         let args: Args = serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
-        if ctx.plan_read_only && !matches!(args, Args::List) {
-            return Err(ToolError::execution(
-                "Log monitor changes require execution mode",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.plan_read_only && !matches!(args, Args::List),
+            "Log monitor changes require execution mode",
+        )?;
         let caller = ctx
             .executing_caller_for(DEFAULT_SUPERVISOR_SESSION_ID)
             .ok_or_else(|| {
@@ -654,10 +648,7 @@ impl Tool for SupervisorLogMonitorTool {
             }
         }.await;
         let view = result.map_err(ToolError::execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            true,
-            view.to_string(),
-        )))
+        Ok(ToolOutcome::text(true, view.to_string()))
     }
 }
 

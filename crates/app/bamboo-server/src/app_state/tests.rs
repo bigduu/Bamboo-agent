@@ -372,7 +372,8 @@ async fn root_tools_include_server_overlays_and_memory() {
             "search_current",
             "read_current",
             "read_around",
-            "read_slice"
+            "read_slice",
+            "worker_board"
         ])
     );
     assert!(current_history.function.parameters["properties"]
@@ -495,7 +496,8 @@ async fn shared_base_history_keeps_host_scopes_separate_from_current_history() {
             "search_current",
             "read_current",
             "read_around",
-            "read_slice"
+            "read_slice",
+            "worker_board"
         ])
     );
     assert!(child_current_history.function.parameters["properties"]
@@ -647,7 +649,8 @@ async fn current_history_survives_app_state_restart_with_archived_messages() {
                 "search_current",
                 "read_current",
                 "read_around",
-                "read_slice"
+                "read_slice",
+                "worker_board"
             ])
         );
     }

@@ -110,6 +110,15 @@ impl WorkspaceSource {
     }
 }
 
+impl From<ResolvedProjectContext> for bamboo_skills::SessionSkillScope {
+    fn from(context: ResolvedProjectContext) -> Self {
+        Self {
+            workspace: context.workspace,
+            project: Some((context.project.id, context.project.home)),
+        }
+    }
+}
+
 impl ResolvedProjectContext {
     pub fn resource_scope(&self) -> ProjectResourceScope {
         ProjectResourceScope {
@@ -425,6 +434,19 @@ impl ProjectContextResolver {
         }
     }
 
+    /// Keep an unassigned Session distinct from a malformed persisted ID.
+    /// The caller supplies its own error type and original diagnostic.
+    pub fn checked_project_id<E>(
+        session: &Session,
+        invalid: impl FnOnce(String, String) -> E,
+    ) -> Result<Option<ProjectId>, E> {
+        match Self::session_project_identity(session) {
+            SessionProjectIdentity::Assigned(id) => Ok(Some(id)),
+            SessionProjectIdentity::Unassigned => Ok(None),
+            SessionProjectIdentity::Invalid { raw, message } => Err(invalid(raw, message)),
+        }
+    }
+
     pub fn memory_read_identity_for_session(session: &Session) -> Option<ProjectId> {
         match Self::session_project_identity(session) {
             SessionProjectIdentity::Assigned(project_id) => Some(project_id),
@@ -495,13 +517,7 @@ impl ProjectContextResolver {
         workspace: Option<&Path>,
         storage: Option<&dyn bamboo_agent_core::storage::Storage>,
     ) -> Result<Option<ResolvedProjectContext>, ProjectContextError> {
-        if matches!(
-            Self::session_project_identity(session),
-            SessionProjectIdentity::Unassigned
-        ) {
-            return Ok(None);
-        }
-        let Some(mut context) = self.resolve(session, workspace).await? else {
+        let Some(mut context) = self.resolve_session_project(session, workspace).await? else {
             return Ok(None);
         };
         let caller = SessionCallerReference::from(session);
@@ -530,17 +546,8 @@ impl ProjectContextResolver {
         session: &Session,
         workspace: Option<&Path>,
     ) -> Result<Option<ProjectId>, ProjectContextError> {
-        match Self::session_project_identity(session) {
-            SessionProjectIdentity::Unassigned => {
-                return Ok(None);
-            }
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ProjectContextError::InvalidProjectIdentity { raw, message });
-            }
-            SessionProjectIdentity::Assigned(_) => {}
-        }
         Ok(self
-            .resolve(session, workspace)
+            .resolve_session_project(session, workspace)
             .await?
             .map(|context| context.project.id))
     }
@@ -560,34 +567,42 @@ impl ProjectContextResolver {
         session: &Session,
         workspace: Option<&Path>,
     ) -> Result<Option<ResolvedProjectContext>, ProjectContextError> {
-        let project_id = match Self::session_project_identity(session) {
-            SessionProjectIdentity::Assigned(project_id) => project_id,
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ProjectContextError::InvalidProjectIdentity { raw, message });
+        let context = self.resolve_session_project(session, workspace).await?;
+        if context.is_some() {
+            return Ok(context);
+        }
+        let workspace = self.resolve_workspace_candidate_for_instance(session, workspace)?;
+        if self
+            .validate_work_workspace(session, workspace.as_deref())
+            .await?
+        {
+            // Keep the Session Unassigned. Only the exact Work workspace
+            // is admitted; no adopted-Project resources are projected.
+            return Ok(None);
+        }
+        if let Some(candidate) = workspace.as_deref() {
+            if let Some(owner_project_id) = self.source.find_workspace_owner(candidate).await? {
+                return Err(ProjectContextError::UnassignedWorkspaceConflict {
+                    workspace: candidate.to_string_lossy().into_owned(),
+                    owner_project_id,
+                });
             }
-            SessionProjectIdentity::Unassigned => {
-                let workspace =
-                    self.resolve_workspace_candidate_for_instance(session, workspace)?;
-                if self
-                    .validate_work_workspace(session, workspace.as_deref())
-                    .await?
-                {
-                    // Keep the Session Unassigned. Only the exact Work workspace
-                    // is admitted; no adopted-Project resources are projected.
-                    return Ok(None);
-                }
-                if let Some(candidate) = workspace.as_deref() {
-                    if let Some(owner_project_id) =
-                        self.source.find_workspace_owner(candidate).await?
-                    {
-                        return Err(ProjectContextError::UnassignedWorkspaceConflict {
-                            workspace: candidate.to_string_lossy().into_owned(),
-                            owner_project_id,
-                        });
-                    }
-                }
-                return Ok(None);
-            }
+        }
+        Ok(None)
+    }
+
+    // Memory reads use only an assigned Project. Execution also has to
+    // validate an unassigned workspace, even though it grants no Project.
+    async fn resolve_session_project(
+        &self,
+        session: &Session,
+        workspace: Option<&Path>,
+    ) -> Result<Option<ResolvedProjectContext>, ProjectContextError> {
+        let Some(project_id) = Self::checked_project_id(session, |raw, message| {
+            ProjectContextError::InvalidProjectIdentity { raw, message }
+        })?
+        else {
+            return Ok(None);
         };
         let (project, descriptions) = self
             .source
@@ -608,10 +623,7 @@ impl ProjectContextResolver {
                 resolve_existing_workspace_with_resolver(workspace, &self.workspace_resolver)?,
                 WorkspaceSource::Explicit,
             )
-        } else if session
-            .metadata
-            .get(WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str)
+        } else if session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY)
             == Some(WorkspaceSource::ProjectDefault.as_str())
         {
             (
@@ -619,18 +631,15 @@ impl ProjectContextResolver {
                 WorkspaceSource::ProjectDefault,
             )
         } else if let Some(workspace) = session.workspace_path_meta() {
-            let persisted_source = session
-                .metadata
-                .get(WORKSPACE_SOURCE_METADATA_KEY)
-                .map(String::as_str);
+            let persisted_source = session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY);
             let workspace = resolve_existing_workspace_with_resolver(
                 Path::new(&workspace),
                 &self.workspace_resolver,
             )?;
-            let source = match persisted_source {
-                Some("explicit") => WorkspaceSource::Explicit,
-                Some("session") => WorkspaceSource::Session,
-                _ => WorkspaceSource::Session,
+            let source = if persisted_source == Some("explicit") {
+                WorkspaceSource::Explicit
+            } else {
+                WorkspaceSource::Session
             };
             (workspace, source)
         } else {
@@ -807,12 +816,12 @@ impl ProjectContextResolver {
             ));
         }
         if let Some(context) = resolved.as_ref() {
-            session.metadata.insert(
-                WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                WORKSPACE_SOURCE_METADATA_KEY,
                 context.workspace_source.as_str().to_string(),
             );
-            session.metadata.insert(
-                WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                WORKSPACE_BINDING_STATUS_METADATA_KEY,
                 context.binding_status.as_str().to_string(),
             );
         } else if workspace.is_some() {
@@ -820,8 +829,8 @@ impl ProjectContextResolver {
                 .metadata
                 .entry(WORKSPACE_SOURCE_METADATA_KEY.to_string())
                 .or_insert_with(|| WorkspaceSource::Session.as_str().to_string());
-            session.metadata.insert(
-                WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                WORKSPACE_BINDING_STATUS_METADATA_KEY,
                 WorkspaceBindingStatus::Unregistered.as_str().to_string(),
             );
         } else {
@@ -832,12 +841,12 @@ impl ProjectContextResolver {
         }
 
         if let Some(context) = resolved.as_ref() {
-            session.metadata.insert(
-                PROJECT_CONTEXT_RENDERED_KEY.to_string(),
+            session.set_raw_metadata(
+                PROJECT_CONTEXT_RENDERED_KEY,
                 crate::runtime::context::build_project_model_context(context),
             );
-            session.metadata.insert(
-                PROJECT_RESOURCES_RENDERED_KEY.to_string(),
+            session.set_raw_metadata(
+                PROJECT_RESOURCES_RENDERED_KEY,
                 context.render_resource_inventory(),
             );
         } else {

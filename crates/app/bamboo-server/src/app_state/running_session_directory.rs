@@ -1,11 +1,13 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock, Weak},
+};
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolCtx, ToolError};
 use bamboo_domain::{
     session::TaskItemStatus, HostSessionRight, Session, SessionActivationPort,
-    SessionCallerReference, SessionKind, Storage, CONNECT_SESSION_ORIGIN_KEY,
-    DEFAULT_SUPERVISOR_SESSION_ID,
+    SessionCallerReference, Storage, CONNECT_SESSION_ORIGIN_KEY, DEFAULT_SUPERVISOR_SESSION_ID,
 };
 use bamboo_engine::{SessionActivationRouter, SessionMessenger};
 use bamboo_server_tools::session_coordination::{RunningSessionDirectory, RunningSessionTarget};
@@ -19,6 +21,7 @@ pub(super) struct ProjectRunningSessionDirectory {
     pub(super) messenger: Arc<SessionMessenger>,
     pub(super) router: Arc<SessionActivationRouter>,
     pub(super) runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+    pub(super) scheduler: OnceLock<Weak<super::SpawnScheduler>>,
 }
 
 impl ProjectRunningSessionDirectory {
@@ -36,6 +39,39 @@ impl ProjectRunningSessionDirectory {
         Ok(current)
     }
 
+    fn runner_live(runners: &RwLock<HashMap<String, AgentRunner>>, id: &str, run_id: &str) -> bool {
+        runners.try_read().is_ok_and(|entries| {
+            entries.get(id).is_some_and(|runner| {
+                runner.run_id == run_id
+                    && matches!(runner.status, AgentStatus::Running)
+                    && !runner.cancel_token.is_cancelled()
+            })
+        })
+    }
+
+    // Native Child runs own a physical task, but their activation registration
+    // is not a birth-bound delivery lease. Only an ID-only observation may
+    // use this proof. Explicit directory/send operations keep their own guard.
+    async fn active_worker(&self, target: &Session, run_id: &str) -> bool {
+        let Some(native_run) = target.raw_metadata("runtime.local_task.run_id") else {
+            return self.is_running(target, run_id).await;
+        };
+        if native_run != run_id
+            || target.raw_metadata("runtime.local_task.state") != Some("running")
+            || !self.router.owns_run(&target.id, run_id).await
+        {
+            return false;
+        }
+        self.scheduler
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|scheduler| {
+                scheduler.native_task_liveness(&target.id, run_id, target.created_at)
+            })
+            .is_some()
+            && Self::runner_live(&self.runners, &target.id, run_id)
+    }
+
     async fn is_running(&self, target: &Session, run_id: &str) -> bool {
         let id = target.id.clone();
         let birth = target.created_at;
@@ -47,13 +83,7 @@ impl ProjectRunningSessionDirectory {
                 return false;
             };
             // Never wait for the runner table while holding its publication fence.
-            runners.try_read().is_ok_and(|entries| {
-                entries.get(&id).is_some_and(|runner| {
-                    runner.run_id == run_id
-                        && matches!(runner.status, AgentStatus::Running)
-                        && !runner.cancel_token.is_cancelled()
-                })
-            })
+            Self::runner_live(&runners, &id, &run_id)
         })
         .await
         .unwrap_or(false)
@@ -62,6 +92,15 @@ impl ProjectRunningSessionDirectory {
 
 #[async_trait]
 impl RunningSessionDirectory for ProjectRunningSessionDirectory {
+    async fn active_sibling_workers(&self, caller: &SessionCallerReference) -> Vec<String> {
+        self.targets(caller, None, 3, true)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|target| target.session_id)
+            .collect()
+    }
+
     async fn list_running(
         &self,
         ctx: &ToolCtx,
@@ -72,12 +111,50 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
             .ok_or_else(authority_unavailable)?;
+        self.targets(caller, query, limit, false).await
+    }
+}
+
+fn ordinary_worker(session: &Session) -> bool {
+    use bamboo_engine::session_app::child_session::named_profile::{
+        has_named_profile, NATIVE_LEAF_ROLE_HINT,
+    };
+    session.kind == bamboo_domain::SessionKind::Child
+        && session.parent_session_id.is_some()
+        && session.parent_created_at.is_some()
+        && !session.is_child_launch_cancelled(session.child_launch_generation())
+        && session.subagent_type().as_deref() == Some("worker")
+        && session
+            .metadata
+            .get("spawned_by")
+            .is_some_and(|v| v == "SubAgent")
+        && !session
+            .metadata
+            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+        && !session.metadata.contains_key(CONNECT_SESSION_ORIGIN_KEY)
+        && !has_named_profile(session)
+        && !session.metadata.contains_key(NATIVE_LEAF_ROLE_HINT)
+}
+
+impl ProjectRunningSessionDirectory {
+    async fn targets(
+        &self,
+        caller: &SessionCallerReference,
+        query: Option<&str>,
+        limit: usize,
+        siblings_only: bool,
+    ) -> Result<Vec<RunningSessionTarget>, ToolError> {
         let source = self.caller_session(caller).await?;
         let scope = self
             .storage
             .find_host_session_scope(caller)
             .await
             .map_err(|_| authority_unavailable())?;
+        // Automatic hints are narrower than an explicit directory request.
+        // Leave finite scopes to their own, explicitly requested directory.
+        if siblings_only && (scope.is_some() || !ordinary_worker(&source)) {
+            return Ok(Vec::new());
+        }
         let mut candidates: Vec<_> = self
             .runners
             .read()
@@ -98,6 +175,9 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
             return Ok(Vec::new());
         }
         candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        if siblings_only {
+            candidates.truncate(8);
+        }
 
         let scoped = match scope.as_ref() {
             Some(token) => self
@@ -154,8 +234,19 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
                 };
                 (target, true, true)
             };
-            let title = bounded_label(&target.title, 160);
-            let brief = may_include_task
+            if siblings_only
+                && (!ordinary_worker(&target)
+                    || target.parent_session_id != source.parent_session_id
+                    || target.parent_created_at != source.parent_created_at)
+            {
+                continue;
+            }
+            let title = if siblings_only {
+                String::new()
+            } else {
+                bounded_label(&target.title, 160)
+            };
+            let brief = (may_include_task && !siblings_only)
                 .then(|| task_brief(&target))
                 .flatten()
                 .unwrap_or_else(|| title.clone());
@@ -163,8 +254,15 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
                 ![&id, &title, &brief]
                     .iter()
                     .any(|field| field.to_lowercase().contains(query))
-            }) || !self.is_running(&target, &run_id).await
-            {
+            }) {
+                continue;
+            }
+            let active = if siblings_only {
+                self.active_worker(&target, &run_id).await
+            } else {
+                self.is_running(&target, &run_id).await
+            };
+            if !active {
                 continue;
             }
             result.push(RunningSessionTarget {
@@ -206,8 +304,7 @@ fn authority_unavailable() -> ToolError {
 }
 
 fn project_root(session: &Session) -> bool {
-    session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+    session.has_ordinary_root_authority()
         && session.id != DEFAULT_SUPERVISOR_SESSION_ID
         && !session.metadata.contains_key(CONNECT_SESSION_ORIGIN_KEY)
 }
@@ -223,10 +320,7 @@ fn bounded_label(value: &str, max_chars: usize) -> String {
 }
 
 fn task_brief(session: &Session) -> Option<String> {
-    let tasks = session
-        .task_list
-        .as_ref()
-        .filter(|tasks| tasks.session_id == session.id)?;
+    let tasks = session.own_task_list()?;
     let task = tasks
         .items
         .iter()
@@ -243,7 +337,7 @@ mod tests {
     use bamboo_domain::{
         session::{TaskItem, TaskList},
         HostScopeSessionObservation, HostSessionScopeBinding, HostSessionTargetScope, Message,
-        HOST_SESSION_SCOPE_VERSION,
+        SessionKind, HOST_SESSION_SCOPE_VERSION,
     };
     use serde_json::{json, Value};
 
@@ -426,6 +520,84 @@ mod tests {
             list(&state, &caller, None, false).await["targets"],
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn active_sibling_workers_require_live_ordinary_peers_of_the_same_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Box::pin(AppState::new_with_provider(
+            home.path().into(),
+            bamboo_llm::Config::default(),
+            Arc::new(super::super::UnconfiguredProvider {
+                message: "running directory must never call a model".into(),
+            }),
+        ))
+        .await
+        .unwrap();
+        let project = "coordination-tree";
+        let parent = root("parent", project);
+        state.storage.save_session(&parent).await.unwrap();
+        let worker = |id: &str, parent: &Session| {
+            let mut session = Session::new_child_of(id, parent, "model", "PRIVATE TITLE");
+            session.set_project_id_meta(project);
+            session.set_raw_metadata("spawned_by", "SubAgent");
+            session.set_subagent_type("worker");
+            session
+        };
+        let caller = worker("caller", &parent);
+        let mut peer = worker("sibling", &parent);
+        peer.advance_child_launch_generation().unwrap();
+        peer.cancel_child_launch_generation();
+        peer.advance_child_launch_generation().unwrap();
+        let mut cancelled = worker("cancelled", &parent);
+        cancelled.advance_child_launch_generation().unwrap();
+        cancelled.cancel_child_launch_generation();
+        let mut stale_run = worker("stale", &parent);
+        stale_run.set_raw_metadata("runtime.local_task.run_id", "previous");
+        stale_run.set_raw_metadata("runtime.local_task.state", "running");
+        let mut explorer = worker("explorer", &parent);
+        explorer.set_subagent_type("explorer");
+        let descendant = worker("descendant", &peer);
+        let mut registrations = Vec::new();
+        for session in [
+            &caller,
+            &peer,
+            &explorer,
+            &descendant,
+            &cancelled,
+            &stale_run,
+        ] {
+            state.storage.save_session(session).await.unwrap();
+            let mut runner = AgentRunner::new();
+            runner.status = AgentStatus::Running;
+            registrations.push(
+                state
+                    .session_activation_router
+                    .register_session_run(session, &runner.run_id)
+                    .await
+                    .unwrap(),
+            );
+            state
+                .agent_runners
+                .write()
+                .await
+                .insert(session.id.clone(), runner);
+        }
+        let proof = state
+            .tools_for(ToolSurface::Child)
+            .framework_session_tool_for_exact("session_coordination")
+            .unwrap();
+        let caller = SessionCallerReference::from(&caller);
+        assert_eq!(proof.active_sibling_workers(&caller).await, vec![peer.id]);
+        let mut stale = caller.clone();
+        stale.created_at += chrono::Duration::seconds(1);
+        assert!(proof.active_sibling_workers(&stale).await.is_empty());
+        assert!(proof
+            .active_sibling_workers(&SessionCallerReference::from(&explorer))
+            .await
+            .is_empty());
+        registrations[1].begin_finalization().await;
+        assert!(proof.active_sibling_workers(&caller).await.is_empty());
     }
 
     #[tokio::test]

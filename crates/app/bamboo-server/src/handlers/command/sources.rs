@@ -70,12 +70,10 @@ pub(super) fn safe_project_commands_dir(workspace_path: &str) -> Option<PathBuf>
     let mut cursor = workspace.as_path();
     loop {
         let marker = cursor.join(".git");
-        let is_git_boundary = std::fs::symlink_metadata(&marker)
-            .map(|metadata| {
-                !metadata.file_type().is_symlink()
-                    && (metadata.file_type().is_dir() || metadata.file_type().is_file())
-            })
-            .unwrap_or(false);
+        let is_git_boundary = std::fs::symlink_metadata(&marker).is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink()
+                && (metadata.file_type().is_dir() || metadata.file_type().is_file())
+        });
         if is_git_boundary {
             project = cursor.to_path_buf();
             break;
@@ -160,15 +158,9 @@ pub(super) async fn list_markdown_commands(root: &Path, source: &str) -> Vec<Com
         if content.is_empty() {
             continue;
         }
-        let description = metadata
-            .description
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+        let description = bamboo_domain::trim_optional_string(metadata.description)
             .unwrap_or_else(|| format!("{source} command: {name}"));
-        let argument_hint = metadata
-            .argument_hint
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let argument_hint = bamboo_domain::trim_optional_string(metadata.argument_hint);
         commands.push(CommandItem {
             id: format!("command-{source}-{}", name.replace('/', "-")),
             name: name.clone(),

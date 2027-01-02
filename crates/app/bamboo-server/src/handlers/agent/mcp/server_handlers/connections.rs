@@ -77,8 +77,7 @@ pub async fn refresh_tools(state: web::Data<AppState>, path: web::Path<String>) 
             let tool_count = state
                 .mcp_manager
                 .get_server_info(&server_id)
-                .map(|info| info.tool_count)
-                .unwrap_or(0);
+                .map_or(0, |info| info.tool_count);
 
             HttpResponse::Ok().json(serde_json::json!({
                 "message": "Tools refreshed",

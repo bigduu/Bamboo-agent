@@ -47,9 +47,8 @@ pub fn validate_pinned_activation_metadata(
             "Pinned workflow activation revisions are missing or invalid; retry as a new activation"
                 .to_string()
         })?;
-    let required_skill_is_pinned = required_skill_id
-        .map(|skill_id| descriptor.skill_revisions.contains_key(skill_id))
-        .unwrap_or(true);
+    let required_skill_is_pinned =
+        required_skill_id.is_none_or(|skill_id| descriptor.skill_revisions.contains_key(skill_id));
     if descriptor.catalog_revision != expected_generation
         || descriptor.skill_revisions != expected_revisions
         || !required_skill_is_pinned

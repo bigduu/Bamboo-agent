@@ -1,14 +1,14 @@
-use crate::error::{json_error, ResponseResult};
+use crate::error::{json_error, or_respond, ResponseResult};
 use std::collections::HashSet;
 use std::fmt::Display;
 
-use actix_web::{http::StatusCode, web, Error, HttpMessage, HttpRequest, HttpResponse, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use actix_web::{http::StatusCode, web, Error, HttpRequest, HttpResponse, Result};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 
+use bamboo_domain::ledger::input::{parse_kind, parse_priority, parse_scope, parse_status};
 use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordActor, RecordKind, RecordStatus};
-use bamboo_domain::TaskPriority;
-use bamboo_memory::ledger_store::store::new_record_id;
+use bamboo_memory::ledger_store::store::prepare_upsert;
 use bamboo_memory::ledger_store::{LedgerRecordDocument, LedgerStore, RecordFilter};
 
 use crate::app_state::AppState;
@@ -87,23 +87,15 @@ pub async fn todos(
     query: web::Query<TodoQuery>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    use crate::handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState};
-    let config = state.config.read().await;
-    if req
-        .extensions()
-        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
-        .is_some()
-        || !matches!(
-            bootstrap_access_snapshot(&config, &req).request_state,
-            BootstrapRequestState::LocalBypass | BootstrapRequestState::Authenticated
-        )
+    if crate::handlers::owner_access::require_owner(&state, &req)
+        .await
+        .is_err()
     {
         return Ok(json_error(
             StatusCode::FORBIDDEN,
             "verified owner access required",
         ));
     }
-    drop(config);
     todos_core(&ledger_store(&state), query.summary).await
 }
 
@@ -239,67 +231,22 @@ fn normalize_opt(value: Option<&str>) -> Option<String> {
     value.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
-fn parse_datetime(raw: &str, field: &str) -> ResponseResult<DateTime<Utc>> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(parsed.with_timezone(&Utc));
-    }
-    // Date-only convenience: midnight UTC (mirrors the ledger tool).
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        if let Some(midnight) = date.and_hms_opt(0, 0, 0) {
-            return Ok(DateTime::from_naive_utc_and_offset(midnight, Utc));
-        }
-    }
-    Err(bad_request(format!(
-        "{field} must be RFC3339 (e.g. 2026-07-20T09:00:00Z) or YYYY-MM-DD, got: {raw}"
-    ))
-    .into())
+fn invalid_input(message: String) -> Box<HttpResponse> {
+    Box::new(bad_request(message))
 }
 
-fn parse_priority(raw: &str) -> ResponseResult<TaskPriority> {
-    serde_json::from_value(json!(raw.trim().to_ascii_lowercase())).map_err(|_| {
-        bad_request(format!(
-            "priority must be one of low|medium|high|critical, got: {raw}"
-        ))
-        .into()
-    })
-}
-
-fn parse_kind(raw: &str) -> ResponseResult<RecordKind> {
-    RecordKind::parse(raw).ok_or_else(|| bad_request("kind cannot be empty").into())
-}
-
-fn parse_status(raw: &str) -> ResponseResult<RecordStatus> {
-    RecordStatus::parse(raw).ok_or_else(|| {
-        bad_request(format!(
-            "status must be one of open|in_progress|blocked|done|cancelled|expired, got: {raw}"
-        ))
-        .into()
-    })
-}
-
-fn parse_status_csv(raw: &str) -> ResponseResult<Option<HashSet<RecordStatus>>> {
-    let mut statuses = HashSet::new();
-    for token in raw.split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        statuses.insert(parse_status(token)?);
-    }
-    Ok((!statuses.is_empty()).then_some(statuses))
-}
-
-fn parse_kind_csv(raw: &str) -> ResponseResult<Option<HashSet<RecordKind>>> {
-    let mut kinds = HashSet::new();
-    for token in raw.split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        kinds.insert(parse_kind(token)?);
-    }
-    Ok((!kinds.is_empty()).then_some(kinds))
+fn parse_csv<T: Eq + std::hash::Hash>(
+    raw: Option<&str>,
+    parse: fn(&str) -> std::result::Result<T, String>,
+) -> ResponseResult<Option<HashSet<T>>> {
+    let values = raw
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(bamboo_domain::trim_nonempty)
+        .map(parse)
+        .collect::<std::result::Result<HashSet<_>, _>>()
+        .map_err(invalid_input)?;
+    Ok((!values.is_empty()).then_some(values))
 }
 
 /// Resolve the scopes a read spans. Forgiving by design: `project` (or `all`)
@@ -329,44 +276,69 @@ fn resolve_scopes(
     }
 }
 
-/// Find a record by id: the explicitly requested scope if given, otherwise
-/// the global scope first, then — when a `project_key` is available — that
-/// project's scope (same lookup order as the ledger tool).
 async fn locate_record(
     store: &LedgerStore,
-    record_id: &str,
-    explicit_scope: Option<LedgerScope>,
+    id: &str,
+    scope: Option<LedgerScope>,
     project_key: Option<&str>,
 ) -> Result<Option<LedgerRecordDocument>> {
-    let candidates: Vec<(LedgerScope, Option<&str>)> = match explicit_scope {
-        Some(LedgerScope::Global) => vec![(LedgerScope::Global, None)],
-        Some(LedgerScope::Project) => vec![(LedgerScope::Project, project_key)],
-        None => vec![
-            (LedgerScope::Global, None),
-            (LedgerScope::Project, project_key),
-        ],
-    };
-    for (scope, key) in candidates {
-        if scope == LedgerScope::Project && key.is_none() {
-            continue;
-        }
-        if let Some(doc) = store
-            .get_record(scope, key, record_id)
-            .await
-            .map_err(|error| internal_server_error("read ledger record", error))?
-        {
-            return Ok(Some(doc));
-        }
-    }
-    Ok(None)
+    store
+        .locate_record(id, scope, project_key)
+        .await
+        .map_err(|error| internal_server_error("read ledger record", error))
 }
 
 fn valid_key(key: Option<&str>) -> bool {
     key.is_none_or(|k| !k.is_empty() && !k.contains(['/', '\\']) && k != "." && k != "..")
 }
 
-fn scope_hint(query: &LocateRecordQuery) -> Option<LedgerScope> {
-    query.scope.as_deref().and_then(LedgerScope::parse)
+async fn record_for_edit(
+    api: &LedgerApi,
+    record_id: &str,
+    query: LocateRecordQuery,
+) -> Result<ResponseResult<LedgerRecord>> {
+    let project_key = normalize_opt(query.project_key.as_deref());
+    if !valid_key(project_key.as_deref()) {
+        return Ok(Err(bad_request("Invalid project key").into()));
+    }
+    let scope = query.scope.as_deref().and_then(LedgerScope::parse);
+    if (query.scope.is_some() && scope.is_none())
+        || (scope == Some(LedgerScope::Project) && project_key.is_none())
+    {
+        return Ok(Err(bad_request("Invalid Ledger scope").into()));
+    }
+    Ok(
+        locate_record(&api.store, record_id, scope, project_key.as_deref())
+            .await?
+            .map(|document| document.record)
+            .ok_or_else(|| record_not_found(record_id).into()),
+    )
+}
+
+fn update_fields(
+    record: &mut LedgerRecord,
+    title: Option<&str>,
+    kind: Option<&str>,
+    priority: Option<&str>,
+    parent: Option<&str>,
+    tags: Option<&[String]>,
+) -> ResponseResult<()> {
+    if let Some(title) = normalize_opt(title) {
+        record.title = title;
+    }
+    if let Some(raw) = kind {
+        record.kind = parse_kind(raw).map_err(invalid_input)?;
+    }
+    if let Some(raw) = priority {
+        record.priority = parse_priority(raw).map_err(invalid_input)?;
+    }
+    if parent.is_some() {
+        record.relations.parent_id = normalize_opt(parent);
+    }
+    if let Some(tags) = tags {
+        record.tags = bamboo_memory::memory_store::normalize_tags(tags.iter());
+    }
+    Ok(())
 }
 
 fn relative_reminder(
@@ -410,18 +382,9 @@ pub(super) async fn list_records_core(
     if !valid_key(project_key.as_deref()) {
         return Ok(bad_request("Invalid project key"));
     }
-    let scopes = match resolve_scopes(query.scope.as_deref(), project_key) {
-        Ok(scopes) => scopes,
-        Err(response) => return Ok(*response),
-    };
-    let statuses = match query.status.as_deref().map(parse_status_csv).transpose() {
-        Ok(statuses) => statuses.flatten(),
-        Err(response) => return Ok(*response),
-    };
-    let kinds = match query.kind.as_deref().map(parse_kind_csv).transpose() {
-        Ok(kinds) => kinds.flatten(),
-        Err(response) => return Ok(*response),
-    };
+    let scopes = or_respond!(resolve_scopes(query.scope.as_deref(), project_key));
+    let statuses = or_respond!(parse_csv(query.status.as_deref(), parse_status));
+    let kinds = or_respond!(parse_csv(query.kind.as_deref(), parse_kind));
     let filter = RecordFilter {
         statuses,
         kinds,
@@ -456,17 +419,13 @@ pub(super) async fn upsert_record_core(
     api: &LedgerApi,
     req: UpsertRecordRequest,
 ) -> Result<HttpResponse> {
-    let explicit_scope = match req.scope.as_deref().and_then(bamboo_domain::trim_nonempty) {
-        Some(raw) => match LedgerScope::parse(raw) {
-            Some(scope) => Some(scope),
-            None => {
-                return Ok(bad_request(format!(
-                    "scope must be global or project, got: {raw}"
-                )))
-            }
-        },
-        None => None,
-    };
+    let explicit_scope = or_respond!(req
+        .scope
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty)
+        .map(parse_scope)
+        .transpose()
+        .map_err(invalid_input));
     let project_key = normalize_opt(req.project_key.as_deref());
     if !valid_key(project_key.as_deref()) {
         return Ok(bad_request("Invalid project key"));
@@ -477,92 +436,52 @@ pub(super) async fn upsert_record_core(
         None => None,
     };
 
-    let mut record = match &existing {
-        Some(doc) => doc.record.clone(),
-        None => {
-            let Some(title) = normalize_opt(req.title.as_deref()) else {
-                return Ok(bad_request("creating a record requires a title"));
+    let (mut record, revision) = or_respond!(prepare_upsert(
+        existing,
+        req.id.as_deref(),
+        req.title.as_deref(),
+        req.kind.as_deref()
+    )
+    .map_err(invalid_input));
+    if revision.is_none() {
+        record.source.created_by = RecordActor::User;
+        if explicit_scope == Some(LedgerScope::Project) {
+            let Some(key) = project_key else {
+                return Ok(bad_request("project scope requires a project_key"));
             };
-            let id = normalize_opt(req.id.as_deref()).unwrap_or_else(new_record_id);
-            let kind = match req.kind.as_deref() {
-                Some(raw) => match parse_kind(raw) {
-                    Ok(kind) => kind,
-                    Err(response) => return Ok(*response),
-                },
-                None => RecordKind::Todo,
-            };
-            let mut record = LedgerRecord::new(id, kind, title);
-            // Records created over the HTTP API are user-authored (a person
-            // clicking a UI), unlike the tool layer which writes as Agent.
-            record.source.created_by = RecordActor::User;
-            match explicit_scope {
-                Some(LedgerScope::Project) => {
-                    let Some(key) = project_key.clone() else {
-                        return Ok(bad_request("project scope requires a project_key"));
-                    };
-                    record.scope = LedgerScope::Project;
-                    record.project_key = Some(key);
-                }
-                _ => record.scope = LedgerScope::Global,
-            }
-            record
-        }
-    };
-
-    // Field updates apply to both paths; on update, absent fields leave the
-    // existing value untouched (mirrors the ledger tool's upsert).
-    if let Some(title) = normalize_opt(req.title.as_deref()) {
-        record.title = title;
-    }
-    if existing.is_some() {
-        if let Some(raw) = req.kind.as_deref() {
-            match parse_kind(raw) {
-                Ok(kind) => record.kind = kind,
-                Err(response) => return Ok(*response),
-            }
+            record.scope = LedgerScope::Project;
+            record.project_key = Some(key);
         }
     }
-    if let Some(raw) = req.priority.as_deref() {
-        match parse_priority(raw) {
-            Ok(priority) => record.priority = priority,
-            Err(response) => return Ok(*response),
-        }
-    }
-    if let Some(parent_id) = &req.parent_id {
-        record.relations.parent_id = normalize_opt(Some(parent_id));
-    }
-    if let Some(tags) = &req.tags {
-        record.tags = bamboo_memory::memory_store::normalize_tags(tags.iter());
-    }
-    if let Err(response) = apply_time_fields(
+    or_respond!(update_fields(
         &mut record,
-        req.due_at.as_deref(),
-        req.starts_at.as_deref(),
-        req.ends_at.as_deref(),
-        req.remind_at.as_deref(),
-    ) {
-        return Ok(*response);
-    }
+        None,
+        None,
+        req.priority.as_deref(),
+        req.parent_id.as_deref(),
+        req.tags.as_deref()
+    ));
+    or_respond!(record
+        .time
+        .apply_input(
+            req.due_at.as_deref(),
+            req.starts_at.as_deref(),
+            req.ends_at.as_deref(),
+            req.remind_at.as_deref(),
+        )
+        .map_err(invalid_input));
 
-    let result = if existing.is_some() {
+    let result = if revision.is_some() {
         "update"
     } else {
         "create"
     };
-    if let Err(response) = relative_reminder(
+    or_respond!(relative_reminder(
         &mut record,
         req.reminder_lead_minutes,
         req.remind_at.is_some(),
-    ) {
-        return Ok(*response);
-    }
-    api.save(
-        record,
-        req.body,
-        existing.map(|d| d.record.updated_at),
-        result,
-    )
-    .await
+    ));
+    api.save(record, req.body, revision, result).await
 }
 
 pub(super) async fn patch_record_core(
@@ -571,32 +490,21 @@ pub(super) async fn patch_record_core(
     query: LocateRecordQuery,
     req: PatchRecordRequest,
 ) -> Result<HttpResponse> {
-    let project_key = normalize_opt(query.project_key.as_deref());
-    if !valid_key(project_key.as_deref()) {
-        return Ok(bad_request("Invalid project key"));
-    }
-    let scope = scope_hint(&query);
-    if (query.scope.is_some() && scope.is_none())
-        || (scope == Some(LedgerScope::Project) && project_key.is_none())
-    {
-        return Ok(bad_request("Invalid Ledger scope"));
-    }
-    let Some(existing) =
-        locate_record(&api.store, record_id, scope, project_key.as_deref()).await?
-    else {
-        return Ok(record_not_found(record_id));
-    };
+    let existing = or_respond!(record_for_edit(api, record_id, query).await?);
 
     // Parse the status up front so an invalid one fails before any write.
-    let status = match req.status.as_deref() {
-        Some(raw) => match parse_status(raw) {
-            Ok(status) => Some(status),
-            Err(response) => return Ok(*response),
-        },
-        None => None,
-    };
+    let status = or_respond!(req
+        .status
+        .as_deref()
+        .map(parse_status)
+        .transpose()
+        .map_err(invalid_input));
 
-    let mut record = existing.record.clone();
+    let revision = existing.updated_at;
+    // A request editing tags cannot promote itself to a confirmed record.
+    let can_confirm = !existing.status.is_terminal() && existing.is_suggestion();
+    let can_snooze = existing.schedules_allowed();
+    let mut record = existing;
     if req
         .expected_updated_at
         .is_some_and(|revision| revision != record.updated_at)
@@ -606,36 +514,23 @@ pub(super) async fn patch_record_core(
     if req.title.as_ref().is_some_and(|v| v.trim().is_empty()) {
         return Ok(bad_request("Title cannot be blank"));
     }
-    if let Some(title) = normalize_opt(req.title.as_deref()) {
-        record.title = title;
-    }
-    if let Some(raw) = req.kind.as_deref() {
-        match parse_kind(raw) {
-            Ok(kind) => record.kind = kind,
-            Err(response) => return Ok(*response),
-        }
-    }
-    if let Some(raw) = req.priority.as_deref() {
-        match parse_priority(raw) {
-            Ok(priority) => record.priority = priority,
-            Err(response) => return Ok(*response),
-        }
-    }
-    if let Some(parent_id) = &req.parent_id {
-        record.relations.parent_id = normalize_opt(Some(parent_id));
-    }
-    if let Some(tags) = &req.tags {
-        record.tags = bamboo_memory::memory_store::normalize_tags(tags.iter());
-    }
+    or_respond!(update_fields(
+        &mut record,
+        req.title.as_deref(),
+        req.kind.as_deref(),
+        req.priority.as_deref(),
+        req.parent_id.as_deref(),
+        req.tags.as_deref()
+    ));
     if req.confirm {
-        if existing.record.status.is_terminal() || !existing.record.is_suggestion() {
+        if !can_confirm {
             return Ok(conflict());
         }
         record.tags.retain(|tag| tag != "suggested");
     }
     if let Some(at) = req.snooze_at {
         let now = Utc::now();
-        if !existing.record.schedules_allowed()
+        if !can_snooze
             || req.remind_at.is_some()
             || req.reminder_lead_minutes.is_some()
             || req.status.is_some()
@@ -654,27 +549,24 @@ pub(super) async fn patch_record_core(
     if req.clear_due_at {
         record.time.due_at = None;
     }
-    if let Err(response) = apply_time_fields(
-        &mut record,
-        req.due_at.as_deref(),
-        req.starts_at.as_deref(),
-        req.ends_at.as_deref(),
-        req.remind_at.as_deref(),
-    ) {
-        return Ok(*response);
-    }
-    if let Err(response) = relative_reminder(
+    or_respond!(record
+        .time
+        .apply_input(
+            req.due_at.as_deref(),
+            req.starts_at.as_deref(),
+            req.ends_at.as_deref(),
+            req.remind_at.as_deref(),
+        )
+        .map_err(invalid_input));
+    or_respond!(relative_reminder(
         &mut record,
         req.reminder_lead_minutes,
         req.remind_at.is_some(),
-    ) {
-        return Ok(*response);
-    }
+    ));
     if let Some(status) = status {
         record.transition_to(status, req.reason.as_deref());
     }
-    api.save(record, req.body, Some(existing.record.updated_at), "update")
-        .await
+    api.save(record, req.body, Some(revision), "update").await
 }
 
 pub(super) async fn delete_record_core(
@@ -682,25 +574,10 @@ pub(super) async fn delete_record_core(
     record_id: &str,
     query: LocateRecordQuery,
 ) -> Result<HttpResponse> {
-    let project_key = normalize_opt(query.project_key.as_deref());
-    if !valid_key(project_key.as_deref()) {
-        return Ok(bad_request("Invalid project key"));
-    }
-    let scope = scope_hint(&query);
-    if (query.scope.is_some() && scope.is_none())
-        || (scope == Some(LedgerScope::Project) && project_key.is_none())
-    {
-        return Ok(bad_request("Invalid Ledger scope"));
-    }
-    let Some(existing) =
-        locate_record(&api.store, record_id, scope, project_key.as_deref()).await?
-    else {
-        return Ok(record_not_found(record_id));
-    };
+    let mut record = or_respond!(record_for_edit(api, record_id, query).await?);
 
     // Ledger records are never hard-deleted: DELETE is a cancel transition, so
     // history/audit stay intact and the id keeps resolving.
-    let mut record = existing.record;
     let revision = record.updated_at;
     record.transition_to(RecordStatus::Cancelled, Some("deleted via API"));
     api.save(record, None, Some(revision), "cancel").await
@@ -723,30 +600,4 @@ pub(super) async fn agenda_core(store: &LedgerStore, query: AgendaQuery) -> Resu
         .await
         .map_err(|error| internal_server_error("build ledger agenda", error))?;
     Ok(HttpResponse::Ok().json(snapshot))
-}
-
-fn apply_time_fields(
-    record: &mut LedgerRecord,
-    due_at: Option<&str>,
-    starts_at: Option<&str>,
-    ends_at: Option<&str>,
-    remind_at: Option<&[String]>,
-) -> ResponseResult<()> {
-    if let Some(raw) = due_at {
-        record.time.due_at = Some(parse_datetime(raw, "due_at")?);
-    }
-    if let Some(raw) = starts_at {
-        record.time.starts_at = Some(parse_datetime(raw, "starts_at")?);
-    }
-    if let Some(raw) = ends_at {
-        record.time.ends_at = Some(parse_datetime(raw, "ends_at")?);
-    }
-    if let Some(raws) = remind_at {
-        let mut parsed = Vec::with_capacity(raws.len());
-        for raw in raws {
-            parsed.push(parse_datetime(raw, "remind_at")?);
-        }
-        record.time.remind_at = parsed;
-    }
-    Ok(())
 }

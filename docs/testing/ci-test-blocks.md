@@ -66,13 +66,18 @@ branches. Standalone storage retains its own default dependency configuration.
 Different configurations may require different compiled artifacts; their
 compatible units share the owned target without cleanup/recompilation cycles.
 
-Only these additive feature owners run extra cases:
+Four feature configurations run 22 additional cases.
 
 | Package | Explicit features | Additional cases |
 | --- | --- | --- |
-| Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 public test-API |
+| Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 sampling, 1 public test-API |
 | Tickets | test-utils | 5 file publication/reconciliation fault cases |
-| Agent | ticket-runtime-fixtures | 3 publication, 1 file reconciliation case |
+| Agent | ticket-runtime-fixtures | 5 publication and command cases, 1 file reconciliation case |
+| LiteLLM wire types | schema | 3 schema generation cases |
+
+The four ACP isolation cases run in the default `headless_cli_config`
+target on `agent-tests-1`. Agent's dev dependency enables the scoped Config
+key fixture. The Config path and key tests run in `packages-4`.
 
 The credential regression runs in the default `server-settings` library
 shard. The env-cache regression runs in its own default Server integration

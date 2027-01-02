@@ -151,10 +151,7 @@ pub async fn init_skill_manager(data_dir: &Path) -> Arc<SkillManager> {
     // A server process may serve several unrelated workspaces. Never treat its cwd as a
     // project root; session-scoped catalog requests provide the workspace explicitly.
     let project_dir = std::env::var_os("BAMBOO_WORKSPACE_DIR").map(PathBuf::from);
-    let active_mode = std::env::var("BAMBOO_SKILL_MODE")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let active_mode = bamboo_domain::trim_optional_string(std::env::var("BAMBOO_SKILL_MODE").ok());
 
     let config = SkillStoreConfig {
         skills_dir: data_dir.join("skills"),

@@ -82,8 +82,22 @@ bamboo -p "List the files here and tell me what this project does."
 ```
 
 The command starts the agent runtime, runs one turn, prints the result, and
-exits. Answer tool or clarification prompts in the same terminal. The
-`bamboo respond` command applies to separate runs owned by `bamboo serve`.
+exits. Answer tool or clarification prompts in the same terminal. Permission
+choices apply once. With piped input, Bamboo denies the request once if
+permitted. Otherwise it leaves the request pending. JSON modes pause for an
+operator without reading an answer.
+
+For a run owned by `bamboo serve`, review the current question first.
+
+```bash
+bamboo respond "$SID" --pending
+bamboo respond "$SID" Deny --request-generation "$GENERATION"
+```
+
+Use the generation shown by `--pending` for the exact operation you reviewed.
+Choose `Approve` or `Deny` only when offered. If the request changes, inspect
+it again before deciding. An ordinary clarification takes a text answer
+without `--request-generation`.
 
 For a conversation with follow-up questions, use the web interface from a build
 with the frontend. Run `bamboo serve` and open [localhost:9562](http://127.0.0.1:9562).
@@ -102,16 +116,42 @@ Use `--stream-json` (or `--raw`) for an NDJSON event stream that ends with the
 same `result` object. Choose one output flag per invocation. Both modes write
 logs to stderr and preserve the process exit code.
 
-A run can finish with a partial answer. Check `finish_reason` for the last
-root model response and `truncated` for an explicit output limit. For example,
+If a reader closes the pipe, the headless CLI stops writing on the first
+failed write or flush, reports `stdout delivery failed` on stderr and exits
+with code 1. If the opening stream event fails, Bamboo does not start the
+model request. If output fails during execution, Bamboo cancels the active
+work and drains it. A completed run keeps its recorded outcome even when
+delivery of the final JSON fails. Check `run.json` in the run's
+`--artifacts-dir` before deciding whether to repeat a task.
+
+Use `run_id` to match the root execution to `execution_started` and
+`run.json`, even when the same session has several turns. It is `null` if
+no run ID was obtained. The `termination` field reports how the run ended
+(`finished`, `error`, `timed_out`, `cancelled` or `paused`). The existing
+`status` field reports overall command success or error, including export
+errors. These fields are available without `--artifacts-dir`.
+
+With `-s`, a saved pending permission request pauses the command before it
+can queue a new prompt or change the session settings. Resolve that request
+before retrying. The blocked command reports `paused`, zero usage and a
+null `run_id`. A new prompt cannot grant permission.
+
+The answer in `result` comes from this prompt only. It is `null` when
+there is no current assistant text. An interrupted run can retain partial
+text even when the process exits with an error.
+
+Check `finish_reason` for how the last root model response ended and
+`truncated` for an explicit output limit. For example,
 `length` sets `truncated` to `true` even when the model returned text. Both
 fields are `null` when the reason is unavailable.
 
 `final_round_tool_call_count` counts calls in that response. For the current
-prompt, `tool_call_count` counts recorded calls across rounds and
-`pending_tool_calls` counts those without a matching result. A failed tool
-result also settles a call. A promise in text counts as zero calls. Counts
-are `null` when the corresponding response or prompt history is unavailable.
+prompt, `tool_call_count` counts calls across rounds. `pending_tool_calls`
+includes calls awaiting a result or permission. `failed_tool_calls` counts
+settled failures, including denials. A successful retry can finish the run
+with a nonzero failure count. Counts are `null` when the response or prompt
+history is unavailable. A missing tool outcome also makes the failure count
+`null`. A known absence of calls gives zero.
 
 After argument parsing, startup failures also produce a `result` with
 `status: "error"` and a null `session_id` when no session was opened. For success
@@ -676,13 +716,199 @@ termination. Match `session_id` and `turn_id` to the prompt directory when
 present. Execution markers describe Bamboo's outcome before the client
 receives a reply. A missing final marker alone does not establish a cause.
 
-`bamboo acp` serves ACP v1 over stdio, with one active prompt per Bamboo
-process. It streams assistant text, reasoning and tool calls, and supports
-cancellation and consecutive prompts within an ACP session. The process exposes
-its configured model to the client. Use Bamboo settings for permissions, skills
-and MCP.
+`bamboo acp` serves ACP v1 over stdio. It streams assistant text, reasoning
+and tool calls. Use Bamboo settings for permissions, skills and MCP.
+
+- Pass `--model` to pin every session to a single model. Without that
+  flag the picker also offers compatible entries in the selected provider's
+  explicit `runtime_models` list. All choices share the connection's
+  negotiated native image capability. Provider discovery adds no choices.
+  Removing an alternative from the list revokes it for future prompts.
+  Reconnect to pick up new entries.
+- Read the `model` option in `session/new` or `session/resume` and pass
+  one of its values to `session/set_config_option`. The choice takes
+  effect on this session's next prompt. A running turn keeps its model.
+  Other sessions and the shared default stay unchanged. A private checkpoint
+  records the model used for the last completed turn. Restart with that
+  model still eligible to resume the conversation.
+
+- To let a trusted editor append session instructions, start
+  `bamboo acp --allow-system-prompt`. This grants the client on this
+  stdio connection permission to send system-level text. Enable it only
+  for a client that obtains approval for the exact instructions. Keep
+  text from files, model replies and ordinary user input in user messages.
+- Check for `agentCapabilities.sessionCapabilities.systemPrompt` before
+  sending `"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Use metric units."}]}`
+  in `session/new` or `session/resume`. Send 1 to 16 nonblank text blocks
+  totaling at most 8192 UTF-8 bytes including the joining newlines.
+  Overrides are unsupported. Bamboo retains its built-in and Project
+  instructions, workspace limits and tool permissions.
+- The append lasts for the live handle. Provide it again on resume.
+  Omitting it uses the normal instructions. The provider receives the
+  text on each request and the model may repeat it in replies.
+- Include unsaved editor text as a `resource` block in `session/prompt`.
+  Bamboo accepts UTF-8 text with no MIME type, a `text/*` type or
+  `application/json`. The selection stays in the user message in input
+  order. Bamboo ignores the embedded URI after validation. A
+  `resource_link` continues to send the name and URI as text.
+- Check `agentCapabilities.promptCapabilities` at initialization.
+  `embeddedContext` supports text. For inline screenshots, set
+  `model_capabilities.<model>.supports_vision` to `true` on the selected
+  provider instance and check that `image` is true. Send standard base64
+  PNG or JPEG data in an `image` block. Accepted images are stored with
+  the session. Resuming a session with user images requires the same
+  explicit Vision support, even for a text follow-up. Removing it leaves
+  the checkpoint intact. Audio and binary resource blobs are unsupported.
+- Prompts with inline content allow up to 128 blocks, 1 MiB of text and
+  four images totaling at most 8 MiB of base64 data. Each image is
+  limited to 4096 pixels per side and a 64 MiB decoder allocation budget.
+  An invalid block rejects the whole prompt before it enters history.
+- `session/list` returns up to 32 live handles and their working directories
+  on this connection. To filter, pass an absolute `cwd`. Pass `nextCursor`
+  back as `cursor` with the same filter. Restart listing if the cursor's
+  session has closed.
+- `session/cancel` stops a turn and keeps the handle. `session/close` also
+  retires the handle, waits for the active turn to settle and leaves saved
+  history intact. Closing an unknown or already closed handle succeeds.
+  Prompt and model requests for unavailable handles return `-32002`.
+- Up to two sessions can run prompts concurrently in disjoint workspaces.
+  Wait for the previous response before reusing a session, the same directory
+  or a parent or child directory. Workspace confinement, original protection
+  and output recovery each limit the process to one prompt. Overlapping or
+  excess prompts return `-32602` without queuing.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
+
+#### Decide tool requests in an editor
+
+Start `bamboo acp --ask-client` only with a trusted editor that shows the
+requested operation and obtains a decision from the user. This lets that
+stdio client decide individual tool requests in its live sessions. Without
+the flag an approval still pauses the run and the prompt returns an error.
+
+- Keep the original `session/prompt` open while handling
+  `session/request_permission`. Show the Host question for that session
+  and tool call. Return the exact offered `optionId` for `allow_once` or
+  `reject_once`. Never cache option IDs or resubmit the prompt.
+- Approval resumes the parked operation through Bamboo's normal checks.
+  Rejection skips the operation and reports a failed tool. Neither choice
+  creates a rule. Clarification questions stay with their existing owner.
+- Cancel the prompt with `session/cancel` and answer outstanding requests
+  with the `cancelled` outcome. Disconnection, invalid replies and clients
+  without permission support cannot authorize a tool. A prompt's
+  `--timeout` continues to run during review.
+- For an unanswered editor request Bamboo sends one pending update after
+  15 minutes and denies that operation once after 30 minutes if still
+  available. Earlier Host limits apply.
+
+#### Select a Project and limit native reads
+
+For a registered workspace, start the client with `bamboo acp --project-id ID`.
+Use the ID of the active Project in this Host's registry, including when
+Projects share the same directory. The working directory must belong to
+that Project. Leave out the flag for an unassigned workspace. An isolated
+runtime has its own registry and does not inherit personal Projects.
+
+By default, `cwd` selects the workspace and the usual Bamboo permission
+rules apply. It does not restrict the native `Read` tool to that folder.
+To restrict file reads and directory listings, supply each permitted root
+at launch. For example, with two disjoint directories in the same Project,
+
+```sh
+bamboo acp --project-id "$PROJECT_ID" \
+  --read-root "$HOME/work/app" --read-root "$HOME/work/docs"
+```
+
+- Use 1 to 16 existing, absolute, non-overlapping directories. Omit
+  `--project-id` if the directories are unassigned. The client chooses
+  one of the approved directories as `cwd`.
+- Check `sessionCapabilities.additionalDirectories` before requesting
+  additional roots. Send their canonical absolute paths in
+  `additionalDirectories` on `session/new`. The session can read only
+  the selected roots. Unselected launch directories remain outside
+  that session. Overlapping sessions take turns.
+- On private `session/resume`, supply the same launch permissions and
+  repeat the complete list in the original order. A different scope
+  cannot restore the checkpoint. Start a new session to change scope.
+- Native `Read` checks the current session and Project before releasing
+  content. Use plain files and directories under the canonical paths.
+  Reads outside the scope, symlinks, parent traversal, an unavailable
+  grant or a replaced root fail closed. Existing permission checks still
+  apply. Children receive no implicit grant to use the Root's directories.
+- The option covers native `Read` only. Use OS isolation to restrict shell
+  commands, other tools and processes. Backups and recovery serve separate
+  purposes.
+
+#### Isolate an ACP job
+
+For a scheduler or evaluation harness, start one process per independent job.
+Use the first command with your usual Bamboo home. The second selects an
+existing home explicitly, which also works when a scheduler sets a fresh
+`HOME` for each job.
+
+```sh
+bamboo acp --isolated
+bamboo acp --isolated --data-dir /path/to/configured-bamboo-home
+```
+
+The usual `--data-dir` and `BAMBOO_DATA_DIR` precedence selects the provider,
+credentials, permissions, skills and MCP settings. Bamboo opens them in place.
+By default each isolated connection gets its own private temporary directory for sessions,
+search indexes, startup recovery and local memory. Consecutive prompts in
+one ACP session retain context. The next process starts with empty history.
+Plain `bamboo acp` continues to use the configured home for sessions.
+
+Bamboo removes temporary state on normal shutdown. A forced kill can leave
+a `bamboo-acp-*` directory under the operating system's temporary directory.
+Use a private temporary root managed by your scheduler if you need cleanup
+after a crash. The flag does not restrict workspace file access, undo tool
+actions or remove explicitly exported artifacts and recovery files. Keep
+`--artifacts-dir` and `--recovery-dir` outside both the workspace and the
+Bamboo home. The CLI rejects `--protect-workspace-originals` with
+both `--isolated` and `--session-dir`. Input backups require the regular Bamboo home.
+
+#### Resume a private ACP session after restart
+
+For a multi-turn job, allocate a dedicated directory outside the workspace
+and the Bamboo settings directory. Use the same absolute paths on every
+launch. On Unix, the directory must belong to the current user with mode
+`0700`. It must already exist and be empty on first use.
+
+```sh
+session_dir="$HOME/.local/share/acp-jobs/job-42"
+mkdir -p -m 700 "$session_dir"
+bamboo acp --session-dir "$session_dir"
+```
+
+`--session-dir` implies `--isolated`. The longer form
+`bamboo acp --isolated --session-dir "$session_dir"` still works and is
+compatible with earlier releases that require both flags. You can switch
+between the two forms on restart. The selected Bamboo home supplies settings.
+The private directory holds the session history and indexes.
+
+Choose a different local directory for each job. Keep it on durable storage
+outside system temporary directories. Git checkouts may be recreated at
+the original path. Do not include the private directory in the checkout
+or synchronize it to another worker. An idle process timeout does not
+expire a completed checkpoint.
+
+Only this mode advertises `agentCapabilities.sessionCapabilities.resume`.
+Save the `sessionId` returned by `session/new`. After a successful turn,
+stop the first process and restart it with the same directory and settings.
+After `initialize`, send `session/resume` with the saved ID, the same
+canonical `cwd` and an empty `mcpServers` array. The response contains the
+model configuration. Resume does not stream old messages or call the model.
+Send only the new input to `session/prompt` using the original ID.
+
+Keep the same settings home, provider, permitted model and permission mode. Store
+artifacts and recovery output separately. This mode disables automatic
+redispatch of pending work and scheduled jobs when the process starts.
+One process holds the directory at a time. `session/list` continues to
+show only live handles on the current connection. A new turn withdraws
+the last resume checkpoint until it completes. If the process dies during
+execution or a checkpoint is unavailable, check the original job before
+retrying. The scheduler owns retention and deletion of this directory,
+including native history, local memory and indexes. Treat it as private.
 
 #### Read the ACP prompt result
 

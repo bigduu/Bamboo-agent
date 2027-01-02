@@ -4,16 +4,20 @@
 //! router closes their terminal race without treating an execution id, process,
 //! or warm-worker mailbox as the durable session address.
 
+use bamboo_domain::io_error::would_block;
+use bamboo_domain::poison::recover_silently;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
+use uuid::Uuid;
 
 use async_trait::async_trait;
 use bamboo_domain::{
-    SessionActivationDisposition, SessionActivationError, SessionActivationPort, SessionInboxPort,
-    SessionInboxWakeCandidate, SessionRuntimeStartup,
+    ScopedLoopControlBinding, SessionActivationDisposition, SessionActivationError,
+    SessionActivationPort, SessionInboxError, SessionInboxPort, SessionInboxWakeCandidate,
+    SessionRunDeliveryGuard, SessionRuntimeStartup,
 };
 use chrono::{DateTime, Duration, Utc};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -26,8 +30,10 @@ pub(crate) use ordinary_root_update::OrdinaryRootJoin;
 use ordinary_root_update::OrdinaryRootRegistry;
 pub use ordinary_root_update::OrdinaryRootUpdateResources;
 
-type AsyncRollback =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> + Send + 'static>;
+enum LaunchDecision {
+    Publish,
+    Rollback(RollbackCompletion),
+}
 
 /// A reservation whose runner slot already exists but whose task has not yet
 /// been launched. The router publishes the logical owner before calling
@@ -35,32 +41,24 @@ type AsyncRollback =
 /// finalization handshake.
 pub struct SessionActivationLaunch {
     pub run_id: String,
-    launch: Option<Box<dyn FnOnce() + Send + 'static>>,
-    rollback: Option<AsyncRollback>,
-    rollback_completion: Option<Arc<RollbackCompletion>>,
+    decide: Option<Box<dyn FnOnce(LaunchDecision) + Send + 'static>>,
+    rollback_completion: Option<RollbackCompletion>,
 }
 
-struct RollbackCompletion {
-    completed: watch::Sender<bool>,
-}
+#[derive(Clone)]
+struct RollbackCompletion(watch::Sender<bool>);
 
 impl RollbackCompletion {
-    fn new() -> Arc<Self> {
-        let (completed, _receiver) = watch::channel(false);
-        Arc::new(Self { completed })
+    fn new() -> Self {
+        Self(watch::channel(false).0)
     }
 
     fn complete(&self) {
-        self.completed.send_replace(true);
+        self.0.send_replace(true);
     }
 
     async fn wait(&self) {
-        let mut completed = self.completed.subscribe();
-        while !*completed.borrow() {
-            if completed.changed().await.is_err() {
-                break;
-            }
-        }
+        let _ = self.0.subscribe().wait_for(|done| *done).await;
     }
 }
 
@@ -68,8 +66,11 @@ impl SessionActivationLaunch {
     pub fn new(run_id: impl Into<String>, launch: impl FnOnce() + Send + 'static) -> Self {
         Self {
             run_id: run_id.into(),
-            launch: Some(Box::new(launch)),
-            rollback: None,
+            decide: Some(Box::new(move |decision| {
+                if let LaunchDecision::Publish = decision {
+                    launch();
+                }
+            })),
             rollback_completion: None,
         }
     }
@@ -102,42 +103,55 @@ impl SessionActivationLaunch {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let rollback_completion = RollbackCompletion::new();
+        Self::with_reservation(run_id.into(), (), move |()| launch(), move |()| rollback())
+    }
+
+    /// Exactly one decision consumes the reservation. The launch is synchronous,
+    /// but a cancelled launch holds the router lease until async cleanup ends.
+    pub(crate) fn with_reservation<T, Fut>(
+        run_id: String,
+        reservation: T,
+        launch: impl FnOnce(T) + Send + 'static,
+        rollback: impl FnOnce(T) -> Fut + Send + 'static,
+    ) -> Self
+    where
+        T: Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         Self {
-            run_id: run_id.into(),
-            launch: Some(Box::new(launch)),
-            rollback: Some(Box::new(move || Box::pin(rollback()))),
-            rollback_completion: Some(rollback_completion),
+            run_id,
+            decide: Some(Box::new(move |decision| match decision {
+                LaunchDecision::Publish => {
+                    drop(rollback);
+                    launch(reservation);
+                }
+                LaunchDecision::Rollback(completion) => {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            rollback(reservation).await;
+                            completion.complete();
+                        });
+                    }
+                }
+            })),
+            rollback_completion: Some(RollbackCompletion::new()),
         }
     }
 
-    fn rollback_completion(&self) -> Option<Arc<RollbackCompletion>> {
-        self.rollback_completion.clone()
-    }
-
     fn launch(mut self) {
-        if let Some(launch) = self.launch.take() {
-            self.rollback = None;
-            self.rollback_completion = None;
-            launch();
+        self.rollback_completion = None;
+        if let Some(decide) = self.decide.take() {
+            decide(LaunchDecision::Publish);
         }
     }
 }
 
 impl Drop for SessionActivationLaunch {
     fn drop(&mut self) {
-        if self.launch.is_some() {
-            if let Some(rollback) = self.rollback.take() {
-                let completion = self.rollback_completion.take();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        rollback().await;
-                        if let Some(completion) = completion {
-                            completion.complete();
-                        }
-                    });
-                }
-            }
+        if let (Some(decide), Some(completion)) =
+            (self.decide.take(), self.rollback_completion.take())
+        {
+            decide(LaunchDecision::Rollback(completion));
         }
     }
 }
@@ -262,6 +276,41 @@ struct SiblingPublication {
 }
 
 impl ActiveOwner {
+    fn new(run_id: String) -> Self {
+        Self {
+            instance: Arc::new(()),
+            run_id,
+            session_created_at: None,
+            activation_generation: None,
+            finalizing: false,
+            registrations: 0,
+            parked_update: None,
+            child_completions_need_successor: false,
+            sibling_publication: None,
+            delivery_sink: None,
+            scoped_loop: None,
+        }
+    }
+
+    fn notify(
+        &mut self,
+        latest: &watch::Sender<u64>,
+        generation: u64,
+    ) -> SessionActivationDisposition {
+        if self.finalizing {
+            return SessionActivationDisposition::ActivationCoalesced;
+        }
+        latest.send_replace(generation);
+        if self
+            .delivery_sink
+            .as_ref()
+            .is_some_and(|sink| sink.send(generation).is_err())
+        {
+            self.delivery_sink = None;
+        }
+        SessionActivationDisposition::ActiveNotified
+    }
+
     fn accepts_sibling(&self, birth: DateTime<Utc>) -> bool {
         self.registrations > 0
             && self.session_created_at == Some(birth)
@@ -278,7 +327,7 @@ struct ParkedRootOwner {
 
 #[derive(Debug, Clone)]
 struct SupervisorLoopGrant {
-    binding: bamboo_domain::ScopedLoopControlBinding,
+    binding: ScopedLoopControlBinding,
     execution_cancel: tokio_util::sync::CancellationToken,
     host_stop: tokio_util::sync::CancellationToken,
 }
@@ -292,10 +341,9 @@ struct SupervisorLoopDeliveryGuard {
     inner: ExpectedRunDeliveryGuard,
     grant: SupervisorLoopGrant,
 }
-impl bamboo_domain::SessionRunDeliveryGuard for SupervisorLoopDeliveryGuard {
+impl SessionRunDeliveryGuard for SupervisorLoopDeliveryGuard {
     fn matches(&self, target: &str, birth: DateTime<Utc>, run: &str) -> bool {
-        !self.grant.stopped()
-            && bamboo_domain::SessionRunDeliveryGuard::matches(&self.inner, target, birth, run)
+        !self.grant.stopped() && SessionRunDeliveryGuard::matches(&self.inner, target, birth, run)
     }
     fn notify_committed_delivery(&self, generation: u64) -> bool {
         self.inner.notify_if(generation, || !self.grant.stopped())
@@ -432,11 +480,9 @@ fn release_activation_token(state: &mut TargetActivationState, token: u64) -> bo
     true
 }
 
-fn inbox_activation_error(error: bamboo_domain::SessionInboxError) -> SessionActivationError {
+fn inbox_activation_error(error: SessionInboxError) -> SessionActivationError {
     match error {
-        bamboo_domain::SessionInboxError::TargetNotFound(target) => {
-            SessionActivationError::TargetNotFound(target)
-        }
+        SessionInboxError::TargetNotFound(target) => SessionActivationError::TargetNotFound(target),
         error => SessionActivationError::Internal(error.to_string()),
     }
 }
@@ -452,7 +498,7 @@ struct ActivationReservationLease {
     token: u64,
     recover_on_drop: bool,
     armed: bool,
-    rollback_completion: Option<Arc<RollbackCompletion>>,
+    rollback_completion: Option<RollbackCompletion>,
 }
 
 impl ActivationReservationLease {
@@ -470,10 +516,6 @@ impl ActivationReservationLease {
             armed: true,
             rollback_completion: None,
         }
-    }
-
-    fn wait_for_rollback(&mut self, completion: Option<Arc<RollbackCompletion>>) {
-        self.rollback_completion = completion;
     }
 
     fn disarm(&mut self) {
@@ -512,7 +554,7 @@ struct ExpectedRunDeliveryGuard {
     _publication: tokio::sync::OwnedMutexGuard<()>,
 }
 
-impl bamboo_domain::SessionRunDeliveryGuard for ExpectedRunDeliveryGuard {
+impl SessionRunDeliveryGuard for ExpectedRunDeliveryGuard {
     fn matches(
         &self,
         target_session_id: &str,
@@ -548,14 +590,7 @@ impl ExpectedRunDeliveryGuard {
         };
         // Same QueueOnly notification contract as v2: never reserve a successor.
         state.latest_delivery_generation = state.latest_delivery_generation.max(inbox_generation);
-        state.notify.send_replace(inbox_generation);
-        if owner
-            .delivery_sink
-            .as_ref()
-            .is_some_and(|sink| sink.send(inbox_generation).is_err())
-        {
-            owner.delivery_sink = None;
-        }
+        owner.notify(&state.notify, inbox_generation);
         true
     }
 }
@@ -577,7 +612,7 @@ impl ActivationSpawnerBinding {
 /// One router per owning runtime/AppState. All keys are logical Session ids.
 #[derive(Clone, Default)]
 pub struct SessionActivationRouter {
-    headless: Arc<parking_lot::Mutex<Weak<HeadlessRun>>>,
+    headless: Arc<parking_lot::Mutex<HashMap<String, Weak<HeadlessRun>>>>,
     runtime_instance: Arc<()>,
     states: Arc<Mutex<HashMap<String, TargetActivationState>>>,
     update_hold: watch::Sender<UpdateHold>,
@@ -597,7 +632,7 @@ pub struct SessionActivationRouter {
 #[must_use = "dropping the hold reopens session admissions"]
 pub struct SessionUpdateAdmission {
     router: SessionActivationRouter,
-    id: uuid::Uuid,
+    id: Uuid,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -605,17 +640,17 @@ enum UpdateHold {
     #[default]
     Open,
     Preparing {
-        id: uuid::Uuid,
+        id: Uuid,
         immediate: bool,
     },
-    Committed(uuid::Uuid),
+    Committed(Uuid),
 }
 
 /// An exact Root owner that reached and saved a model-round boundary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParkedUpdateRoot {
-    pub update_id: uuid::Uuid,
+    pub update_id: Uuid,
     pub session_id: String,
     pub created_at: DateTime<Utc>,
     pub fence: bamboo_domain::ActorActivationFence,
@@ -756,10 +791,7 @@ impl SessionUpdateAdmission {
 }
 
 fn update_busy() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "Session update preparation is incomplete",
-    )
+    would_block("Session update preparation is incomplete")
 }
 
 impl Drop for SessionUpdateAdmission {
@@ -786,9 +818,9 @@ type ScopedTransportCleanup =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> + Send + Sync>;
 
 struct ClosedLoopTransportGuard(ExpectedRunDeliveryGuard);
-impl bamboo_domain::SessionRunDeliveryGuard for ClosedLoopTransportGuard {
+impl SessionRunDeliveryGuard for ClosedLoopTransportGuard {
     fn matches(&self, target: &str, birth: DateTime<Utc>, run: &str) -> bool {
-        bamboo_domain::SessionRunDeliveryGuard::matches(&self.0, target, birth, run)
+        SessionRunDeliveryGuard::matches(&self.0, target, birth, run)
     }
     fn notify_committed_delivery(&self, _generation: u64) -> bool {
         false
@@ -833,7 +865,7 @@ impl SessionRunOwnership {
     /// fence, without recreating a missing owner or consulting a revoked grant.
     pub(crate) async fn close_scoped_transport(
         &self,
-        binding: &bamboo_domain::ScopedLoopControlBinding,
+        binding: &ScopedLoopControlBinding,
     ) -> std::io::Result<()> {
         if binding.target_session_id != self.target_session_id
             || binding.owner_run_id != self.run_id
@@ -869,8 +901,8 @@ impl SessionRunOwnership {
 
     pub(crate) fn retain_closed_scoped_transport(
         &self,
-        binding: &bamboo_domain::ScopedLoopControlBinding,
-    ) -> std::io::Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>> {
+        binding: &ScopedLoopControlBinding,
+    ) -> std::io::Result<Arc<dyn SessionRunDeliveryGuard>> {
         if binding.target_session_id != self.target_session_id
             || binding.owner_run_id != self.run_id
         {
@@ -1146,10 +1178,7 @@ impl Drop for SessionRunRegistration {
 
 impl SessionActivationRouter {
     fn publication_fence(&self, target: &str) -> Arc<Mutex<()>> {
-        let mut fences = self
-            .publication_fences
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fences = recover_silently(self.publication_fences.lock());
         fences.retain(|_, fence| fence.strong_count() > 0);
         if let Some(fence) = fences.get(target).and_then(Weak::upgrade) {
             return fence;
@@ -1166,11 +1195,7 @@ impl SessionActivationRouter {
     }
 
     async fn coordinator_generation(&self, target: &str) -> Result<u64, SessionActivationError> {
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let inbox = self.inbox();
         match inbox {
             Some(inbox) => inbox
                 .coordinator_activation_generation(target)
@@ -1188,11 +1213,7 @@ impl SessionActivationRouter {
         if self.coordinator_generation(target).await? <= after {
             return Ok(0);
         }
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let inbox = self.inbox();
         match inbox {
             Some(inbox) => {
                 let backlog = inbox
@@ -1302,7 +1323,7 @@ impl SessionActivationRouter {
         if self.admissions_held() {
             return None;
         }
-        let id = uuid::Uuid::new_v4();
+        let id = Uuid::new_v4();
         self.update_hold
             .send_replace(UpdateHold::Preparing { id, immediate });
         Some(SessionUpdateAdmission {
@@ -1311,17 +1332,14 @@ impl SessionActivationRouter {
         })
     }
 
-    pub(crate) fn preparing_update(&self) -> Option<uuid::Uuid> {
+    pub(crate) fn preparing_update(&self) -> Option<Uuid> {
         match *self.update_hold.borrow() {
             UpdateHold::Preparing { id, .. } => Some(id),
             _ => None,
         }
     }
 
-    pub(crate) async fn wait_for_immediate_update(
-        &self,
-        ignored: Option<uuid::Uuid>,
-    ) -> uuid::Uuid {
+    pub(crate) async fn wait_for_immediate_update(&self, ignored: Option<Uuid>) -> Uuid {
         let mut hold = self.update_hold.subscribe();
         let phase = hold.wait_for(|phase| {
             matches!(*phase, UpdateHold::Preparing { id, immediate: true } if Some(id) != ignored)
@@ -1509,12 +1527,14 @@ impl SessionActivationRouter {
         .then(|| publication.pending_generation.clone())
     }
 
+    /// Take a snapshot of the port and release the lock before any await.
+    fn inbox(&self) -> Option<Arc<dyn SessionInboxPort>> {
+        recover_silently(self.inbox.read()).clone()
+    }
+
     /// Bind the durable inbox used by abandoned-run reconciliation.
     pub fn set_inbox(&self, inbox: Arc<dyn SessionInboxPort>) {
-        *self
-            .inbox
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox);
+        *recover_silently(self.inbox.write()) = Some(inbox);
     }
 
     /// Reconcile one target against a storage-locked proof of claimable work.
@@ -1525,14 +1545,9 @@ impl SessionActivationRouter {
         target_session_id: &str,
         now: DateTime<Utc>,
     ) -> Result<SessionWakeReconcileResult, SessionActivationError> {
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| {
-                SessionActivationError::Internal("session inbox is not configured".into())
-            })?;
+        let inbox = self.inbox().ok_or_else(|| {
+            SessionActivationError::Internal("session inbox is not configured".into())
+        })?;
         let readiness = inbox
             .inspect_wake_readiness(target_session_id, now)
             .await
@@ -1577,11 +1592,7 @@ impl SessionActivationRouter {
         if high == 0 {
             return Ok(None);
         }
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let inbox = self.inbox();
         let Some(inbox) = inbox else {
             return Ok(None);
         };
@@ -1621,74 +1632,53 @@ impl SessionActivationRouter {
         candidate: SessionInboxWakeCandidate,
         now: DateTime<Utc>,
     ) -> Result<SessionWakeReconcileResult, SessionActivationError> {
-        loop {
-            let (reservation_wait, reservation_token) = {
-                let mut states = self.states.lock().await;
-                let state = states.entry(target_session_id.to_string()).or_default();
-                state.latest_generation = state.latest_generation.max(candidate.generation);
-                if self.admissions_held() {
-                    return Ok(SessionWakeReconcileResult {
-                        disposition: None,
-                        next_due_at: Some(now + Duration::seconds(1)),
-                    });
-                }
-                if let Some(owner) = state.owner.as_mut() {
-                    if !owner.finalizing {
-                        state.notify.send_replace(candidate.generation);
-                        if owner
-                            .delivery_sink
-                            .as_ref()
-                            .is_some_and(|sink| sink.send(candidate.generation).is_err())
-                        {
-                            owner.delivery_sink = None;
-                        }
-                        return Ok(SessionWakeReconcileResult {
-                            disposition: Some(SessionActivationDisposition::ActiveNotified),
-                            next_due_at: None,
-                        });
-                    }
-                    return Ok(SessionWakeReconcileResult {
-                        disposition: Some(SessionActivationDisposition::ActivationCoalesced),
-                        next_due_at: None,
-                    });
-                }
-                if let Some(next_due_at) = recovery_retry_at(state, &candidate, now) {
-                    return Ok(SessionWakeReconcileResult {
-                        disposition: None,
-                        next_due_at,
-                    });
-                } else if state.activation_reserved {
-                    (Some(state.activation_epoch.subscribe()), None)
-                } else {
-                    let token = reserve_activation_token(state);
-                    (None, Some(token))
-                }
-            };
-
-            if let Some(mut reservation_wait) = reservation_wait {
-                if reservation_wait.changed().await.is_err() {
-                    return Err(SessionActivationError::TargetNotFound(
-                        target_session_id.to_string(),
-                    ));
-                }
-                continue;
+        let token = loop {
+            let mut states = self.states.lock().await;
+            let state = states.entry(target_session_id.to_string()).or_default();
+            state.latest_generation = state.latest_generation.max(candidate.generation);
+            if self.admissions_held() {
+                return Ok(SessionWakeReconcileResult {
+                    disposition: None,
+                    next_due_at: Some(now + Duration::seconds(1)),
+                });
             }
-            let token = reservation_token.expect("recovery activation owns reservation token");
-            let disposition = self
-                .dispatch_reserved_with_recovery(
-                    target_session_id,
-                    candidate.generation,
-                    token,
-                    false,
-                    Some((candidate, now)),
-                    None,
-                )
-                .await?;
-            return Ok(SessionWakeReconcileResult {
-                disposition: Some(disposition),
-                next_due_at: None,
-            });
-        }
+            if let Some(owner) = state.owner.as_mut() {
+                return Ok(SessionWakeReconcileResult {
+                    disposition: Some(owner.notify(&state.notify, candidate.generation)),
+                    next_due_at: None,
+                });
+            }
+            if let Some(next_due_at) = recovery_retry_at(state, &candidate, now) {
+                return Ok(SessionWakeReconcileResult {
+                    disposition: None,
+                    next_due_at,
+                });
+            }
+            if !state.activation_reserved {
+                break reserve_activation_token(state);
+            }
+            // Recheck the owner after the previous request publishes or releases
+            // its token. A failed dispatch must not swallow a newer generation.
+            let mut wait = state.activation_epoch.subscribe();
+            drop(states);
+            wait.changed().await.map_err(|_| {
+                SessionActivationError::TargetNotFound(target_session_id.to_owned())
+            })?;
+        };
+        let disposition = self
+            .dispatch_reserved_with_recovery(
+                target_session_id,
+                candidate.generation,
+                token,
+                false,
+                Some((candidate, now)),
+                None,
+            )
+            .await?;
+        Ok(SessionWakeReconcileResult {
+            disposition: Some(disposition),
+            next_due_at: None,
+        })
     }
 
     #[cfg(test)]
@@ -1713,19 +1703,7 @@ impl SessionActivationRouter {
         states
             .entry(target_session_id.to_string())
             .or_default()
-            .owner = Some(ActiveOwner {
-            instance: Arc::new(()),
-            run_id: run_id.to_string(),
-            session_created_at: None,
-            activation_generation: None,
-            finalizing: false,
-            registrations: 0,
-            parked_update: None,
-            child_completions_need_successor: false,
-            sibling_publication: None,
-            delivery_sink: None,
-            scoped_loop: None,
-        });
+            .owner = Some(ActiveOwner::new(run_id.to_string()));
     }
 
     /// Register an execution created by any entry point. The returned receiver
@@ -1786,31 +1764,24 @@ impl SessionActivationRouter {
     pub(crate) async fn bind_supervisor_loop_control(
         self: &Arc<Self>,
         ownership: &SessionRunOwnership,
-        binding: bamboo_domain::ScopedLoopControlBinding,
+        binding: ScopedLoopControlBinding,
         execution_cancel: tokio_util::sync::CancellationToken,
         host_stop: tokio_util::sync::CancellationToken,
-    ) -> Result<(), bamboo_domain::SessionInboxError> {
+    ) -> Result<(), SessionInboxError> {
         let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::invalid_claim("scoped Loop Inbox missing")
-            })?;
+            .inbox()
+            .ok_or_else(|| SessionInboxError::invalid_claim("scoped Loop Inbox missing"))?;
         binding
             .validate()
-            .map_err(bamboo_domain::SessionInboxError::InvalidClaim)?;
+            .map_err(SessionInboxError::InvalidClaim)?;
         if execution_cancel.is_cancelled() || host_stop.is_cancelled() {
-            return Err(bamboo_domain::SessionInboxError::invalid_claim(
-                "Loop owner is stopped",
-            ));
+            return Err(SessionInboxError::invalid_claim("Loop owner is stopped"));
         }
         if !ownership.matches_router(self)
             || ownership.target_session_id != binding.target_session_id
             || ownership.run_id != binding.owner_run_id
         {
-            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+            return Err(SessionInboxError::invalid_claim(
                 "Loop owner proof mismatch",
             ));
         }
@@ -1826,18 +1797,16 @@ impl SessionActivationRouter {
                     && owner.registrations > 0
                     && owner.session_created_at == Some(binding.target_created_at)
             })
-            .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::invalid_claim("Loop owner is no longer current")
-            })?;
+            .ok_or_else(|| SessionInboxError::invalid_claim("Loop owner is no longer current"))?;
         // Tokens can be cancelled while waiting for the publication fence.
         if execution_cancel.is_cancelled() || host_stop.is_cancelled() {
-            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+            return Err(SessionInboxError::invalid_claim(
                 "Loop owner stopped during grant binding",
             ));
         }
         if let Some(old) = &owner.scoped_loop {
             if old.binding != binding || old.stopped() {
-                return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                return Err(SessionInboxError::invalid_claim(
                     "different or stopped Loop grant already bound",
                 ));
             }
@@ -1848,7 +1817,7 @@ impl SessionActivationRouter {
         if !inbox
             .bind_scoped_transport_runtime(Arc::downgrade(&runtime), self.runtime_instance.clone())
         {
-            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+            return Err(SessionInboxError::invalid_claim(
                 "scoped Inbox belongs to another live runtime or is unsupported",
             ));
         }
@@ -1862,11 +1831,7 @@ impl SessionActivationRouter {
 
     /// Host revocation shares the target publication fence with physical
     /// writes. It does not stop another run or retain a grant after owner exit.
-    pub async fn revoke_supervisor_loop_control(
-        &self,
-        target: &str,
-        grant_id: &uuid::Uuid,
-    ) -> bool {
+    pub async fn revoke_supervisor_loop_control(&self, target: &str, grant_id: &Uuid) -> bool {
         let _publication = self.lock_publication(target).await;
         let mut states = self.states.lock().await;
         let Some(owner) = states
@@ -1893,123 +1858,66 @@ impl SessionActivationRouter {
         run_id: &str,
         birth: Option<DateTime<Utc>>,
     ) -> Result<SessionRunRegistration, SessionRunRegistrationError> {
-        loop {
-            let (notifications, reservation_wait) = {
-                let publication = self.lock_publication(target_session_id).await;
-                let mut states = self.states.lock().await;
-                if self.admissions_held()
-                    && states
-                        .get(target_session_id)
-                        .is_none_or(|state| state.owner.is_none())
-                {
-                    let mut update = self.update_hold.subscribe();
-                    drop(states);
-                    drop(publication);
-                    let _ = update.wait_for(|phase| *phase == UpdateHold::Open).await;
-                    continue;
-                }
-                let state = states.entry(target_session_id.to_string()).or_default();
-                match state.owner.as_mut() {
-                    Some(owner)
-                        if owner.run_id == run_id
-                            && owner.registrations == 0
-                            && !owner.finalizing =>
-                    {
-                        // `dispatch_reserved` publishes the exact owner before
-                        // making the task runnable. The task converts that
-                        // placeholder into the one live registration here.
-                        if owner
-                            .session_created_at
-                            .is_some_and(|existing| birth.is_some_and(|birth| existing != birth))
-                        {
-                            return Err(SessionRunRegistrationError::OwnerCollision {
-                                target_session_id: target_session_id.into(),
-                                existing_run_id: owner.run_id.clone(),
-                                attempted_run_id: run_id.into(),
-                            });
-                        }
-                        if birth.is_some() {
-                            owner.session_created_at = birth;
-                        }
-                        owner.registrations = 1;
-                        (
-                            Some((
-                                state.notify.subscribe(),
-                                state
-                                    .owner
-                                    .as_ref()
-                                    .expect("registered owner")
-                                    .instance
-                                    .clone(),
-                            )),
-                            None,
-                        )
-                    }
-                    Some(owner) => {
-                        return Err(SessionRunRegistrationError::OwnerCollision {
-                            target_session_id: target_session_id.to_string(),
-                            existing_run_id: owner.run_id.clone(),
-                            attempted_run_id: run_id.to_string(),
-                        });
-                    }
-                    None if state.activation_reserved => {
-                        // The router's two-phase activation already owns the
-                        // right to publish the next exact owner. A direct/manual
-                        // entry must wait for that reservation to publish or
-                        // roll back; superseding its token can strand a raw
-                        // external runner behind a phantom router owner.
-                        (None, Some(state.activation_epoch.subscribe()))
-                    }
-                    None => {
-                        state.owner = Some(ActiveOwner {
-                            instance: Arc::new(()),
-                            run_id: run_id.to_string(),
-                            session_created_at: birth,
-                            activation_generation: None,
-                            finalizing: false,
-                            registrations: 1,
-                            parked_update: None,
-                            child_completions_need_successor: false,
-                            sibling_publication: None,
-                            delivery_sink: None,
-                            scoped_loop: None,
-                        });
-                        (
-                            Some((
-                                state.notify.subscribe(),
-                                state
-                                    .owner
-                                    .as_ref()
-                                    .expect("registered owner")
-                                    .instance
-                                    .clone(),
-                            )),
-                            None,
-                        )
-                    }
-                }
-            };
-
-            if let Some(mut reservation_wait) = reservation_wait {
-                let _ = reservation_wait.changed().await;
+        let (notifications, instance) = loop {
+            let publication = self.lock_publication(target_session_id).await;
+            let mut states = self.states.lock().await;
+            if self.admissions_held()
+                && states
+                    .get(target_session_id)
+                    .is_none_or(|state| state.owner.is_none())
+            {
+                let mut update = self.update_hold.subscribe();
+                drop(states);
+                drop(publication);
+                let _ = update.wait_for(|phase| *phase == UpdateHold::Open).await;
                 continue;
             }
-            let (notifications, instance) =
-                notifications.expect("registered owner has a receiver and instance");
-            return Ok(SessionRunRegistration {
-                instance,
-                router: self.clone(),
-                target_session_id: target_session_id.to_string(),
-                run_id: run_id.to_string(),
-                notifications: Some(notifications),
-                abort_cleanup: None,
-                scoped_transport_cleanup: None,
-                quarantine_on_drop: false,
-                tool_suspension_observation: None,
-                selected_input_wakes: None,
-                armed: true,
-            });
-        }
+            let state = states.entry(target_session_id.to_string()).or_default();
+            if state.owner.is_none() && state.activation_reserved {
+                // Subscribe before releasing the locks so the router's in-flight
+                // reservation cannot publish or release between check and wait.
+                let mut wait = state.activation_epoch.subscribe();
+                drop(states);
+                drop(publication);
+                let _ = wait.changed().await;
+                continue;
+            }
+            let owner = state
+                .owner
+                .get_or_insert_with(|| ActiveOwner::new(run_id.to_owned()));
+            if owner.run_id != run_id
+                || owner.registrations != 0
+                || owner.finalizing
+                || owner
+                    .session_created_at
+                    .zip(birth)
+                    .is_some_and(|(existing, birth)| existing != birth)
+            {
+                return Err(SessionRunRegistrationError::OwnerCollision {
+                    target_session_id: target_session_id.into(),
+                    existing_run_id: owner.run_id.clone(),
+                    attempted_run_id: run_id.into(),
+                });
+            }
+            if birth.is_some() {
+                owner.session_created_at = birth;
+            }
+            owner.registrations = 1;
+            break (state.notify.subscribe(), owner.instance.clone());
+        };
+        Ok(SessionRunRegistration {
+            instance,
+            router: self.clone(),
+            target_session_id: target_session_id.to_string(),
+            run_id: run_id.to_string(),
+            notifications: Some(notifications),
+            abort_cleanup: None,
+            scoped_transport_cleanup: None,
+            quarantine_on_drop: false,
+            tool_suspension_observation: None,
+            selected_input_wakes: None,
+            armed: true,
+        })
     }
 
     /// Bind an external actor driver to the current logical-session owner.
@@ -2077,17 +1985,8 @@ impl SessionActivationRouter {
             Some(_) => {}
             None => {
                 state.owner = Some(ActiveOwner {
-                    instance: Arc::new(()),
-                    run_id: run_id.to_string(),
-                    session_created_at: None,
-                    activation_generation: None,
                     finalizing: true,
-                    registrations: 0,
-                    parked_update: None,
-                    child_completions_need_successor: false,
-                    sibling_publication: None,
-                    delivery_sink: None,
-                    scoped_loop: None,
+                    ..ActiveOwner::new(run_id.to_string())
                 });
             }
         }
@@ -2164,11 +2063,7 @@ impl SessionActivationRouter {
         // producer asks the in-memory router to wake an owner. If that producer
         // or this execution is cancelled between those steps, recover the
         // authoritative eligible prefix rather than trusting only RAM.
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let inbox = self.inbox();
         let (durable_generation, released_prefix) = match inbox {
             Some(inbox) => match inbox.inspect(target_session_id).await {
                 Ok(backlog) if backlog.activation_pending() => (
@@ -2263,11 +2158,7 @@ impl SessionActivationRouter {
     ) -> Result<Option<SessionActivationDisposition>, SessionActivationError> {
         // Deferred guidance may precede a later admitted message. A maximum
         // transcript cursor alone cannot prove that this authorized queue is empty.
-        let inbox = self
-            .inbox
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let inbox = self.inbox();
         let durable_pending = match inbox {
             Some(inbox) => Some(
                 inbox
@@ -2501,11 +2392,7 @@ impl SessionActivationRouter {
                 // A terminal owner may have observed a prepared delivery
                 // before its producer signaled us. Inspect this generation
                 // before falling back to the ordinary aggregate startup.
-                let inbox = self
-                    .inbox
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let inbox = self.inbox();
                 match inbox.filter(|inbox| inbox.supports_runtime_target_lifetime()) {
                     Some(inbox) => inbox
                         .inspect_runtime_startup(target_session_id, generation)
@@ -2527,11 +2414,9 @@ impl SessionActivationRouter {
                     .await
             }
         };
-        if let Ok(SessionActivationReserveOutcome::Reserved(launch)) = &outcome {
-            lease.wait_for_rollback(launch.rollback_completion());
-        }
         match outcome {
             Ok(SessionActivationReserveOutcome::Reserved(launch)) => {
+                lease.rollback_completion = launch.rollback_completion.clone();
                 let run_id = launch.run_id.clone();
                 {
                     let _publication = self.lock_publication(target_session_id).await;
@@ -2555,17 +2440,8 @@ impl SessionActivationRouter {
                         };
                     }
                     state.owner = Some(ActiveOwner {
-                        instance: Arc::new(()),
-                        run_id,
-                        session_created_at: None,
                         activation_generation: Some(generation),
-                        finalizing: false,
-                        registrations: 0,
-                        parked_update: None,
-                        child_completions_need_successor: false,
-                        sibling_publication: None,
-                        delivery_sink: None,
-                        scoped_loop: None,
+                        ..ActiveOwner::new(run_id)
                     });
                     state.last_dispatched_generation =
                         state.last_dispatched_generation.max(generation);
@@ -2590,19 +2466,7 @@ impl SessionActivationRouter {
                     lease.disarm();
                     return Ok(SessionActivationDisposition::ActiveNotified);
                 }
-                state.owner = Some(ActiveOwner {
-                    instance: Arc::new(()),
-                    run_id,
-                    session_created_at: None,
-                    activation_generation: None,
-                    finalizing: false,
-                    registrations: 0,
-                    parked_update: None,
-                    child_completions_need_successor: false,
-                    sibling_publication: None,
-                    delivery_sink: None,
-                    scoped_loop: None,
-                });
+                state.owner = Some(ActiveOwner::new(run_id));
                 state.notify.send_replace(generation);
                 if let Some((candidate, now)) = recovery {
                     record_recovery_attempt(state, candidate, now, true);
@@ -2662,9 +2526,8 @@ impl SessionActivationPort for SessionActivationRouter {
 
     fn retain_closed_scoped_transport_blocking(
         &self,
-        binding: &bamboo_domain::ScopedLoopControlBinding,
-    ) -> Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict>
-    {
+        binding: &ScopedLoopControlBinding,
+    ) -> Result<Arc<dyn SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict> {
         let publication = self
             .publication_fence(&binding.target_session_id)
             .blocking_lock_owned();
@@ -2704,8 +2567,7 @@ impl SessionActivationPort for SessionActivationRouter {
         target_session_id: &str,
         target_created_at: DateTime<Utc>,
         expected_run_id: &str,
-    ) -> Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict>
-    {
+    ) -> Result<Arc<dyn SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict> {
         use bamboo_domain::{SessionRunConflict, SessionRunConflictReason};
         // Only this target is retained through disk publication. Every owner
         // installation/release/finalization takes the same target fence first.
@@ -2761,27 +2623,25 @@ impl SessionActivationPort for SessionActivationRouter {
         target: &str,
         expected_link_revision: Option<u64>,
         action: bamboo_domain::LoopControlAction,
-    ) -> Result<bamboo_domain::ScopedLoopControlBinding, bamboo_domain::SessionInboxError> {
+    ) -> Result<ScopedLoopControlBinding, SessionInboxError> {
         let _publication = self.lock_publication(target).await;
         let states = self.states.lock().await;
         let owner = states
             .get(target)
             .and_then(|state| state.owner.as_ref())
             .filter(|owner| !owner.finalizing && owner.registrations > 0)
-            .ok_or_else(|| bamboo_domain::SessionInboxError::invalid_claim("no live Loop owner"))?;
+            .ok_or_else(|| SessionInboxError::invalid_claim("no live Loop owner"))?;
         let grant = owner
             .scoped_loop
             .as_ref()
             .filter(|grant| !grant.stopped())
             .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::invalid_claim(
-                    "host did not grant Supervisor Loop control",
-                )
+                SessionInboxError::invalid_claim("host did not grant Supervisor Loop control")
             })?;
         let binding = &grant.binding;
         binding
             .validate()
-            .map_err(bamboo_domain::SessionInboxError::InvalidClaim)?;
+            .map_err(SessionInboxError::InvalidClaim)?;
         if binding.supervisor != *supervisor
             || binding.target_session_id != target
             || owner.run_id != binding.owner_run_id
@@ -2791,7 +2651,7 @@ impl SessionActivationPort for SessionActivationRouter {
             || (expected_link_revision.is_none()
                 && action != bamboo_domain::LoopControlAction::Status)
         {
-            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+            return Err(SessionInboxError::invalid_claim(
                 "live Loop grant observation mismatch",
             ));
         }
@@ -2800,9 +2660,8 @@ impl SessionActivationPort for SessionActivationRouter {
 
     fn retain_supervisor_loop_blocking(
         &self,
-        binding: &bamboo_domain::ScopedLoopControlBinding,
-    ) -> Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict>
-    {
+        binding: &ScopedLoopControlBinding,
+    ) -> Result<Arc<dyn SessionRunDeliveryGuard>, bamboo_domain::SessionRunConflict> {
         use bamboo_domain::{SessionRunConflict, SessionRunConflictReason};
         let publication = self
             .publication_fence(&binding.target_session_id)
@@ -2856,14 +2715,7 @@ impl SessionActivationPort for SessionActivationRouter {
             return false;
         };
         state.latest_delivery_generation = state.latest_delivery_generation.max(inbox_generation);
-        state.notify.send_replace(inbox_generation);
-        if owner
-            .delivery_sink
-            .as_ref()
-            .is_some_and(|sink| sink.send(inbox_generation).is_err())
-        {
-            owner.delivery_sink = None;
-        }
+        owner.notify(&state.notify, inbox_generation);
         true
     }
 
@@ -2907,86 +2759,56 @@ impl SessionActivationRouter {
             }
             None => 0,
         };
-        loop {
-            let (reservation_wait, reservation_token) = {
-                let mut states = self.states.lock().await;
-                let state = states.entry(target_session_id.to_string()).or_default();
-                state.latest_generation = state.latest_generation.max(inbox_generation);
-                if self.admissions_held() {
-                    if let Some(startup) = runtime_startup
-                        .as_ref()
-                        .filter(|startup| startup.receipt.generation == state.latest_generation)
-                    {
-                        state.runtime_startup = Some(startup.clone());
-                    }
-                    return Ok(SessionActivationDisposition::ActivationCoalesced);
-                }
-                if let Some(owner) = state.owner.as_mut() {
-                    if let Some(startup) = runtime_startup
-                        .as_ref()
-                        .filter(|startup| startup.receipt.generation == state.latest_generation)
-                    {
-                        state.runtime_startup = Some(startup.clone());
-                    }
-                    if !owner.finalizing {
-                        state.notify.send_replace(inbox_generation);
-                        if owner
-                            .delivery_sink
-                            .as_ref()
-                            .is_some_and(|sink| sink.send(inbox_generation).is_err())
-                        {
-                            owner.delivery_sink = None;
-                        }
-                        return Ok(SessionActivationDisposition::ActiveNotified);
-                    }
-                    return Ok(SessionActivationDisposition::ActivationCoalesced);
-                }
-                if inbox_generation <= state.last_dispatched_generation
-                    && released_prefix <= state.last_dispatched_coordinator_generation
+        let token = loop {
+            let mut states = self.states.lock().await;
+            let state = states.entry(target_session_id.to_string()).or_default();
+            state.latest_generation = state.latest_generation.max(inbox_generation);
+            let held = self.admissions_held();
+            if held || state.owner.is_some() {
+                if let Some(startup) = runtime_startup
+                    .as_ref()
+                    .filter(|startup| startup.receipt.generation == state.latest_generation)
                 {
-                    drop(states);
-                    return self
-                        .reconcile_older_message(target_session_id)
-                        .await
-                        .map(|result| {
-                            result.unwrap_or(SessionActivationDisposition::ActivationCoalesced)
-                        });
+                    state.runtime_startup = Some(startup.clone());
                 }
-                if state.activation_reserved {
-                    (Some(state.activation_epoch.subscribe()), None)
-                } else {
-                    let token = reserve_activation_token(state);
-                    (None, Some(token))
-                }
-            };
-
-            if let Some(mut reservation_wait) = reservation_wait {
-                // A coalesced caller does not claim success until the preceding
-                // reservation publishes an owner or releases its slot. If that
-                // attempt returns NoWork/error, this caller wakes and reserves
-                // its own (newer) generation, so no durable delivery is left
-                // behind a false-positive coalesced response.
-                if reservation_wait.changed().await.is_err() {
-                    return Err(SessionActivationError::TargetNotFound(
-                        target_session_id.to_string(),
-                    ));
-                }
-                continue;
             }
-
-            let reservation_token =
-                reservation_token.expect("non-waiting activation owns a reservation token");
-            return self
-                .dispatch_reserved_with_recovery(
-                    target_session_id,
-                    inbox_generation,
-                    reservation_token,
-                    false,
-                    None,
-                    runtime_startup,
-                )
-                .await;
-        }
+            if held {
+                return Ok(SessionActivationDisposition::ActivationCoalesced);
+            }
+            if let Some(owner) = state.owner.as_mut() {
+                return Ok(owner.notify(&state.notify, inbox_generation));
+            }
+            if inbox_generation <= state.last_dispatched_generation
+                && released_prefix <= state.last_dispatched_coordinator_generation
+            {
+                drop(states);
+                return self
+                    .reconcile_older_message(target_session_id)
+                    .await
+                    .map(|result| {
+                        result.unwrap_or(SessionActivationDisposition::ActivationCoalesced)
+                    });
+            }
+            if !state.activation_reserved {
+                break reserve_activation_token(state);
+            }
+            // Recheck the owner after the previous request publishes or releases
+            // its token. A failed dispatch must not swallow a newer generation.
+            let mut wait = state.activation_epoch.subscribe();
+            drop(states);
+            wait.changed().await.map_err(|_| {
+                SessionActivationError::TargetNotFound(target_session_id.to_owned())
+            })?;
+        };
+        self.dispatch_reserved_with_recovery(
+            target_session_id,
+            inbox_generation,
+            token,
+            false,
+            None,
+            runtime_startup,
+        )
+        .await
     }
 }
 
@@ -3777,6 +3599,43 @@ mod tests {
                 oldest_generation: Some(1),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn activation_consumes_one_non_cloneable_reservation_and_waits_for_cleanup() {
+        use tokio::sync::oneshot;
+        within_secs(3, async {
+            for publish in [true, false] {
+                let (slot, result) = oneshot::channel();
+                let (release, held) = oneshot::channel();
+                let launch = SessionActivationLaunch::with_reservation(
+                    "run".into(),
+                    slot,
+                    |slot| slot.send(true).unwrap(),
+                    move |slot| async move {
+                        slot.send(false).unwrap();
+                        held.await.unwrap();
+                    },
+                );
+                let completion = launch.rollback_completion.clone().unwrap();
+                if publish {
+                    launch.launch();
+                    assert!(result.await.unwrap());
+                } else {
+                    drop(launch);
+                    assert!(!result.await.unwrap());
+                    let mut wait = std::pin::pin!(completion.wait());
+                    tokio::select! {
+                        biased;
+                        _ = &mut wait => panic!("rollback completed before releasing the slot"),
+                        _ = std::future::ready(()) => {}
+                    }
+                    release.send(()).unwrap();
+                    wait.await;
+                }
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

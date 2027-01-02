@@ -319,6 +319,16 @@ fn anthropic_counted_stream(
     block: Value,
     delta: Value,
 ) -> ResponseTemplate {
+    stream(anthropic_counted_body(input, output, reason, block, delta))
+}
+
+fn anthropic_counted_body(
+    input: u64,
+    output: u64,
+    reason: &str,
+    block: Value,
+    delta: Value,
+) -> String {
     let events = [
         (
             "message_start",
@@ -340,12 +350,10 @@ fn anthropic_counted_stream(
         ),
         ("message_stop", json!({})),
     ];
-    stream(
-        events
-            .into_iter()
-            .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
-            .collect(),
-    )
+    events
+        .into_iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect()
 }
 
 #[tokio::test]
@@ -743,6 +751,7 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
             assert_eq!(output.status.code(), Some(exit_code));
             let result = single_json_result(&output);
             assert_eq!(result["status"], "error");
+            assert_eq!(result["termination"], "error");
             assert!(result["session_id"].is_null());
             assert!(result["result"].is_null());
             assert!(result["error"].as_str().unwrap().contains(error_text));
@@ -752,6 +761,8 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
                 "truncated",
                 "tool_call_count",
                 "pending_tool_calls",
+                "failed_tool_calls",
+                "run_id",
                 "final_round_tool_call_count",
             ] {
                 assert_eq!(result.get(field), Some(&Value::Null));
@@ -800,6 +811,8 @@ async fn headless_machine_execute_rejection_returns_the_session_result() {
             .as_str()
             .unwrap()
             .starts_with("execute rejected: HTTP 400"));
+        assert_eq!(result["termination"], "error");
+        assert_eq!(result.get("run_id"), Some(&Value::Null));
         assert_eq!(result["usage"], terminal_usage(0, 0));
     }
 }
@@ -1242,5 +1255,23 @@ async fn init_keeps_all_accounts_in_a_legacy_hybrid_config() {
 #[path = "headless_cli_config/acp.rs"]
 mod acp;
 
+#[path = "headless_cli_config/session_output.rs"]
+mod session_output;
+
 #[path = "headless_cli_config/startup.rs"]
 mod startup;
+
+#[path = "headless_cli_config/stdout.rs"]
+mod stdout;
+
+#[path = "headless_cli_config/turn.rs"]
+mod turn;
+
+#[path = "headless_cli_config/respond.rs"]
+mod respond;
+
+#[path = "headless_cli_config/submission.rs"]
+mod submission;
+
+#[path = "headless_cli_config/stop.rs"]
+mod stop;

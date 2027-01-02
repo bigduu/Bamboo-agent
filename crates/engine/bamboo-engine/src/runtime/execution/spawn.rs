@@ -4,6 +4,7 @@
 //! (tool returns immediately), but the UI can observe child progress via
 //! events forwarded to the parent session stream.
 
+use bamboo_domain::io_error::unsupported;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -377,11 +378,7 @@ impl<'a> ChildStartupWait<'a> {
         let mut state = state.unwrap_or_else(|| bamboo_domain::AgentRuntimeState::new(run_id));
         state.waiting_for_children.clone_from(&self.observed);
         if state.waiting_for_children.is_none() {
-            if session
-                .metadata
-                .get("runtime.suspend_reason")
-                .is_some_and(|r| r == "waiting_for_children")
-            {
+            if session.raw_metadata("runtime.suspend_reason") == Some("waiting_for_children") {
                 session.metadata.remove("runtime.suspend_reason");
             }
             if state
@@ -518,8 +515,7 @@ pub trait ExternalChildRunner: Send + Sync {
     fn try_hold_native_children_for_update(
         &self,
     ) -> std::io::Result<Option<crate::external_agents::local_task::NativeChildUpdateHold>> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(unsupported(
             "Planned updates require the native Child runtime",
         ))
     }
@@ -843,9 +839,7 @@ impl SpawnScheduler {
         // that Child; a Root-shaped probe cannot match the native Child runner.
         candidate.kind = bamboo_domain::SessionKind::Child;
         candidate.metadata = metadata.clone();
-        candidate
-            .metadata
-            .insert("subagent_type".into(), role.into());
+        candidate.set_raw_metadata("subagent_type", role);
         self.ctx
             .external_child_runner
             .validate_required_child_context_route(&candidate)
@@ -1069,18 +1063,14 @@ impl SpawnScheduler {
         &'a self,
         gate: Option<&'a AdmissionGate>,
     ) -> Result<AdmissionCommit<QueueCapacityReservation<'a>>, String> {
-        Ok(match reserve_queue_permit(&self.tx, gate).await? {
-            AdmissionCommit::Committed(permit) => {
-                AdmissionCommit::Committed(QueueCapacityReservation {
-                    scheduler: self,
-                    gate,
-                    permit,
-                    startup: None,
-                })
-            }
-            AdmissionCommit::AlreadyCommitted => AdmissionCommit::AlreadyCommitted,
-            AdmissionCommit::Cancelled => AdmissionCommit::Cancelled,
-        })
+        Ok(reserve_queue_permit(&self.tx, gate)
+            .await?
+            .map(|permit| QueueCapacityReservation {
+                scheduler: self,
+                gate,
+                permit,
+                startup: None,
+            }))
     }
 
     async fn finish_admission(

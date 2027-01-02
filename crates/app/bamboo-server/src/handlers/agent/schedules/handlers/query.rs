@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{web, HttpResponse, Result};
 use chrono::Utc;
 
@@ -27,14 +28,12 @@ pub async fn list_schedules(state: web::Data<AppState>) -> Result<HttpResponse> 
 /// `POST /api/v1/schedules/preview`
 pub async fn preview_schedule(req: web::Json<PreviewScheduleRequest>) -> Result<HttpResponse> {
     let req = req.into_inner();
-    if let Err(response) = validate_trigger_api_fields(
+    or_respond!(validate_trigger_api_fields(
         Some(&req.trigger),
         req.timezone.as_deref(),
         req.start_at,
         req.end_at,
-    ) {
-        return Ok(*response);
-    }
+    ));
     let timing = resolve_initial_schedule_timing(
         req.trigger,
         req.timezone,

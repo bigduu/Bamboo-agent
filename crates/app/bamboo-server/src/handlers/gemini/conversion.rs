@@ -2,6 +2,7 @@ use crate::{
     app_state::AppState, error::AppError, handlers::llm_compat::usage::estimate_prompt_tokens,
 };
 use bamboo_agent_core::{tools::ToolSchema, Message};
+use bamboo_domain::ResultContext;
 use bamboo_llm::protocol::gemini::{GeminiRequest, GeminiTool};
 
 pub(super) struct PreparedForward {
@@ -17,14 +18,10 @@ pub(super) async fn prepare_forward(
     request: GeminiRequest,
 ) -> Result<PreparedForward, AppError> {
     let tools = convert_gemini_tools(&request.tools)?;
-    let mut messages = request
-        .into_messages()
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    let mut messages = request.into_messages().map_err_text(AppError::BadRequest)?;
 
     let model = mapped_model.trim().to_string();
-    if model.is_empty() {
-        return Err(AppError::bad_request("No Gemini model mapping configured for requested model. Please configure gemini_model_mapping."));
-    }
+    AppError::bad_request_if(model.is_empty(), "No Gemini model mapping configured for requested model. Please configure gemini_model_mapping.")?;
 
     let config_snapshot = state.config.read().await.clone();
     bamboo_engine::message_hooks::apply_message_preflight_hooks(
@@ -34,7 +31,7 @@ pub(super) async fn prepare_forward(
         &mut messages,
     )
     .await
-    .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    .map_err_text(AppError::BadRequest)?;
     Ok(PreparedForward {
         estimated_prompt_tokens: estimate_prompt_tokens(&messages),
         model,

@@ -208,11 +208,8 @@ fn tool_json(value: Value) -> ToolResult {
 
 #[async_trait]
 impl Tool for ClusterTool {
-    fn name(&self) -> &str {
-        "cluster"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "cluster",
         "Inspect your operator-managed remote clusters: machines (\"nodes\") grouped into clusters \
          that you can run work on. Use this to DISCOVER what compute you have, then dispatch to it.\n\
          \n\
@@ -234,8 +231,8 @@ impl Tool for ClusterTool {
          DISPATCH: after deploy (or for an already-running node), command its worker_id with \
          ask_agent(target=<worker_id>, question=…, mode=query|steer). For PARALLEL work: list the \
          cluster, deploy to several nodes, then ask_agent each and gather. You address nodes by id \
-         and never handle credentials."
-    }
+         and never handle credentials.",
+    );
 
     fn parameters_schema(&self) -> Value {
         json!({

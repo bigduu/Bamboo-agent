@@ -1,8 +1,10 @@
 //! Trusted singleton identity. Canonical Session files are the only authority;
 //! the global index and unpublished staging directories never grant a role.
 
+use super::root_context::{has_root_tool_identity, main_matches_sidecar};
 use super::root_lifetime::RootPublicationFault;
 use super::*;
+use bamboo_domain::io_error::{already_exists, permission_denied, would_block};
 use bamboo_domain::{
     SessionAuthorityConflict, SessionAuthorityIdentity, SupervisorBootstrapReceipt,
     SupervisorManagementState, DEFAULT_SUPERVISOR_SESSION_ID,
@@ -128,12 +130,7 @@ pub(super) fn validate_overlay(main: &Session, side: Option<&Session>) -> io::Re
 /// Outcome facts are committed only with Main. A sidecar can lead Main after a
 /// crash, so even a well-formed sidecar value is not a completion receipt.
 pub(super) fn reject_main_only_outcomes_in_sidecar(side: &Session) -> io::Result<()> {
-    if side
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        .is_some()
-    {
+    if side.supervised_root_outcomes().is_some() {
         return Err(invalid("runtime sidecar contains Main-only Root outcomes"));
     }
     Ok(())
@@ -210,8 +207,27 @@ impl SessionStoreV2 {
         F: FnOnce(bamboo_domain::SessionPermissionMode) -> Fut,
         Fut: std::future::Future<Output = io::Result<T>>,
     {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        self.with_supervisor_dispatch_reservation(caller, None, |mode, _| reserve(mode))
+            .await
+    }
+
+    /// Freeze the selected Task version under the same physical lock as
+    /// Supervisor authority and the operation reservation. The callback
+    /// writes the operation record only and must not reenter Session storage.
+    pub async fn with_supervisor_dispatch_reservation<T, F, Fut>(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        selector: Option<&bamboo_domain::GoalTaskSource>,
+        reserve: F,
+    ) -> io::Result<T>
+    where
+        F: FnOnce(
+            bamboo_domain::SessionPermissionMode,
+            Option<Box<bamboo_domain::GoalTaskSnapshot>>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = io::Result<T>>,
+    {
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _session = self
             .acquire_session_maintenance_lock(&caller.session_id)
             .await?;
@@ -226,7 +242,19 @@ impl SessionStoreV2 {
             .check_execution_compatibility()
             .map_err(|error| invalid(&error.to_string()))?;
         let mode = current.runtime_permission_mode();
-        reserve(mode).await
+        let snapshot = if let Some(selector) = selector {
+            let source = self
+                .load_scoped_task_session_locked(&caller.session_id)
+                .await?
+                .filter(|s| caller.matches_session(s))
+                .ok_or_else(|| invalid("Supervisor Task source changed"))?;
+            Some(Box::new(selector.snapshot(&source).map_err(|why| {
+                io::Error::new(io::ErrorKind::InvalidInput, why)
+            })?))
+        } else {
+            None
+        };
+        reserve(mode, snapshot).await
     }
 
     /// Apply a Host profile edit to the current Supervisor under the physical
@@ -239,8 +267,7 @@ impl SessionStoreV2 {
         edit: impl FnOnce(&mut Session) -> Result<T, E>,
     ) -> io::Result<Result<(Session, T), E>> {
         if observed.supervisor_incarnation_id().is_none() {
-            return Err(writer_conflict(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            return Err(writer_conflict(permission_denied(
                 "profile update requires a canonical Supervisor observation",
             )));
         }
@@ -255,10 +282,7 @@ impl SessionStoreV2 {
     ) -> io::Result<Result<(Session, T), E>> {
         let started = Instant::now();
         let id = &observed.id;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_lock = self.acquire_session_write_lock(id, SaveKind::Full).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, session_lock);
+        let guards = self.lock_default_writer(id, SaveKind::Full).await?;
         let mut current = self
             .load_execution_admission_unchecked(id)
             .await?
@@ -268,8 +292,7 @@ impl SessionStoreV2 {
                     && session.authority_identity == observed.authority_identity
             })
             .ok_or_else(|| {
-                writer_conflict(io::Error::new(
-                    io::ErrorKind::WouldBlock,
+                writer_conflict(would_block(
                     "Session lifetime changed before profile update",
                 ))
             })?;
@@ -280,10 +303,7 @@ impl SessionStoreV2 {
             Ok(result) => result,
             Err(error) => return Ok(Err(error)),
         };
-        if observed.kind == SessionKind::Root
-            && observed.authority_identity.is_ordinary()
-            && current.metadata_version != previous_version
-        {
+        if observed.has_ordinary_root_authority() && current.metadata_version != previous_version {
             if current.id != observed.id
                 || current.kind != observed.kind
                 || current.authority_identity != observed.authority_identity
@@ -329,42 +349,30 @@ impl SessionStoreV2 {
         let Some((side, transcript)) = self.read_root_authority(id, true).await? else {
             return Ok(None);
         };
-        let main_bytes = match transcript {
+        let parse = |bytes: &[u8]| -> io::Result<Session> {
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid canonical session.json"))
+        };
+        let main = match transcript {
             Some(bytes) => {
                 tracing::debug!(target: "bamboo.team_timing", phase = "activation_read",
                     elapsed_us = started.elapsed().as_micros() as u64,
                     "Reusing this admission's validated Main");
-                bytes
+                parse(&bytes)?
+            }
+            None if id == DEFAULT_SUPERVISOR_SESSION_ID => {
+                let path = directory.join("session.json");
+                require_regular(&path).await?;
+                self.supervisor_history.read(&path, parse).await?
             }
             None => {
                 let bytes = read_regular(&directory.join("session.json")).await?;
                 compact_main::validate_full_main(&bytes)?;
-                bytes
+                parse(&bytes)?
             }
         };
-        let main: Session = serde_json::from_slice(&main_bytes)
-            .map_err(|_| invalid("invalid canonical session.json"))?;
         main.check_conversation_generation(&side)
             .map_err(|error| invalid(&error.to_string()))?;
-        let main_root = if main.root_session_id.is_empty() {
-            id
-        } else {
-            &main.root_session_id
-        };
-        if main.id != id
-            || main.kind != SessionKind::Root
-            || main_root != id
-            || main.parent_session_id.is_some()
-            || main.spawn_depth != 0
-            || main.created_at != side.created_at
-            || main.authority_identity != side.authority_identity
-            || (main.root_orchestration_only && main.root_tool_authority_revision == 0)
-            || side.root_tool_authority_revision < main.root_tool_authority_revision
-            || (side.root_tool_authority_revision == main.root_tool_authority_revision
-                && side.root_orchestration_only != main.root_orchestration_only)
-            || side.root_mode_transition_epoch != main.root_mode_transition_epoch
-            || side.root_mode_operations != main.root_mode_operations
-        {
+        if main.id != id || !main_matches_sidecar!(main, side) {
             return Err(invalid("canonical Root identity mismatch"));
         }
         validate_overlay(&main, Some(&side))?;
@@ -418,19 +426,9 @@ impl SessionStoreV2 {
         reject_main_only_outcomes_in_sidecar(&side)?;
         side.validate_conversation_state()
             .map_err(|error| invalid(&error.to_string()))?;
-        let side_root = if matches!(side.authority_identity, SessionAuthorityIdentity::Ordinary)
-            && side.root_session_id.is_empty()
-        {
-            id
-        } else {
-            &side.root_session_id
-        };
         if side.id != id
-            || side.kind != SessionKind::Root
-            || side_root != id
-            || side.parent_session_id.is_some()
-            || side.spawn_depth != 0
-            || (side.root_orchestration_only && side.root_tool_authority_revision == 0)
+            || !has_root_tool_identity!(side)
+            || (!side.authority_identity.is_ordinary() && side.root_session_id != id)
         {
             return Err(invalid("canonical Root identity mismatch"));
         }
@@ -458,24 +456,8 @@ impl SessionStoreV2 {
                 &main.authority_identity,
                 main.supervisor_management.as_ref(),
             )?;
-            let main_root = if main.root_session_id.is_empty() {
-                id
-            } else {
-                &main.root_session_id
-            };
             if main.id != id
-                || main.kind != SessionKind::Root
-                || main_root != id
-                || main.parent_session_id.is_some()
-                || main.spawn_depth != 0
-                || main.authority_identity != side.authority_identity
-                || main.created_at != side.created_at
-                || (main.root_orchestration_only && main.root_tool_authority_revision == 0)
-                || side.root_tool_authority_revision < main.root_tool_authority_revision
-                || (side.root_tool_authority_revision == main.root_tool_authority_revision
-                    && side.root_orchestration_only != main.root_orchestration_only)
-                || side.root_mode_transition_epoch != main.root_mode_transition_epoch
-                || side.root_mode_operations != main.root_mode_operations
+                || !main_matches_sidecar!(main, side)
                 || side.conversation_reset != main.conversation_reset
             {
                 return Err(invalid("canonical Root identity mismatch"));
@@ -509,8 +491,7 @@ impl SessionStoreV2 {
         &self,
         initial_model: &str,
     ) -> io::Result<SupervisorBootstrapReceipt> {
-        let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let _task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (_lifecycle, _task) = self.lock_exclusive_lifecycle_and_task().await?;
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
@@ -533,14 +514,12 @@ impl SessionStoreV2 {
                     compact_main::validate_full_main(&bytes)?;
                     if let Ok(main) = serde_json::from_slice::<Session>(&bytes) {
                         if main.id == DEFAULT_SUPERVISOR_SESSION_ID
-                            && main.kind == SessionKind::Root
+                            && main.has_ordinary_root_authority()
                             && main.parent_session_id.is_none()
                             && main.spawn_depth == 0
                             && (main.root_session_id.is_empty() || main.root_session_id == main.id)
-                            && main.authority_identity.is_ordinary()
                         {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
+                            return Err(already_exists(
                                 "default Supervisor ID is occupied by a legacy Ordinary Session",
                             ));
                         }
@@ -552,8 +531,7 @@ impl SessionStoreV2 {
             let SessionAuthorityIdentity::Supervisor { incarnation_id } =
                 existing.authority_identity
             else {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
+                return Err(already_exists(
                     "default Supervisor ID is occupied by an Ordinary Session",
                 ));
             };
@@ -590,8 +568,7 @@ impl SessionStoreV2 {
             if real_directory(&children).await?
                 && real_directory(&children.join(DEFAULT_SUPERVISOR_SESSION_ID)).await?
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
+                return Err(already_exists(
                     "default Supervisor ID is occupied by a Child placement",
                 ));
             }
@@ -663,8 +640,7 @@ impl SessionStoreV2 {
             .map_err(writer_conflict)?;
         match current {
             Some(current) if current.authority_identity == incoming.authority_identity => Ok(()),
-            Some(_) => Err(writer_conflict(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            Some(_) => Err(writer_conflict(permission_denied(
                 "writer identity does not match the durable Session; reload before saving",
             ))),
             None if matches!(
@@ -674,8 +650,7 @@ impl SessionStoreV2 {
             {
                 Ok(())
             }
-            None => Err(writer_conflict(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            None => Err(writer_conflict(permission_denied(
                 "only trusted bootstrap can create Supervisor authority",
             ))),
         }

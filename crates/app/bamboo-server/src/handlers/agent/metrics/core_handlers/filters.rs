@@ -1,3 +1,4 @@
+use bamboo_metrics::ForwardMetricsFilter;
 use chrono::NaiveDate;
 
 use super::super::{
@@ -55,19 +56,15 @@ pub(super) fn build_sessions_filter(
     }
 }
 
-pub(super) fn build_forward_filter(
-    query: &ForwardMetricsQuery,
-) -> bamboo_metrics::ForwardMetricsFilter {
-    bamboo_metrics::ForwardMetricsFilter {
+pub(super) fn build_forward_filter(query: &ForwardMetricsQuery) -> ForwardMetricsFilter {
+    ForwardMetricsFilter {
         endpoint: query.endpoint.clone(),
         ..build_forward_grouped_filter(query)
     }
 }
 
-pub(super) fn build_forward_grouped_filter(
-    query: &ForwardMetricsQuery,
-) -> bamboo_metrics::ForwardMetricsFilter {
-    bamboo_metrics::ForwardMetricsFilter {
+pub(super) fn build_forward_grouped_filter(query: &ForwardMetricsQuery) -> ForwardMetricsFilter {
+    ForwardMetricsFilter {
         start_date: query.start_date,
         end_date: query.end_date,
         endpoint: None,

@@ -84,13 +84,7 @@ impl HeuristicSummarizer {
     /// Safely truncate a string at a character boundary.
     /// Uses char_indices() to ensure we don't split UTF-8 multi-byte characters.
     fn safe_truncate(&self, s: &str, max_chars: usize) -> String {
-        if s.chars().count() <= max_chars {
-            return s.to_string();
-        }
-
-        // Take up to max_chars characters safely
-        let truncated: String = s.chars().take(max_chars).collect();
-        format!("{}...", truncated)
+        bamboo_domain::truncate_with_dots(s, max_chars)
     }
 }
 

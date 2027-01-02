@@ -30,33 +30,24 @@ pub const GOAL_STATE_METADATA_KEY: &str = "goal.state";
 /// grow the persisted blob without limit. The newest records are kept.
 const MAX_EVAL_HISTORY: usize = 50;
 
-/// Runtime status of the active session goal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalRuntimeStatus {
-    /// The agent is actively pursuing the goal; the loop will keep continuing.
-    Active,
-    /// The evaluator confirmed that the goal was achieved.
-    Complete,
-    /// A concrete blocker prevents progress or verification.
-    Blocked,
-    /// The evaluator reported that user input is the true next blocker.
-    NeedInput,
-    /// A continuation or progress bound stopped the run before completion.
-    BudgetLimited,
+bamboo_domain::wire_enum! {
+    /// Runtime status of the active session goal.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoalRuntimeStatus {
+        /// The agent is actively pursuing the goal; the loop will keep continuing.
+        Active => "active",
+        /// The evaluator confirmed that the goal was achieved.
+        Complete => "complete",
+        /// A concrete blocker prevents progress or verification.
+        Blocked => "blocked",
+        /// The evaluator reported that user input is the true next blocker.
+        NeedInput => "need_input",
+        /// A continuation or progress bound stopped the run before completion.
+        BudgetLimited => "budget_limited",
+    }
 }
 
 impl GoalRuntimeStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Complete => "complete",
-            Self::Blocked => "blocked",
-            Self::NeedInput => "need_input",
-            Self::BudgetLimited => "budget_limited",
-        }
-    }
-
     /// Whether the loop should keep working on this goal.
     pub fn is_active(self) -> bool {
         matches!(self, Self::Active)
@@ -73,20 +64,12 @@ pub enum GoalStopReason {
     VerificationUnavailable,
 }
 
-/// What the agent last declared via the `update_goal` tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalDeclaredStatus {
-    Complete,
-    Blocked,
-}
-
-impl GoalDeclaredStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Blocked => "blocked",
-        }
+bamboo_domain::wire_enum! {
+    /// What the agent last declared via the `update_goal` tool.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoalDeclaredStatus {
+        Complete => "complete",
+        Blocked => "blocked",
     }
 }
 
@@ -193,9 +176,7 @@ pub fn write_goal_state(session: &mut Session, mut state: GoalState) {
     state.updated_at = Utc::now().to_rfc3339();
     match serde_json::to_string(&state) {
         Ok(json) => {
-            session
-                .metadata
-                .insert(GOAL_STATE_METADATA_KEY.to_string(), json);
+            session.set_raw_metadata(GOAL_STATE_METADATA_KEY, json);
         }
         Err(error) => {
             // Serializing a plain data struct effectively never fails, but if it

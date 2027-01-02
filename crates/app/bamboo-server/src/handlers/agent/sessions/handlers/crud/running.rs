@@ -6,6 +6,5 @@ pub(super) async fn is_session_running(state: &web::Data<AppState>, session_id: 
     let runners = state.agent_runners.read().await;
     runners
         .get(session_id)
-        .map(|runner| matches!(runner.status, AgentStatus::Running))
-        .unwrap_or(false)
+        .is_some_and(|runner| matches!(runner.status, AgentStatus::Running))
 }

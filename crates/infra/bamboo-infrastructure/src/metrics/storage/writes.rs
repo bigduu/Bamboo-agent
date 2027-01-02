@@ -138,7 +138,7 @@ pub(super) fn apply_mutation_on_connection(
             let started_at_str = format_timestamp(started_at);
 
             with_immediate_transaction(connection, || {
-                execute_cached(
+                let inserted = execute_cached(
                     connection,
                     r#"
                     INSERT INTO round_metrics (
@@ -148,6 +148,14 @@ pub(super) fn apply_mutation_on_connection(
                     "#,
                     params![round_id, session_id, model, started_at_str],
                 )?;
+                // A replay cannot turn an older, unmeasured round into a measured zero.
+                if inserted != 0 {
+                    execute_cached(
+                        connection,
+                        "INSERT INTO tool_decision_rounds (round_id) VALUES (?1)",
+                        [round_id],
+                    )?;
+                }
                 refresh_session_aggregates(connection, &session_id, started_at)?;
                 Ok(())
             })
@@ -243,6 +251,20 @@ pub(super) fn apply_mutation_on_connection(
                     input_tokens,
                     cache_read_input_tokens,
                 ],
+            )?;
+            Ok(())
+        }
+        MetricsMutation::ToolDecision {
+            round_id,
+            tool_call_id,
+            decision,
+        } => {
+            execute_cached(
+                connection,
+                "INSERT INTO tool_decision_metrics (round_id, tool_call_id, decision)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(round_id, tool_call_id) DO NOTHING",
+                params![round_id, tool_call_id, decision.as_str()],
             )?;
             Ok(())
         }

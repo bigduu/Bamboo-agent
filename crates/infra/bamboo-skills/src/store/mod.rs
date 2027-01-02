@@ -8,7 +8,7 @@
 //!
 //! The skill store uses a dual-layer architecture:
 //! 1. **Disk Storage**: Skills are persisted as Markdown files in the skills directory
-//! 2. **In-Memory Cache**: Loaded skills are cached in a `RwLock<HashMap>` for fast access
+//! 2. **In-Memory Cache**: One lock publishes the skill and workflow indexes together.
 //!
 //! # Skill Discovery
 //!
@@ -56,6 +56,9 @@ pub mod storage;
 
 pub use quality::SkillQuality;
 
+use bamboo_domain::json_size;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod codex_frontmatter;
 
@@ -125,7 +128,7 @@ impl CurrentSkillInputPublication<'_> {
                     self.store.snapshot_limits.max_file_bytes,
                     &self.store.retained_budget.selected,
                 )
-                .map_err(|error| SkillError::Validation(error.to_string()))?;
+                .map_err_text(SkillError::Validation)?;
         }
         for (id, path, expected) in &self.auxiliary_identities {
             let (identity, _) = self.bindings[*id]
@@ -137,7 +140,7 @@ impl CurrentSkillInputPublication<'_> {
                     &self.store.retained_budget.selected,
                     false,
                 )
-                .map_err(|error| SkillError::Validation(error.to_string()))?;
+                .map_err_text(SkillError::Validation)?;
             if &identity != expected {
                 return Err(SkillError::Validation(
                     "Skill auxiliary Source changed during preparation".into(),
@@ -180,12 +183,11 @@ impl PreparedSkillInputStore {
     ) -> SkillResult<T> {
         let store = &self.store;
         let _operation = store.retained_budget.selected.operation()?;
-        let _publication = store.snapshot_publish_lock.read().await;
-        let skill_catalog = store.skill_catalog.read().await;
-        let catalog = &skill_catalog.snapshot;
-        let definitions = store.skills.read().await;
-        let sources = store.instruction_sources.read().await;
-        let resources = store.skill_resources.read().await;
+        let publication = store.publication.read().await;
+        let catalog = &publication.skill_catalog.snapshot;
+        let definitions = &publication.skills;
+        let sources = &publication.instruction_sources;
+        let resources = &publication.skill_resources;
         // Validate restriction syntax even for an ordinary input with no selection.
         crate::progressive::eligible_metadata(&[], access)?;
         let mut ids = BTreeSet::new();
@@ -268,7 +270,7 @@ impl PreparedSkillInputStore {
                         &store.retained_budget.selected,
                         false,
                     )
-                    .map_err(|error| SkillError::Validation(error.to_string()))?;
+                    .map_err_text(SkillError::Validation)?;
                 auxiliary_identities.push((id, path.as_str(), identity));
             }
         }
@@ -276,7 +278,7 @@ impl PreparedSkillInputStore {
             inputs,
             store,
             bindings: &sources.bindings,
-            resources: &resources,
+            resources,
             auxiliary_identities,
         };
         let result = finish(&publication).await?;
@@ -286,11 +288,9 @@ impl PreparedSkillInputStore {
 }
 
 struct ProgressiveSources {
-    packages: HashMap<SkillId, (SourceBinding, SkillResourceSnapshot)>,
+    publication: tokio::sync::OwnedRwLockReadGuard<SkillSnapshot>,
     budget: Arc<RetainedResourceBudget>,
     limit: usize,
-    // Drop the retained resource maps before releasing their publication charge.
-    _publication: tokio::sync::OwnedRwLockReadGuard<PublicationLease>,
 }
 
 static SKILL_PROBE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -328,17 +328,37 @@ impl Default for SkillSnapshotLimits {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ActivationBudgetCharge {
+#[derive(Debug, Default)]
+struct SnapshotCharge {
     definition_bytes: usize,
-    resources: Vec<(usize, usize)>,
+    // Count each shared allocation once within a snapshot.
+    resources: HashMap<usize, usize>,
+}
+
+impl SnapshotCharge {
+    fn new<'a>(
+        definitions: impl Iterator<Item = &'a SkillDefinition>,
+        snapshots: impl Iterator<Item = &'a SkillResourceSnapshot>,
+    ) -> Self {
+        let definition_bytes = definitions.fold(0usize, |n, definition| {
+            n.saturating_add(definition_bytes(Some(definition)))
+        });
+        let resources = snapshots
+            .flat_map(|snapshot| snapshot.values())
+            .map(|bytes| (Arc::as_ptr(bytes) as usize, bytes.len()))
+            .collect();
+        Self {
+            definition_bytes,
+            resources,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct RetainedResourceBudgetState {
     total_bytes: usize,
-    activations: HashMap<String, ActivationBudgetCharge>,
-    publications: HashMap<u64, ActivationBudgetCharge>,
+    activations: HashMap<String, SnapshotCharge>,
+    publications: HashMap<u64, SnapshotCharge>,
     resources: HashMap<usize, (usize, usize)>,
 }
 
@@ -352,6 +372,72 @@ struct RetainedResourceBudget {
     scoped_admission: Arc<RwLock<()>>,
     publication_revision: AtomicU64,
     instruction_revisions: Mutex<HashMap<[u8; 32], Weak<u64>>>,
+}
+
+/// All readers see one revision. A blocking probe owns a read guard so
+/// cancellation cannot unpin its generation.
+pub(super) struct SkillSnapshot {
+    /// In-memory cache of loaded skills, keyed by skill ID.
+    skills: HashMap<SkillId, SkillDefinition>,
+    /// Root directory of each loaded skill (keyed by skill ID).
+    skill_roots: HashMap<SkillId, PathBuf>,
+    /// Immutable bytes for every resource in the currently published generation.
+    /// Activations retain these snapshots after a watcher publishes a newer bundle.
+    skill_resources: HashMap<SkillId, SkillResourceSnapshot>,
+    /// Policy metadata for prompt/explicit Skill activation only.
+    skill_catalog: SkillCatalogPublication,
+    /// Instruction source bindings and availability, committed with the catalog.
+    instruction_sources: InstructionSourcePublication,
+    /// Workflow definitions are published independently from Skills so equal
+    /// IDs can coexist without either identity shadowing the other.
+    workflow_definitions: HashMap<SkillId, SkillDefinition>,
+    workflow_roots: HashMap<SkillId, PathBuf>,
+    workflow_resources: HashMap<SkillId, SkillResourceSnapshot>,
+    /// Public Workflow catalog (legacy adapters and orchestration bundles).
+    catalog: WorkflowCatalogPublication,
+    // Drop source handles and maps before releasing their shared charge.
+    _lease: PublicationLease,
+}
+
+fn lookup<T: Clone>(entries: &HashMap<SkillId, T>, id: &str) -> SkillResult<T> {
+    entries
+        .get(id)
+        .cloned()
+        .ok_or_else(|| SkillError::NotFound(id.to_owned()))
+}
+
+impl SkillSnapshot {
+    fn source(&self, id: &str) -> Option<(&SourceBinding, &SkillResourceSnapshot)> {
+        Some((
+            self.instruction_sources.get(id)?,
+            self.skill_resources.get(id)?,
+        ))
+    }
+
+    fn list(&self, filter: Option<SkillFilter>) -> Vec<SkillDefinition> {
+        let mut result: Vec<_> = self
+            .skills
+            .values()
+            .filter(|skill| filter.as_ref().is_none_or(|f| f.matches(skill)))
+            .cloned()
+            .collect();
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        result
+    }
+
+    pub(super) fn candidates(&self) -> (Vec<SkillDefinition>, WorkflowCatalogSnapshot) {
+        let skill_catalog = &self.skill_catalog;
+        let mut catalog = skill_catalog.snapshot.clone();
+        for entry in &mut catalog.entries {
+            // Keep the live resource diagnostic separate from the previously
+            // admitted identity stored in a restorable legacy activation.
+            if skill_catalog.legacy_resource_fallbacks.contains(&entry.id) {
+                entry.status = WorkflowStatus::Valid;
+                entry.last_error = None;
+            }
+        }
+        (self.list(None), catalog)
+    }
 }
 
 struct PublicationLease {
@@ -410,8 +496,7 @@ impl RetainedResourceBudget {
     fn replace(
         &self,
         activation_id: &str,
-        definition_bytes: usize,
-        resources: Vec<(usize, usize)>,
+        charge: SnapshotCharge,
         limit: usize,
     ) -> SkillResult<()> {
         let mut state = self.state.lock().expect("workflow retained budget lock");
@@ -422,34 +507,7 @@ impl RetainedResourceBudget {
                 "global active workflow snapshot capacity ({MAX_PINNED_SKILL_ACTIVATIONS}) reached"
             )));
         }
-        let old = state.activations.get(activation_id);
-        let old_definition_bytes = old.map(|charge| charge.definition_bytes).unwrap_or(0);
-        let old_resource_ids: HashSet<usize> = old
-            .map(|charge| charge.resources.iter().map(|(id, _)| *id).collect())
-            .unwrap_or_default();
-        let mut projected = state.total_bytes.saturating_sub(old_definition_bytes);
-        for resource_id in &old_resource_ids {
-            if state
-                .resources
-                .get(resource_id)
-                .is_some_and(|(_, references)| *references == 1)
-            {
-                projected = projected.saturating_sub(state.resources[resource_id].0);
-            }
-        }
-        projected = projected.saturating_add(definition_bytes);
-        for (resource_id, bytes) in &resources {
-            let remains_after_replace =
-                state
-                    .resources
-                    .get(resource_id)
-                    .is_some_and(|(_, references)| {
-                        *references > usize::from(old_resource_ids.contains(resource_id))
-                    });
-            if !remains_after_replace {
-                projected = projected.saturating_add(*bytes);
-            }
-        }
+        let projected = state.projected_bytes(state.activations.get(activation_id), &charge);
         if projected > limit {
             return Err(SkillError::Storage(format!(
                 "retained workflow snapshot budget exceeded ({projected} > {limit} bytes)"
@@ -457,104 +515,38 @@ impl RetainedResourceBudget {
         }
 
         if let Some(old) = state.activations.remove(activation_id) {
-            state.total_bytes = state.total_bytes.saturating_sub(old.definition_bytes);
-            for (resource_id, _) in old.resources {
-                if let Some((bytes, references)) = state.resources.get_mut(&resource_id) {
-                    *references -= 1;
-                    if *references == 0 {
-                        let bytes = *bytes;
-                        state.resources.remove(&resource_id);
-                        state.total_bytes = state.total_bytes.saturating_sub(bytes);
-                    }
-                }
-            }
+            state.remove_charge(old);
         }
-        state.total_bytes = state.total_bytes.saturating_add(definition_bytes);
-        for (resource_id, bytes) in &resources {
-            if !state.resources.contains_key(resource_id) {
-                state.total_bytes = state.total_bytes.saturating_add(*bytes);
-                state.resources.insert(*resource_id, (*bytes, 0));
-            }
-            state
-                .resources
-                .get_mut(resource_id)
-                .expect("retained resource charge")
-                .1 += 1;
-        }
-        state.activations.insert(
-            activation_id.to_string(),
-            ActivationBudgetCharge {
-                definition_bytes,
-                resources,
-            },
-        );
+        state.add_charge(&charge);
+        state.activations.insert(activation_id.to_owned(), charge);
         Ok(())
     }
 
     fn release(&self, activation_id: &str) {
         let mut state = self.state.lock().expect("workflow retained budget lock");
-        let Some(old) = state.activations.remove(activation_id) else {
-            return;
-        };
-        state.total_bytes = state.total_bytes.saturating_sub(old.definition_bytes);
-        for (resource_id, _) in old.resources {
-            if let Some((bytes, references)) = state.resources.get_mut(&resource_id) {
-                *references -= 1;
-                if *references == 0 {
-                    let bytes = *bytes;
-                    state.resources.remove(&resource_id);
-                    state.total_bytes = state.total_bytes.saturating_sub(bytes);
-                }
-            }
+        if let Some(old) = state.activations.remove(activation_id) {
+            state.remove_charge(old);
         }
     }
 
     fn replace_publication(
         &self,
         store_token: u64,
-        definition_bytes: usize,
-        resources: &[(usize, usize)],
+        charge: &mut SnapshotCharge,
         limit: usize,
     ) -> SkillResult<()> {
         let mut state = self.state.lock().expect("workflow retained budget lock");
-        let old = state.publications.get(&store_token);
-        let old_definition_bytes = old.map(|charge| charge.definition_bytes).unwrap_or(0);
-        let old_resource_ids: HashSet<usize> = old
-            .map(|charge| charge.resources.iter().map(|(id, _)| *id).collect())
-            .unwrap_or_default();
-        let mut projected = state.total_bytes.saturating_sub(old_definition_bytes);
-        for resource_id in &old_resource_ids {
-            if state
-                .resources
-                .get(resource_id)
-                .is_some_and(|(_, refs)| *refs == 1)
-            {
-                projected = projected.saturating_sub(state.resources[resource_id].0);
-            }
-        }
-        projected = projected.saturating_add(definition_bytes);
-        for (resource_id, bytes) in resources {
-            let remains = state.resources.get(resource_id).is_some_and(|(_, refs)| {
-                *refs > usize::from(old_resource_ids.contains(resource_id))
-            });
-            if !remains {
-                projected = projected.saturating_add(*bytes);
-            }
-        }
+        let projected = state.projected_bytes(state.publications.get(&store_token), charge);
         if projected > limit {
             return Err(SkillError::PublicationBudgetExceeded { projected, limit });
         }
         if let Some(old) = state.publications.remove(&store_token) {
-            Self::remove_charge(&mut state, old);
+            state.remove_charge(old);
         }
-        Self::add_charge(&mut state, definition_bytes, resources);
-        state.publications.insert(
-            store_token,
-            ActivationBudgetCharge {
-                definition_bytes,
-                resources: resources.to_vec(),
-            },
-        );
+        state.add_charge(charge);
+        state
+            .publications
+            .insert(store_token, std::mem::take(charge));
         Ok(())
     }
 
@@ -569,45 +561,65 @@ impl RetainedResourceBudget {
     fn release_publication(&self, store_token: u64) {
         let mut state = self.state.lock().expect("workflow retained budget lock");
         if let Some(old) = state.publications.remove(&store_token) {
-            Self::remove_charge(&mut state, old);
+            state.remove_charge(old);
         }
     }
+}
 
-    fn remove_charge(state: &mut RetainedResourceBudgetState, charge: ActivationBudgetCharge) {
-        state.total_bytes = state.total_bytes.saturating_sub(charge.definition_bytes);
+impl RetainedResourceBudgetState {
+    // Replacing either kind of snapshot can free only resources it alone holds.
+    // Do not mutate the ledger until the caller has admitted this projection.
+    fn projected_bytes(&self, old: Option<&SnapshotCharge>, charge: &SnapshotCharge) -> usize {
+        let mut projected = self.total_bytes;
+        if let Some(old) = old {
+            projected = projected.saturating_sub(old.definition_bytes);
+            for id in old.resources.keys() {
+                if let Some(&(bytes, 1)) = self.resources.get(id) {
+                    projected = projected.saturating_sub(bytes);
+                }
+            }
+        }
+        projected = projected.saturating_add(charge.definition_bytes);
+        for (id, &bytes) in &charge.resources {
+            let replaced = old.is_some_and(|old| old.resources.contains_key(id));
+            let retained = self
+                .resources
+                .get(id)
+                .is_some_and(|&(_, refs)| refs > usize::from(replaced));
+            if !retained {
+                projected = projected.saturating_add(bytes);
+            }
+        }
+        projected
+    }
+
+    fn remove_charge(&mut self, charge: SnapshotCharge) {
+        self.total_bytes = self.total_bytes.saturating_sub(charge.definition_bytes);
         for (resource_id, _) in charge.resources {
-            if let Some((bytes, references)) = state.resources.get_mut(&resource_id) {
+            if let Some((bytes, references)) = self.resources.get_mut(&resource_id) {
                 *references -= 1;
                 if *references == 0 {
                     let bytes = *bytes;
-                    state.resources.remove(&resource_id);
-                    state.total_bytes = state.total_bytes.saturating_sub(bytes);
+                    self.resources.remove(&resource_id);
+                    self.total_bytes = self.total_bytes.saturating_sub(bytes);
                 }
             }
         }
     }
 
-    fn add_charge(
-        state: &mut RetainedResourceBudgetState,
-        definition_bytes: usize,
-        resources: &[(usize, usize)],
-    ) {
-        state.total_bytes = state.total_bytes.saturating_add(definition_bytes);
-        for (resource_id, bytes) in resources {
-            if !state.resources.contains_key(resource_id) {
-                state.total_bytes = state.total_bytes.saturating_add(*bytes);
-                state.resources.insert(*resource_id, (*bytes, 0));
-            }
-            state
-                .resources
-                .get_mut(resource_id)
-                .expect("resource charge")
-                .1 += 1;
+    fn add_charge(&mut self, charge: &SnapshotCharge) {
+        self.total_bytes = self.total_bytes.saturating_add(charge.definition_bytes);
+        for (&id, &bytes) in &charge.resources {
+            let (_, references) = self.resources.entry(id).or_insert_with(|| {
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+                (bytes, 0)
+            });
+            *references += 1;
         }
     }
 }
 
-pub(crate) type SkillResourceSnapshot = std::sync::Arc<HashMap<String, std::sync::Arc<Vec<u8>>>>;
+pub(crate) type SkillResourceSnapshot = Arc<HashMap<String, Arc<Vec<u8>>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillActivationDescriptor {
@@ -676,16 +688,22 @@ impl PinnedSkillDefinition {
 
 impl PinnedSkillActivation {
     fn allowed_tools(&self, disabled_skill_ids: &BTreeSet<String>) -> Vec<String> {
-        let mut tools = self
+        crate::sorted_tool_refs(
+            self.skills
+                .iter()
+                .filter(|(id, _)| !disabled_skill_ids.contains(*id))
+                .flat_map(|(_, skill)| skill.definition.tool_refs.iter().cloned()),
+        )
+    }
+
+    fn definitions(&self) -> Vec<SkillDefinition> {
+        let mut skills = self
             .skills
-            .iter()
-            .filter(|(skill_id, _)| !disabled_skill_ids.contains(*skill_id))
-            .flat_map(|(_, skill)| skill.definition.tool_refs.iter().cloned())
-            .collect::<HashSet<_>>()
-            .into_iter()
+            .values()
+            .map(|skill| skill.definition.as_ref().clone())
             .collect::<Vec<_>>();
-        tools.sort();
-        tools
+        skills.sort_by(|left, right| left.id.cmp(&right.id));
+        skills
     }
 
     fn descriptor(&self) -> SkillActivationDescriptor {
@@ -905,8 +923,7 @@ impl PreviousCatalog<'_> {
 
 fn definition_bytes(definition: Option<&SkillDefinition>) -> usize {
     definition
-        .and_then(|definition| serde_json::to_vec(definition).ok())
-        .map(|bytes| bytes.len())
+        .and_then(|definition| json_size::measure(definition).ok())
         .unwrap_or(0)
 }
 
@@ -969,7 +986,7 @@ async fn snapshot_skill_resources(
                         Ok((Arc::new(resources), bytes))
                     })
                     .await
-                    .map_err(|error| SkillError::Storage(error.to_string()))?,
+                    .map_err_text(SkillError::Storage)?,
                 )
             } else {
                 None
@@ -1070,8 +1087,7 @@ async fn snapshot_bundle_resources(
 ) -> SkillResult<(SkillResourceSnapshot, usize)> {
     let skill_markdown_bytes = tokio::fs::metadata(root.join("SKILL.md"))
         .await
-        .map(|metadata| metadata.len() as usize)
-        .unwrap_or(0);
+        .map_or(0, |metadata| metadata.len() as usize);
     if skill_markdown_bytes > limits.max_file_bytes {
         return Err(SkillError::Storage(format!(
             "SKILL.md exceeds per-file limit ({skill_markdown_bytes} > {} bytes)",
@@ -1108,7 +1124,7 @@ async fn snapshot_bundle_resources(
                 limits.max_skill_bytes
             )));
         }
-        resources.insert(relative_path, std::sync::Arc::new(bytes));
+        resources.insert(relative_path, Arc::new(bytes));
     }
     let skill_bytes = definition_bytes
         .saturating_add(skill_markdown_bytes)
@@ -1224,7 +1240,7 @@ fn preserve_catalog_entry_revisions(
 /// println!("Skill: {}", skill.name);
 /// ```
 type ProjectWorkspaceStoreKey = (String, PathBuf, Option<PathBuf>);
-type SharedSkillStore = std::sync::Arc<SkillStore>;
+type SharedSkillStore = Arc<SkillStore>;
 type SharedScopedSkillStores = Arc<RwLock<ScopedSkillStores>>;
 
 #[derive(Clone, Copy)]
@@ -1250,6 +1266,26 @@ impl ScopedSkillStores {
             || reclaim_idle_store(&mut self.workspaces, pressure)
             || reclaim_idle_store(&mut self.projects, pressure)
     }
+}
+
+/// Recheck after acquiring admission before evicting. Workspace paths have separate alias limits.
+fn reserve_scoped_slot<K: Eq + Hash>(
+    stores: &mut HashMap<K, SharedSkillStore>,
+    key: &K,
+    capacity: usize,
+    label: &str,
+) -> SkillResult<Option<SharedSkillStore>> {
+    if let Some(store) = stores.get(key) {
+        return Ok(Some(store.clone()));
+    }
+    while stores.len() >= capacity {
+        if !reclaim_idle_store(stores, CachePressure::Slots) {
+            return Err(SkillError::Storage(format!(
+                "cached {label} store capacity ({capacity}) reached"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Keep aliases of a store together. The cache write guard excludes normal
@@ -1566,30 +1602,11 @@ fn sync_catalog_watch_registrations<W: notify::Watcher>(
 
 pub struct SkillStore {
     store_token: u64,
-    /// Serializes publication and observation of the correlated snapshot maps below.
-    snapshot_publish_lock: Arc<RwLock<PublicationLease>>,
-    /// In-memory cache of loaded skills, keyed by skill ID.
-    skills: RwLock<HashMap<SkillId, SkillDefinition>>,
-    /// Root directory of each loaded skill (keyed by skill ID).
-    skill_roots: RwLock<HashMap<SkillId, PathBuf>>,
-    /// Immutable bytes for every resource in the currently published generation.
-    /// Activations retain these snapshots after a watcher publishes a newer bundle.
-    skill_resources: RwLock<HashMap<SkillId, SkillResourceSnapshot>>,
-    /// Policy metadata for prompt/explicit Skill activation only.
-    skill_catalog: RwLock<SkillCatalogPublication>,
-    /// Instruction source bindings and availability, committed with the catalog.
-    instruction_sources: RwLock<InstructionSourcePublication>,
+    publication: Arc<RwLock<SkillSnapshot>>,
     #[cfg(test)]
     projection_hook: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     #[cfg(test)]
     source_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Workflow definitions are published independently from Skills so equal
-    /// IDs can coexist without either identity shadowing the other.
-    workflow_definitions: RwLock<HashMap<SkillId, SkillDefinition>>,
-    workflow_roots: RwLock<HashMap<SkillId, PathBuf>>,
-    workflow_resources: RwLock<HashMap<SkillId, SkillResourceSnapshot>>,
-    /// Public Workflow catalog (legacy adapters and orchestration bundles).
-    catalog: RwLock<WorkflowCatalogPublication>,
     /// Session/activation-scoped immutable workflow generations. The cache is bounded,
     /// and normal runtime finalization explicitly removes completed activations.
     pinned_activations: Arc<RwLock<PinnedSkillActivations>>,
@@ -1626,10 +1643,7 @@ impl SkillStore {
     }
 
     fn normalize_mode(raw_mode: Option<&str>) -> Option<String> {
-        let raw = raw_mode?.trim();
-        if raw.is_empty() {
-            return None;
-        }
+        let raw = bamboo_domain::trim_nonempty(raw_mode?)?;
 
         let normalized = raw.to_ascii_lowercase();
         if !normalized.chars().all(|character| {
@@ -1650,28 +1664,8 @@ impl SkillStore {
             .or_else(|| Self::normalize_mode(self.config.active_mode.as_deref()))
     }
 
-    fn sibling_skills_mode_dir(base_skills_dir: &Path, mode: &str) -> PathBuf {
-        let parent = base_skills_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        parent.join(format!("skills-{mode}"))
-    }
-
-    fn project_home_skills_dir(project_home: &Path) -> PathBuf {
-        project_home.join("skills")
-    }
-
-    fn project_home_skills_mode_dir(project_home: &Path, mode: &str) -> PathBuf {
-        project_home.join(format!("skills-{mode}"))
-    }
-
-    fn workspace_skills_dir(workspace: &Path) -> PathBuf {
-        workspace.join(".bamboo").join("skills")
-    }
-
-    fn workspace_skills_mode_dir(workspace: &Path, mode: &str) -> PathBuf {
-        workspace.join(".bamboo").join(format!("skills-{mode}"))
+    fn skills_parent(dir: &Path) -> &Path {
+        dir.parent().unwrap_or(Path::new("."))
     }
 
     /// Embedded bundles live outside the user-editable global skills directory.
@@ -1680,14 +1674,14 @@ impl SkillStore {
     /// read-only materialization without mistaking a user clone with the same
     /// id for a builtin.
     fn builtin_skills_dir(base_skills_dir: &Path) -> PathBuf {
-        base_skills_dir
-            .parent()
-            .map(|parent| parent.join("skills-builtin-v1"))
-            .unwrap_or_else(|| PathBuf::from("skills-builtin-v1"))
+        base_skills_dir.parent().map_or_else(
+            || PathBuf::from("skills-builtin-v1"),
+            |parent| parent.join("skills-builtin-v1"),
+        )
     }
 
     /// Root directory under which installed plugins live, derived as a
-    /// sibling of `skills_dir` (same pattern as [`Self::sibling_skills_mode_dir`]),
+    /// sibling of `skills_dir`,
     /// so tests that point `skills_dir` at a tempdir automatically get an
     /// isolated `<tempdir>/plugins` instead of accidentally globbing the
     /// real `~/.bamboo/plugins` on whatever machine runs the test. In
@@ -1695,20 +1689,16 @@ impl SkillStore {
     /// resolves to the same place as `bamboo_config::paths::plugins_dir()`
     /// (`${BAMBOO_DATA_DIR}/plugins`).
     fn plugins_root_dir(base_skills_dir: &Path) -> PathBuf {
-        let parent = base_skills_dir
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        parent.join("plugins")
+        Self::skills_parent(base_skills_dir).join("plugins")
     }
 
-    fn discovery_dirs_for_mode(&self, mode_override: Option<&str>) -> Vec<SkillDiscoveryDir> {
+    fn discovery_dirs(&self) -> Vec<SkillDiscoveryDir> {
         let mut dirs = vec![SkillDiscoveryDir {
             dir: Self::builtin_skills_dir(&self.config.skills_dir),
             source: SkillDirectorySource::Builtin,
             mode: None,
         }];
-        let active_mode = self.effective_mode(mode_override);
+        let active_mode = self.effective_mode(None);
 
         // Enable the conventional user-level source for the production store.
         // Custom/test stores remain hermetic instead of reading the developer's
@@ -1723,62 +1713,52 @@ impl SkillStore {
             }
         }
 
-        dirs.push(SkillDiscoveryDir {
-            dir: self.config.skills_dir.clone(),
-            source: SkillDirectorySource::Global,
-            mode: None,
-        });
-        if let Some(mode) = active_mode.as_ref() {
+        // Each user-editable layer is immediately followed by its mode override.
+        let mut add_layer = |source, dir: PathBuf, parent: &Path| {
             dirs.push(SkillDiscoveryDir {
-                dir: Self::sibling_skills_mode_dir(&self.config.skills_dir, mode),
-                source: SkillDirectorySource::Global,
-                mode: Some(mode.clone()),
-            });
-        }
-
-        if let Some(project_home) = self.project_home_dir.as_ref() {
-            dirs.push(SkillDiscoveryDir {
-                dir: Self::project_home_skills_dir(project_home),
-                source: SkillDirectorySource::Project,
+                dir,
+                source,
                 mode: None,
             });
-            if let Some(mode) = active_mode.as_ref() {
+            if let Some(mode) = &active_mode {
                 dirs.push(SkillDiscoveryDir {
-                    dir: Self::project_home_skills_mode_dir(project_home, mode),
-                    source: SkillDirectorySource::Project,
+                    dir: parent.join(format!("skills-{mode}")),
+                    source,
                     mode: Some(mode.clone()),
                 });
             }
+        };
+        let global = &self.config.skills_dir;
+        add_layer(
+            SkillDirectorySource::Global,
+            global.clone(),
+            Self::skills_parent(global),
+        );
+        if let Some(home) = &self.project_home_dir {
+            add_layer(SkillDirectorySource::Project, home.join("skills"), home);
         }
-        if let Some(workspace) = self.workspace_overlay_dir.as_ref() {
-            dirs.push(SkillDiscoveryDir {
-                dir: Self::workspace_skills_dir(workspace),
-                source: SkillDirectorySource::Workspace,
-                mode: None,
-            });
-            if let Some(mode) = active_mode.as_ref() {
-                dirs.push(SkillDiscoveryDir {
-                    dir: Self::workspace_skills_mode_dir(workspace, mode),
-                    source: SkillDirectorySource::Workspace,
-                    mode: Some(mode.clone()),
-                });
-            }
+        if let Some(workspace) = &self.workspace_overlay_dir {
+            let home = workspace.join(".bamboo");
+            add_layer(SkillDirectorySource::Workspace, home.join("skills"), &home);
         }
 
         dirs
     }
 
-    async fn resolve_skills_maps_for_mode(
+    /// An explicit mode requests a fresh read even when it selects this store.
+    /// Unqualified point lookups read the cache. Mode lists always refresh.
+    async fn mode_snapshot(
         &self,
-        mode_override: Option<&str>,
-    ) -> SkillResult<(HashMap<SkillId, SkillDefinition>, HashMap<SkillId, PathBuf>)> {
-        let mode_store = self.skill_store_for_mode(mode_override).await?;
+        mode: Option<&str>,
+        refresh_default: bool,
+    ) -> SkillResult<tokio::sync::OwnedRwLockReadGuard<SkillSnapshot>> {
+        if mode.is_none() && !refresh_default {
+            return Ok(self.publication.clone().read_owned().await);
+        }
+        let mode_store = self.skill_store_for_mode(mode).await?;
         let store = mode_store.as_deref().unwrap_or(self);
         store.refresh_current().await?;
-        let _snapshot_guard = store.snapshot_publish_lock.read().await;
-        let skills = store.skills.read().await.clone();
-        let roots = store.skill_roots.read().await.clone();
-        Ok((skills, roots))
+        Ok(store.publication.clone().read_owned().await)
     }
 
     /// Precedence rank: higher wins when two discovery dirs provide the same
@@ -1884,23 +1864,25 @@ impl SkillStore {
         let store_token = NEXT_SKILL_STORE_TOKEN.fetch_add(1, Ordering::Relaxed);
         Self {
             store_token,
-            snapshot_publish_lock: Arc::new(RwLock::new(PublicationLease {
-                budget: retained_budget.clone(),
-                store_token,
+            publication: Arc::new(RwLock::new(SkillSnapshot {
+                skills: HashMap::new(),
+                skill_roots: HashMap::new(),
+                skill_resources: HashMap::new(),
+                skill_catalog: SkillCatalogPublication::default(),
+                instruction_sources: InstructionSourcePublication::default(),
+                workflow_definitions: HashMap::new(),
+                workflow_roots: HashMap::new(),
+                workflow_resources: HashMap::new(),
+                catalog: WorkflowCatalogPublication::default(),
+                _lease: PublicationLease {
+                    budget: retained_budget.clone(),
+                    store_token,
+                },
             })),
-            skills: RwLock::new(HashMap::new()),
-            skill_roots: RwLock::new(HashMap::new()),
-            skill_resources: RwLock::new(HashMap::new()),
-            skill_catalog: RwLock::new(SkillCatalogPublication::default()),
-            instruction_sources: RwLock::new(InstructionSourcePublication::default()),
             #[cfg(test)]
             projection_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             source_snapshot_hook: Mutex::new(None),
-            workflow_definitions: RwLock::new(HashMap::new()),
-            workflow_roots: RwLock::new(HashMap::new()),
-            workflow_resources: RwLock::new(HashMap::new()),
-            catalog: RwLock::new(WorkflowCatalogPublication::default()),
             pinned_activations: Arc::default(),
             watcher_started: AtomicBool::new(false),
             watcher_counters: Arc::new(SkillWatcherCounters::default()),
@@ -1964,12 +1946,10 @@ impl SkillStore {
     pub async fn initialize(&self) -> SkillResult<()> {
         info!("Initializing skill store...");
         ensure_skills_dir(&self.config.skills_dir).await?;
-        let workflows_dir = self
-            .config
-            .skills_dir
-            .parent()
-            .map(|parent| parent.join("workflows"))
-            .unwrap_or_else(|| PathBuf::from("workflows"));
+        let workflows_dir = self.config.skills_dir.parent().map_or_else(
+            || PathBuf::from("workflows"),
+            |parent| parent.join("workflows"),
+        );
         self.create_builtin_skills().await?;
         for diagnostic in
             crate::legacy::migrate_legacy_yaml_workflows(&workflows_dir, &self.config.skills_dir)
@@ -2005,7 +1985,7 @@ impl SkillStore {
     fn input_roots(&self) -> BTreeMap<PathBuf, refresh::InputKind> {
         use refresh::InputKind;
         let mut roots = self
-            .discovery_dirs_for_mode(None)
+            .discovery_dirs()
             .into_iter()
             .map(|s| (s.dir, InputKind::Skills))
             .collect::<BTreeMap<_, _>>();
@@ -2065,11 +2045,14 @@ impl SkillStore {
         let mut reuse = refresh::Reusable::new();
         if conditional {
             if let Some((old, current)) = previous.as_ref().zip(observed.as_ref()) {
-                let definitions = self.skills.read().await;
+                let publication = self.publication.read().await;
                 for (key, (id, capture)) in &old.winners {
-                    if let Some(record) =
-                        key.reusable_record(&definitions, id, &old.observed.inputs, &current.inputs)
-                    {
+                    if let Some(record) = key.reusable_record(
+                        &publication.skills,
+                        id,
+                        &old.observed.inputs,
+                        &current.inputs,
+                    ) {
                         reuse.insert(key.clone(), (record, capture.clone()));
                     }
                 }
@@ -2101,8 +2084,8 @@ impl SkillStore {
                     });
             }
         } else if let Err(error) = &result {
-            let _guard = self.snapshot_publish_lock.write().await;
-            let mut sources = self.instruction_sources.write().await;
+            let mut publication = self.publication.write().await;
+            let sources = &mut publication.instruction_sources;
             sources.available = false;
             // Keep old anchors through temporary-handle contention so an
             // unchanged, fully revalidated retry preserves its revision.
@@ -2129,8 +2112,7 @@ impl SkillStore {
     ) -> SkillResult<Option<usize>> {
         info!("Reloading skills from disk...");
         self.retained_budget.sources.prune();
-        let dirs = self.discovery_dirs_for_mode(None);
-        let mut dirs = dirs;
+        let mut dirs = self.discovery_dirs();
         let plugins_root = Self::plugins_root_dir(&self.config.skills_dir);
         dirs.extend(discover_plugin_skill_dirs(&plugins_root).await);
         let (mut report, captures, authored_headers) = storage::load_publication_records(
@@ -2185,30 +2167,9 @@ impl SkillStore {
         report.loaded.extend(legacy_report.loaded);
         report.failed.extend(legacy_report.failed);
 
-        let (
-            previous_skills,
-            previous_roots,
-            previous_resources,
-            previous_skill_catalog,
-            previous_sources,
-            previous_workflows,
-            previous_workflow_roots,
-            previous_workflow_resources,
-            previous_catalog,
-        ) = {
-            let _snapshot_guard = self.snapshot_publish_lock.read().await;
-            (
-                self.skills.read().await.clone(),
-                self.skill_roots.read().await.clone(),
-                self.skill_resources.read().await.clone(),
-                self.skill_catalog.read().await.clone(),
-                self.instruction_sources.read().await.clone(),
-                self.workflow_definitions.read().await.clone(),
-                self.workflow_roots.read().await.clone(),
-                self.workflow_resources.read().await.clone(),
-                self.catalog.read().await.snapshot.clone(),
-            )
-        };
+        // All writers hold reload_lock. Prepare against the published generation
+        // without copying its definitions, resources or catalogs.
+        let current = self.publication.read().await;
         let mut skill_loaded = Vec::new();
         let mut workflow_loaded = Vec::new();
         for record in report.loaded {
@@ -2221,7 +2182,7 @@ impl SkillStore {
         let mut skill_failed = Vec::new();
         let mut workflow_failed = Vec::new();
         for record in report.failed {
-            if failed_record_is_workflow(&record, &previous_workflow_roots).await {
+            if failed_record_is_workflow(&record, &current.workflow_roots).await {
                 workflow_failed.push(record);
             } else {
                 skill_failed.push(record);
@@ -2234,16 +2195,17 @@ impl SkillStore {
             .resolve_catalog(
                 skill_loaded,
                 skill_failed,
-                &previous_skills,
-                &previous_roots,
-                &previous_skill_catalog.snapshot,
+                &current.skills,
+                &current.skill_roots,
+                &current.skill_catalog.snapshot,
                 revision,
                 Some(&captures),
             )
             .await;
         for entry in &skill_entries {
             if entry.status != WorkflowStatus::Valid
-                && previous_sources
+                && current
+                    .instruction_sources
                     .bindings
                     .get(&entry.id)
                     .is_some_and(SourceBinding::is_linked)
@@ -2256,9 +2218,9 @@ impl SkillStore {
             .resolve_catalog(
                 workflow_loaded,
                 workflow_failed,
-                &previous_workflows,
-                &previous_workflow_roots,
-                &previous_catalog,
+                &current.workflow_definitions,
+                &current.workflow_roots,
+                &current.catalog.snapshot,
                 revision,
                 None,
             )
@@ -2290,11 +2252,11 @@ impl SkillStore {
             &mut resolved_skills,
             &mut skill_entries,
             PreviousCatalog {
-                roots: &previous_roots,
-                definitions: &previous_skills,
-                resources: &previous_resources,
-                catalog: &previous_skill_catalog.snapshot,
-                legacy_resource_fallbacks: &previous_skill_catalog.legacy_resource_fallbacks,
+                roots: &current.skill_roots,
+                definitions: &current.skills,
+                resources: &current.skill_resources,
+                catalog: &current.skill_catalog.snapshot,
+                legacy_resource_fallbacks: &current.skill_catalog.legacy_resource_fallbacks,
             },
             self.snapshot_limits,
             &winner_captures,
@@ -2308,10 +2270,10 @@ impl SkillStore {
             &mut resolved_workflows,
             &mut workflow_entries,
             PreviousCatalog {
-                roots: &previous_workflow_roots,
-                definitions: &previous_workflows,
-                resources: &previous_workflow_resources,
-                catalog: &previous_catalog,
+                roots: &current.workflow_roots,
+                definitions: &current.workflow_definitions,
+                resources: &current.workflow_resources,
+                catalog: &current.catalog.snapshot,
                 legacy_resource_fallbacks: &HashSet::new(),
             },
             self.snapshot_limits,
@@ -2346,7 +2308,7 @@ impl SkillStore {
             let valid =
                 tokio::task::spawn_blocking(move || binding.validate(&pool, &auxiliary, limit))
                     .await
-                    .map_err(|error| SkillError::Storage(error.to_string()))?;
+                    .map_err_text(SkillError::Storage)?;
             match valid {
                 Ok(()) => {
                     resolved_sources.insert(entry.id.clone(), captured.binding.clone());
@@ -2358,17 +2320,17 @@ impl SkillStore {
                     tracing::debug!(%error, "Skill source publication rejected");
                     let public_error = "SKILL.md: source changed during publication";
                     if !captured.binding.is_linked()
-                        && previous_roots.get(&entry.id) == resolved_roots.get(&entry.id)
-                        && previous_skills.contains_key(&entry.id)
+                        && current.skill_roots.get(&entry.id) == resolved_roots.get(&entry.id)
+                        && current.skills.contains_key(&entry.id)
                     {
-                        resolved_skills
-                            .insert(entry.id.clone(), previous_skills[&entry.id].clone());
-                        if let Some(resources) = previous_resources.get(&entry.id) {
+                        resolved_skills.insert(entry.id.clone(), current.skills[&entry.id].clone());
+                        if let Some(resources) = current.skill_resources.get(&entry.id) {
                             resolved_resources.insert(entry.id.clone(), resources.clone());
                         } else {
                             resolved_resources.remove(&entry.id);
                         }
-                        if let Some(previous) = previous_skill_catalog
+                        if let Some(previous) = current
+                            .skill_catalog
                             .snapshot
                             .entries
                             .iter()
@@ -2438,19 +2400,19 @@ impl SkillStore {
         let skill_definition_changed: HashSet<String> = resolved_skills
             .iter()
             .filter(|(id, skill)| {
-                previous_skills.get(*id) != Some(*skill)
-                    || previous_roots.get(*id) != resolved_roots.get(*id)
-                    || previous_resources.get(*id) != resolved_resources.get(*id)
-                    || previous_sources.bindings.get(*id) != resolved_sources.get(*id)
+                current.skills.get(*id) != Some(*skill)
+                    || current.skill_roots.get(*id) != resolved_roots.get(*id)
+                    || current.skill_resources.get(*id) != resolved_resources.get(*id)
+                    || current.instruction_sources.bindings.get(*id) != resolved_sources.get(*id)
             })
             .map(|(id, _)| id.clone())
             .collect();
         let workflow_definition_changed: HashSet<String> = resolved_workflows
             .iter()
             .filter(|(id, workflow)| {
-                previous_workflows.get(*id) != Some(*workflow)
-                    || previous_workflow_roots.get(*id) != resolved_workflow_roots.get(*id)
-                    || previous_workflow_resources.get(*id) != resolved_workflow_resources.get(*id)
+                current.workflow_definitions.get(*id) != Some(*workflow)
+                    || current.workflow_roots.get(*id) != resolved_workflow_roots.get(*id)
+                    || current.workflow_resources.get(*id) != resolved_workflow_resources.get(*id)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -2459,12 +2421,12 @@ impl SkillStore {
         // namespaces across unrelated updates.
         preserve_catalog_entry_revisions(
             &mut skill_entries,
-            &previous_skill_catalog.snapshot,
+            &current.skill_catalog.snapshot,
             &skill_definition_changed,
         );
         preserve_catalog_entry_revisions(
             &mut workflow_entries,
-            &previous_catalog,
+            &current.catalog.snapshot,
             &workflow_definition_changed,
         );
         let instruction_revisions = self
@@ -2485,24 +2447,21 @@ impl SkillStore {
             revision,
             entries: workflow_entries,
         };
-        let mut comparable_previous_skill_catalog = previous_skill_catalog.snapshot.clone();
-        comparable_previous_skill_catalog.revision = revision;
-        let mut comparable_previous = previous_catalog.clone();
-        comparable_previous.revision = revision;
-        if resolved_skills == previous_skills
-            && resolved_roots == previous_roots
-            && resolved_resources == previous_resources
-            && next_skill_catalog == comparable_previous_skill_catalog
-            && legacy_resource_fallbacks == previous_skill_catalog.legacy_resource_fallbacks
-            && resolved_sources == previous_sources.bindings
-            && resolved_workflows == previous_workflows
-            && resolved_workflow_roots == previous_workflow_roots
-            && resolved_workflow_resources == previous_workflow_resources
-            && next_catalog == comparable_previous
+        // A new containing revision can still have identical entries.
+        if resolved_skills == current.skills
+            && resolved_roots == current.skill_roots
+            && resolved_resources == current.skill_resources
+            && next_skill_catalog.entries == current.skill_catalog.snapshot.entries
+            && legacy_resource_fallbacks == current.skill_catalog.legacy_resource_fallbacks
+            && resolved_sources == current.instruction_sources.bindings
+            && resolved_workflows == current.workflow_definitions
+            && resolved_workflow_roots == current.workflow_roots
+            && resolved_workflow_resources == current.workflow_resources
+            && next_catalog.entries == current.catalog.snapshot.entries
         {
-            if !previous_sources.available {
-                let _guard = self.snapshot_publish_lock.write().await;
-                self.instruction_sources.write().await.available = true;
+            if !current.instruction_sources.available {
+                drop(current);
+                self.publication.write().await.instruction_sources.available = true;
             }
             return Ok(Some(count));
         }
@@ -2535,49 +2494,24 @@ impl SkillStore {
             })
             .map(|entry| entry.id.clone())
             .collect();
-        let publication_definition_bytes = resolved_skills
+        let mut charge = SnapshotCharge::new(
+            resolved_skills.values().chain(resolved_workflows.values()),
+            resolved_resources
+                .values()
+                .chain(resolved_workflow_resources.values()),
+        );
+        let publication_bytes = charge
+            .resources
             .values()
-            .chain(resolved_workflows.values())
-            .map(|skill| {
-                serde_json::to_vec(skill)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0)
-            })
-            .sum::<usize>();
-        let mut publication_resources = HashMap::<usize, usize>::new();
-        for snapshot in resolved_resources
-            .values()
-            .chain(resolved_workflow_resources.values())
-        {
-            for bytes in snapshot.values() {
-                publication_resources
-                    .entry(Arc::as_ptr(bytes) as usize)
-                    .or_insert(bytes.len());
-            }
-        }
-        let publication_resources = publication_resources.into_iter().collect::<Vec<_>>();
-        let publication_bytes = publication_resources
-            .iter()
-            .fold(publication_definition_bytes, |total, (_, bytes)| {
-                total.saturating_add(*bytes)
-            });
-        // Acquire every async publication guard before changing the synchronous
-        // shared budget. After `replace_publication` succeeds there are no await
-        // points until all correlated maps and the revision are committed.
-        let _snapshot_guard = self.snapshot_publish_lock.write().await;
-        let mut skills_guard = self.skills.write().await;
-        let mut roots_guard = self.skill_roots.write().await;
-        let mut resources_guard = self.skill_resources.write().await;
-        let mut skill_catalog_guard = self.skill_catalog.write().await;
-        let mut sources_guard = self.instruction_sources.write().await;
-        let mut workflows_guard = self.workflow_definitions.write().await;
-        let mut workflow_roots_guard = self.workflow_roots.write().await;
-        let mut workflow_resources_guard = self.workflow_resources.write().await;
-        let mut catalog_guard = self.catalog.write().await;
+            .copied()
+            .fold(charge.definition_bytes, usize::saturating_add);
+        // No await may separate a successful budget replacement from
+        // committing the generation.
+        drop(current);
+        let mut published = self.publication.write().await;
         while let Err(error) = self.retained_budget.replace_publication(
             self.store_token,
-            publication_definition_bytes,
-            &publication_resources,
+            &mut charge,
             self.snapshot_limits.max_retained_bytes,
         ) {
             let Some(owner) = scope_owner else {
@@ -2592,43 +2526,40 @@ impl SkillStore {
                 return Err(error);
             }
         }
-        *skills_guard = resolved_skills;
-        *roots_guard = resolved_roots;
-        *resources_guard = resolved_resources;
-        *skill_catalog_guard = SkillCatalogPublication {
-            snapshot: next_skill_catalog.clone(),
-            quality: Arc::new(skill_quality),
-            legacy_resource_fallbacks,
-            _instruction_revisions: instruction_revisions,
-        };
-        *sources_guard = InstructionSourcePublication {
+        published.skills = resolved_skills;
+        published.skill_roots = resolved_roots;
+        published.skill_resources = resolved_resources;
+        published.instruction_sources = InstructionSourcePublication {
             bindings: resolved_sources,
             available: true,
         };
-        *workflows_guard = resolved_workflows;
-        *workflow_roots_guard = resolved_workflow_roots;
-        *workflow_resources_guard = resolved_workflow_resources;
-        *catalog_guard = WorkflowCatalogPublication {
-            snapshot: next_catalog.clone(),
-            executable_ids,
-        };
-        drop(catalog_guard);
-        drop(workflow_resources_guard);
-        drop(workflow_roots_guard);
-        drop(workflows_guard);
-        drop(skill_catalog_guard);
-        drop(sources_guard);
-        drop(resources_guard);
-        drop(roots_guard);
-        drop(skills_guard);
-        drop(_snapshot_guard);
+        published.workflow_definitions = resolved_workflows;
+        published.workflow_roots = resolved_workflow_roots;
+        published.workflow_resources = resolved_workflow_resources;
+        let previous_skill_catalog = std::mem::replace(
+            &mut published.skill_catalog,
+            SkillCatalogPublication {
+                snapshot: next_skill_catalog.clone(),
+                quality: Arc::new(skill_quality),
+                legacy_resource_fallbacks,
+                _instruction_revisions: instruction_revisions,
+            },
+        );
+        let previous_catalog = std::mem::replace(
+            &mut published.catalog,
+            WorkflowCatalogPublication {
+                snapshot: next_catalog.clone(),
+                executable_ids,
+            },
+        );
+        drop(published);
         self.publish_catalog_events(
             &previous_skill_catalog.snapshot,
             &next_skill_catalog,
             &skill_definition_changed,
         );
         self.publish_catalog_events(
-            &previous_catalog,
+            &previous_catalog.snapshot,
             &next_catalog,
             &workflow_definition_changed,
         );
@@ -2706,20 +2637,14 @@ impl SkillStore {
                 match self {
                     Self::Valid(record)
                         if record.skill.metadata.as_ref().is_some_and(|metadata| {
-                            metadata
-                                .get("legacy_import")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
+                            metadata.bool_field("legacy_import") == Some(true)
                         }) =>
                     {
                         1
                     }
                     Self::Valid(record)
                         if record.skill.metadata.as_ref().is_some_and(|metadata| {
-                            metadata
-                                .get("legacy_adapter")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
+                            metadata.bool_field("legacy_adapter") == Some(true)
                         }) =>
                     {
                         2
@@ -2961,14 +2886,10 @@ impl SkillStore {
             .acquire()
             .await
             .expect("static Skill probe semaphore");
-        let publication = store.snapshot_publish_lock.clone().read_owned().await;
-        let skill_catalog = store.skill_catalog.read().await;
-        let catalog = &skill_catalog.snapshot;
-        let definitions = store.skills.read().await;
-        let bindings = store.instruction_sources.read().await;
-        let resources = store.skill_resources.read().await;
+        let publication = store.publication.clone().read_owned().await;
+        let catalog = &publication.skill_catalog.snapshot;
+        let revision = catalog.revision;
         let mut metadata = Vec::new();
-        let mut probes = HashMap::new();
         for entry in &catalog.entries {
             if !entry.winner
                 || entry.kind != WorkflowKind::Instruction
@@ -2977,14 +2898,12 @@ impl SkillStore {
             {
                 continue;
             }
-            let (Some(binding), Some(definition), Some(auxiliary)) = (
-                bindings.get(&entry.id),
-                definitions.get(&entry.id),
-                resources.get(&entry.id),
+            let (Some((binding, _)), Some(definition)) = (
+                publication.source(&entry.id),
+                publication.skills.get(&entry.id),
             ) else {
                 continue;
             };
-            probes.insert(entry.id.clone(), (binding.clone(), auxiliary.clone()));
             metadata.push(crate::progressive::SkillCatalogMetadata {
                 package: entry.id.clone(),
                 name: entry.name.clone(),
@@ -3000,23 +2919,23 @@ impl SkillStore {
             });
         }
         let sources = ProgressiveSources {
-            packages: probes,
+            publication,
             budget: store.retained_budget.clone(),
             limit: store.snapshot_limits.max_file_bytes,
-            _publication: publication,
         };
         let token = store.store_token;
-        let revision = catalog.revision;
         let access = access.clone();
         #[cfg(test)]
         let hook = store.projection_hook.clone();
-        drop((definitions, bindings, resources, skill_catalog));
         // The blocking job owns the same publication through the last raw probe.
         // Cancellation of the async caller cannot release its authority or charges early.
         tokio::task::spawn_blocking(move || {
             let _worker = worker;
             for entry in &metadata {
-                let (binding, auxiliary) = &sources.packages[&entry.package];
+                let (binding, auxiliary) = sources
+                    .publication
+                    .source(&entry.package)
+                    .expect("projected source binding");
                 binding
                     .validate_charged(
                         &sources.budget.sources,
@@ -3024,9 +2943,7 @@ impl SkillStore {
                         sources.limit,
                         &sources.budget.selected,
                     )
-                    .map_err(|error| {
-                        SkillError::Validation(format!("Skill source is unavailable: {error}"))
-                    })?;
+                    .map_err_context("Skill source is unavailable", SkillError::Validation)?;
             }
             #[cfg(test)]
             if let Some(hook) = hook.lock().unwrap().take() {
@@ -3037,7 +2954,7 @@ impl SkillStore {
             project(&snapshot, &metadata, &sources)
         })
         .await
-        .map_err(|error| SkillError::Storage(error.to_string()))?
+        .map_err_text(SkillError::Storage)?
     }
 
     /// Trusted-host foundation: current eligibility/publication must agree with
@@ -3113,8 +3030,8 @@ impl SkillStore {
                     SkillError::Validation("selected Skill is not currently eligible".into())
                 })?;
             let (binding, auxiliary) = sources
-                .packages
-                .get(&package)
+                .publication
+                .source(&package)
                 .expect("projected source binding");
             let published = if resource == "SKILL.md" {
                 None
@@ -3138,7 +3055,7 @@ impl SkillStore {
                         &sources.budget.selected,
                         materialize,
                     )
-                    .map_err(|error| SkillError::Validation(error.to_string()))
+                    .map_err_text(SkillError::Validation)
             };
             let (identity, buffer) = read()?;
             binding
@@ -3148,7 +3065,7 @@ impl SkillStore {
                     sources.limit,
                     &sources.budget.selected,
                 )
-                .map_err(|error| SkillError::Validation(error.to_string()))?;
+                .map_err_text(SkillError::Validation)?;
             let (current, _) = binding
                 .selected(
                     &sources.budget.sources,
@@ -3158,7 +3075,7 @@ impl SkillStore {
                     &sources.budget.selected,
                     false,
                 )
-                .map_err(|error| SkillError::Validation(error.to_string()))?;
+                .map_err_text(SkillError::Validation)?;
             if current != identity {
                 return Err(SkillError::Validation(
                     "selected resource changed during read".into(),
@@ -3207,21 +3124,18 @@ impl SkillStore {
 
     /// Return the current immutable metadata-only catalog snapshot.
     pub async fn workflow_catalog_snapshot(&self) -> WorkflowCatalogSnapshot {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        self.catalog.read().await.snapshot.clone()
+        self.publication.read().await.catalog.snapshot.clone()
     }
 
     /// Return the current catalog entries with a pinned execution definition.
     pub async fn executable_workflow_catalog_snapshot(&self) -> WorkflowCatalogSnapshot {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        self.catalog.read().await.executable_snapshot()
+        self.publication.read().await.catalog.executable_snapshot()
     }
 
     /// Return Skill activation metadata from the same publication machinery as
     /// the public Workflow catalog, but from its independent namespace.
     pub async fn skill_catalog_snapshot(&self) -> WorkflowCatalogSnapshot {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        self.skill_catalog.read().await.snapshot.clone()
+        self.publication.read().await.skill_catalog.snapshot.clone()
     }
 
     #[cfg(test)]
@@ -3236,8 +3150,8 @@ impl SkillStore {
 
     #[cfg(test)]
     pub(crate) async fn source_bindings(&self) -> HashMap<SkillId, SourceBinding> {
-        let _guard = self.snapshot_publish_lock.read().await;
-        let sources = self.instruction_sources.read().await;
+        let publication = self.publication.read().await;
+        let sources = &publication.instruction_sources;
         if sources.available {
             sources.bindings.clone()
         } else {
@@ -3269,20 +3183,20 @@ impl SkillStore {
     pub async fn command_catalog_snapshots(
         &self,
     ) -> (WorkflowCatalogSnapshot, WorkflowCatalogSnapshot) {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
+        let publication = self.publication.read().await;
         (
-            self.skill_catalog.read().await.snapshot.clone(),
-            self.catalog.read().await.snapshot.clone(),
+            publication.skill_catalog.snapshot.clone(),
+            publication.catalog.snapshot.clone(),
         )
     }
 
     pub(crate) async fn discovery_catalog_snapshots(
         &self,
     ) -> (WorkflowCatalogSnapshot, WorkflowCatalogSnapshot) {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
+        let publication = self.publication.read().await;
         (
-            self.skill_catalog.read().await.snapshot.clone(),
-            self.catalog.read().await.executable_snapshot(),
+            publication.skill_catalog.snapshot.clone(),
+            publication.catalog.executable_snapshot(),
         )
     }
 
@@ -3299,10 +3213,9 @@ impl SkillStore {
                 "Failed to reload workflows before bundle pin; using LKG publication: {error}"
             );
         }
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let publication = self.catalog.read().await;
-        let catalog = &publication.snapshot;
-        let resources = self.workflow_resources.read().await;
+        let publication = self.publication.read().await;
+        let catalog = &publication.catalog.snapshot;
+        let resources = &publication.workflow_resources;
         let mut definitions = BTreeMap::new();
         for entry in catalog
             .entries
@@ -3371,18 +3284,12 @@ impl SkillStore {
         })
     }
 
-    /// Return definitions, roots, immutable resource bytes, and metadata from one
-    /// validated publication. Callers that create an activation must pin directly
-    /// from this tuple rather than resolving any component from the live store again.
-    pub(crate) async fn activation_source_for_mode(
+    /// Select and pin against one validated generation. Use the last valid
+    /// publication on reload failure only for policy-aware selection.
+    pub(super) async fn activation_source_for_mode(
         &self,
         mode_override: Option<&str>,
-    ) -> SkillResult<(
-        Vec<SkillDefinition>,
-        HashMap<SkillId, PathBuf>,
-        HashMap<SkillId, SkillResourceSnapshot>,
-        WorkflowCatalogSnapshot,
-    )> {
+    ) -> SkillResult<tokio::sync::OwnedRwLockReadGuard<SkillSnapshot>> {
         let mode_store = self.skill_store_for_mode(mode_override).await?;
         let store = mode_store.as_deref().unwrap_or(self);
         if let Err(error) = store.refresh_current().await {
@@ -3392,28 +3299,7 @@ impl SkillStore {
             );
         }
 
-        let _snapshot_guard = store.snapshot_publish_lock.read().await;
-        let mut skills = store
-            .skills
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        skills.sort_by_key(|skill| skill.name.clone());
-        let roots = store.skill_roots.read().await.clone();
-        let resources = store.skill_resources.read().await.clone();
-        let skill_catalog = store.skill_catalog.read().await;
-        let mut catalog = skill_catalog.snapshot.clone();
-        for entry in &mut catalog.entries {
-            // Keep the live resource diagnostic separate from the previously
-            // admitted identity stored in a restorable legacy activation.
-            if skill_catalog.legacy_resource_fallbacks.contains(&entry.id) {
-                entry.status = WorkflowStatus::Valid;
-                entry.last_error = None;
-            }
-        }
-        Ok((skills, roots, resources, catalog))
+        Ok(store.publication.clone().read_owned().await)
     }
 
     /// Return prompt-visible skills and their catalog metadata from one validated snapshot.
@@ -3421,17 +3307,24 @@ impl SkillStore {
         &self,
         mode_override: Option<&str>,
     ) -> SkillResult<(Vec<SkillDefinition>, WorkflowCatalogSnapshot)> {
-        let (skills, _, _, catalog) = self.activation_source_for_mode(mode_override).await?;
-        Ok((skills, catalog))
+        Ok(self
+            .activation_source_for_mode(mode_override)
+            .await?
+            .candidates())
     }
 
     async fn retain_activation(
         &self,
         activation_id: &str,
-        definition_bytes: usize,
-        retained_resources: HashMap<usize, usize>,
         activation: PinnedSkillActivation,
     ) -> SkillResult<SkillActivationDescriptor> {
+        let charge = SnapshotCharge::new(
+            activation
+                .skills
+                .values()
+                .map(|skill| skill.definition.as_ref()),
+            activation.skills.values().map(|skill| &skill.resources),
+        );
         let descriptor = activation.descriptor();
         let mut activations = self.pinned_activations.write().await;
         if !activations.by_id.contains_key(activation_id)
@@ -3443,8 +3336,7 @@ impl SkillStore {
         }
         self.retained_budget.replace(
             activation_id,
-            definition_bytes,
-            retained_resources.into_iter().collect(),
+            charge,
             self.snapshot_limits.max_retained_bytes,
         )?;
         activations
@@ -3453,13 +3345,12 @@ impl SkillStore {
         Ok(descriptor)
     }
 
-    pub(crate) async fn pin_activation_from_source(
+    pub(super) async fn pin_activation_from_source(
         &self,
         activation_id: &str,
         mode_override: Option<&str>,
         selected_skills: &[SkillDefinition],
-        roots: &HashMap<SkillId, PathBuf>,
-        resources: &HashMap<SkillId, SkillResourceSnapshot>,
+        source: tokio::sync::OwnedRwLockReadGuard<SkillSnapshot>,
         catalog: &WorkflowCatalogSnapshot,
     ) -> SkillResult<SkillActivationDescriptor> {
         let catalog_entries = catalog
@@ -3468,32 +3359,14 @@ impl SkillStore {
             .map(|entry| (entry.id.as_str(), entry))
             .collect::<HashMap<_, _>>();
         let mut pinned_skills = HashMap::with_capacity(selected_skills.len());
-        let mut definition_bytes = 0usize;
-        let mut retained_resources = HashMap::<usize, usize>::new();
         for skill in selected_skills {
-            let root = roots
-                .get(&skill.id)
-                .cloned()
-                .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?;
-            let resource_snapshot = resources
-                .get(&skill.id)
-                .cloned()
-                .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?;
+            let root = lookup(&source.skill_roots, &skill.id)?;
+            let resource_snapshot = lookup(&source.skill_resources, &skill.id)?;
             let catalog_entry = (*catalog_entries
                 .get(skill.id.as_str())
                 .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?)
             .clone();
             let revision = catalog_entry.revision;
-            definition_bytes = definition_bytes.saturating_add(
-                serde_json::to_vec(skill)
-                    .map(|serialized| serialized.len())
-                    .unwrap_or(0),
-            );
-            for bytes in resource_snapshot.values() {
-                retained_resources
-                    .entry(Arc::as_ptr(bytes) as usize)
-                    .or_insert(bytes.len());
-            }
             pinned_skills.insert(
                 skill.id.clone(),
                 PinnedSkillDefinition {
@@ -3505,11 +3378,9 @@ impl SkillStore {
                 },
             );
         }
-
+        drop(source);
         self.retain_activation(
             activation_id,
-            definition_bytes,
-            retained_resources,
             PinnedSkillActivation {
                 catalog_revision: catalog.revision,
                 selected_skill_mode: self.effective_mode(mode_override),
@@ -3532,8 +3403,7 @@ impl SkillStore {
         if let Some(descriptor) = self.activation_descriptor(activation_id).await {
             let requested = selected_skill_ids
                 .iter()
-                .map(|id| id.trim())
-                .filter(|id| !id.is_empty())
+                .filter_map(|id| bamboo_domain::trim_nonempty(id))
                 .collect::<HashSet<_>>();
             let pinned = descriptor
                 .skill_revisions
@@ -3546,12 +3416,11 @@ impl SkillStore {
                 return Ok(descriptor);
             }
         }
-        let (skills, roots, resources, catalog) =
-            self.activation_source_for_mode(mode_override).await?;
+        let source = self.activation_source_for_mode(mode_override).await?;
+        let (skills, catalog) = source.candidates();
         let selected = selected_skill_ids
             .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
+            .filter_map(|id| bamboo_domain::trim_nonempty(id))
             .collect::<HashSet<_>>();
         let selected_skills = skills
             .into_iter()
@@ -3569,8 +3438,7 @@ impl SkillStore {
             activation_id,
             mode_override,
             &selected_skills,
-            &roots,
-            &resources,
+            source,
             &catalog,
         )
         .await
@@ -3591,13 +3459,27 @@ impl SkillStore {
     ) -> Option<(Vec<SkillDefinition>, SkillActivationDescriptor)> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        let mut skills = activation
-            .skills
-            .values()
-            .map(|skill| skill.definition.as_ref().clone())
-            .collect::<Vec<_>>();
-        skills.sort_by(|left, right| left.id.cmp(&right.id));
-        Some((skills, activation.descriptor()))
+        Some((activation.definitions(), activation.descriptor()))
+    }
+
+    pub(super) async fn pinned_selection(
+        &self,
+        activation_id: &str,
+    ) -> Option<crate::SkillActivationSelection> {
+        // All parts must come from the same pin, even when an id is reused.
+        let activations = self.pinned_activations.read().await;
+        let activation = activations.by_id.get(activation_id)?;
+        let skills = activation.definitions();
+        let descriptor = activation.descriptor();
+        Some(crate::SkillActivationSelection {
+            catalog_diagnostic: crate::WorkflowCatalogDiagnostic::pinned(
+                &skills,
+                descriptor.skill_revisions.len(),
+            ),
+            catalog_entries: activation.catalog_entries(),
+            skills,
+            descriptor,
+        })
     }
 
     pub async fn pinned_activation_catalog_entries(
@@ -3740,20 +3622,8 @@ impl SkillStore {
                     .map_err(SkillError::Validation)?;
             }
         }
-        let mut definition_bytes = 0usize;
-        let mut retained_resources = HashMap::<usize, usize>::new();
         let mut pinned_skills = HashMap::with_capacity(snapshot.skills.len());
         for (id, entry) in snapshot.skills {
-            if id != entry.definition.id {
-                return Err(SkillError::Validation(
-                    "persisted workflow activation identity mismatch".to_string(),
-                ));
-            }
-            definition_bytes = definition_bytes.saturating_add(
-                serde_json::to_vec(&entry.definition)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0),
-            );
             let resources: SkillResourceSnapshot = Arc::new(
                 entry
                     .resources
@@ -3761,11 +3631,6 @@ impl SkillStore {
                     .map(|(path, bytes)| (path, Arc::new(bytes)))
                     .collect(),
             );
-            for bytes in resources.values() {
-                retained_resources
-                    .entry(Arc::as_ptr(bytes) as usize)
-                    .or_insert(bytes.len());
-            }
             pinned_skills.insert(
                 id,
                 PinnedSkillDefinition {
@@ -3782,8 +3647,6 @@ impl SkillStore {
 
         self.retain_activation(
             activation_id,
-            definition_bytes,
-            retained_resources,
             PinnedSkillActivation {
                 catalog_revision: snapshot.catalog_revision,
                 selected_skill_mode: snapshot.selected_skill_mode,
@@ -3886,14 +3749,14 @@ impl SkillStore {
     /// mode descendants too, without reopening deleted or unmounted resources.
     pub async fn release_activation_across_cached_scopes(&self, activation_id: &str) {
         self.release_activation(activation_id).await;
-        let mut pending = self.cached_dependent_stores().await;
+        let mut pending = self.cached_stores(true).await;
         let mut visited = HashSet::from([self.store_token]);
         while let Some(store) = pending.pop() {
             if !visited.insert(store.store_token) {
                 continue;
             }
             store.release_activation(activation_id).await;
-            pending.extend(store.cached_dependent_stores().await);
+            pending.extend(store.cached_stores(true).await);
         }
     }
 
@@ -3974,7 +3837,7 @@ impl SkillStore {
     async fn skill_store_for_mode(
         &self,
         mode_override: Option<&str>,
-    ) -> SkillResult<Option<std::sync::Arc<SkillStore>>> {
+    ) -> SkillResult<Option<SharedSkillStore>> {
         let Some(mode) = self.effective_mode(mode_override) else {
             return Ok(None);
         };
@@ -3985,19 +3848,13 @@ impl SkillStore {
             return Ok(Some(store));
         }
         let _admission = self.retained_budget.scoped_admission.write().await;
-        {
-            let mut scoped = self.scoped_stores.write().await;
-            let stores = &mut scoped.modes;
-            if let Some(store) = stores.get(&mode) {
-                return Ok(Some(store.clone()));
-            }
-            while stores.len() >= MAX_CACHED_MODE_STORES {
-                if !reclaim_idle_store(stores, CachePressure::Slots) {
-                    return Err(SkillError::Storage(format!(
-                        "cached workflow mode store capacity ({MAX_CACHED_MODE_STORES}) reached"
-                    )));
-                }
-            }
+        if let Some(store) = reserve_scoped_slot(
+            &mut self.scoped_stores.write().await.modes,
+            &mode,
+            MAX_CACHED_MODE_STORES,
+            "workflow mode",
+        )? {
+            return Ok(Some(store));
         }
         let store = self.new_scoped_store(
             SkillStoreConfig {
@@ -4080,7 +3937,7 @@ impl SkillStore {
     pub async fn skill_store_for_workspace(
         &self,
         workspace: &Path,
-    ) -> SkillResult<std::sync::Arc<SkillStore>> {
+    ) -> SkillResult<Arc<SkillStore>> {
         let requested_workspace = workspace.to_path_buf();
         // Keep the server-owned path as an alias. Once an activation has pinned
         // immutable bytes, deleting the workspace must not make its store
@@ -4160,44 +4017,34 @@ impl SkillStore {
         project_id: &bamboo_domain::ProjectId,
         project_home: &Path,
         workspace: Option<&Path>,
-    ) -> SkillResult<std::sync::Arc<SkillStore>> {
+    ) -> SkillResult<Arc<SkillStore>> {
         let project_home = tokio::fs::canonicalize(project_home).await?;
         let workspace = match workspace {
             Some(workspace) => Some(tokio::fs::canonicalize(workspace).await?),
             None => None,
         };
-        let key = (
-            project_id.to_string(),
-            project_home.clone(),
-            workspace.clone(),
-        );
+        let key = (project_id.to_string(), project_home, workspace);
         if let Some(store) = self.scoped_stores.read().await.projects.get(&key).cloned() {
             return Ok(store);
         }
 
         let _admission = self.retained_budget.scoped_admission.write().await;
-        {
-            let mut scoped = self.scoped_stores.write().await;
-            let stores = &mut scoped.projects;
-            if let Some(store) = stores.get(&key) {
-                return Ok(store.clone());
-            }
-            while stores.len() >= MAX_CACHED_WORKSPACE_STORES {
-                if !reclaim_idle_store(stores, CachePressure::Slots) {
-                    return Err(SkillError::Storage(format!(
-                        "cached Project/workspace store capacity ({MAX_CACHED_WORKSPACE_STORES}) reached"
-                    )));
-                }
-            }
+        if let Some(store) = reserve_scoped_slot(
+            &mut self.scoped_stores.write().await.projects,
+            &key,
+            MAX_CACHED_WORKSPACE_STORES,
+            "Project/workspace",
+        )? {
+            return Ok(store);
         }
-
+        let (_, project_home, workspace) = &key;
         let store = self.new_scoped_store(
             SkillStoreConfig {
                 skills_dir: self.config.skills_dir.clone(),
                 project_dir: None,
                 active_mode: self.config.active_mode.clone(),
             },
-            Some(project_home),
+            Some(project_home.clone()),
             workspace.clone(),
         );
         self.load_scoped_store(&store).await?;
@@ -4219,24 +4066,17 @@ impl SkillStore {
         Ok(store)
     }
 
-    pub(crate) async fn cached_workspace_stores(&self) -> Vec<std::sync::Arc<SkillStore>> {
-        let scoped = self.scoped_stores.read().await;
-        let mut seen = HashSet::new();
-        scoped
-            .workspaces
-            .values()
-            .chain(scoped.projects.values())
-            .filter(|store| seen.insert(store.store_token))
-            .cloned()
-            .collect()
+    pub(crate) async fn cached_workspace_stores(&self) -> Vec<SharedSkillStore> {
+        self.cached_stores(false).await
     }
 
-    async fn cached_dependent_stores(&self) -> Vec<std::sync::Arc<SkillStore>> {
+    async fn cached_stores(&self, include_modes: bool) -> Vec<SharedSkillStore> {
         let scoped = self.scoped_stores.read().await;
         let mut seen = HashSet::new();
         scoped
             .modes
             .values()
+            .filter(|_| include_modes)
             .chain(scoped.workspaces.values())
             .chain(scoped.projects.values())
             .filter(|store| seen.insert(store.store_token))
@@ -4251,14 +4091,14 @@ impl SkillStore {
     /// a registration window in which the event can be lost entirely.
     pub async fn reload_global_workflow_views(&self) -> SkillResult<()> {
         self.reload().await?;
-        let mut pending = self.cached_dependent_stores().await;
+        let mut pending = self.cached_stores(true).await;
         let mut visited = HashSet::new();
         while let Some(store) = pending.pop() {
             if !visited.insert(store.store_token) {
                 continue;
             }
             store.reload().await?;
-            pending.extend(store.cached_dependent_stores().await);
+            pending.extend(store.cached_stores(true).await);
         }
         Ok(())
     }
@@ -4318,7 +4158,7 @@ impl SkillStore {
     /// native watcher is registered. Event filtering remains purely lexical.
     fn catalog_watch_plan(&self) -> CatalogWatchPlan {
         let mut raw_roots: BTreeSet<PathBuf> = self
-            .discovery_dirs_for_mode(None)
+            .discovery_dirs()
             .into_iter()
             .map(|source| source.dir)
             .collect();
@@ -4484,7 +4324,7 @@ impl SkillStore {
     /// bounded queue, coalesce to a trailing-edge batch, and only then undergo
     /// lexical filtering. Queue overflow marks the batch dirty and forces a
     /// conservative full reload rather than losing a relevant change.
-    pub fn start_live_reload(self: &std::sync::Arc<Self>) {
+    pub fn start_live_reload(self: &Arc<Self>) {
         if self.watcher_started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -4848,12 +4688,10 @@ impl SkillStore {
     }
 
     async fn migrate_before_reload(&self) {
-        let workflows_dir = self
-            .config
-            .skills_dir
-            .parent()
-            .map(|parent| parent.join("workflows"))
-            .unwrap_or_else(|| PathBuf::from("workflows"));
+        let workflows_dir = self.config.skills_dir.parent().map_or_else(
+            || PathBuf::from("workflows"),
+            |parent| parent.join("workflows"),
+        );
         for diagnostic in
             crate::legacy::migrate_legacy_yaml_workflows(&workflows_dir, &self.config.skills_dir)
                 .await
@@ -4919,9 +4757,20 @@ impl SkillStore {
         filter: Option<SkillFilter>,
         refresh: bool,
     ) -> Vec<SkillDefinition> {
-        self.skills_and_catalog_snapshot(filter, refresh).await.0
+        self.list_snapshot(refresh).await.list(filter)
     }
 
+    async fn list_snapshot(
+        &self,
+        refresh: bool,
+    ) -> tokio::sync::RwLockReadGuard<'_, SkillSnapshot> {
+        if refresh {
+            if let Err(e) = self.refresh_current().await {
+                tracing::warn!("Failed to reload skills: {}", e);
+            }
+        }
+        self.publication.read().await
+    }
     /// Clone the visible Skills and their activation policy catalog while
     /// holding one publication read lock. API callers can therefore never
     /// combine generation N definitions with generation N+1 identity data.
@@ -4946,31 +4795,11 @@ impl SkillStore {
         WorkflowCatalogSnapshot,
         Arc<HashMap<SkillId, SkillQuality>>,
     ) {
-        // Optionally reload from disk to pick up new/updated skills
-        if refresh {
-            if let Err(e) = self.refresh_current().await {
-                tracing::warn!("Failed to reload skills: {}", e);
-            }
-        }
-
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let skills = self.skills.read().await;
-        let publication = self.skill_catalog.read().await;
-
-        let mut result: Vec<SkillDefinition> = skills
-            .values()
-            .filter(|skill| match &filter {
-                Some(active_filter) => active_filter.matches(skill),
-                None => true,
-            })
-            .cloned()
-            .collect();
-
-        result.sort_by_key(|s| s.name.clone());
+        let publication = self.list_snapshot(refresh).await;
         (
-            result,
-            publication.snapshot.clone(),
-            publication.quality.clone(),
+            publication.list(filter),
+            publication.skill_catalog.snapshot.clone(),
+            publication.skill_catalog.quality.clone(),
         )
     }
 
@@ -4980,28 +4809,17 @@ impl SkillStore {
         filter: Option<SkillFilter>,
         mode_override: Option<&str>,
     ) -> Vec<SkillDefinition> {
-        let (skills, _) = match self.resolve_skills_maps_for_mode(mode_override).await {
-            Ok(maps) => maps,
+        match self.mode_snapshot(mode_override, true).await {
+            Ok(publication) => publication.list(filter),
             Err(error) => {
                 tracing::warn!(
                     "Failed to resolve skills for mode {:?}: {}",
                     mode_override,
                     error
                 );
-                return Vec::new();
+                Vec::new()
             }
-        };
-
-        let mut result: Vec<SkillDefinition> = skills
-            .values()
-            .filter(|skill| match &filter {
-                Some(active_filter) => active_filter.matches(skill),
-                None => true,
-            })
-            .cloned()
-            .collect();
-        result.sort_by_key(|s| s.name.clone());
-        result
+        }
     }
 
     /// Get a single skill by its ID.
@@ -5027,12 +4845,7 @@ impl SkillStore {
     /// println!("Description: {}", skill.description);
     /// ```
     pub async fn get_skill(&self, id: &str) -> SkillResult<SkillDefinition> {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let skills = self.skills.read().await;
-        skills
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(&self.publication.read().await.skills, id)
     }
 
     /// Get a skill by id with an optional mode override.
@@ -5041,15 +4854,7 @@ impl SkillStore {
         id: &str,
         mode_override: Option<&str>,
     ) -> SkillResult<SkillDefinition> {
-        if mode_override.is_none() {
-            return self.get_skill(id).await;
-        }
-
-        let (skills, _) = self.resolve_skills_maps_for_mode(mode_override).await?;
-        skills
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(&self.mode_snapshot(mode_override, false).await?.skills, id)
     }
 
     /// Resolve the definition and resource root from one snapshot generation.
@@ -5058,65 +4863,30 @@ impl SkillStore {
         id: &str,
         mode_override: Option<&str>,
     ) -> SkillResult<(SkillDefinition, PathBuf)> {
-        if mode_override.is_some() {
-            let (skills, roots) = self.resolve_skills_maps_for_mode(mode_override).await?;
-            let skill = skills
-                .get(id)
-                .cloned()
-                .ok_or_else(|| SkillError::NotFound(id.to_string()))?;
-            let root = roots
-                .get(id)
-                .cloned()
-                .ok_or_else(|| SkillError::NotFound(id.to_string()))?;
-            return Ok((skill, root));
-        }
-
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let skill = self
-            .skills
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))?;
-        let root = self
-            .skill_roots
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))?;
-        Ok((skill, root))
+        let publication = self.mode_snapshot(mode_override, false).await?;
+        Ok((
+            lookup(&publication.skills, id)?,
+            lookup(&publication.skill_roots, id)?,
+        ))
     }
 
     /// Get the root directory path for a loaded skill.
     pub async fn get_skill_root(&self, id: &str) -> SkillResult<PathBuf> {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let roots = self.skill_roots.read().await;
-        roots
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(&self.publication.read().await.skill_roots, id)
     }
 
     /// Get the immutable publication root for a Workflow identity. Legacy
     /// markdown adapters use the source file itself as this root.
     pub async fn get_workflow_root(&self, id: &str) -> SkillResult<PathBuf> {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        self.workflow_roots
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(&self.publication.read().await.workflow_roots, id)
     }
 
     /// Resolve only a source-backed legacy Workflow command. Historical
     /// auto-imports and orchestration definitions intentionally have no
     /// command-palette content endpoint.
     pub async fn get_legacy_workflow_source(&self, id: &str) -> SkillResult<PathBuf> {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let catalog = self.catalog.read().await;
+        let publication = self.publication.read().await;
+        let catalog = &publication.catalog;
         let selectable = catalog.snapshot.entries.iter().any(|entry| {
             entry.id == id
                 && entry.winner
@@ -5127,12 +4897,7 @@ impl SkillStore {
         if !selectable {
             return Err(SkillError::NotFound(id.to_string()));
         }
-        self.workflow_roots
-            .read()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(&publication.workflow_roots, id)
     }
 
     /// Get the root directory path for a loaded skill with an optional mode override.
@@ -5141,15 +4906,10 @@ impl SkillStore {
         id: &str,
         mode_override: Option<&str>,
     ) -> SkillResult<PathBuf> {
-        if mode_override.is_none() {
-            return self.get_skill_root(id).await;
-        }
-
-        let (_, roots) = self.resolve_skills_maps_for_mode(mode_override).await?;
-        roots
-            .get(id)
-            .cloned()
-            .ok_or_else(|| SkillError::NotFound(id.to_string()))
+        lookup(
+            &self.mode_snapshot(mode_override, false).await?.skill_roots,
+            id,
+        )
     }
 
     fn read_only_error() -> SkillError {
@@ -5260,10 +5020,7 @@ impl SkillStore {
     /// println!("Total skills: {}", skills.len());
     /// ```
     pub async fn get_all_skills(&self) -> Vec<SkillDefinition> {
-        let _snapshot_guard = self.snapshot_publish_lock.read().await;
-        let mut skills: Vec<SkillDefinition> = self.skills.read().await.values().cloned().collect();
-        skills.sort_by_key(|s| s.name.clone());
-        skills
+        self.publication.read().await.list(None)
     }
 
     /// Get the path to the skills directory.
@@ -5308,7 +5065,8 @@ impl SkillStore {
     /// let all_markdown = store.export_to_markdown(None).await?;
     /// ```
     pub async fn export_to_markdown(&self, skill_ids: Option<Vec<String>>) -> SkillResult<String> {
-        let skills = self.skills.read().await;
+        let publication = self.publication.read().await;
+        let skills = &publication.skills;
 
         let selected_skills: Vec<&SkillDefinition> = match skill_ids {
             Some(ids) => ids.iter().filter_map(|id| skills.get(id)).collect(),
@@ -6460,9 +6218,10 @@ Use this skill for testing.
             .all(|entry| entry.id != "mode-catalog"));
         assert_eq!(
             mode_store
-                .workflow_definitions
+                .publication
                 .read()
                 .await
+                .workflow_definitions
                 .get("mode-catalog")
                 .expect("initial workflow")
                 .prompt,
@@ -6489,9 +6248,10 @@ Use this skill for testing.
             .expect("invalid reload is isolated");
         assert_eq!(
             mode_store
-                .workflow_definitions
+                .publication
                 .read()
                 .await
+                .workflow_definitions
                 .get("mode-catalog")
                 .expect("workflow LKG")
                 .prompt,
@@ -6508,9 +6268,10 @@ Use this skill for testing.
         mode_store.reload().await.expect("recovered workflow");
         assert_eq!(
             mode_store
-                .workflow_definitions
+                .publication
                 .read()
                 .await
+                .workflow_definitions
                 .get("mode-catalog")
                 .expect("recovered workflow")
                 .prompt,
@@ -6670,9 +6431,10 @@ Use this skill for testing.
         assert_eq!(invalid.version, "2");
         assert!(store.get_skill("orchestrate").await.is_err());
         let active = store
-            .workflow_definitions
+            .publication
             .read()
             .await
+            .workflow_definitions
             .get("orchestrate")
             .cloned()
             .expect("workflow LKG active");
@@ -6848,7 +6610,7 @@ Use this skill for testing.
             (1, "Original description")
         );
         assert_eq!(
-            store.workflow_resources.read().await[ID]["workflow.yaml"].as_slice(),
+            store.publication.read().await.workflow_resources[ID]["workflow.yaml"].as_slice(),
             orchestration_yaml(ID, 1).as_bytes()
         );
         assert!(catalog.entries.iter().any(|entry| {
@@ -7901,9 +7663,10 @@ Use this skill for testing.
             deny_all: false,
         };
         let resources = store
-            .skill_resources
+            .publication
             .read()
             .await
+            .skill_resources
             .get("borrow-only")
             .unwrap()
             .clone();
@@ -8145,6 +7908,22 @@ Use this skill for testing.
 
         let (before, after, active_resource) = reader.await.expect("reader task");
         let (revision_n1, new_activation, new_resource) = writer.await.expect("writer task");
+        for (id, expected) in [("session-n", &revision_n), ("session-n1", &revision_n1)] {
+            let pin = store.pinned_selection(id).await.expect("pinned catalog");
+            assert_eq!(&pin.descriptor, expected);
+            assert_eq!(pin.skills.len(), 1);
+            assert_eq!(pin.catalog_entries.len(), 1);
+            let skill = &pin.skills[0];
+            assert_eq!(pin.catalog_entries[0].id, skill.id);
+            assert_eq!(
+                pin.catalog_entries[0].revision,
+                expected.skill_revisions[&skill.id]
+            );
+            assert_eq!(
+                pin.catalog_diagnostic.final_chars,
+                skill.id.len() + skill.name.len() + skill.description.len() + 160
+            );
+        }
         assert_eq!(before.0.prompt, "prompt N");
         assert_eq!(after.0.prompt, "prompt N");
         assert_eq!(before.2, pinned_revision_n);

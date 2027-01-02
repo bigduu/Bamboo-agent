@@ -28,8 +28,7 @@ fn failed_tools(prompt: &mut String, session: &Session) {
             .filter_map(|candidate| candidate.tool_calls.as_ref())
             .flatten()
             .find(|call| Some(call.id.as_str()) == message.tool_call_id.as_deref())
-            .map(|call| excerpt(&call.function.name, 80))
-            .unwrap_or("tool");
+            .map_or("tool", |call| excerpt(&call.function.name, 80));
         let _ = writeln!(
             prompt,
             "- Failed tool {name:?}; Session message {:?}",

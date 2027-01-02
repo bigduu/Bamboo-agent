@@ -8,18 +8,24 @@ use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::{AgentStatus, AppState};
 use crate::handlers::agent::chat::{ChatAdmission, ChatResponse, HttpExecuteAdmission};
 use crate::handlers::agent::sessions::session_not_found;
+use crate::handlers::owner_access::require_supervisor_owner;
 use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
 use bamboo_domain::{SessionActivationPort, SessionMessageId};
 use bamboo_engine::execution::SessionExecutionReservation;
-use bamboo_engine::model_areas::resolve_global_area_models;
 use bamboo_engine::model_config_helper::{
-    get_default_model_for_provider, get_reasoning_effort_for_provider, resolve_gold_config,
-    resolve_provider_routing_key, resolve_provider_type,
+    get_default_model_for_provider, get_reasoning_effort_for_provider, resolve_provider_routing_key,
 };
 
 use self::response::{
     already_running_response, bad_request_error_response, completed_response,
     internal_server_error_response,
+};
+use bamboo_engine::session_app::{
+    errors::ExecutePreparationError,
+    types::{
+        ExecuteInput, ExecutePreparationOutcome, ExecuteSyncReason as EngineReason,
+        ExecutionConfigSnapshot, ServerExecuteSnapshot,
+    },
 };
 
 mod ready;
@@ -40,19 +46,10 @@ pub async fn handler(
     if state.local_chats.contains(&session_id).await {
         return bad_request_error_response("Send a message to start a local text chat turn");
     }
-    if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
-        &state,
-        &http_request,
-        &session_id,
-    )
-    .await
-    {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Err(error) = require_supervisor_owner(&state, &http_request, &session_id).await {
+        return error.error_response();
     }
-    let selected = match receipt::selection(&http_request) {
-        Ok(selected) => selected,
-        Err(response) => return *response,
-    };
+    let selected = crate::error::or_respond!(direct: receipt::selection(&http_request));
     let continuation = match continuation_selector(&http_request, &req) {
         Ok(continuation) => continuation,
         Err(message) => return bad_request_error_response(message),
@@ -61,7 +58,7 @@ pub async fn handler(
         return bad_request_error_response("A continuation cannot select a new input receipt");
     }
     let target = format!("POST /api/v1/chat resume {session_id}");
-    let prepared = match if let Some(receipt) = selected.as_ref() {
+    let prepared = crate::error::or_respond!(direct: if let Some(receipt) = selected.as_ref() {
         crate::app_state::mutation_idempotency::prepare(
             &http_request,
             "execute",
@@ -77,10 +74,7 @@ pub async fn handler(
         )
     } else {
         crate::app_state::mutation_idempotency::prepare(&http_request, "execute", &target, &*req)
-    } {
-        Ok(prepared) => prepared,
-        Err(response) => return *response,
-    };
+    });
     let store = state.mutation_idempotency.clone();
     let revalidate = continuation.is_some();
     let operation = || async move {
@@ -171,10 +165,8 @@ pub async fn retry_waiting_handler(
     path: web::Path<String>,
 ) -> HttpResponse {
     let session_id = path.into_inner();
-    if let Err(error) =
-        crate::handlers::agent::tickets::require_supervisor_owner(&state, &http, &session_id).await
-    {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Err(error) = require_supervisor_owner(&state, &http, &session_id).await {
+        return error.error_response();
     }
     match state
         .live_retry
@@ -388,7 +380,7 @@ async fn root_reservation_changed(
     // The durable Inbox already carries the activation intent. Its owner or
     // wake reconciliation can deliver it. An unscoped HTTP wake could target
     // a replacement Session created after this lifetime check.
-    let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&session);
+    let snapshot = ServerExecuteSnapshot::from_session(&session);
     response::yielded_response(
         origin,
         session_id,
@@ -446,7 +438,7 @@ async fn recheck_plain_root_resume(
         Some(run_id) => router.owns_run(session_id, run_id).await,
         None => false,
     };
-    let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&session);
+    let snapshot = ServerExecuteSnapshot::from_session(&session);
     if let Some((run_id, false)) = attached_run
         .as_ref()
         .filter(|(run_id, _)| owner_is_active && owner.as_ref() == Some(run_id))
@@ -535,11 +527,12 @@ async fn recheck_plain_root_resume(
 fn rechecked_execute_sync(
     state: &AppState,
     req: &ExecuteRequest,
-    snapshot: &bamboo_engine::session_app::types::ServerExecuteSnapshot,
+    snapshot: &ServerExecuteSnapshot,
 ) -> ExecuteSyncInfo {
-    let client_sync = execution_client_sync(req);
-    let reason =
-        bamboo_engine::session_app::execute::evaluate_client_sync(client_sync.as_ref(), snapshot);
+    let reason = bamboo_engine::session_app::execute::evaluate_client_sync(
+        req.client_sync.as_ref(),
+        snapshot,
+    );
     if let Some(reason) = reason {
         state
             .metrics_service
@@ -655,10 +648,7 @@ async fn handle_execute_inner(
             None => state.reserve_root_chat_for_execute(&session_id).await,
         }
     };
-    let mut admission_reservation = match selected_reservation {
-        Ok(reservation) => reservation,
-        Err(response) => return *response,
-    };
+    let mut admission_reservation = crate::error::or_respond!(direct: selected_reservation);
     #[cfg(test)]
     super::tests::after_root_admission_selection(&session_id, admission_reservation.is_some())
         .await;
@@ -691,10 +681,8 @@ async fn handle_interrupted_execute(
     req: web::Json<ExecuteRequest>,
     mut startup_guard: crate::handlers::agent::events::ExecuteStartupGuard,
 ) -> HttpResponse {
-    let (reservation, observed) = match super::interrupted::reserve(&state, &session_id).await {
-        Ok(ready) => ready,
-        Err(response) => return *response,
-    };
+    let (reservation, observed) =
+        crate::error::or_respond!(direct: super::interrupted::reserve(&state, &session_id).await);
     let mut reservation = Some(reservation);
     let response = boxed_for_debug(|| {
         handle_reserved_execute(
@@ -785,30 +773,17 @@ async fn handle_reserved_execute(
                 );
             }
         };
-        let snapshot =
-            bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&canonical);
+        let snapshot = ServerExecuteSnapshot::from_session(&canonical);
         let cached = state.load_session(&session_id).await;
         if !cached.as_ref().is_some_and(|session| {
             session.created_at == canonical.created_at
-                && bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(session)
-                    == snapshot
+                && ServerExecuteSnapshot::from_session(session) == snapshot
         }) {
             return continuous_retry_state_changed(&session_id);
         }
-        let client_sync = execution_client_sync(&req);
-        if let Some(reason) = bamboo_engine::session_app::execute::evaluate_client_sync(
-            client_sync.as_ref(),
-            &snapshot,
-        ) {
-            state
-                .metrics_service
-                .collector()
-                .execute_sync_mismatch(reason.as_str(), chrono::Utc::now());
-            return completed_response(
-                origin,
-                &session_id,
-                server_snapshot_to_sync_info(&snapshot, Some(reason)),
-            );
+        let sync = rechecked_execute_sync(&state, &req, &snapshot);
+        if sync.need_sync {
+            return completed_response(origin, &session_id, sync);
         }
         return continuous_retry_resume_not_prepared(&session_id);
     }
@@ -852,6 +827,14 @@ async fn handle_reserved_execute(
             .as_ref()
             .and_then(crate::handlers::agent::events::startup_work_id)
     };
+    let mut startup = PendingStartup {
+        state: &state,
+        session_id: &session_id,
+        turn_id: startup_turn_id.as_deref(),
+        reservation: admission_reservation,
+        guard: startup_guard,
+    };
+
     // The prepared session remains authoritative and is revalidated later;
     // use its scheduled binding here so default-account settings cannot reject
     // or supply reasoning for an explicitly bound scheduled account.
@@ -860,15 +843,7 @@ async fn handle_reserved_execute(
         .filter(|session| session.metadata.contains_key("created_by_schedule_id"))
         .map(bamboo_engine::session_app::provider_model::schedule_bound_model_ref);
     if let Some(Err(error)) = initial_schedule_binding.as_ref() {
-        fail_reserved_pending_startup(
-            &state,
-            &session_id,
-            startup_turn_id.as_deref(),
-            error,
-            admission_reservation,
-            startup_guard,
-        )
-        .await;
+        startup.fail(error).await;
         return bad_request_error_response(error.clone());
     }
     let scheduled_provider = initial_schedule_binding
@@ -892,25 +867,11 @@ async fn handle_reserved_execute(
     let image_fallback = match resolve_image_fallback(&config_snapshot) {
         Ok(value) => value,
         Err(error) => {
-            fail_reserved_pending_startup(
-                &state,
-                &session_id,
-                startup_turn_id.as_deref(),
-                &error,
-                admission_reservation,
-                startup_guard,
-            )
-            .await;
+            startup.fail(&error).await;
             return internal_server_error_response(error);
         }
     };
 
-    let disabled_tools_vec: Vec<String> = config_snapshot
-        .disabled_tool_references()
-        .into_iter()
-        .collect();
-    let disabled_skill_ids_vec: Vec<String> =
-        config_snapshot.disabled_skill_ids().into_iter().collect();
     let selected_session = interrupted_expected.as_deref().or_else(|| {
         stored_session
             .as_ref()
@@ -940,15 +901,7 @@ async fn handle_reserved_execute(
         Ok(provider) => provider,
         Err(error) => {
             let detail = format!("provider routing failed: {error}");
-            fail_reserved_pending_startup(
-                &state,
-                &session_id,
-                startup_turn_id.as_deref(),
-                &detail,
-                admission_reservation,
-                startup_guard,
-            )
-            .await;
+            startup.fail(&detail).await;
             return if explicit_provider.is_some() {
                 bad_request_error_response(detail)
             } else {
@@ -957,98 +910,69 @@ async fn handle_reserved_execute(
         }
     };
 
-    let requested_provider_type = resolve_provider_type(
-        &config_snapshot,
-        &requested_provider,
-        &state.provider_registry,
-    );
-    // Auxiliary (non-chat) models are global: resolved from config for the
-    // requested provider, never from the session. One call replaces the
-    // fast/background/summarization trio.
-    let areas = resolve_global_area_models(
-        &config_snapshot,
-        &requested_provider,
-        &state.provider_registry,
-    );
-
-    let config = bamboo_engine::session_app::types::ExecutionConfigSnapshot {
+    // Preparation selects only the primary model. Resolve auxiliary routes
+    // once in the ready path, against the provider that actually won.
+    let config = ExecutionConfigSnapshot {
         default_model: get_default_model_for_provider(&config_snapshot, &requested_provider).ok(),
         default_model_ref: config_snapshot.defaults.as_ref().map(|d| d.chat.clone()),
         default_reasoning_effort: get_reasoning_effort_for_provider(
             &config_snapshot,
             &requested_provider,
         ),
-        disabled_tools: disabled_tools_vec.clone(),
-        disabled_skill_ids: disabled_skill_ids_vec.clone(),
         provider_name: requested_provider.clone(),
-        provider_type: requested_provider_type.clone(),
-        fast_model: areas.fast.as_ref().map(|m| m.model_name.clone()),
-        fast_model_ref: areas.fast_ref.clone(),
-        background_model: areas.background.as_ref().map(|m| m.model_name.clone()),
-        background_model_ref: areas.background_ref.clone(),
-        summarization_model: areas.summarization.as_ref().map(|m| m.model_name.clone()),
-        summarization_model_ref: areas.summarization_ref.clone(),
-        image_fallback: image_fallback.clone(),
-        gold_config: resolve_gold_config(&config_snapshot, None),
         provider_model_ref_enabled: config_snapshot.features.provider_model_ref,
+        ..Default::default()
     };
 
-    let mut request_model_ref = saved_model.or_else(|| req.model_ref.clone());
+    let req = req.into_inner();
+    let mut request_model_ref = saved_model.or(req.model_ref);
     if let Some(model_ref) = &mut request_model_ref {
         model_ref.provider = requested_provider.clone();
     }
-    let request_provider = req.provider.as_ref().map(|_| requested_provider.clone());
-    let input = bamboo_engine::session_app::types::ExecuteInput {
+    let request_provider = req.provider.map(|_| requested_provider.clone());
+    let input = ExecuteInput {
         session_id: session_id.clone(),
-        request_model: req.model.clone(),
+        request_model: req.model,
         request_model_ref,
         request_provider,
         request_reasoning_effort: req.reasoning_effort,
-        request_skill_mode: req.skill_mode.clone(),
-        client_sync: execution_client_sync(&req),
+        request_skill_mode: req.skill_mode,
+        client_sync: req.client_sync,
     };
 
     let preparation = if let Some(observed) = interrupted_expected.as_deref() {
         bamboo_engine::session_app::execute::prepare_interrupted_execute(
             observed.clone(),
-            config.clone(),
+            config,
             input,
         )
     } else {
-        bamboo_engine::session_app::execute::prepare_execute(state.as_ref(), config.clone(), input)
-            .await
+        bamboo_engine::session_app::execute::prepare_execute(state.as_ref(), config, input).await
     };
     let outcome = match preparation {
         Ok(outcome) => outcome,
         Err(error) => {
-            fail_reserved_pending_startup(
-                &state,
-                &session_id,
-                startup_turn_id.as_deref(),
-                &format!("execute preparation failed: {error}"),
-                admission_reservation,
-                startup_guard,
-            )
-            .await;
+            startup
+                .fail(&format!("execute preparation failed: {error}"))
+                .await;
             return match error {
-                bamboo_engine::session_app::errors::ExecutePreparationError::PermissionResponsePending => {
+                ExecutePreparationError::PermissionResponsePending => {
                     pending_permission_response(&session_id)
                 }
-                invalid @ bamboo_engine::session_app::errors::ExecutePreparationError::InvalidModelReference(_) => {
+                invalid @ ExecutePreparationError::InvalidModelReference(_) => {
                     bad_request_error_response(invalid.to_string())
                 }
-                bamboo_engine::session_app::errors::ExecutePreparationError::NotFound(_) => {
+                ExecutePreparationError::NotFound(_) => {
                     tracing::warn!("[{session_id}] Execute session not found");
                     session_not_found(&session_id)
                 }
-                bamboo_engine::session_app::errors::ExecutePreparationError::LoadFailed(
-                    load_err,
-                ) => {
+                ExecutePreparationError::LoadFailed(load_err) => {
                     let err_msg = load_err.to_string();
                     tracing::error!("[{session_id}] Execute session load error: {err_msg}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, format!(
-                            "Failed to load session: {err_msg}"
-                        ))
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to load session: {err_msg}"),
+                    )
                 }
                 _ => internal_server_error_response(format!("Execute preparation failed: {error}")),
             };
@@ -1056,7 +980,7 @@ async fn handle_reserved_execute(
     };
 
     match outcome {
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::Ready {
+        ExecutePreparationOutcome::Ready {
             session,
             effective_model,
             effective_reasoning_effort,
@@ -1074,64 +998,43 @@ async fn handle_reserved_execute(
             {
                 let detail =
                     "Scheduled session model or provider changed during preparation; retry";
-                fail_reserved_pending_startup(
-                    &state,
-                    &session_id,
-                    startup_turn_id.as_deref(),
-                    detail,
-                    admission_reservation,
-                    startup_guard,
-                )
-                .await;
+                startup.fail(detail).await;
                 return HttpResponse::Conflict().json(serde_json::json!({
                     "status": "rejected", "session_id": session_id,
                     "error": crate::error::error_value(detail)
                 }));
             }
-            let session = *session;
-            ready::handle_execute_ready(ready::ExecuteReadyContext {
-                state: &state,
-                session_id: &session_id,
-                ready: ready::ReadyExecution {
-                    session,
-                    startup_guard,
-                    admission_reservation,
-                    startup_turn_id: startup_turn_id.clone(),
-                    untrusted_inputs,
-                    native_main,
-                    generate_title,
-                    origin,
-                    effective_model,
-                    effective_reasoning_effort,
-                    model_source,
-                    reasoning_source,
-                    is_child_session,
-                    bound_startup_expected: interrupted_expected.or(scheduled_startup_expected),
-                    resume_interrupted: req.resume_interrupted,
-                    no_human_approver: req.no_human_approver,
-                    run_budget: req.run_budget,
-                    upstream_retry: req.upstream_retry.unwrap_or_default(),
-                    live_bootstrap_resume,
-                },
-                config: &config,
+            ready::handle_execute_ready(ready::ReadyExecution {
+                session: *session,
+                startup,
+                provider_name: requested_provider,
                 config_snapshot: &config_snapshot,
                 image_fallback,
-                disabled_tools: disabled_tools_vec,
-                disabled_skill_ids: disabled_skill_ids_vec,
+                untrusted_inputs,
+                native_main,
+                generate_title,
+                origin,
+                effective_model,
+                effective_reasoning_effort,
+                model_source,
+                reasoning_source,
+                is_child_session,
+                bound_startup_expected: interrupted_expected.or(scheduled_startup_expected),
+                resume_interrupted: req.resume_interrupted,
+                no_human_approver: req.no_human_approver,
+                run_budget: req.run_budget,
+                upstream_retry: req.upstream_retry.unwrap_or_default(),
+                live_bootstrap_resume,
             })
             .await
         }
 
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::AlreadyRunning {
-            server_snapshot,
-        } => {
+        ExecutePreparationOutcome::AlreadyRunning { server_snapshot } => {
             let sync_info = server_snapshot_to_sync_info(&server_snapshot, None);
             already_running_response(origin, &session_id, sync_info, None)
         }
 
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::NoPendingMessage {
-            server_snapshot,
-        } => {
+        ExecutePreparationOutcome::NoPendingMessage { server_snapshot } => {
             // The per-run HTTP retry policy is not a recovery authorization.
             // Recheck the durable conversation and exact live runner before
             // describing a no-pending outcome to an opt-in retry caller.
@@ -1172,8 +1075,7 @@ async fn handle_reserved_execute(
                         );
                     }
                 };
-                let latest_snapshot =
-                    bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&latest);
+                let latest_snapshot = ServerExecuteSnapshot::from_session(&latest);
                 // The earlier client sync check used the cached snapshot. A
                 // changed durable snapshot cannot inherit its need_sync=false.
                 if latest_snapshot != server_snapshot {
@@ -1272,7 +1174,7 @@ async fn handle_reserved_execute(
             completed_response(origin, &session_id, sync_info)
         }
 
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::SyncMismatch {
+        ExecutePreparationOutcome::SyncMismatch {
             reason,
             server_snapshot,
         } => {
@@ -1318,65 +1220,39 @@ async fn handle_reserved_execute(
             completed_response(origin, &session_id, sync_info)
         }
 
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::ModelRequired => {
-            fail_reserved_pending_startup(
-                &state,
-                &session_id,
-                startup_turn_id.as_deref(),
-                "no model configured",
-                admission_reservation,
-                startup_guard,
-            )
-            .await;
+        ExecutePreparationOutcome::ModelRequired => {
+            startup.fail("no model configured").await;
             bad_request_error_response("no model configured for session or provider")
         }
 
-        bamboo_engine::session_app::types::ExecutePreparationOutcome::ImageFallbackError(error) => {
-            fail_reserved_pending_startup(
-                &state,
-                &session_id,
-                startup_turn_id.as_deref(),
-                &error,
-                admission_reservation,
-                startup_guard,
-            )
-            .await;
+        ExecutePreparationOutcome::ImageFallbackError(error) => {
+            startup.fail(&error).await;
             bad_request_error_response(error)
         }
     }
 }
 
-fn pending_permission_response(session_id: &str) -> HttpResponse {
+fn session_conflict(session_id: &str, code: &str, message: &str) -> HttpResponse {
     HttpResponse::Conflict().json(serde_json::json!({
         "session_id": session_id,
-        "error": {
-            "message": "Resubmit the committed permission decision to resume this session",
-            "type": "api_error",
-            "code": "permission_response_pending"
-        },
+        "error": { "message": message, "type": "api_error", "code": code },
     }))
+}
+
+fn pending_permission_response(session_id: &str) -> HttpResponse {
+    session_conflict(
+        session_id,
+        "permission_response_pending",
+        "Resubmit the committed permission decision to resume this session",
+    )
 }
 
 fn continuous_retry_resume_not_prepared(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "session_id": session_id,
-        "error": {
-            "message": "Continuous retry did not start because no safe resume was prepared for this conversation. The conversation was preserved.",
-            "type": "api_error",
-            "code": "retry_resume_not_prepared"
-        }
-    }))
+    session_conflict(session_id, "retry_resume_not_prepared", "Continuous retry did not start because no safe resume was prepared for this conversation. The conversation was preserved.")
 }
 
 fn continuous_retry_state_changed(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "session_id": session_id,
-        "error": {
-            "message": "Continuous retry did not start because the session has pending or changed work. Refresh the session before retrying.",
-            "type": "api_error",
-            "code": "retry_state_changed"
-        }
-    }))
+    session_conflict(session_id, "retry_state_changed", "Continuous retry did not start because the session has pending or changed work. Refresh the session before retrying.")
 }
 
 fn resolve_requested_provider<'a>(
@@ -1392,16 +1268,27 @@ async fn abandon_admission_reservation(reservation: &mut Option<SessionExecution
     }
 }
 
-async fn fail_reserved_pending_startup(
-    state: &web::Data<AppState>,
-    session_id: &str,
-    expected_turn_id: Option<&str>,
-    detail: &str,
-    admission_reservation: &mut Option<SessionExecutionReservation>,
-    startup_guard: &mut crate::handlers::agent::events::ExecuteStartupGuard,
-) {
-    abandon_admission_reservation(admission_reservation).await;
-    fail_pending_startup(state, session_id, expected_turn_id, detail, startup_guard).await;
+struct PendingStartup<'a> {
+    state: &'a web::Data<AppState>,
+    session_id: &'a str,
+    /// Durable message owned by the pending handoff, if any.
+    turn_id: Option<&'a str>,
+    reservation: &'a mut Option<SessionExecutionReservation>,
+    guard: &'a mut crate::handlers::agent::events::ExecuteStartupGuard,
+}
+
+impl PendingStartup<'_> {
+    async fn fail(&mut self, detail: &str) {
+        abandon_admission_reservation(self.reservation).await;
+        fail_pending_startup(
+            self.state,
+            self.session_id,
+            self.turn_id,
+            detail,
+            self.guard,
+        )
+        .await;
+    }
 }
 
 async fn fail_pending_startup(
@@ -1427,38 +1314,17 @@ async fn fail_pending_startup(
 }
 
 /// Convert a crate's `ExecuteSyncReason` to the handler's `ExecuteSyncReason`.
-fn crate_sync_reason_to_handler(
-    reason: bamboo_engine::session_app::types::ExecuteSyncReason,
-) -> ExecuteSyncReason {
+fn crate_sync_reason_to_handler(reason: EngineReason) -> ExecuteSyncReason {
     match reason {
-        bamboo_engine::session_app::types::ExecuteSyncReason::PendingQuestionMismatch => {
-            ExecuteSyncReason::PendingQuestionMismatch
-        }
-        bamboo_engine::session_app::types::ExecuteSyncReason::MessageCountMismatch => {
-            ExecuteSyncReason::MessageCountMismatch
-        }
-        bamboo_engine::session_app::types::ExecuteSyncReason::LastMessageIdMismatch => {
-            ExecuteSyncReason::LastMessageIdMismatch
-        }
+        EngineReason::PendingQuestionMismatch => ExecuteSyncReason::PendingQuestionMismatch,
+        EngineReason::MessageCountMismatch => ExecuteSyncReason::MessageCountMismatch,
+        EngineReason::LastMessageIdMismatch => ExecuteSyncReason::LastMessageIdMismatch,
     }
 }
 
-fn execution_client_sync(
-    req: &ExecuteRequest,
-) -> Option<bamboo_engine::session_app::types::ExecuteClientSync> {
-    req.client_sync.as_ref().map(
-        |sync| bamboo_engine::session_app::types::ExecuteClientSync {
-            client_message_count: sync.client_message_count,
-            client_last_message_id: sync.client_last_message_id.clone(),
-            client_has_pending_question: sync.client_has_pending_question,
-            client_pending_question_tool_call_id: sync.client_pending_question_tool_call_id.clone(),
-        },
-    )
-}
-
 fn server_snapshot_to_sync_info(
-    server_snapshot: &bamboo_engine::session_app::types::ServerExecuteSnapshot,
-    reason: Option<bamboo_engine::session_app::types::ExecuteSyncReason>,
+    server_snapshot: &ServerExecuteSnapshot,
+    reason: Option<EngineReason>,
 ) -> ExecuteSyncInfo {
     ExecuteSyncInfo {
         need_sync: reason.is_some(),
@@ -1477,7 +1343,7 @@ fn build_sync_info_from_session(session: &bamboo_agent_core::Session) -> Execute
     // `has_pending_user_message` to false: this builder is used when the
     // runner is already started (Ready) or already running for the session,
     // i.e. the client should not retry execute.
-    let snapshot = bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(session);
+    let snapshot = ServerExecuteSnapshot::from_session(session);
     let mut info = server_snapshot_to_sync_info(&snapshot, None);
     info.has_pending_user_message = false;
     info

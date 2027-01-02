@@ -9,6 +9,9 @@
 //! process-generation changes, queue workers, and shutdown joins happen
 //! outside tool execution.
 
+use crate::service_manager::saturating_increment;
+use bamboo_domain::json_size;
+use bamboo_domain::poison::recover_silently;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,12 +112,6 @@ struct SinkCounterSnapshot {
     service_down: u64,
     serialization: u64,
     oversize: u64,
-}
-
-fn increment(counter: &AtomicU64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_add(1))
-    });
 }
 
 #[derive(Clone)]
@@ -301,11 +298,7 @@ impl LiveSink {
     }
 
     async fn join(&self) {
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let task = recover_silently(self.task.lock()).take();
         if let Some(task) = task {
             let _ = task.await;
         }
@@ -317,17 +310,17 @@ impl LiveSink {
         counters: &SinkCounters,
     ) -> Result<(), ()> {
         if !self.is_active() {
-            increment(&counters.service_down);
+            saturating_increment(&counters.service_down);
             return Err(());
         }
         match self.tx.try_send(event) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                increment(&counters.queue_full);
+                saturating_increment(&counters.queue_full);
                 Err(())
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                increment(&counters.service_down);
+                saturating_increment(&counters.service_down);
                 Err(())
             }
         }
@@ -355,12 +348,12 @@ async fn run_sink_worker(
             break;
         }
         match input.try_send(event.as_ref()) {
-            Ok(()) => increment(&counters.delivered),
-            Err(SinkInputError::QueueFull) => increment(&counters.queue_full),
-            Err(SinkInputError::Serialization) => increment(&counters.serialization),
-            Err(SinkInputError::Oversize) => increment(&counters.oversize),
+            Ok(()) => saturating_increment(&counters.delivered),
+            Err(SinkInputError::QueueFull) => saturating_increment(&counters.queue_full),
+            Err(SinkInputError::Serialization) => saturating_increment(&counters.serialization),
+            Err(SinkInputError::Oversize) => saturating_increment(&counters.oversize),
             Err(SinkInputError::ServiceDown) => {
-                increment(&counters.service_down);
+                saturating_increment(&counters.service_down);
                 active.store(false, Ordering::SeqCst);
                 tracing::debug!(
                     sink_id,
@@ -427,10 +420,7 @@ impl ToolEventRouter {
         }
         let routeable = self.has_routeable_sinks.load(Ordering::SeqCst);
         let stopped = {
-            let mut monitor = self
-                .reconcile_monitor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut monitor = recover_silently(self.reconcile_monitor.lock());
             if routeable {
                 if monitor.is_some() {
                     return;
@@ -884,30 +874,30 @@ impl ToolEventPublisher for ToolEventRouter {
             ) {
                 Ok(projected) => projected,
                 Err(_) => {
-                    increment(&sink.registration.counters.serialization);
+                    saturating_increment(&sink.registration.counters.serialization);
                     continue;
                 }
             };
             // This is the sole exact serialization before the per-sink queue,
             // and it operates only on the irreversible host projection.
-            let serialized_len = match serde_json::to_vec(&projected) {
-                Ok(serialized) => serialized.len(),
+            let serialized_len = match json_size::measure(&projected) {
+                Ok(size) => size,
                 Err(_) => {
-                    increment(&sink.registration.counters.serialization);
+                    saturating_increment(&sink.registration.counters.serialization);
                     continue;
                 }
             };
             if serialized_len > MAX_TOOL_EVENT_JSON_BYTES
                 || serialized_len > sink.registration.max_event_bytes
             {
-                increment(&sink.registration.counters.oversize);
+                saturating_increment(&sink.registration.counters.oversize);
                 continue;
             }
             match &sink.live {
                 Some(live) => {
                     let _ = live.try_enqueue(Arc::new(projected), &sink.registration.counters);
                 }
-                None => increment(&sink.registration.counters.service_down),
+                None => saturating_increment(&sink.registration.counters.service_down),
             }
         }
         Ok(())
@@ -916,12 +906,7 @@ impl ToolEventPublisher for ToolEventRouter {
 
 impl Drop for ToolEventRouter {
     fn drop(&mut self) {
-        if let Some(monitor) = self
-            .reconcile_monitor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        if let Some(monitor) = recover_silently(self.reconcile_monitor.lock()).take() {
             monitor.cancel.cancel();
             monitor.task.abort();
         }

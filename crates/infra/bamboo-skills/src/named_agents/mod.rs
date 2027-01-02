@@ -14,6 +14,7 @@ pub use scoped::{
     ScopedNamedAgentCatalogStatus,
 };
 
+use bamboo_domain::json_size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -131,12 +132,31 @@ pub struct NamedAgentCatalogMetadata {
     pub diagnostic_code: Option<NamedAgentDiagnosticCode>,
 }
 
+/// A requested delegation target, independent of native tool declarations.
+/// The Host still has to authorize the coordinator and select the actual builtin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuiltinDelegate {
+    Explorer,
+    Reviewer,
+}
+
+impl BuiltinDelegate {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Explorer => "explorer",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
 /// Host-private content. Deliberately has no Serialize implementation.
 pub struct NamedAgentDefinition {
     name: String,
     description: String,
     revision: String,
     model_hint: Option<String>,
+    delegate_to_builtin: Option<BuiltinDelegate>,
     tool_allow: Vec<String>,
     tool_deny: Vec<String>,
     system_prompt: String,
@@ -158,6 +178,10 @@ impl NamedAgentDefinition {
     /// A routing hint only. Resolving it requires separate host policy.
     pub fn model_hint(&self) -> Option<&str> {
         self.model_hint.as_deref()
+    }
+
+    pub fn delegate_to_builtin(&self) -> Option<BuiltinDelegate> {
+        self.delegate_to_builtin
     }
 
     /// Declarations only; these neither grant tools nor override host permissions.
@@ -188,6 +212,7 @@ impl NamedAgentDefinition {
             + self.description.len()
             + self.revision.len()
             + self.model_hint.as_ref().map_or(0, String::len)
+            + self.delegate_to_builtin.map_or(0, |role| role.name().len())
             + self.tool_allow.iter().map(String::len).sum::<usize>()
             + self.tool_deny.iter().map(String::len).sum::<usize>()
             + self.system_prompt.len()
@@ -304,7 +329,7 @@ impl NamedAgentCatalog {
         };
         // The publication budget also covers the actual serialized metadata and
         // all retained definition strings; anonymous invalid rows have a cost.
-        let publication_bytes = serde_json::to_vec(&metadata).map_or(usize::MAX, |v| v.len());
+        let publication_bytes = json_size::measure(&metadata).unwrap_or(usize::MAX);
         let publication_bytes = published
             .values()
             .fold(publication_bytes, |sum, definition| {

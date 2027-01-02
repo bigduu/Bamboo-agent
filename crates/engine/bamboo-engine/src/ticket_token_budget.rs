@@ -117,11 +117,10 @@ impl NativeWorkTokenBudget {
             }
             if dispatch.is_none() {
                 if let Some(actual) = ticket_runtime::read_dispatch(&canonical)? {
-                    if canonical.id != ticket_runtime::ticket_child_id(&actual.dispatch_key) {
-                        return Err(Error::denied(
-                            "Native budget binding is outside its canonical Ticket child",
-                        ));
-                    }
+                    Error::deny_if(
+                        canonical.id != ticket_runtime::ticket_child_id(&actual.dispatch_key),
+                        "Native budget binding is outside its canonical Ticket child",
+                    )?;
                     dispatch = Some(actual);
                 }
             }
@@ -152,11 +151,11 @@ impl NativeWorkTokenBudget {
                 } else {
                     published.binding.clone()
                 };
-                if binding != published.binding
-                    || dispatch.as_ref().is_some_and(|d| d.binding != binding)
-                {
-                    return Err(Error::denied("Ticket budget binding changed"));
-                }
+                Error::deny_if(
+                    binding != published.binding
+                        || dispatch.as_ref().is_some_and(|d| d.binding != binding),
+                    "Ticket budget binding changed",
+                )?;
                 return Ok(Some(Arc::new(Self {
                     service,
                     storage,
@@ -166,11 +165,10 @@ impl NativeWorkTokenBudget {
                     binding,
                 })));
             }
-            if canonical.kind != SessionKind::Child {
-                return Err(Error::denied(
-                    "Native ancestry must use canonical Child sessions",
-                ));
-            }
+            Error::deny_if(
+                canonical.kind != SessionKind::Child,
+                "Native ancestry must use canonical Child sessions",
+            )?;
             id = canonical
                 .parent_session_id
                 .ok_or_else(|| Error::denied("Native parent missing"))?;
@@ -185,18 +183,14 @@ impl NativeWorkTokenBudget {
             &self.binding.supervisor_session_id,
         )
         .await?;
-        if binding != self.binding {
-            return Err(Error::denied("Native budget Supervisor changed"));
-        }
+        Error::deny_if(binding != self.binding, "Native budget Supervisor changed")?;
         for stamp in &self.chain {
             let canonical = self
                 .storage
                 .load_runtime_control_plane(&stamp.id)
                 .await?
                 .ok_or_else(|| Error::denied("Native budget ancestor missing"))?;
-            if !stamp.matches(&canonical) {
-                return Err(Error::denied("Native budget ancestry changed"));
-            }
+            Error::deny_if(!stamp.matches(&canonical), "Native budget ancestry changed")?;
             if let Some(actual) = ticket_runtime::read_dispatch(&canonical)? {
                 if self.dispatch.as_ref() != Some(&actual) {
                     return Err(Error::denied("Native budget dispatch changed"));

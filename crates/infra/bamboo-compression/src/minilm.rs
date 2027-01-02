@@ -2,7 +2,6 @@
 //! persistence or text logging. Callers retain their own ranking.
 use anyhow::{ensure, Context, Result};
 use rten::{Model, ValueView};
-use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 use tokenizers::Tokenizer;
 
@@ -30,7 +29,7 @@ fn verified(dir: &Path, (name, size, digest): (&str, usize, &str)) -> Result<Vec
     let mut data = Vec::with_capacity(size);
     file.take(size as u64 + 1).read_to_end(&mut data)?;
     ensure!(
-        data.len() == size && hex::encode(Sha256::digest(&data)) == digest,
+        data.len() == size && bamboo_domain::sha256_hex(&data) == digest,
         "invalid checksum for {name}"
     );
     Ok(data)

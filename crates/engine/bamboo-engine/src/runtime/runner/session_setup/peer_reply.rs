@@ -1,4 +1,5 @@
-//! Request-local guidance and optional fallback loading for a visible peer message.
+//! Optional peer guidance for a single visible input. Only a verified incoming
+//! peer message may additionally project the existing fallback reply tool.
 use super::{
     unique_parameters, unique_schema, AgentLoopConfig, Callable, CapabilityLoadingMode,
     Discoverable, RequestRoutes, Session, SessionCallerReference, SessionKind, ToolSchema, Value,
@@ -98,6 +99,55 @@ fn admitted_peer(
     Some(receipt)
 }
 
+fn peer_contact(
+    routes: &RequestRoutes<'_>,
+    config: &AgentLoopConfig,
+    input: &Message,
+) -> Option<String> {
+    let child = routes.session;
+    if child.metadata.get("spawned_by")? != "SubAgent"
+        || child.parent_session_id.is_none()
+        || child.parent_created_at.is_none()
+        || input.id.is_empty()
+        || input.created_at < child.created_at
+        || !routes.starts_assignment(config)
+        || (child.child_launch_generation() == 1
+            && !crate::session_app::child_session::matches_opening(child, input))
+    {
+        return None;
+    }
+    // An inspection role may have an independent peer port. Check that
+    // port and the actual request, not its ability to delegate or edit files.
+    let tool = local_port(child, config, routes.eligible)?;
+    let projected = unique_parameters(routes.wire, TOOL) == Some(&tool.function.parameters);
+    let (calls, discovery) = match routes.route(TOOL, Some("send")) {
+        Callable if projected => (2, ""),
+        Discoverable
+            if routes.fallback
+                && routes.wire.iter().all(|s| s.function.name != TOOL)
+                && unique_parameters(routes.wire, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME)?
+                    == &bamboo_domain::discovery_control_fallback_schema()
+                        .function
+                        .parameters =>
+        {
+            (
+                3,
+                " First call discover_capabilities alone with query=session_message.",
+            )
+        }
+        Discoverable if projected && !routes.fallback => (3, " Use native discovery first."),
+        _ => return None,
+    };
+    if config.run_budget.max_tool_calls.is_some_and(|n| n < calls)
+        || config.run_budget.max_rounds.is_some_and(|n| n <= calls)
+    {
+        return None;
+    }
+    Some(format!(
+        "For a dependency or peer review, use session_message scope=current_user action=list_targets.{discovery} Verify Project and Session ID. Ask directly. Share only needed, authorized facts. No polling."
+    ))
+}
+
 pub(crate) fn peer_reply_advisory(
     session: &Session,
     config: &AgentLoopConfig,
@@ -106,10 +156,30 @@ pub(crate) fn peer_reply_advisory(
     wire: &[ToolSchema],
     mode: CapabilityLoadingMode,
 ) -> Option<String> {
-    admitted_peer(session, session.messages.last()?, visible)?;
+    let input = session.messages.last()?;
+    if input.role != Role::User || visible? != input {
+        return None;
+    }
+    let incoming = admitted_peer(session, input, visible).is_some();
+    if !incoming && session.kind != SessionKind::Child {
+        return None;
+    }
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    if !incoming {
+        return peer_contact(&routes, config, input);
+    }
     let params = unique_parameters(eligible, TOOL)?;
     let (route, delivery) = reply_fields(params)?;
+    let fields = &params["properties"]["message_fields"];
+    let format = if params["properties"].get("scope").is_some()
+        && fields["type"] == "integer"
+        && fields["minimum"] == 1
+        && fields["maximum"] == 16
+    {
+        " Plain text by default. For current_user, message_fields only for 1–16 ASCII IDs [A-Za-z0-9_-]+ separated by single spaces."
+    } else {
+        ""
+    };
     let projected = unique_parameters(wire, TOOL) == Some(params);
     let discovery = match routes.route(TOOL, Some("reply")) {
         Callable if projected => "",
@@ -119,8 +189,15 @@ pub(crate) fn peer_reply_advisory(
         Discoverable if projected => " Use native tool discovery for session_message first.",
         _ => return None,
     };
+    // Only branch on the verified envelope, never on model-written routing
+    // instructions or keywords in the untrusted body.
+    let exchange = if input.metadata_value("session_message")?["in_reply_to"].is_string() {
+        "Use the answer if supported. Follow up only on an unresolved gap."
+    } else {
+        "Answer a needed question directly with brief evidence. Flag uncertainty."
+    };
     Some(format!(
-        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{discovery} Avoid acknowledgment loops."
+        "{exchange} Final answers do not reply to peers. If authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{format}{discovery} Avoid acknowledgment loops."
     ))
 }
 

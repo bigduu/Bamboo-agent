@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use chrono::Utc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ mod reconnect;
 
 use log_privacy::{diagnostic_id, error_kind, error_text_len};
 
+pub use config_sync::ReconcileError;
 use generation::{
     ExpectedPublication, GenerationAuthority, McpRuntimeGeneration, ServerPublication,
     TransportRuntime,
@@ -145,9 +147,11 @@ impl McpServerQos {
     }
 
     async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
-        self.permits.clone().acquire_owned().await.map_err(|error| {
-            McpError::ToolExecution(format!("MCP QoS permit unavailable: {error}"))
-        })
+        self.permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err_context("MCP QoS permit unavailable", McpError::ToolExecution)
     }
 
     async fn record_success(&self) {
@@ -205,54 +209,22 @@ pub(super) struct ServerRuntime {
     pub(super) proxy_fingerprint: Option<String>,
 }
 
-/// Fully bootstrapped candidate that has not yet been published into the
-/// manager's runtime map or tool index. Configuration reconciliation prepares
-/// every replacement first, so a later bootstrap failure cannot evict a
-/// working runtime.
+/// A candidate owns its runtime and suspended tasks from bootstrap through
+/// publication. Drop retires only unpublished candidates. Mark the entire
+/// batch before activating any task so a panic cannot retire a live runtime.
 struct PreparedServerRuntime {
-    publication: Option<Arc<ServerPublication>>,
-    activation: Option<RuntimeActivation>,
-}
-
-impl PreparedServerRuntime {
-    fn publication(&self) -> &Arc<ServerPublication> {
-        self.publication
-            .as_ref()
-            .expect("staged publication is present until commit")
-    }
-
-    fn into_commit(mut self) -> PreparedRuntimeCommit {
-        let publication = self
-            .publication
-            .take()
-            .expect("staged publication commits once");
-        let activation = self
-            .activation
-            .take()
-            .expect("staged runtime activation commits once");
-        PreparedRuntimeCommit {
-            publication,
-            activation: Some(activation),
-            published: false,
-        }
-    }
-}
-
-/// Candidate ownership after all fallible publication planning is complete.
-/// Until `mark_published`, Drop retires the candidate synchronously. After the
-/// generation swap, all candidates are marked first and only then are their
-/// pre-owned background tasks activated, so a panic cannot retire a runtime
-/// already reachable from the published generation.
-struct PreparedRuntimeCommit {
     publication: Arc<ServerPublication>,
     activation: Option<RuntimeActivation>,
     published: bool,
 }
 
-impl PreparedRuntimeCommit {
-    #[cfg(test)]
-    fn publication(&self) -> &Arc<ServerPublication> {
-        &self.publication
+impl PreparedServerRuntime {
+    fn new(publication: Arc<ServerPublication>, activation: RuntimeActivation) -> Self {
+        Self {
+            publication,
+            activation: Some(activation),
+            published: false,
+        }
     }
 
     fn mark_published(&mut self) {
@@ -271,22 +243,12 @@ impl PreparedRuntimeCommit {
     }
 }
 
-impl Drop for PreparedRuntimeCommit {
+impl Drop for PreparedServerRuntime {
     fn drop(&mut self) {
         if !self.published {
             self.publication.close_admission();
             self.publication.runtime.retire();
         }
-    }
-}
-
-impl Drop for PreparedServerRuntime {
-    fn drop(&mut self) {
-        if let Some(publication) = self.publication.take() {
-            publication.close_admission();
-            publication.runtime.retire();
-        }
-        self.activation = None;
     }
 }
 
@@ -331,6 +293,7 @@ impl Drop for RuntimeActivation {
 }
 
 /// Manages MCP server connections and tool execution.
+#[derive(Clone)]
 pub struct McpServerManager {
     authority: Arc<GenerationAuthority>,
     index: Arc<ToolIndex>,
@@ -348,29 +311,6 @@ pub struct McpServerManager {
     task_probe: Option<TaskProbe>,
     #[cfg(test)]
     catalog_plan_probe: Option<CatalogPlanProbe>,
-}
-
-impl Clone for McpServerManager {
-    fn clone(&self) -> Self {
-        Self {
-            authority: self.authority.clone(),
-            index: self.index.clone(),
-            event_tx: self.event_tx.clone(),
-            config: self.config.clone(),
-            event_sequence_lock: self.event_sequence_lock.clone(),
-            reconcile_lock: self.reconcile_lock.clone(),
-            next_publication_id: self.next_publication_id.clone(),
-            next_runtime_id: self.next_runtime_id.clone(),
-            #[cfg(test)]
-            publish_probe: self.publish_probe.clone(),
-            #[cfg(test)]
-            event_probe: self.event_probe.clone(),
-            #[cfg(test)]
-            task_probe: self.task_probe.clone(),
-            #[cfg(test)]
-            catalog_plan_probe: self.catalog_plan_probe.clone(),
-        }
-    }
 }
 
 impl McpServerManager {
@@ -398,24 +338,9 @@ impl McpServerManager {
 
     /// Create a manager that can respect global proxy settings when connecting SSE transports.
     pub fn new_with_config(config: Arc<tokio::sync::RwLock<Config>>) -> Self {
-        let authority = GenerationAuthority::new(MAX_MCP_OWNERSHIP_LEDGER_RELATIONSHIPS);
         Self {
-            index: Arc::new(ToolIndex::from_authority(authority.clone())),
-            authority,
-            event_tx: None,
             config: Some(config),
-            event_sequence_lock: Arc::new(Mutex::new(())),
-            reconcile_lock: Arc::new(Mutex::new(())),
-            next_publication_id: Arc::new(AtomicU64::new(1)),
-            next_runtime_id: Arc::new(AtomicU64::new(1)),
-            #[cfg(test)]
-            publish_probe: None,
-            #[cfg(test)]
-            event_probe: None,
-            #[cfg(test)]
-            task_probe: None,
-            #[cfg(test)]
-            catalog_plan_probe: None,
+            ..Self::new()
         }
     }
 
@@ -536,9 +461,17 @@ impl McpServerManager {
         self.snapshot().expected_runtime(runtime)
     }
 
+    fn generation_for(&self, expected: &ExpectedPublication) -> Option<Arc<McpRuntimeGeneration>> {
+        let base = self.authority.generation();
+        Arc::ptr_eq(
+            base.servers.get(expected.server_id())?,
+            &expected.publication,
+        )
+        .then_some(base)
+    }
+
     fn is_current_publication(&self, expected: &ExpectedPublication) -> bool {
-        self.current_expected(expected.server_id())
-            .is_some_and(|current| Arc::ptr_eq(&current.publication, &expected.publication))
+        self.generation_for(expected).is_some()
     }
 
     /// Shutdown all servers.

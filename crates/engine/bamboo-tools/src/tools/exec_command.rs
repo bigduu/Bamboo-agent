@@ -1,7 +1,7 @@
 //! Yielding shell execution whose results are pulled through ordinary tools.
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
-use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput};
+use bamboo_domain::{BackgroundExecOutputPreview, BackgroundExecTerminalOutput, ResultContext};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -163,9 +163,7 @@ impl RetainedOutputLog {
         let window = capture_range(&self.bytes, start..end);
         let text = std::str::from_utf8(&window).expect("polled capture is normalized UTF-8");
         let end = json_output_prefix_end(text, budget);
-        if end == 0 && start < self.bytes.len() {
-            return Err(ToolError::invalid_arguments("max_output_tokens cannot fit the next log character; increase it and retry the same output_offset"));
-        }
+        ToolError::invalid_if(end == 0 && start < self.bytes.len(), "max_output_tokens cannot fit the next log character; increase it and retry the same output_offset")?;
         Ok(text[..end].to_owned())
     }
 }
@@ -342,16 +340,11 @@ impl PolledShellState {
         command_id: Option<u64>,
         log_read: bool,
     ) -> Result<(), ToolError> {
-        if command_id.is_some() && command_id != self.command_id {
-            return Err(ToolError::invalid_arguments("command_id does not match this session_id. Use both values from the same exec_command result. No input sent or output consumed."));
-        }
-        if command_id.is_none()
+        ToolError::invalid_if(command_id.is_some() && command_id != self.command_id, "command_id does not match this session_id. Use both values from the same exec_command result. No input sent or output consumed.")?;
+        ToolError::invalid_if(command_id.is_none()
             && self.command_id.is_some()
             && !log_read
-            && bash_runtime::uncollected_polled_shells_for_session(owner).len() > 1
-        {
-            return Err(ToolError::invalid_arguments("Multiple command results are outstanding. Choose the intended exec_command result and pass its command_id with its session_id. No input sent or output consumed."));
-        }
+            && bash_runtime::uncollected_polled_shells_for_session(owner).len() > 1, "Multiple command results are outstanding. Choose the intended exec_command result and pass its command_id with its session_id. No input sent or output consumed.")?;
         Ok(())
     }
 
@@ -1133,14 +1126,11 @@ fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<Path
     let canonical = resolved.canonicalize().map_err(|error| {
         ToolError::InvalidArguments(format!("Invalid workdir '{}': {error}", resolved.display()))
     })?;
-    if !canonical.is_dir() {
-        return Err(ToolError::invalid_arguments("workdir must be a directory"));
-    }
-    if !canonical.starts_with(&workspace) {
-        return Err(ToolError::invalid_arguments(
-            "workdir must stay within the current session workspace",
-        ));
-    }
+    ToolError::invalid_if(!canonical.is_dir(), "workdir must be a directory")?;
+    ToolError::invalid_if(
+        !canonical.starts_with(&workspace),
+        "workdir must stay within the current session workspace",
+    )?;
     Ok(canonical)
 }
 
@@ -1277,21 +1267,20 @@ impl ExecCommandTool {
 
 #[async_trait]
 impl Tool for ExecCommandTool {
-    fn name(&self) -> &str {
-        "exec_command"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "exec_command",
         "Run a shell command and wait up to yield_time_ms. \
          Group related commands with a known order and a shared working directory in one exec_command call. \
          Set the shared directory with workdir and use && in cmd when the next step requires the previous one to succeed. \
+         Use Grep with path and pattern for file searches where no matches are expected. Check for partial coverage. \
+         Consecutive nonzero exits and executor errors share one exec_command limit in the same round. Exit 0 resets it. \
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
          For running commands use write_stdin with session_id to poll, wait or stop. Send input only when stdin_writable=true. Unread results expire 300s after completion. Host restarts invalidate handles. \
          Preserve the command's own exit status when piping test output. \
-         interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
-    }
+         interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
@@ -1311,20 +1300,17 @@ impl Tool for ExecCommandTool {
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
         // Serde can decode structs from positional arrays. This API requires named fields.
-        if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
-            return Err(ToolError::invalid_arguments(
-                "exec_command arguments and any supplied assumption must be objects",
-            ));
-        }
-        let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
-        })?;
+        ToolError::invalid_if(
+            !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()),
+            "exec_command arguments and any supplied assumption must be objects",
+        )?;
+        let parsed: ExecCommandArgs = serde_json::from_value(args)
+            .map_err_context("Invalid exec_command args", ToolError::InvalidArguments)?;
         let owner = owner_session(&ctx)?;
-        if parsed.cmd.trim().is_empty() || parsed.cmd.len() > MAX_COMMAND_BYTES {
-            return Err(ToolError::invalid_arguments(
-                "cmd must be nonempty and at most 65536 bytes",
-            ));
-        }
+        ToolError::invalid_if(
+            parsed.cmd.trim().is_empty() || parsed.cmd.len() > MAX_COMMAND_BYTES,
+            "cmd must be nonempty and at most 65536 bytes",
+        )?;
         if let Some(prediction) = &parsed.assumption {
             prediction.validate(parsed.interactive || parsed.service)?;
         }

@@ -8565,17 +8565,12 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
             Some(h.parent_session_id.as_str())
         );
         assert_eq!(child.metadata["assignment_prompt"], message);
-        // Named roles encode the complete task as JSON in their protected
-        // context packet; the generic worker keeps the literal assignment.
-        let visible_assignment = if index == 1 {
-            serde_json::to_string(message).unwrap()
-        } else {
-            message.to_owned()
-        };
-        assert!(child
-            .messages
-            .iter()
-            .any(|m| m.role == Role::User && m.content.contains(&visible_assignment)));
+        assert_eq!(child.metadata["child.chat_opening"], "v3");
+        let mut users = child.messages.iter().filter(|m| m.role == Role::User);
+        assert_eq!(users.next().unwrap().content, message);
+        assert!(users.next().is_none());
+        let binding = bamboo_domain::ChildContextBinding::from_session(&child).unwrap();
+        assert_eq!(binding.is_some(), index == 1);
         if index == 1 {
             assert_eq!(child.subagent_type().as_deref(), Some("explorer"));
             assert!(!child.agent_runtime_state.as_ref().unwrap().read_only);
@@ -8663,7 +8658,11 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         );
     }
     let schema = tool.parameters_schema();
-    assert_eq!(schema["properties"].as_object().unwrap().len(), 10);
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 11);
+    assert_eq!(
+        schema["properties"]["shared_brief"]["required"],
+        json!(["title", "text"])
+    );
     assert_eq!(schema["properties"]["max_total_secs"]["type"], "integer");
     assert_eq!(schema["properties"]["until"]["type"], "object");
     assert_eq!(schema["properties"]["write_paths"]["type"], "array");
@@ -8717,15 +8716,8 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
         let binding = bamboo_domain::ChildContextBinding::from_session(&child)
             .expect("the protected assignment remains valid")
             .expect("named child has a protected assignment");
-        let encoded = serde_json::to_string(&message).unwrap();
-        assert_eq!(
-            binding
-                .payload
-                .required_assignment
-                .matches(&encoded)
-                .count(),
-            1
-        );
+        assert_eq!(child.metadata["child.chat_opening"], "v3");
+        assert_eq!(binding.payload.required_assignment, message);
     }
 }
 
@@ -8774,6 +8766,11 @@ async fn host_routed_child_omits_and_rejects_root_condition_waits() {
         .unwrap()
         .remove("until")
         .unwrap();
+    expected["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shared_brief")
+        .unwrap();
     let tool = harness
         .tool
         .with_owned_tree_host(bridge, harness.child_session_id.clone(), false);
@@ -8791,6 +8788,38 @@ async fn host_routed_child_omits_and_rejects_root_condition_waits() {
     .expect("condition wait must fail before requesting the Host")
     .unwrap_err();
     assert!(denied.to_string().contains("writable Root"));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn forwarded_member_chat_rejects_even_a_bound_local_assignment_brief() {
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
+
+    // Use a genuine Root checkpoint so a missing source cannot mask an
+    // accidental bridge dispatch of the message with its brief stripped.
+    let harness = build_test_harness().await;
+    let (bridge, mut requests) = bamboo_subagent::executor::HostBridge::channel();
+    let mut owner = Session::new("origin", "test");
+    let tool = harness
+        .tool
+        .with_owned_tree_host(bridge, owner.id.clone(), false);
+    let args = json!({"intent":"chat","message":"Inspect the release",
+        "shared_brief":{"title":"Release","text":"local-only"}});
+    let call = ToolCall::function("create", "SubAgent", args.to_string());
+    owner.add_message(Message::assistant("", Some(vec![call.clone()])));
+    let batch =
+        AssistantToolCallBatch::capture(&owner, &[call], |name| Some(name.to_owned())).unwrap();
+    let mut ctx = ToolCtx::none("create");
+    ctx.session_id = Some(owner.id.clone().into());
+    ctx.executing_caller = Some(bamboo_domain::SessionCallerReference::from(&owner).into());
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        AssistantToolCallBatch::scope(Some(batch), invoke_completed(&tool, args, ctx)),
+    )
+    .await
+    .expect("a local brief must never reach the forwarding bridge");
+    assert!(matches!(result, Err(ToolError::InvalidArguments(message))
+        if message == "shared_brief requires a local Root chat"));
     assert!(requests.try_recv().is_err());
 }
 

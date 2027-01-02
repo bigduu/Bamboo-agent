@@ -147,10 +147,7 @@ pub(super) enum ModelTitle {
 
 fn visible(message: &Message) -> bool {
     !bamboo_domain::session::history::is_hidden_from_ui(message)
-        && message
-            .metadata
-            .as_ref()
-            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+        && message.metadata_value("runtime_kind").is_none()
 }
 
 pub(crate) fn is_human_title_input(message: &Message) -> bool {
@@ -227,8 +224,7 @@ fn message_evidence(message: &Message) -> Option<TitleEvidence> {
             .char_indices()
             .rev()
             .nth(239)
-            .map(|(index, _)| &cleaned[index..])
-            .unwrap_or("");
+            .map_or("", |(index, _)| &cleaned[index..]);
         format!("{head} […] {tail}")
     } else {
         cleaned

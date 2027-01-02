@@ -1,5 +1,8 @@
 //! Per-invocation command ownership across initial delivery and later polls.
+use bamboo_domain::poison::recover_silently;
+use serde_json::Value;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::receipt_archive::arguments::{ArgumentPreviewBudget, Arguments};
@@ -14,8 +17,9 @@ struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
     headless_root: Option<String>,
+    read_scope: Option<Arc<crate::tools::read::ReadScope>>,
     stop_rejected: bool,
-    input_copy: Option<(String, std::path::PathBuf)>,
+    input_copy: Option<(String, PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     receipts: super::receipt_archive::Archive,
     arguments: Option<Arguments>,
@@ -48,8 +52,23 @@ impl ExecCommandScope {
         }))
     }
 
+    pub fn bind_read_scope(&self, scope: Arc<crate::tools::read::ReadScope>) {
+        recover_silently(self.0.lock())
+            .read_scope
+            .get_or_insert(scope);
+    }
+
+    pub(crate) fn read_scope(session: &str) -> Option<Arc<crate::tools::read::ReadScope>> {
+        let scope = Self::current()?;
+        let state = recover_silently(scope.0.lock());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state.read_scope.clone()
+    }
+
     pub fn can_review(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.0.lock());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && state.acceptance_review_after_commands.is_none()
@@ -57,7 +76,7 @@ impl ExecCommandScope {
 
     /// Reserve one inline reminder across resumed loops in the same invocation.
     pub fn claim_acceptance_guidance(&self, session: &str, commands: usize) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.stopped
             || state.headless_root.as_deref() != Some(session)
             || state.acceptance_guidance_after_commands.is_some()
@@ -70,15 +89,12 @@ impl ExecCommandScope {
     }
 
     pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .acceptance_guidance_after_commands
+        recover_silently(self.0.lock()).acceptance_guidance_after_commands
     }
 
     /// Reserve a single evidence advisory across loops in this headless invocation.
     pub fn note_shared_premise(&self, session: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.stopped
             || state.headless_root.as_deref() != Some(session)
             || state.acceptance_review_after_commands.is_some()
@@ -91,16 +107,11 @@ impl ExecCommandScope {
     }
 
     pub fn shared_premise_warnings(&self) -> usize {
-        usize::from(
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .shared_premise_warned,
-        )
+        usize::from(recover_silently(self.0.lock()).shared_premise_warned)
     }
 
     pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.stopped
             || state.headless_root.as_deref() != Some(session)
             || state.acceptance_review_after_commands.is_some()
@@ -112,21 +123,15 @@ impl ExecCommandScope {
     }
 
     pub fn acceptance_review_after_commands(&self) -> Option<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .acceptance_review_after_commands
+        recover_silently(self.0.lock()).acceptance_review_after_commands
     }
 
     pub fn measures_chat_input(&self, session: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .recording(session)
+        recover_silently(self.0.lock()).recording(session)
     }
 
     pub fn record_chat_input(&self, session: &str, input: bamboo_llm::provider::ChatInput) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.recording(session) {
             state
                 .chat_input
@@ -135,8 +140,8 @@ impl ExecCommandScope {
         }
     }
 
-    pub fn context_summary(&self) -> serde_json::Value {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn context_summary(&self) -> Value {
+        let state = recover_silently(self.0.lock());
         let mut report = serde_json::json!({});
         report["receipt_context"] = state.receipts.stats();
         if let Some(archive) = state.arguments.as_ref() {
@@ -154,7 +159,7 @@ impl ExecCommandScope {
         result: &super::ExecSessionResult,
         cmd: &str,
     ) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
             state.observations.record(result);
             let tracked = state.recording(session);
@@ -169,13 +174,13 @@ impl ExecCommandScope {
 
     /// Gate live Host-only capabilities on the invocation that owns this root.
     pub fn owns_live_root(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.0.lock());
         !state.stopped && state.headless_root.as_deref() == Some(session)
     }
 
     /// Only older successful receipts from this invocation can be abbreviated.
     pub fn has_receipt_archive(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.0.lock());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && (state.receipts.available()
@@ -184,14 +189,14 @@ impl ExecCommandScope {
 
     /// Bind retention to this invocation at admission, never to process environment.
     pub fn enable_argument_recovery(&self, session: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
             state.arguments.get_or_insert_with(Arguments::default);
         }
     }
 
     pub fn has_argument_archive(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.0.lock());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && state.arguments.as_ref().is_some_and(Arguments::available)
@@ -224,7 +229,7 @@ impl ExecCommandScope {
         original: &str,
         budget: &mut ArgumentPreviewBudget,
     ) -> Option<String> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return None;
         }
@@ -235,7 +240,7 @@ impl ExecCommandScope {
     }
 
     pub fn record_argument_preview(&self, session: &str, call: &str, text: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
             if let Some(archive) = state.arguments.as_mut() {
                 archive.presented(call, text);
@@ -243,13 +248,8 @@ impl ExecCommandScope {
         }
     }
 
-    pub fn receipt_preview(
-        &self,
-        session: &str,
-        command_id: u64,
-        output: &str,
-    ) -> Option<serde_json::Value> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn receipt_preview(&self, session: &str, command_id: u64, output: &str) -> Option<Value> {
+        let state = recover_silently(self.0.lock());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return None;
         }
@@ -258,8 +258,8 @@ impl ExecCommandScope {
             .preview(command_id, output, state.recording(session))
     }
 
-    pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn record_receipt_preview(&self, session: &str, receipt: &Value) {
+        let mut state = recover_silently(self.0.lock());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
             state.receipts.presented(receipt);
         }
@@ -273,7 +273,7 @@ impl ExecCommandScope {
         offset: u64,
         limit: Option<usize>,
     ) -> Result<super::ExecSessionResult, super::ToolError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return Err(super::receipt_archive::missing());
         }
@@ -288,29 +288,29 @@ impl ExecCommandScope {
     }
 
     /// Root-only aggregate. Does not store predictions, commands or outputs.
-    pub fn assumption_summary(&self) -> serde_json::Value {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn assumption_summary(&self) -> Value {
+        let state = recover_silently(self.0.lock());
         serde_json::json!(state.observations)
     }
 
     pub fn enable_output_recovery(&self, recovery: Arc<super::OutputRecovery>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).recovery = Some(recovery);
+        recover_silently(self.0.lock()).recovery = Some(recovery);
     }
 
     pub(super) fn recovery() -> Option<Arc<super::OutputRecovery>> {
         let scope = Self::current()?;
-        let state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(scope.0.lock());
         state.recovery.clone()
     }
 
     /// The host owns the directory. Child sessions inherit cancellation but
     /// must not gain a new path into the root session's local input data.
-    pub fn set_input_copy(&self, root: String, directory: std::path::PathBuf) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).input_copy = Some((root, directory));
+    pub fn set_input_copy(&self, root: String, directory: PathBuf) {
+        recover_silently(self.0.lock()).input_copy = Some((root, directory));
     }
 
-    pub fn input_copy(&self, session: &str) -> Option<std::path::PathBuf> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn input_copy(&self, session: &str) -> Option<PathBuf> {
+        let state = recover_silently(self.0.lock());
         state
             .input_copy
             .as_ref()
@@ -333,7 +333,7 @@ impl ExecCommandScope {
         builder.permissions(std::fs::Permissions::from_mode(0o700));
         let directory = if super::evaluation::enabled() {
             let helpers = std::env::var_os("BAMBOO_EVALUATION_HELPERS")
-                .map(std::path::PathBuf::from)
+                .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
                 .ok_or_else(|| std::io::Error::other("no dedicated evaluation helper mount"))?;
             builder.tempdir_in(helpers)?
@@ -347,13 +347,12 @@ impl ExecCommandScope {
         options
             .open(directory.path().join("compare.py"))?
             .write_all(include_bytes!("compare.py"))?;
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).comparison =
-            Some((root.into(), directory));
+        recover_silently(self.0.lock()).comparison = Some((root.into(), directory));
         Ok(())
     }
 
-    pub fn comparison(&self, session: &str) -> Option<std::path::PathBuf> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn comparison(&self, session: &str) -> Option<PathBuf> {
+        let state = recover_silently(self.0.lock());
         state
             .comparison
             .as_ref()
@@ -372,13 +371,13 @@ impl ExecCommandScope {
 
     pub(in crate::tools) fn stopped() -> bool {
         CURRENT
-            .try_with(|scope| scope.0.lock().unwrap_or_else(|e| e.into_inner()).stopped)
+            .try_with(|scope| recover_silently(scope.0.lock()).stopped)
             .unwrap_or(false)
     }
 
     pub(in crate::tools) fn register(shell: &Arc<ShellSession>) {
         let _ = CURRENT.try_with(|scope| {
-            let mut state = scope.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = recover_silently(scope.0.lock());
             // The registry retains captures beyond their task lifetime.
             state
                 .commands
@@ -403,7 +402,7 @@ impl ExecCommandScope {
     }
 
     fn stop_commands(&self, include_services: bool) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.lock());
         state.stopped = true;
         let mut rejected = false;
         for shell in selected(&state, include_services) {
@@ -420,7 +419,7 @@ impl ExecCommandScope {
 
     async fn drain_commands(&self, include_services: bool) -> bool {
         let (commands, mut confirmed) = {
-            let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let state = recover_silently(self.0.lock());
             let commands: Vec<_> = selected(&state, include_services).cloned().collect();
             (commands, !state.stop_rejected)
         };

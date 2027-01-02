@@ -147,9 +147,7 @@ where
     })
     .await
     {
-        Ok(Ok(response)) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(response),
+        Ok(Ok(response)) => crate::handlers::no_store_json(response),
         Ok(Err(error)) => error_response(error),
         Err(_) => failure(StatusCode::SERVICE_UNAVAILABLE, "share_unavailable"),
     }
@@ -160,10 +158,7 @@ async fn export(
     request: HttpRequest,
     bytes: web::Bytes,
 ) -> HttpResponse {
-    let request: ExportRequest = match parse(&request, &bytes) {
-        Ok(value) => value,
-        Err(error) => return *error,
-    };
+    let request: ExportRequest = crate::error::or_respond!(direct: parse(&request, &bytes));
     if let Err(error) = checked_input("", request.passphrase.as_deref()) {
         return *error;
     }
@@ -185,10 +180,7 @@ async fn preview(
     request: HttpRequest,
     bytes: web::Bytes,
 ) -> HttpResponse {
-    let request: PreviewRequest = match parse(&request, &bytes) {
-        Ok(value) => value,
-        Err(error) => return *error,
-    };
+    let request: PreviewRequest = crate::error::or_respond!(direct: parse(&request, &bytes));
     if let Err(error) = checked_input(&request.share_string, request.passphrase.as_deref()) {
         return *error;
     }
@@ -208,10 +200,7 @@ async fn apply(
     request: HttpRequest,
     bytes: web::Bytes,
 ) -> HttpResponse {
-    let request: ApplyRequest = match parse(&request, &bytes) {
-        Ok(value) => value,
-        Err(error) => return *error,
-    };
+    let request: ApplyRequest = crate::error::or_respond!(direct: parse(&request, &bytes));
     if let Err(error) = checked_input(&request.share_string, request.passphrase.as_deref()) {
         return *error;
     }
@@ -241,9 +230,7 @@ async fn operation(state: web::Data<AppState>, operation_id: web::Path<String>) 
     let data_dir = state.app_data_dir.clone();
     // No KDF, recovery or writes. Query stays available while apply is running.
     match tokio::task::spawn_blocking(move || read_share_operation(&data_dir, id)).await {
-        Ok(Ok(status)) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(status),
+        Ok(Ok(status)) => crate::handlers::no_store_json(status),
         _ => failure(StatusCode::SERVICE_UNAVAILABLE, "share_unavailable"),
     }
 }

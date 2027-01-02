@@ -1,4 +1,5 @@
 use super::catalog;
+use crate::text::styled_line;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -35,10 +36,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 
     // Header
     let header = if compact {
-        Line::from(Span::styled(
+        styled_line(
             format!(" MCP servers · {} configured", app.mcp.servers.len()),
             crate::theme::bold(colors::brand()),
-        ))
+        )
     } else {
         catalog::action_header(
             app,
@@ -75,7 +76,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     // Tools for selected server
     let mut tool_lines: Vec<Line> = Vec::new();
     if !app.mcp.tools.is_empty() {
-        tool_lines.push(Line::from(Span::styled(" Tools", colors::brand())));
+        tool_lines.push(styled_line(" Tools", colors::brand()));
         for tool in app
             .mcp
             .tools
@@ -89,7 +90,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             )));
         }
     } else {
-        tool_lines.push(Line::from(Span::styled(
+        tool_lines.push(styled_line(
             truncate_cells(
                 &format!(
                     " Select a server and press {} for tools",
@@ -98,7 +99,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 chunks[2].width as usize,
             ),
             colors::inactive(),
-        )));
+        ));
     }
     let tools = Paragraph::new(tool_lines);
     f.render_widget(tools, chunks[2]);

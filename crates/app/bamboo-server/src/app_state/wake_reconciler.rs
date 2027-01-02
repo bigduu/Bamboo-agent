@@ -34,6 +34,7 @@ const STARTUP_INLINE_BUDGET: usize = MAX_INSPECTIONS_PER_TICK;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SettledRecovery {
     version: Box<TerminalRecoveryVersion>,
+    recheck_at: Option<DateTime<Utc>>,
     blocked: bool,
     blocks_reservation: bool,
 }
@@ -61,10 +62,15 @@ impl TerminalRecovery {
             self.settled.remove(target);
             return candidates.inbox;
         };
+        // Use the start time so a lease expiring during inspection is due
+        // on the next pass, even if the locked check preceded expiry.
+        let inspected_at = Utc::now();
         if version
             .as_ref()
             .zip(self.settled.get(target))
-            .is_some_and(|(version, saved)| *version == saved.version)
+            .is_some_and(|(version, saved)| {
+                *version == saved.version && saved.recheck_at.is_none_or(|due| inspected_at < due)
+            })
         {
             return candidates.inbox;
         }
@@ -84,7 +90,8 @@ impl TerminalRecovery {
             let same_lifetime =
                 expected.created_at == entry.created_at && expected.kind == entry.kind;
             let cache = self.cache.clone();
-            let selected = expected.clone();
+            let selected =
+                (cache.is_some() && expected.kind == SessionKind::Child).then(|| expected.clone());
             let reconciled = self
                 .store
                 .reconcile_session_runtime(
@@ -93,12 +100,12 @@ impl TerminalRecovery {
                     None,
                     Arc::new(move |saved| {
                         if let Some(cache) = &cache {
-                            if saved.kind == SessionKind::Child {
+                            if let Some(selected) = &selected {
                                 bamboo_engine::SessionRepository::publish_reconciled_child(
-                                    cache, &selected, saved,
+                                    cache, selected, saved,
                                 );
                             } else {
-                                cache.publish(saved.clone());
+                                cache.refresh_if_cached(saved);
                             }
                         }
                     }),
@@ -122,9 +129,9 @@ impl TerminalRecovery {
             .as_ref()
             .err()
             .and_then(terminal_recovery_blocked_detail);
-        if let Some(version) = version.filter(|version| {
-            blocked_detail.is_some() || (matches!(&result, Ok(true)) && version.is_quiescent())
-        }) {
+        if let Some(version) =
+            version.filter(|_| blocked_detail.is_some() || matches!(&result, Ok(true)))
+        {
             if let Some(current) = self.store.get_index_entry(target).await {
                 // Never park work based on a mix of pre- and post-write
                 // versions, or when a different process published a successor.
@@ -143,10 +150,16 @@ impl TerminalRecovery {
                         )
                         .await;
                     }
+                    let recheck_at = if blocked_detail.is_some() {
+                        None
+                    } else {
+                        version.recheck_at(inspected_at)
+                    };
                     self.settled.insert(
                         target.into(),
                         SettledRecovery {
                             version,
+                            recheck_at,
                             blocked: blocked_detail.is_some(),
                             blocks_reservation,
                         },
@@ -929,6 +942,12 @@ mod tests {
             .start_activation(&activation.fence(), now)
             .await
             .unwrap();
+        assert!(recovery.inspect(&archive.id).await);
+        assert!(
+            !recovery.inspect(&archive.id).await,
+            "skip an unchanged live lease"
+        );
+        assert!(!root.join("inbox").exists());
         store
             .finish_activation(&activation.fence(), now, ActorActivationFinish::Succeeded)
             .await
@@ -956,6 +975,48 @@ mod tests {
         assert!(result.disposition.is_some());
         assert_eq!(spawner.launches.load(Ordering::SeqCst), 1);
         assert!(recovery.settled.contains_key(&archive.id));
+    }
+
+    #[tokio::test]
+    async fn expired_lease_without_a_terminal_fact_retries_only_when_due() {
+        use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort, Session};
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
+        let root = Session::new("expired-root", "model");
+        store.save_session(&root).await.unwrap();
+        let started = Utc::now() - chrono::Duration::minutes(2);
+        let activation = store
+            .claim_activation(&ActorActivationClaim::local_for(
+                root.id.clone(),
+                "unfinished-run".into(),
+                "previous-owner".into(),
+                started,
+                chrono::Duration::minutes(1),
+            ))
+            .await
+            .unwrap();
+        store
+            .start_activation(&activation.fence(), started)
+            .await
+            .unwrap();
+        let mut recovery = TerminalRecovery {
+            store,
+            cutoff: Utc::now(),
+            cache: None,
+            child_completion: None,
+            notifications: None,
+            settled: HashMap::new(),
+        };
+        let before = Utc::now();
+        assert!(recovery.inspect(&root.id).await);
+        let due = recovery.settled[&root.id].recheck_at.unwrap();
+        assert!(due >= before + chrono::Duration::seconds(60));
+        assert!(!recovery.inspect(&root.id).await);
+
+        // Advance only the saved deadline. No physical input has changed.
+        recovery.settled.get_mut(&root.id).unwrap().recheck_at = Some(before);
+        assert!(recovery.inspect(&root.id).await);
+        assert!(!recovery.inspect(&root.id).await);
     }
 
     const CRASH_FIXTURE_DIR: &str = "BAMBOO_TERMINAL_CANDIDATE_CRASH_DIR";
@@ -1182,9 +1243,9 @@ mod tests {
         };
         if activation.status.is_live() {
             recovery.inspect(CRASH_ROOT_ID).await;
-            assert!(
-                !recovery.settled.contains_key(CRASH_ROOT_ID),
-                "the same live lease can still become eligible when it expires"
+            assert_eq!(
+                recovery.settled[CRASH_ROOT_ID].recheck_at,
+                Some(activation.lease_expires_at)
             );
         }
         let path = directory
@@ -1269,6 +1330,7 @@ mod tests {
             .get(CRASH_ROOT_ID)
             .cloned()
             .expect("do not repeatedly reconcile an unchanged corrupt terminal fact");
+        assert_eq!(failed_version.recheck_at, None);
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), damaged);
         let before_repair = store.inspect_actor(CRASH_ROOT_ID).await.unwrap();
         assert_eq!(before_repair.activation.as_ref().unwrap(), &activation);
@@ -1279,6 +1341,12 @@ mod tests {
         recovery.inspect(CRASH_ROOT_ID).await;
         assert_ne!(recovery.settled.get(CRASH_ROOT_ID), Some(&failed_version));
         let repaired = store.inspect_actor(CRASH_ROOT_ID).await.unwrap();
+        if activation.status.is_live() {
+            assert!(
+                !recovery.settled.contains_key(CRASH_ROOT_ID),
+                "settling the Actor changed its physical version during inspection"
+            );
+        }
         assert_eq!(
             repaired.activation.as_ref().unwrap().status,
             ActorActivationStatus::Succeeded
@@ -1570,6 +1638,8 @@ mod tests {
             "the same failed projection must not be reconciled again"
         );
         let failed_version = recovery.settled.get(CRASH_ROOT_ID).cloned().unwrap();
+        assert!(failed_version.blocks_reservation);
+        assert_eq!(failed_version.recheck_at, None);
         assert_eq!(tokio::fs::read(&presentation).await.unwrap(), damaged);
         assert_eq!(tokio::fs::read(&actor).await.unwrap(), original_actor);
 
@@ -1690,8 +1760,11 @@ mod tests {
                 let main = tokio::fs::read(directory.join("session.json"))
                     .await
                     .unwrap();
-                cache.publish(zombie);
-                evidence.push((session.id, typed, main, directory));
+                let cached = child || index != 0;
+                if cached {
+                    cache.publish(zombie);
+                }
+                evidence.push((session.id, typed, main, directory, cached));
             }
         }
         let mut unknown = Session::new("unknown-live-root", "model");
@@ -1729,21 +1802,14 @@ mod tests {
             notifications: None,
             settled: HashMap::new(),
         };
-        for (id, typed, main, directory) in evidence {
+        for (id, typed, main, directory, cached) in evidence {
             let repaired = reopened.expect_session(&id).await;
             assert_eq!(repaired.session_version, None);
             assert_eq!(repaired.agent_runtime_state.as_ref().unwrap().status, typed);
-            assert_eq!(
-                cache
-                    .get(&id)
-                    .unwrap()
-                    .read()
-                    .agent_runtime_state
-                    .as_ref()
-                    .unwrap()
-                    .status,
-                typed
-            );
+            let cached_status = cache
+                .get(&id)
+                .map(|entry| entry.read().agent_runtime_state.as_ref().unwrap().status);
+            assert_eq!(cached_status, cached.then_some(typed), "{id}");
             let runtime = tokio::fs::read(directory.join("runtime.json"))
                 .await
                 .unwrap();

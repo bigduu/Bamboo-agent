@@ -92,16 +92,7 @@ fn extract_recent_context(session: &Session) -> String {
 }
 
 fn truncate(s: &str, max_len: usize) -> &str {
-    if s.len() <= max_len {
-        s
-    } else {
-        // Find a safe boundary to avoid panicking on multi-byte chars.
-        let mut end = max_len;
-        while !s.is_char_boundary(end) && end > 0 {
-            end -= 1;
-        }
-        &s[..end]
-    }
+    &s[..s.floor_char_boundary(max_len)]
 }
 
 #[cfg(test)]

@@ -1,12 +1,13 @@
 //! Session setup helpers for the agent loop runner.
 
+use bamboo_domain::{JsonFields, ResultContext};
 use chrono::Utc;
 
 use super::logging::DebugLogger;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::ToolExecutor;
-use bamboo_agent_core::{AgentError, AgentEvent, Message, PromptSnapshot, Session};
+use bamboo_agent_core::{AgentError, AgentEvent, Message, Session};
 use bamboo_metrics::MetricsCollector;
 
 pub(crate) mod capabilities;
@@ -18,15 +19,11 @@ pub(crate) mod prompt_setup;
 pub(crate) mod skill_context;
 pub(crate) mod tool_schemas;
 
-pub fn read_prompt_snapshot(session: &Session) -> Option<PromptSnapshot> {
-    prompt_setup::read_prompt_snapshot_metadata(session)
-}
-
-pub fn refresh_prompt_snapshot(session: &mut Session) {
-    prompt_setup::refresh_prompt_snapshot_from_session(session)
-}
-
 pub(crate) use prompt_setup::migrate_legacy_workspace_prompt;
+pub use prompt_setup::{
+    read_prompt_snapshot_metadata as read_prompt_snapshot,
+    refresh_prompt_snapshot_from_session as refresh_prompt_snapshot,
+};
 
 async fn publish_pending_workflow_lifecycle_event(
     session: &mut Session,
@@ -34,9 +31,7 @@ async fn publish_pending_workflow_lifecycle_event(
     event_tx: &tokio::sync::mpsc::Sender<AgentEvent>,
 ) -> super::Result<()> {
     let Some(event) = session
-        .metadata
-        .get(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .metadata_json::<serde_json::Value>(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY)
     else {
         return Ok(());
     };
@@ -44,57 +39,45 @@ async fn publish_pending_workflow_lifecycle_event(
     // outbox even though that outbox only has activated/deactivated delivery
     // semantics. Acknowledge that legacy shape without treating the next run as
     // malformed; the structured diagnostic remains durable under activation_error.
-    if event["type"].as_str() == Some("workflow.degraded") {
-        session
-            .metadata
-            .remove(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY);
-        if let Some(persistence) = config.persistence.as_ref() {
-            persistence
-                .save_runtime_session(session)
-                .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "workflow degradation acknowledgement could not be persisted: {error}"
-                    ))
-                })?;
-        }
-        return Ok(());
-    }
-    let workflow_id = event["workflow_id"]
-        .as_str()
-        .ok_or_else(|| {
-            AgentError::Tool("pending workflow lifecycle event is malformed".to_string())
-        })?
-        .to_string();
-    let revision = event["revision"].as_u64().ok_or_else(|| {
-        AgentError::Tool("pending workflow lifecycle event is malformed".to_string())
-    })?;
-    let lifecycle_event = match event["type"].as_str() {
-        Some("workflow.activated") => AgentEvent::WorkflowActivated {
-            event_id: bamboo_skills::workflow_lifecycle_event_id(&session.id, &event),
-            session_id: session.id.clone(),
-            workflow_id,
-            revision,
-            invoked_by: event["invoked_by"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string(),
-        },
-        Some("workflow.deactivated") => AgentEvent::WorkflowDeactivated {
-            event_id: bamboo_skills::workflow_lifecycle_event_id(&session.id, &event),
-            session_id: session.id.clone(),
-            workflow_id,
-            revision,
-        },
-        _ => {
-            return Err(AgentError::Tool(
-                "pending workflow lifecycle event is malformed".to_string(),
-            ));
-        }
+    let kind = event.str_field("type");
+    let failure = if kind == Some("workflow.degraded") {
+        "workflow degradation acknowledgement could not be persisted"
+    } else {
+        let malformed = || AgentError::Tool("pending workflow lifecycle event is malformed".into());
+        let workflow_id = event
+            .str_field("workflow_id")
+            .ok_or_else(malformed)?
+            .to_owned();
+        let revision = event.u64_field("revision").ok_or_else(malformed)?;
+        let session_id = session.id.clone();
+        let event_id = bamboo_skills::workflow_lifecycle_event_id(&session_id, &event);
+        let lifecycle_event = match kind {
+            Some("workflow.activated") => AgentEvent::WorkflowActivated {
+                event_id,
+                session_id,
+                workflow_id,
+                revision,
+                invoked_by: event
+                    .str_field("invoked_by")
+                    .unwrap_or("unknown")
+                    .to_string(),
+            },
+            Some("workflow.deactivated") => AgentEvent::WorkflowDeactivated {
+                event_id,
+                session_id,
+                workflow_id,
+                revision,
+            },
+            _ => return Err(malformed()),
+        };
+        event_tx.send(lifecycle_event).await.map_err(|_| {
+            AgentError::Tool(
+                "workflow lifecycle event channel closed before publication".to_string(),
+            )
+        })?;
+        "workflow lifecycle event acknowledgement could not be persisted"
     };
-    event_tx.send(lifecycle_event).await.map_err(|_| {
-        AgentError::Tool("workflow lifecycle event channel closed before publication".to_string())
-    })?;
+
     session
         .metadata
         .remove(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY);
@@ -102,11 +85,7 @@ async fn publish_pending_workflow_lifecycle_event(
         persistence
             .save_runtime_session(session)
             .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "workflow lifecycle event acknowledgement could not be persisted: {error}"
-                ))
-            })?;
+            .map_err_context(failure, AgentError::Tool)?;
     }
     Ok(())
 }
@@ -129,7 +108,7 @@ pub(crate) async fn prepare_session_for_loop(
     // Resume compatibility: recover metadata before any workspace-scoped skill
     // or instruction lookup, then permanently remove the legacy prompt marker.
     migrate_legacy_workspace_prompt(session);
-    if config.sdk_skill_execution_host.is_some() {
+    let publish_lifecycle = if config.sdk_skill_execution_host.is_some() {
         // Validate and convert old Instruction history before any old outbox,
         // without resolving a live workflow or changing WorkflowRun state.
         let plan =
@@ -152,22 +131,21 @@ pub(crate) async fn prepare_session_for_loop(
             persistence
                 .checkpoint_runtime_session(session)
                 .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "SDK legacy history conversion checkpoint failed: {error}"
-                    ))
-                })?;
+                .map_err_context(
+                    "SDK legacy history conversion checkpoint failed",
+                    AgentError::Tool,
+                )?;
         }
         // WorkflowRun / Orchestration retains its existing lifecycle outbox.
-        let orchestration = session
-            .metadata
-            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
-            .is_some_and(|active| active.kind == bamboo_skills::WorkflowKind::Orchestration);
-        if orchestration {
-            publish_pending_workflow_lifecycle_event(session, config, event_tx).await?;
-        }
+        session
+            .metadata_json::<bamboo_skills::ActiveWorkflow>(
+                bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
+            )
+            .is_some_and(|active| active.kind == bamboo_skills::WorkflowKind::Orchestration)
     } else {
+        true
+    };
+    if publish_lifecycle {
         publish_pending_workflow_lifecycle_event(session, config, event_tx).await?;
     }
     let skill_context = legacy_instruction::prepare_context(

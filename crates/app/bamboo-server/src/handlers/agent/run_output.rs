@@ -163,9 +163,8 @@ pub async fn handler(
     // bytes form one read boundary across concurrent Root replacement.
     let _session_guard = state.persistence.acquire_lock(&id).await;
     if let Err(reason) =
-        crate::handlers::agent::tickets::require_supervisor_owner(&state, &http, &id).await
+        crate::handlers::owner_access::require_supervisor_owner(&state, &http, &id).await
     {
-        let reason = crate::handlers::agent::tickets::TicketHttpError::from(reason);
         return no_store_error(reason.status_code(), &reason.to_string());
     }
     let expected = if http.headers().get_all("Bamboo-Session-Created-At").count() == 1 {
@@ -266,11 +265,10 @@ pub async fn handler(
         Some(SelectedRunFinalStatus::Error) => "error",
         None => status,
     };
-    HttpResponse::Ok().insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-        .json(serde_json::json!({
-            "session_id": id, "run_id": run_id, "session_created_at": expected,
-            "input": {"message_id": output.identity.message_id.as_str(), "ingress_seq": output.identity.ingress_seq},
-            "output_scope": "visible_messages", "runner_status": runner_status, "output": output.output,
-            "output_truncated": output.truncated,
-        }))
+    crate::handlers::no_store_json(serde_json::json!({
+        "session_id": id, "run_id": run_id, "session_created_at": expected,
+        "input": {"message_id": output.identity.message_id.as_str(), "ingress_seq": output.identity.ingress_seq},
+        "output_scope": "visible_messages", "runner_status": runner_status, "output": output.output,
+        "output_truncated": output.truncated,
+    }))
 }

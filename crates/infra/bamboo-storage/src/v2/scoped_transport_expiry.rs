@@ -1,5 +1,6 @@
 //! Read-only transport expiry. This never creates a Root runtime write proof.
 use super::*;
+use bamboo_domain::io_error::permission_denied;
 use bamboo_domain::{ActorDirectoryEntry, ScopedLoopControlBinding};
 mod native;
 use native::{scoped_native_transport_disposition, ScopedNativeTransportDisposition};
@@ -43,7 +44,7 @@ impl ScopedTransportCensus {
         )?;
         compact_main::validate_full_main(&main_bytes)?;
         let mut main: Session = serde_json::from_slice(&main_bytes)?;
-        if main.kind != SessionKind::Root || !main.authority_identity.is_ordinary() {
+        if !main.has_ordinary_root_authority() {
             return Ok(None);
         }
         let side_bytes = regular_optional(&directory.join(RUNTIME_SIDECAR_FILE))?
@@ -60,45 +61,32 @@ impl ScopedTransportCensus {
         }
         supervisor::validate_overlay(&main, Some(&side))?;
         reject_conversation_generation_change(&main, &side)?;
-        if main.id != side.id
-            || main.created_at != side.created_at
-            || main.kind != side.kind
-            || main.parent_session_id.is_some()
-            || side.parent_session_id.is_some()
-            || main.spawn_depth != 0
-            || side.spawn_depth != 0
-            || !side.authority_identity.is_ordinary()
-            || main.root_session_id != main.id
-            || side.root_session_id != main.id
-            || main.project_id_meta() != side.project_id_meta()
-        {
-            return Err(crate::invalid_data(
-                "transport census Root identity changed",
-            ));
-        }
+        crate::invalid_data_if(
+            !main.same_birth(&side)
+                || main.kind != side.kind
+                || main.parent_session_id.is_some()
+                || side.parent_session_id.is_some()
+                || main.spawn_depth != 0
+                || side.spawn_depth != 0
+                || !side.authority_identity.is_ordinary()
+                || main.root_session_id != main.id
+                || side.root_session_id != main.id
+                || main.project_id_meta() != side.project_id_meta(),
+            "transport census Root identity changed",
+        )?;
         let record = regular_optional(&directory.join("actor-authority.json"))?;
         let marker = regular_optional(&directory.join("actor-authority.initialized.json"))?;
         let entry = match (record, marker) {
             (None, None) => None,
             (Some(record), Some(marker)) => {
-                let project = side
-                    .project_id_meta()
-                    .map(ProjectId::parse)
-                    .transpose()
-                    .map_err(crate::invalid_data)?;
-                actor_directory::validate_census_witnesses(
+                let project = actor_directory::actor_project(&side).map_err(crate::invalid_data)?;
+                Some(actor_directory::read_actor_pair(
                     &record,
                     &marker,
                     &main,
-                    project.as_ref(),
-                )?;
-                actor_directory::validate_census_witnesses(
-                    &record,
-                    &marker,
                     &side,
                     project.as_ref(),
-                )?;
-                Some(serde_json::from_slice::<ActorDirectoryEntry>(&record)?)
+                )?)
             }
             _ => {
                 return Err(crate::invalid_data(
@@ -131,17 +119,9 @@ impl ScopedTransportCensus {
     ) -> io::Result<()> {
         if self.session.id != binding.target_session_id
             || self.session.created_at != binding.target_created_at
-            || self
-                .session
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|state| state.execution_id.as_deref())
-                != Some(binding.execution_id.as_str())
+            || self.session.runtime_execution_id() != Some(binding.execution_id.as_str())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Loop canonical execution is not live",
-            ));
+            return Err(permission_denied("Loop canonical execution is not live"));
         }
         if let Some(entry) = &self.entry {
             scoped_native_transport_disposition(binding, &self.session, entry, Utc::now())?;
@@ -152,17 +132,9 @@ impl ScopedTransportCensus {
             });
             if !live
                 || self.session.created_at != binding.target_created_at
-                || self
-                    .session
-                    .agent_runtime_state
-                    .as_ref()
-                    .and_then(|state| state.execution_id.as_deref())
-                    != Some(binding.execution_id.as_str())
+                || self.session.runtime_execution_id() != Some(binding.execution_id.as_str())
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "native Loop owner is not currently live",
-                ));
+                return Err(permission_denied("native Loop owner is not currently live"));
             }
         }
         Ok(())
@@ -196,10 +168,7 @@ impl ScopedTransportCensus {
             serde_json::to_value((
                 &session.id,
                 session.created_at,
-                session
-                    .agent_runtime_state
-                    .as_ref()
-                    .and_then(|state| state.execution_id.as_deref()),
+                session.runtime_execution_id(),
                 session
                     .metadata
                     .get(bamboo_domain::SCOPED_LOOP_CONSUMPTION_KEY),

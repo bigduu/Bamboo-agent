@@ -1,14 +1,13 @@
 //! The owner reviews an ephemeral replay. Only a fixed procedure can cross
 //! the Jiandu boundary, never a conversation, shadow score or validation vote.
-use super::{owner_authorized, resolve, AppState, CorrectionError, Resolved};
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use super::{owner_denial, resolve, AppState, CorrectionError, Resolved};
+use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_memory::{
     memory_store::{shadow::analyze, MemoryScope},
     response_format::{candidate, replay},
 };
 use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 
 #[derive(Deserialize)]
@@ -40,11 +39,8 @@ async fn review(
     id: String,
     proposal: Option<Proposal>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &request).await {
-        return crate::error::json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &request).await {
+        return response;
     }
     let _guard = match proposal {
         Some(_) => Some(state.persistence.acquire_lock(&id).await),
@@ -119,15 +115,16 @@ fn saved_preview(view: &Resolved) -> Option<SavedPreview> {
         "after":report.after,
     });
     // Invalidate a prior preview on transcript, destination or rule changes.
-    let revision = hex::encode(Sha256::digest(
+    let revision = bamboo_domain::sha256_hex(
         json!([
             "correction-shadow-v2",
             report.revision,
             view.workspace.as_deref()?.to_str()?,
             preview
         ])
-        .to_string(),
-    ));
+        .to_string()
+        .as_bytes(),
+    );
     Some(SavedPreview {
         scope,
         snapshot: report.revision,

@@ -1,5 +1,8 @@
 //! Non-destructive, idempotent adapters for pre-catalog workflow formats.
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{invalid_data, invalid_input};
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,24 +65,7 @@ pub async fn atomic_replace_file(staging: &Path, target: &Path) -> std::io::Resu
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let source: Vec<u16> = staging.as_os_str().encode_wide().chain(Some(0)).collect();
-        let destination: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        bamboo_domain::windows_path::replace_path(staging, target)
     }
 }
 
@@ -462,8 +448,7 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
         let is_dir = entry
             .file_type()
             .await
-            .map(|value| value.is_dir() && !value.is_symlink())
-            .unwrap_or(false);
+            .is_ok_and(|value| value.is_dir() && !value.is_symlink());
         if !is_dir {
             continue;
         }
@@ -502,8 +487,7 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
         let workflows = plugin_dir.join("workflows");
         let is_real_directory = tokio::fs::symlink_metadata(&workflows)
             .await
-            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-            .unwrap_or(false);
+            .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
         if !is_real_directory {
             continue;
         }
@@ -529,8 +513,7 @@ pub async fn discover_plugin_legacy_workflow_dirs(plugins_root: &Path) -> Vec<Sk
             let regular = workflow
                 .file_type()
                 .await
-                .map(|file_type| file_type.is_file() && !file_type.is_symlink())
-                .unwrap_or(false);
+                .is_ok_and(|file_type| file_type.is_file() && !file_type.is_symlink());
             let Some(filename) = workflow.file_name().to_str().map(str::to_string) else {
                 invalid_entry = true;
                 break;
@@ -570,14 +553,8 @@ fn is_owned_legacy_migration(raw: &str, target: &Path, source_identity: &str) ->
         .ok()
         .and_then(|skill| skill.metadata)
         .is_some_and(|metadata| {
-            metadata
-                .get("legacy_migration")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-                && metadata
-                    .get("original_source")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(source_identity)
+            metadata.bool_field("legacy_migration") == Some(true)
+                && metadata.str_field("original_source") == Some(source_identity)
         })
 }
 
@@ -786,10 +763,8 @@ pub async fn import_legacy_markdown_workflows(
         already_present: Vec::new(),
         diagnostics: Vec::new(),
     };
-    let mut entries = match tokio::fs::read_dir(workflows_dir).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
-        Err(error) => return Err(error.into()),
+    let Some(mut entries) = optional_io(tokio::fs::read_dir(workflows_dir).await)? else {
+        return Ok(report);
     };
     let mut sources = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
@@ -837,9 +812,8 @@ fn is_owned_legacy_skill(raw: &str, target: &Path, source: &Path) -> bool {
         .ok()
         .and_then(|skill| skill.metadata)
         .is_some_and(|metadata| {
-            metadata.get("legacy_import").and_then(|v| v.as_bool()) == Some(true)
-                && metadata.get("original_source").and_then(|v| v.as_str())
-                    == Some(source.to_string_lossy().as_ref())
+            metadata.bool_field("legacy_import") == Some(true)
+                && metadata.str_field("original_source") == Some(source.to_string_lossy().as_ref())
         })
 }
 
@@ -857,16 +831,15 @@ fn open_legacy_bundle(root: &Path, id: &str, create: bool) -> io::Result<LegacyB
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let root_name = root.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "missing Skill directory name")
-    })?;
+    let root_name = root
+        .file_name()
+        .ok_or_else(|| invalid_input("missing Skill directory name"))?;
     if create {
         std::fs::create_dir_all(parent)?;
     }
-    let parent = match Dir::open_ambient_dir(parent, cap_std::ambient_authority()) {
-        Ok(parent) => parent,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LegacyBundle::Missing),
-        Err(error) => return Err(error),
+    let Some(parent) = optional_io(Dir::open_ambient_dir(parent, cap_std::ambient_authority()))?
+    else {
+        return Ok(LegacyBundle::Missing);
     };
     match open_legacy_child(&parent, Path::new(root_name), create)? {
         LegacyBundle::Ordinary(root) => open_legacy_child(&root, Path::new(id), create),
@@ -903,10 +876,7 @@ fn open_legacy_child(parent: &Dir, name: &Path, create: bool) -> io::Result<Lega
 fn legacy_bundle_read(dir: &Dir, name: &str) -> io::Result<String> {
     let metadata = dir.symlink_metadata(name)?;
     if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not an ordinary Skill file",
-        ));
+        return Err(invalid_data("not an ordinary Skill file"));
     }
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -917,19 +887,13 @@ fn legacy_bundle_read(dir: &Dir, name: &str) -> io::Result<String> {
     }
     let file = dir.open_with(name, &options)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not an ordinary Skill file",
-        ));
+        return Err(invalid_data("not an ordinary Skill file"));
     }
     let mut contents = String::new();
     file.take(MAX_LEGACY_WORKFLOW_FILE_BYTES as u64 + 1)
         .read_to_string(&mut contents)?;
     if contents.len() > MAX_LEGACY_WORKFLOW_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "legacy Skill file too large",
-        ));
+        return Err(invalid_data("legacy Skill file too large"));
     }
     Ok(contents)
 }

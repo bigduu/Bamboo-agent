@@ -7,7 +7,7 @@ use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 use bamboo_agent_core::{
     ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType, Message, Session,
 };
-use bamboo_domain::{prompt_frame::PromptFrame, PromptBlock, SessionKind};
+use bamboo_domain::{prompt_frame::PromptFrame, PromptBlock};
 use bamboo_llm::{CacheTtl, PromptCachePlan};
 use sha2::{Digest, Sha256};
 
@@ -56,8 +56,7 @@ impl FrameManager {
         if !self.project_affinity
             || provider.trim().is_empty()
             || model.trim().is_empty()
-            || session.kind != SessionKind::Root
-            || !session.authority_identity.is_ordinary()
+            || !session.has_ordinary_root_authority()
             || session.parent_session_id.is_some()
             || session.spawn_depth != 0
             || session.supervisor_incarnation_id().is_some()
@@ -83,7 +82,7 @@ impl FrameManager {
             &frame.policy,
         ))
         .ok()?;
-        Some(hex::encode(Sha256::digest(key)))
+        Some(bamboo_domain::sha256_hex(&key))
     }
 
     pub(super) fn resolve(
@@ -108,7 +107,7 @@ impl FrameManager {
             hash.update(part.as_bytes());
         }
         let key = hash.finalize().into();
-        let mut slot = self.head.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = bamboo_domain::poison::recover_silently(self.head.lock());
         if let Some(head) = slot.as_ref().filter(|head| head.key == key) {
             return head.clone();
         }

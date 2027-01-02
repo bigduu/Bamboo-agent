@@ -1,6 +1,8 @@
 //! Rebuildable search over committed, user-visible local chat messages.
 
 use super::*;
+use bamboo_domain::io_error::invalid_input;
+use bamboo_domain::io_error::optional_io;
 
 use crate::search_index::{
     cjk_bigram_projection, literal_excerpt, literal_trigram_projection, message_search_plan,
@@ -188,10 +190,7 @@ impl Store {
     ) -> io::Result<Vec<MessageSearchHit>> {
         let query = query.trim();
         if query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Local chat search query is too long",
-            ));
+            return Err(invalid_input("Local chat search query is too long"));
         }
         let limit = limit.min(MAX_MATCHES);
         if query.is_empty() || limit == 0 {
@@ -244,10 +243,8 @@ impl Store {
                 digest: row.get(3).map_err(db_error)?,
             };
             let prefix = read_optional_source(row, 4).map_err(db_error)?;
-            let file = match File::open(self.path(&id)?) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let Some(file) = optional_io(File::open(self.path(&id)?))? else {
+                continue;
             };
             let end = file.metadata()?.len();
             let mut source = BufReader::new(file);

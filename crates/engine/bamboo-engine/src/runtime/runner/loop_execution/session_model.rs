@@ -1,5 +1,6 @@
 //! Apply an explicitly saved Session profile at a primary request boundary.
 use bamboo_domain::future::boxed_for_debug;
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use bamboo_agent_core::{AgentError, Session};
@@ -50,10 +51,8 @@ pub(super) async fn refresh(
     let same_route = config.provider_name.as_deref() == Some(requested.provider.as_str())
         && current_model == &requested.model;
     if !same_route {
-        let selected =
-            try_resolve_primary_model(&live, &router.registry, &requested).map_err(|error| {
-                AgentError::LLMNonRetryable(format!("Session model selection: {error}"))
-            })?;
+        let selected = try_resolve_primary_model(&live, &router.registry, &requested)
+            .map_err_context("Session model selection", AgentError::LLMNonRetryable)?;
         let provider = selected.target.provider;
         *current_model = selected.target.model;
         *llm = selected.provider;
@@ -168,6 +167,13 @@ pub(super) async fn execute(
         }
         refresh(session, state, config, llm).await?;
         if let Some(executor) = direct_tool {
+            super::super::goal_dispatch::reopen_changed_results(
+                session,
+                config,
+                &mut state.task_context,
+                event_tx,
+            )
+            .await?;
             if let Some(output) = super::team_check::host_tool(
                 session,
                 config,
@@ -183,6 +189,16 @@ pub(super) async fn execute(
                 }
                 return Ok(output);
             }
+        }
+        super::super::goal_dispatch::retract_unreported(
+            session,
+            config,
+            &mut state.task_context,
+            event_tx,
+        )
+        .await?;
+        if super::super::goal_dispatch::awaiting_snapshot(session) {
+            return Err(AgentError::Tool("Host cannot safely initialize the saved Task graph. Check the first input, native Task and SubAgent availability and dispatch policy before retrying.".into()));
         }
         let launch = desktop
             .as_mut()

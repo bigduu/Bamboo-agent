@@ -1,6 +1,7 @@
 //! Bound diagnostic fields to filenames, digests, revisions and counts.
 //! No configuration keys, command lines, values or validation details are logged.
 use super::*;
+use bamboo_domain::io_error::optional_io;
 use serde_json::Value;
 
 pub(super) const WRONG_FORMAT: &str = "managed settings require the editable section store";
@@ -18,11 +19,7 @@ pub(super) fn managed(path: &Path) -> ConfigStoreResult<bool> {
     if !plain_section(path) {
         return Ok(false);
     }
-    match std::fs::symlink_metadata(editable::state_path(path)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-        Ok(_) => Ok(true),
-    }
+    Ok(optional_io(std::fs::symlink_metadata(editable::state_path(path)))?.is_some())
 }
 
 pub(super) fn guard_legacy_write(path: &Path) -> ConfigStoreResult<()> {
@@ -44,7 +41,7 @@ pub(super) fn quarantined(
     tracing::warn!(file = ?file.path().file_name(), copy = ?copy.file_name(),
         actor = std::process::id(), trigger = ?error.classify(),
         line = error.line(), column = error.column(), ?revision,
-        digest = %hex::encode(Sha256::digest(primary)),
+        digest = %bamboo_domain::sha256_hex(primary),
         "preserved malformed configuration in a quarantine copy");
 }
 

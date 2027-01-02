@@ -3,139 +3,47 @@
 
 use super::claude_reasoning::ClaudeThinking;
 
+const ADAPTIVE_XHIGH_ALWAYS_ON: ClaudeThinking = ClaudeThinking::Adaptive {
+    supports_xhigh: true,
+    disable_with_thinking_field: false,
+    always_on: true,
+};
+const ADAPTIVE_XHIGH_EXPLICIT_DISABLE: ClaudeThinking = ClaudeThinking::Adaptive {
+    supports_xhigh: true,
+    disable_with_thinking_field: true,
+    always_on: false,
+};
+const ADAPTIVE: ClaudeThinking = ClaudeThinking::Adaptive {
+    supports_xhigh: false,
+    disable_with_thinking_field: false,
+    always_on: false,
+};
+const ADAPTIVE_XHIGH: ClaudeThinking = ClaudeThinking::Adaptive {
+    supports_xhigh: true,
+    disable_with_thinking_field: false,
+    always_on: false,
+};
 pub(super) const CLAUDE_THINKING: &[(&str, ClaudeThinking)] = &[
-    (
-        "claude-fable-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
-    (
-        "claude-fable-5-1",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
+    ("claude-fable-5", ADAPTIVE_XHIGH_ALWAYS_ON),
+    ("claude-fable-5-1", ADAPTIVE_XHIGH_ALWAYS_ON),
     ("claude-haiku-4-5", ClaudeThinking::Legacy),
     ("claude-haiku-4-5-20251001", ClaudeThinking::Legacy),
-    (
-        "claude-haiku-5-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: true,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-mythos-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
-    (
-        "claude-mythos-5-1",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
-    (
-        "claude-mythos-preview",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
+    ("claude-haiku-5-5", ADAPTIVE_XHIGH_EXPLICIT_DISABLE),
+    ("claude-mythos-5", ADAPTIVE_XHIGH_ALWAYS_ON),
+    ("claude-mythos-5-1", ADAPTIVE_XHIGH_ALWAYS_ON),
+    ("claude-mythos-preview", ADAPTIVE_XHIGH_ALWAYS_ON),
     ("claude-opus-4-5", ClaudeThinking::Legacy),
     ("claude-opus-4-5-20251101", ClaudeThinking::Legacy),
-    (
-        "claude-opus-4-6",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: false,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-4-6-20260205",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: false,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-4-7",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-4-7-20260416",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-4-8",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: true,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-opus-5-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
+    ("claude-opus-4-6", ADAPTIVE),
+    ("claude-opus-4-6-20260205", ADAPTIVE),
+    ("claude-opus-4-7", ADAPTIVE_XHIGH),
+    ("claude-opus-4-7-20260416", ADAPTIVE_XHIGH),
+    ("claude-opus-4-8", ADAPTIVE_XHIGH),
+    ("claude-opus-5", ADAPTIVE_XHIGH_EXPLICIT_DISABLE),
+    ("claude-opus-5-5", ADAPTIVE_XHIGH_ALWAYS_ON),
     ("claude-sonnet-4-5", ClaudeThinking::Legacy),
     ("claude-sonnet-4-5-20250929", ClaudeThinking::Legacy),
-    (
-        "claude-sonnet-4-6",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: false,
-            disable_with_thinking_field: false,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-sonnet-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: true,
-            always_on: false,
-        },
-    ),
-    (
-        "claude-sonnet-5-5",
-        ClaudeThinking::Adaptive {
-            supports_xhigh: true,
-            disable_with_thinking_field: false,
-            always_on: true,
-        },
-    ),
+    ("claude-sonnet-4-6", ADAPTIVE),
+    ("claude-sonnet-5", ADAPTIVE_XHIGH_EXPLICIT_DISABLE),
+    ("claude-sonnet-5-5", ADAPTIVE_XHIGH_ALWAYS_ON),
 ];

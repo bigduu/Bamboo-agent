@@ -4,6 +4,7 @@
 //! small sidecar is a versioned, serialized CAS record for execution attempts.
 //! It is never derived from a physical worker or broker mailbox.
 
+use bamboo_domain::io_error::not_found;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,11 +92,7 @@ impl SessionStoreV2 {
             return Err(ActorDirectoryError::Corrupt);
         }
         let marker = fs::read(marker).await.map_err(storage)?;
-        let project = child
-            .project_id_meta()
-            .map(|value| value.parse())
-            .transpose()
-            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        let project = actor_project(&child).map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&raw, &marker, &child, project.as_ref())
             .map_err(|_| ActorDirectoryError::Corrupt)?;
         Ok((live, record.actor.current_attempt))
@@ -121,12 +118,8 @@ impl SessionStoreV2 {
             return Ok(steering.predecessor_actor.is_none());
         }
         let raw = raw?;
-        let project = child
-            .project_id_meta()
-            .map(|value| value.parse::<ProjectId>().map_err(io::Error::other))
-            .transpose()?;
-        validate_census_witnesses(&raw, &marker?, child, project.as_ref())?;
-        let actor: ActorDirectoryEntry = serde_json::from_slice(&raw)?;
+        let project = actor_project(child).map_err(io::Error::other)?;
+        let actor = read_initialized_actor_record(&raw, &marker?, child, project.as_ref())?;
         Ok(
             match (actor.activation, steering.predecessor_actor.as_ref()) {
                 (Some(active), Some(expected)) => {
@@ -146,10 +139,39 @@ impl SessionStoreV2 {
 /// the first claim. Losing the mutable sidecar must never restart attempt 0.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActorInitializedMarker {
+pub(super) struct InitializedMarker {
     schema_version: u32,
     actor_id: String,
     session_created_at: DateTime<Utc>,
+}
+
+impl InitializedMarker {
+    pub(super) fn matches(&self, id: &str, birth: DateTime<Utc>) -> bool {
+        self.schema_version == bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
+            && self.actor_id == id
+            && self.session_created_at == birth
+    }
+}
+
+// Context operations use the same identity check but keep their own project,
+// activation, and malformed-input policies.
+pub(super) fn matching_actor_record(
+    record: &[u8],
+    marker: &[u8],
+    session: &Session,
+) -> serde_json::Result<Option<ActorDirectoryEntry>> {
+    let entry: ActorDirectoryEntry = serde_json::from_slice(record)?;
+    let marker: InitializedMarker = serde_json::from_slice(marker)?;
+    Ok((entry.validate().is_ok()
+        && entry.actor.matches_session(session)
+        && marker.matches(&session.id, session.created_at))
+    .then_some(entry))
+}
+
+pub(super) fn actor_project(
+    session: &Session,
+) -> Result<Option<ProjectId>, bamboo_domain::InvalidProjectId> {
+    session.project_id_meta().map(ProjectId::parse).transpose()
 }
 
 /// Pure census validation only; never initialize, refresh or claim an Actor.
@@ -169,18 +191,29 @@ pub(super) fn read_initialized_actor_record(
     project: Option<&ProjectId>,
 ) -> io::Result<ActorDirectoryEntry> {
     let invalid = || crate::invalid_data("invalid census Actor witness");
-    let record: ActorDirectoryEntry = serde_json::from_slice(record).map_err(|_| invalid())?;
-    let marker: ActorInitializedMarker = serde_json::from_slice(marker).map_err(|_| invalid())?;
-    if record.validate().is_err()
-        || !record.actor.matches_session(session)
-        || record.actor.project_id.as_deref() != project.map(ProjectId::as_str)
-        || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-        || marker.actor_id != session.id
-        || marker.session_created_at != session.created_at
+    matching_actor_record(record, marker, session)
+        .map_err(|_| invalid())?
+        .filter(|record| record.actor.project_id.as_deref() == project.map(ProjectId::as_str))
+        .ok_or_else(invalid)
+}
+
+/// Check both independently decoded views against the same record and
+/// initialization marker. Neither view may substitute for the other.
+pub(super) fn read_actor_pair(
+    record: &[u8],
+    marker: &[u8],
+    main: &Session,
+    side: &Session,
+    project: Option<&ProjectId>,
+) -> io::Result<ActorDirectoryEntry> {
+    let entry = read_initialized_actor_record(record, marker, main, project)?;
+    if main.id != side.id
+        || main.created_at != side.created_at
+        || !entry.actor.matches_session(side)
     {
-        return Err(invalid());
+        return Err(crate::invalid_data("invalid census Actor witness"));
     }
-    Ok(record)
+    Ok(entry)
 }
 
 impl SessionStoreV2 {
@@ -207,11 +240,7 @@ impl SessionStoreV2 {
         }
         let record = fs::read(&path).await.map_err(storage)?;
         let marker = fs::read(&marker).await.map_err(storage)?;
-        let project = source
-            .project_id_meta()
-            .map(|id| id.parse())
-            .transpose()
-            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        let project = actor_project(source).map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         let entry = read_initialized_actor_record(&record, &marker, source, project.as_ref())
             .map_err(|_| ActorDirectoryError::Corrupt)?;
         let monotonic = std::time::Instant::now();
@@ -756,12 +785,9 @@ impl SessionStoreV2 {
         let marker = match Self::regular_actor_file(&marker_path).await? {
             true => {
                 let bytes = fs::read(&marker_path).await.map_err(storage)?;
-                let marker: ActorInitializedMarker =
+                let marker: InitializedMarker =
                     serde_json::from_slice(&bytes).map_err(|_| ActorDirectoryError::Corrupt)?;
-                if marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-                    || marker.actor_id != actor_id
-                    || marker.session_created_at != expected.session_created_at
-                {
+                if !marker.matches(actor_id, expected.session_created_at) {
                     return Err(ActorDirectoryError::Corrupt);
                 }
                 Some(marker)
@@ -853,7 +879,7 @@ impl SessionStoreV2 {
         actor: &ActorSession,
         guards: &Arc<ActorAuthorityGuards>,
     ) -> Result<(), ActorDirectoryError> {
-        let marker = ActorInitializedMarker {
+        let marker = InitializedMarker {
             schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
             actor_id: actor.actor_id.clone(),
             session_created_at: actor.session_created_at,
@@ -1153,12 +1179,9 @@ impl SessionStoreV2 {
                     }
                     return Err(invalid());
                 };
-                let marker: ActorInitializedMarker =
+                let marker: InitializedMarker =
                     serde_json::from_slice(&marker).map_err(|_| invalid())?;
-                if marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-                    || marker.actor_id != entry.actor.actor_id
-                    || marker.session_created_at != entry.actor.session_created_at
-                {
+                if !marker.matches(&entry.actor.actor_id, entry.actor.session_created_at) {
                     return Err(invalid());
                 }
                 if !entry
@@ -1321,21 +1344,13 @@ impl SessionStoreV2 {
         })
         .await
         .map_err(storage)?
-        .ok_or_else(|| {
-            storage(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Actor tree Root is missing",
-            ))
-        })?;
+        .ok_or_else(|| storage(not_found("Actor tree Root is missing")))?;
         if !self
             .session_lifetime_is_live(&canonical)
             .await
             .map_err(storage)?
         {
-            return Err(storage(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Actor tree Root was revoked",
-            )));
+            return Err(storage(not_found("Actor tree Root was revoked")));
         }
         drop(canonical);
 
@@ -1524,8 +1539,7 @@ impl ActorDirectoryPort for SessionStoreV2 {
         expected
             .check_conversation_generation(&current)
             .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
-        if current.kind != bamboo_domain::SessionKind::Root
-            || !current.authority_identity.is_ordinary()
+        if !current.has_ordinary_root_authority()
             || expected.created_at != current.created_at
             || expected.authority_identity != current.authority_identity
             || !current

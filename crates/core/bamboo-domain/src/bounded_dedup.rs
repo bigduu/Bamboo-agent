@@ -48,10 +48,7 @@ impl BoundedFingerprintSet {
         }
 
         let fingerprint = fingerprint(key, value);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = crate::poison::recover_silently(self.state.lock());
         if state.seen.contains(&fingerprint) {
             return false;
         }

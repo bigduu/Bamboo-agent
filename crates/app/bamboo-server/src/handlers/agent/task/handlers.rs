@@ -44,9 +44,7 @@ pub async fn orchestration(
             "reference":reference,"delivery_task":w.delivery_task,"id":w.delivery_v3.as_ref().map(|s|&s.id)
         })).collect::<Vec<_>>());
     }
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(view))
+    Ok(crate::handlers::no_store_json(view))
 }
 
 #[derive(serde::Deserialize)]
@@ -159,6 +157,40 @@ pub async fn get_task_list(
     session_id: web::Path<String>,
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
+    // Only the Supervisor needs its own dispatch receipts. Other Sessions
+    // retain the scoped Task read without loading history or directory locks.
+    if session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID {
+        use bamboo_orchestration::managed_session::board::task_progress::TaskProgress;
+        let cached = state.sessions.get(&session_id).map(|entry| entry.read());
+        let cold;
+        let session = if let Some(snapshot) = cached.as_deref() {
+            snapshot
+        } else {
+            cold = state.session_repo.load(&session_id).await;
+            let Some(snapshot) = cold.as_ref() else {
+                return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
+            };
+            snapshot
+        };
+        let version = session
+            .task_list_version_meta()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let progress = TaskProgress::read(session, Some(state.session_store.as_ref())).await;
+        let mut list = session.own_task_list().cloned();
+        let mut unavailable = Vec::new();
+        if let Some(progress) = progress {
+            list = list.map(|list| progress.display(list));
+            unavailable = progress
+                .unavailable()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        let mut response = to_task_list_response(session_id, list, version);
+        response.unavailable_task_ids = unavailable;
+        return Ok(crate::handlers::no_store_json(response));
+    }
     let Some((task_list, version)) = state.session_repo.load_task_list(&session_id).await else {
         return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
@@ -191,6 +223,93 @@ mod http_tests {
 
     use crate::routes::configure_routes;
     use crate::AppState;
+
+    #[actix_web::test]
+    async fn supervisor_task_route_rereads_execution_even_when_edit_version_is_unchanged() {
+        use bamboo_domain::{
+            host_root_first_input_identity, host_session_create_identity, FunctionCall, Message,
+            Session, SessionCallerReference, SupervisorCurrentUserTarget, TaskItem, TaskItemStatus,
+            TaskList, ToolCall, DEFAULT_SUPERVISOR_SESSION_ID,
+        };
+        use bamboo_engine::session_app::supervisor::SupervisorSessionService;
+        use serde_json::json;
+        let home = tempdir().unwrap();
+        bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
+        let state = AppState::test_data(home.path()).await;
+        SupervisorSessionService::new(state.storage.clone())
+            .get_or_create_default("model")
+            .await
+            .unwrap();
+        let id = DEFAULT_SUPERVISOR_SESSION_ID;
+        let mut s = state.storage.load_session(id).await.unwrap().unwrap();
+        let caller = SessionCallerReference::from(&s);
+        let op = uuid::Uuid::new_v4();
+        let (_, root_id) = host_session_create_identity(&caller, op).unwrap();
+        let mut root = Session::new(&root_id, "model");
+        let (receipt, _) = host_root_first_input_identity(&caller, op, &root).unwrap();
+        let target = SupervisorCurrentUserTarget::capture(&root).unwrap();
+        let item = TaskItem::new("A".into(), "Investigate".into(), TaskItemStatus::Pending);
+        s.set_task_list(TaskList::at(
+            id.into(),
+            "Local".into(),
+            vec![item.clone()],
+            s.created_at,
+        ));
+        s.set_task_list_version_meta("5");
+        s.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "request".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "session_control".into(),
+                    arguments:
+                        json!({"action":"create","request":{"operation_id":op,"message":"Review"},
+                    "goal":{"scope":"standalone","ready_from":{"task_version":5,"targets":["A"]}}})
+                        .to_string(),
+                },
+            }]),
+        ));
+        s.add_message(Message::tool_result("request",json!({
+            "action":"create","operation_id":op,"target_session_id":root_id,"current_user_target":target,
+            "code":"admitted","created_durable":true,"replayed":false,"notify_on_material_event":true,
+            "receipt_id":receipt,"generation":1,"admitted":true,"activation":"activation_reserved"
+        }).to_string()));
+        state.sessions.publish(s);
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let uri = format!("/api/v1/sessions/{id}/task");
+        let missing: Value = test::read_body_json(app.get(&uri).await).await;
+        assert_eq!(missing["unavailable_task_ids"], json!(["A"]));
+        let mut done = item;
+        done.status = TaskItemStatus::Completed;
+        root.set_task_list(TaskList::at(
+            root.id.clone(),
+            "Independent".into(),
+            vec![done],
+            root.created_at,
+        ));
+        root.set_task_list_version_meta("17");
+        state.storage.save_session(&root).await.unwrap();
+        let response = app.get(&uri).await;
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let current: Value = test::read_body_json(response).await;
+        assert_eq!(current["items"][0]["status"], "completed");
+        assert_eq!(current["progress"]["completed"], 1);
+        assert_eq!(current["version"], 5);
+        assert!(current.get("unavailable_task_ids").is_none());
+        assert_eq!(
+            state
+                .sessions
+                .get(id)
+                .unwrap()
+                .read()
+                .own_task_list()
+                .unwrap()
+                .items[0]
+                .status,
+            TaskItemStatus::Pending
+        );
+    }
 
     #[actix_web::test]
     async fn cold_task_route_reads_while_directory_guards_are_held() {

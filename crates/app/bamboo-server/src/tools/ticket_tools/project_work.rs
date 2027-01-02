@@ -205,9 +205,6 @@ impl Tool for ProjectWorkTool {
                 json!({"error":error.to_string(), "status_code":error.status_code()}),
             ),
         };
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            success,
-            result.to_string(),
-        )))
+        Ok(ToolOutcome::text(success, result.to_string()))
     }
 }

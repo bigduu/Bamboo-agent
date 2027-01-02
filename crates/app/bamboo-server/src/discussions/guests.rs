@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
@@ -124,7 +123,7 @@ pub(super) struct InviteLink {
 }
 
 fn digest(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
+    bamboo_domain::sha256_hex(value.as_bytes())
 }
 
 fn random_secret() -> String {

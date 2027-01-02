@@ -4858,7 +4858,7 @@ async fn mouse_click_submits_the_exact_option_value() {
         .borrow()
         .last()
         .unwrap();
-    let expected = app.pending_question.as_ref().unwrap().options[hitbox.index].clone();
+    let expected = app.pending_question.as_ref().unwrap().options[hitbox.target].clone();
     let mouse = |kind| MouseEvent {
         kind,
         column: hitbox.x,
@@ -6053,7 +6053,8 @@ async fn schedule_rename_uses_the_dedicated_keyboard_path_and_fences_catalogs() 
         .unwrap()
         .unwrap();
     app.handle_key(key(KeyCode::Enter));
-    app.handle_event(AppEvent::ScheduleRenameFinished {
+    app.handle_event(AppEvent::ScheduleTextFinished {
+        field: ScheduleTextField::Name,
         generation: app.rename_update.generation,
         schedule_id: "other".into(),
         result: Ok("Weekly plan".into()),
@@ -6178,7 +6179,8 @@ async fn schedule_rename_closes_on_a_session_switch_and_reconciles_an_inflight_s
         assert_eq!(app.schedule_rename_is_saving(), submitted);
         let chat_status = app.status_message.clone();
         for (generation, title) in [(1, "Earlier rename"), (2, "Saved after switching")] {
-            app.handle_event(AppEvent::ScheduleRenameFinished {
+            app.handle_event(AppEvent::ScheduleTextFinished {
+                field: ScheduleTextField::Name,
                 generation,
                 schedule_id: schedule_id.clone(),
                 result: Ok(title.into()),
@@ -6311,7 +6313,8 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(AppEvent::SchedulePromptFinished {
+    app.handle_event(AppEvent::ScheduleTextFinished {
+        field: ScheduleTextField::Prompt,
         generation: app.prompt_update.generation,
         schedule_id: "workflow".into(),
         result: Ok(EDITED.into()),
@@ -6339,6 +6342,34 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
     app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_text_replies_cannot_consume_another_field_or_trim_the_prompt() {
+    let mut app = schedule_run_session_test_app(BambooClient::new("http://127.0.0.1:0"));
+    let id = app.schedules.schedules[0].id.clone();
+    app.schedules.schedules[0].prompt = Some("before".into());
+    app.handle_key(key(KeyCode::Char('p')));
+    let generation = app.prompt_update.start(&id, "  after\n".into());
+    app.handle_event(AppEvent::ScheduleTextFinished {
+        field: ScheduleTextField::Name,
+        generation,
+        schedule_id: id.clone(),
+        result: Ok("  after\n".into()),
+    });
+    assert!(app.schedule_prompt_is_saving());
+    app.handle_event(AppEvent::ScheduleTextFinished {
+        field: ScheduleTextField::Prompt,
+        generation,
+        schedule_id: id,
+        result: Ok("after".into()),
+    });
+    assert!(!app.schedule_prompt_is_saving());
+    assert_eq!(app.schedules.schedules[0].prompt.as_deref(), Some("before"));
+    assert_eq!(
+        app.schedule_prompt.as_ref().unwrap().error.as_deref(),
+        Some("Invalid schedule prompt response")
+    );
 }
 
 #[tokio::test]
@@ -7785,7 +7816,7 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
 
 #[test]
 fn schedule_update_accepts_one_matching_reply_after_wraparound() {
-    let mut update = ScheduleUpdate::new();
+    let mut update = ScheduleUpdate::default();
     update.generation = u64::MAX - 1;
     let previous = update.start("first", "before");
     let current = update.start("first", "after");
@@ -13548,7 +13579,7 @@ fn contextual_session_picker(sessions: Vec<SessionSummary>) -> SessionPicker {
         total: 0,
         page_limit: 2,
         next_offset: None,
-        mode: SessionPickerMode::Browse,
+        edit: None,
         session_rows: SessionRows::default(),
     }
 }
@@ -13773,16 +13804,15 @@ async fn fresh_version_rebases_an_untouched_rename_draft() {
     original.title = "A".to_string();
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![original]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "A".to_string(),
-        base_title: "A".to_string(),
-        draft_dirty: false,
-        metadata_version: None,
-        loading_version: true,
-        submitting: false,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "A".to_string(),
+            base_title: "A".to_string(),
+            draft_dirty: false,
+        },
+        state: SessionEditState::Loading,
+    });
     let mut fresh = bare_session("s1");
     fresh.title = "B".to_string();
 
@@ -13796,20 +13826,20 @@ async fn fresh_version_rebases_an_untouched_rename_draft() {
         }),
     });
 
-    let SessionPickerMode::Rename {
-        draft,
-        base_title,
-        metadata_version,
-        error,
+    let Some(SessionEdit {
+        change: SessionChange::Rename {
+            draft, base_title, ..
+        },
+        state,
         ..
-    } = &app.session_picker.as_ref().unwrap().mode
+    }) = &app.session_picker.as_ref().unwrap().edit
     else {
         panic!("rename mode closed unexpectedly");
     };
     assert_eq!(draft, "B");
     assert_eq!(base_title, "B");
-    assert_eq!(*metadata_version, Some(2));
-    assert!(error.is_none());
+    assert!(matches!(state, SessionEditState::Ready(2)));
+    assert!(state.error().is_none());
 }
 
 #[tokio::test]
@@ -13818,16 +13848,15 @@ async fn fresh_changed_title_does_not_authorize_a_dirty_stale_draft() {
     original.title = "A".to_string();
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![original]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "my edit".to_string(),
-        base_title: "A".to_string(),
-        draft_dirty: true,
-        metadata_version: None,
-        loading_version: true,
-        submitting: false,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "my edit".to_string(),
+            base_title: "A".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Loading,
+    });
     let mut fresh = bare_session("s1");
     fresh.title = "B".to_string();
 
@@ -13841,36 +13870,35 @@ async fn fresh_changed_title_does_not_authorize_a_dirty_stale_draft() {
         }),
     });
 
-    let SessionPickerMode::Rename {
-        draft,
-        base_title,
-        metadata_version,
-        error,
+    let Some(SessionEdit {
+        change: SessionChange::Rename {
+            draft, base_title, ..
+        },
+        state,
         ..
-    } = &app.session_picker.as_ref().unwrap().mode
+    }) = &app.session_picker.as_ref().unwrap().edit
     else {
         panic!("rename mode closed unexpectedly");
     };
     assert_eq!(draft, "my edit");
     assert_eq!(base_title, "B");
-    assert!(metadata_version.is_none());
-    assert!(error.as_deref().unwrap().contains("Title changed"));
+    assert!(!matches!(state, SessionEditState::Ready(_)));
+    assert!(state.error().unwrap().contains("Title changed"));
 }
 
 #[tokio::test]
 async fn rename_conflict_preserves_draft_and_exposes_retry() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "keep my draft".to_string(),
-        base_title: "old title".to_string(),
-        draft_dirty: true,
-        metadata_version: Some(1),
-        loading_version: false,
-        submitting: true,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "keep my draft".to_string(),
+            base_title: "old title".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Submitting,
+    });
     app.handle_event(AppEvent::SessionPickerPatched {
         epoch: 7,
         session_id: "s1".to_string(),
@@ -13878,33 +13906,73 @@ async fn rename_conflict_preserves_draft_and_exposes_retry() {
         result: Err(crate::api::SessionMutationFailure::test_conflict(2)),
     });
 
-    let SessionPickerMode::Rename {
-        draft,
-        metadata_version,
-        submitting,
-        error,
+    let Some(SessionEdit {
+        change: SessionChange::Rename { draft, .. },
+        state,
         ..
-    } = &app.session_picker.as_ref().unwrap().mode
+    }) = &app.session_picker.as_ref().unwrap().edit
     else {
         panic!("rename mode must remain open");
     };
     assert_eq!(draft, "keep my draft");
-    assert!(metadata_version.is_none());
-    assert!(!submitting);
-    assert!(error.as_deref().unwrap().contains("Version conflict"));
+    assert!(!matches!(state, SessionEditState::Ready(_)));
+    assert!(!matches!(state, SessionEditState::Submitting));
+    assert!(state.error().unwrap().contains("Version conflict"));
+}
+
+#[tokio::test]
+async fn retry_after_failed_session_edit_requires_a_fresh_matching_version() {
+    for (hotkey, intent) in [
+        (2, SessionPickerIntent::Rename),
+        (3, SessionPickerIntent::Pin(true)),
+    ] {
+        let mut app = test_app();
+        app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
+        app.handle_session_picker_key(key(KeyCode::F(hotkey)));
+        let load = |epoch, intent, result| AppEvent::SessionPickerVersionLoaded {
+            epoch,
+            session_id: "s1".into(),
+            intent,
+            result,
+        };
+        let fresh = || {
+            Ok(crate::api::VersionedSession {
+                summary: bare_session("s1"),
+                metadata_version: 13,
+            })
+        };
+        let state = |app: &App| render_text(app, 100, 25);
+        let first = app.picker_epoch;
+        app.handle_event(load(first, intent, Err("offline".into())));
+        assert!(state(&app).contains("offline"));
+        app.handle_session_picker_key(key(KeyCode::Char('x')));
+        app.handle_session_picker_key(key(KeyCode::Enter));
+        assert!(!state(&app).contains("Saving..."));
+        app.handle_session_picker_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        let second = app.picker_epoch;
+        assert_ne!(first, second);
+        app.handle_event(load(first, intent, fresh()));
+        app.handle_event(load(second, SessionPickerIntent::Pin(false), fresh()));
+        assert!(state(&app).contains("Fetching current version"));
+        app.handle_event(load(second, intent, fresh()));
+        if intent == SessionPickerIntent::Rename {
+            assert!(!state(&app).contains("Saving..."));
+            app.handle_session_picker_key(key(KeyCode::Enter));
+        }
+        app.handle_session_picker_key(key(KeyCode::Esc));
+        assert!(state(&app).contains("Saving..."));
+    }
 }
 
 #[tokio::test]
 async fn successful_pin_updates_row_without_closing_picker() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Pinning {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        target: true,
-        loading_version: false,
-        submitting: true,
-        error: None,
-    };
+        change: SessionChange::Pin(true),
+        state: SessionEditState::Submitting,
+    });
     let mut updated = bare_session("s1");
     updated.pinned = true;
     app.handle_event(AppEvent::SessionPickerPatched {
@@ -13917,7 +13985,7 @@ async fn successful_pin_updates_row_without_closing_picker() {
         }),
     });
     let picker = app.session_picker.as_ref().unwrap();
-    assert!(matches!(picker.mode, SessionPickerMode::Browse));
+    assert!(picker.edit.is_none());
     assert!(picker.sessions[0].pinned);
 }
 
@@ -13925,16 +13993,15 @@ async fn successful_pin_updates_row_without_closing_picker() {
 async fn stale_mutation_response_cannot_satisfy_a_reopened_editor() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "new draft".to_string(),
-        base_title: "old title".to_string(),
-        draft_dirty: true,
-        metadata_version: None,
-        loading_version: true,
-        submitting: false,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "new draft".to_string(),
+            base_title: "old title".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Loading,
+    });
     app.picker_epoch = 8;
     app.session_picker.as_mut().unwrap().epoch = 8;
 
@@ -13948,18 +14015,17 @@ async fn stale_mutation_response_cannot_satisfy_a_reopened_editor() {
         }),
     });
 
-    let SessionPickerMode::Rename {
-        draft,
-        metadata_version,
-        loading_version,
+    let Some(SessionEdit {
+        change: SessionChange::Rename { draft, .. },
+        state,
         ..
-    } = &app.session_picker.as_ref().unwrap().mode
+    }) = &app.session_picker.as_ref().unwrap().edit
     else {
         panic!("rename editor closed unexpectedly");
     };
     assert_eq!(draft, "new draft");
-    assert!(metadata_version.is_none());
-    assert!(*loading_version);
+    assert!(!matches!(state, SessionEditState::Ready(_)));
+    assert!(matches!(state, SessionEditState::Loading));
 }
 
 #[tokio::test]
@@ -14000,16 +14066,15 @@ async fn contextual_delete_confirmation_owns_input_then_returns_to_picker() {
 async fn late_action_completion_cannot_erase_a_newer_rename_editor() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "keep this draft".to_string(),
-        base_title: "old".to_string(),
-        draft_dirty: true,
-        metadata_version: Some(1),
-        loading_version: false,
-        submitting: false,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "keep this draft".to_string(),
+            base_title: "old".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Ready(1),
+    });
 
     app.handle_event(AppEvent::ActionDone {
         outcome: Ok("older delete completed".to_string()),
@@ -14017,7 +14082,11 @@ async fn late_action_completion_cannot_erase_a_newer_rename_editor() {
         session_picker_epoch: Some(7),
     });
 
-    let SessionPickerMode::Rename { draft, .. } = &app.session_picker.as_ref().unwrap().mode else {
+    let Some(SessionEdit {
+        change: SessionChange::Rename { draft, .. },
+        ..
+    }) = &app.session_picker.as_ref().unwrap().edit
+    else {
         panic!("late generic completion erased the editor");
     };
     assert_eq!(draft, "keep this draft");
@@ -14086,16 +14155,15 @@ fn session_picker_keeps_selection_error_and_both_footers_at_minimum_size() {
 fn session_rename_renders_only_the_title_input_cursor() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "New title".to_string(),
-        base_title: "Old title".to_string(),
-        draft_dirty: true,
-        metadata_version: Some(1),
-        loading_version: false,
-        submitting: false,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "New title".to_string(),
+            base_title: "Old title".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Ready(1),
+    });
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
@@ -14112,16 +14180,15 @@ fn session_rename_renders_only_the_title_input_cursor() {
 fn session_rename_saving_hides_cursor_and_disabled_shortcuts() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        draft: "New title".to_string(),
-        base_title: "Old title".to_string(),
-        draft_dirty: true,
-        metadata_version: Some(1),
-        loading_version: false,
-        submitting: true,
-        error: None,
-    };
+        change: SessionChange::Rename {
+            draft: "New title".to_string(),
+            base_title: "Old title".to_string(),
+            draft_dirty: true,
+        },
+        state: SessionEditState::Submitting,
+    });
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
@@ -14140,13 +14207,11 @@ fn session_rename_saving_hides_cursor_and_disabled_shortcuts() {
 fn session_pin_saving_hides_disabled_shortcuts() {
     let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
-    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Pinning {
+    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
         session_id: "s1".to_string(),
-        target: true,
-        loading_version: false,
-        submitting: true,
-        error: None,
-    };
+        change: SessionChange::Pin(true),
+        state: SessionEditState::Submitting,
+    });
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
@@ -14937,11 +15002,11 @@ fn mouse_selects_model_reasoning_and_applies_the_profile() {
             .hitboxes
             .borrow()
             .iter()
-            .find(|hitbox| hitbox.kind == kind)
+            .find(|hitbox| hitbox.target == kind)
             .cloned()
             .unwrap_or_else(|| panic!("missing hitbox {kind:?}"))
     };
-    let click = |app: &mut App, hitbox: &ModelPickerHitbox| {
+    let click = |app: &mut App, hitbox: &RowHitbox<ModelPickerHitboxKind>| {
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),

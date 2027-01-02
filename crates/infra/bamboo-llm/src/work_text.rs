@@ -165,19 +165,7 @@ pub async fn complete(
     request: Request<'_>,
     admit: Admission,
 ) -> WorkTextReply {
-    let mut observations = WorkTextObservations::default();
-    let reply = complete_with_options(
-        client,
-        provider,
-        request,
-        admit,
-        LLMRequestOptions {
-            request_purpose: Some("semantic_patrol".into()),
-            ..Default::default()
-        },
-        &mut observations,
-    )
-    .await;
+    let (reply, _) = complete_for(client, provider, request, "semantic_patrol", admit, None).await;
     match reply {
         WorkTextReply::NotSent => WorkTextReply::Unknown,
         other => other,
@@ -192,19 +180,9 @@ pub async fn project_scan(
     admit: Admission,
     effort: Option<ReasoningEffort>,
 ) -> WorkTextReply {
-    complete_with_options(
-        client,
-        provider,
-        request,
-        admit,
-        LLMRequestOptions {
-            request_purpose: Some("project_scan".into()),
-            reasoning_effort: effort,
-            ..Default::default()
-        },
-        &mut WorkTextObservations::default(),
-    )
-    .await
+    complete_for(client, provider, request, "project_scan", admit, effort)
+        .await
+        .0
 }
 
 /// One explicit Work review over the same bounded managed transport. The role
@@ -230,21 +208,7 @@ pub async fn review_diagnosed(
     admit: Admission,
     effort: Option<ReasoningEffort>,
 ) -> (WorkTextReply, WorkTextObservations) {
-    let mut observations = WorkTextObservations::default();
-    let reply = complete_with_options(
-        client,
-        provider,
-        request,
-        admit,
-        LLMRequestOptions {
-            request_purpose: Some("work_review".into()),
-            reasoning_effort: effort,
-            ..Default::default()
-        },
-        &mut observations,
-    )
-    .await;
-    (reply, observations)
+    complete_for(client, provider, request, "work_review", admit, effort).await
 }
 
 /// Complete one stateless Project category suggestion through the single-send transport.
@@ -308,31 +272,26 @@ async fn single_answer(
     purpose: &'static str,
     admit: Admission,
 ) -> (WorkTextReply, WorkTextObservations) {
-    let mut observations = WorkTextObservations::default();
-    let reply = complete_with_options(
+    complete_for(
         client,
         provider,
         request,
+        purpose,
         admit,
-        LLMRequestOptions {
-            request_purpose: Some(purpose.into()),
-            reasoning_effort: Some(ReasoningEffort::Disabled),
-            ..Default::default()
-        },
-        &mut observations,
+        Some(ReasoningEffort::Disabled),
     )
-    .await;
-    (reply, observations)
+    .await
 }
 
-async fn complete_with_options(
+async fn complete_for(
     client: &WorkTextClient,
     provider: &dyn LLMProvider,
     request: Request<'_>,
+    purpose: &'static str,
     admit: Admission,
-    options: LLMRequestOptions,
-    observations: &mut WorkTextObservations,
-) -> WorkTextReply {
+    reasoning_effort: Option<ReasoningEffort>,
+) -> (WorkTextReply, WorkTextObservations) {
+    let mut observations = WorkTextObservations::default();
     let Request {
         model,
         messages,
@@ -341,17 +300,21 @@ async fn complete_with_options(
         remaining,
     } = request;
     if input_cap == 0 || output_cap == 0 || remaining.is_zero() {
-        return WorkTextReply::Unknown;
+        return (WorkTextReply::Unknown, observations);
     }
+    let options = LLMRequestOptions {
+        request_purpose: Some(purpose.into()),
+        reasoning_effort,
+        ..Default::default()
+    };
     let transport = WorkPhysicalRequest::default();
     let admission_refused = Arc::new(AtomicBool::new(false));
     let physical_send_started = Arc::new(AtomicBool::new(false));
     let require_finish = matches!(
-        options.request_purpose.as_deref(),
-        Some(CORRECTION_INTENT | PERSONAL_FOLLOWUP | PROJECT_GOAL)
+        purpose,
+        CORRECTION_INTENT | PERSONAL_FOLLOWUP | PROJECT_GOAL
     );
-    let single_answer =
-        require_finish || options.request_purpose.as_deref() == Some(SESSION_CATEGORY_SUGGESTION);
+    let single_answer = require_finish || purpose == SESSION_CATEGORY_SUGGESTION;
     let completion = if single_answer {
         CompletionDiagnostics::for_single_answer()
     } else {
@@ -480,14 +443,15 @@ async fn complete_with_options(
     {
         observations.invalid_single_answer = true;
     }
-    if reply == WorkTextReply::Unknown
+    let reply = if reply == WorkTextReply::Unknown
         && admission_refused.load(Ordering::Acquire)
         && !physical_send_started.load(Ordering::Acquire)
     {
         WorkTextReply::NotSent
     } else {
         reply
-    }
+    };
+    (reply, observations)
 }
 
 #[cfg(test)]

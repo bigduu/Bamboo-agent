@@ -302,11 +302,7 @@ impl SupervisedRootRunController {
         let Ok(Some(root)) = self.store.load_session(&target.session_id).await else {
             return false;
         };
-        let Some(outcomes) = root
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        else {
+        let Some(outcomes) = root.supervised_root_outcomes() else {
             return false;
         };
         let Some(fact) = outcomes.facts.last().filter(|fact| fact.run_id == run_id) else {
@@ -635,6 +631,13 @@ mod tests {
             Some(PermissionDecisionKind::AllowOnce),
             false,
             true,
+        )
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn split_notices_keep_both_receipts_and_publish_one_report() {
+        super::super::observer_subscriptions::tests::split_delivery_tests::exercise_split_delivery(
         )
         .await;
     }

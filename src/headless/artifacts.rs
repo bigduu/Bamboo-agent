@@ -1,3 +1,4 @@
+use bamboo_domain::io_error::already_exists;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -139,12 +140,7 @@ impl RunArtifacts {
     pub(super) fn begin(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
         match fs::symlink_metadata(directory.join(TRAJECTORY_FILE)) {
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    TRAJECTORY_FILE,
-                ))
-            }
+            Ok(_) => return Err(already_exists(TRAJECTORY_FILE)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -555,6 +551,7 @@ mod tests {
             phase: "transport_idle".into(),
             deadline_ms: 30000,
             last_transport_ms_ago: 30001,
+            last_activity: None,
             last_semantic_ms_ago: None,
             semantic_output_started: false,
             retry_safe: true,

@@ -187,9 +187,7 @@ impl VisibleMessageStream {
     }
 
     fn lock(&self) -> MutexGuard<'_, VisibleMessageReplay> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        bamboo_domain::poison::recover_silently(self.state.lock())
     }
 
     fn send_locked(&self, event: VisibleMessageEvent) {

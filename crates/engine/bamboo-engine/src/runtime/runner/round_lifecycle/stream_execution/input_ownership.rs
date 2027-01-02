@@ -7,19 +7,34 @@ use super::{
 use crate::runtime::runner::session_setup::capabilities;
 use crate::session_app::child_session::result_projection::unique_json;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
-// Only the model can tell whether the inputs are independent or how
-// many serial lookups they need. A list of entry points grants no scope.
-const READ_ALLOCATION: &str = concat!(
-    "Follow user limits and assignments. Keep one-batch Reads local. ",
-    "Use authorized SubAgent chat within budget only when savings exceed handoff and recheck costs. ",
-    "Choose one independent chain you can use without retracing. ",
-    "Reuse a suitable member. Give its entry and exact reply fields.",
+// Entry points describe the work. They say nothing about independence,
+// handoff cost, or permission to act.
+const ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. Consider the work beyond each entry. ",
+    "For independent investigations, use authorized SubAgent chat within budget ",
+    "while you work on another part. Keep simple lookups local. ",
+    "Ask for a brief answer with key evidence.",
 );
-const LOCAL_ALLOCATION: &str = concat!(
-    "Follow user limits and assignments. If you need every entry again, batch parallel Reads locally. ",
-    "Only split work that saves more than handoff and rechecking cost.",
+const REPEATED_ROUNDS: &str = concat!(
+    "[Work split] The last investigation took multiple follow-up rounds. ",
+    "Follow user limits and assignments. For independent work, use authorized SubAgent chat within budget. ",
+    "Reuse a suitable member. Pass scope and entry. Ask for a brief answer with key evidence. ",
+    "Work on a separate chain. Check gaps or conflicts.",
 );
+
+fn closed_answer(row: &super::Message) -> bool {
+    row.role == Role::Assistant
+        && !row.content.trim().is_empty()
+        && row.phase != Some(MessagePhase::Commentary)
+        && !row.has_tool_calls()
+        && !is_interrupted_assistant_output(row)
+        && !crate::session_app::execute::is_hidden_from_ui(row)
+        && row
+            .metadata_value("output_truncated")
+            .is_none_or(|flag| flag == false)
+}
 
 pub(super) fn advisory(
     session: &Session,
@@ -31,7 +46,6 @@ pub(super) fn advisory(
 ) -> Option<String> {
     if !session.root_orchestration_prompt_enabled()
         || session.task_list.is_some()
-        || session.conversation_summary.is_some()
         || session.has_runtime_wait()
         || session.has_pending_question()
         || session.has_pending_injected_messages()
@@ -44,7 +58,6 @@ pub(super) fn advisory(
         || config.effective_counted_loop().is_some()
         || config.paced_loop_turn.is_some()
         || context.truncation_occurred
-        || !context.compressed_message_ids.is_empty()
         || !ordinary_projection_root(session, config)
     {
         return None;
@@ -53,6 +66,7 @@ pub(super) fn advisory(
     if !bamboo_domain::is_new_user_request(input)
         || input.compressed
         || input.compression_level != 0
+        || input.compressed_by_event_id.is_some()
         || context.messages.last() != Some(input)
         || !super::super::continuity::admitted_user(session, input)
     {
@@ -68,8 +82,11 @@ pub(super) fn advisory(
         return None;
     }
     let initial = receipt.generation == 1;
+    let archived =
+        session.conversation_summary.is_some() || !context.compressed_message_ids.is_empty();
     if initial {
-        if cursor.len() != 1
+        if archived
+            || cursor.len() != 1
             || !config.prior_team.is_empty()
             || !before.iter().all(|row| row.role == Role::System)
         {
@@ -80,98 +97,191 @@ pub(super) fn advisory(
         // Never interrupt a pending call, a partial answer or a queued turn.
         let reply = before.last()?;
         if cursor.len() < 2
-            || reply.role != Role::Assistant
-            || reply.phase == Some(MessagePhase::Commentary)
-            || crate::session_app::execute::is_hidden_from_ui(reply)
-            || is_interrupted_assistant_output(reply)
-            || reply.content.trim().is_empty()
-            || reply
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
+            || !closed_answer(reply)
+            || reply.compressed
+            || reply.compression_level != 0
+            || reply.compressed_by_event_id.is_some()
+            || (archived && !visible_boundary(context, reply, input))
         {
             return None;
         }
     }
 
     let entries = separate_entries(&input.content);
-    if !initial && entries.is_none() {
+    let items = entries.is_none() && separate_items(&input.content);
+    if !initial && entries.is_none() && !items {
         return None;
     }
     // Reuse the same live capability and wire checks on every refit.
     let generic = capabilities::input_ownership_advisory(session, config, eligible, wire, mode)?;
-    Some(match entries {
-        None => generic,
-        Some(paths) if !initial && covered_locally(session, before, paths.len()) => {
-            LOCAL_ALLOCATION.into()
+    if entries.is_none() && !items {
+        return Some(generic);
+    }
+    // The suggested split needs a chat and a local Read together, then room
+    // for a wait/check and delivery. Never reinterpret limits as grants.
+    if config.max_tool_calls_per_round < 2
+        || config.run_budget.max_tool_calls.is_some_and(|n| n < 3)
+        || config.run_budget.max_rounds.is_some_and(|n| n < 3)
+    {
+        return None;
+    }
+    let Some(paths) = entries else {
+        // A list is a reason to consider a split, never evidence of
+        // independent file chains. Keep the conditional, generic advice.
+        return Some(generic);
+    };
+    let multi_round = !initial
+        && !archived
+        && matches!(followup_rounds(session, context, paths.len()), Some(2..));
+    Some(
+        if multi_round {
+            REPEATED_ROUNDS
+        } else {
+            ALLOCATION
         }
-        Some(_) => READ_ALLOCATION.into(),
-    })
+        .into(),
+    )
 }
 
-// Only the immediately preceding, comparable request can temper the
-// recommendation. Reading all of its entries locally (including after
-// dispatch) suggests a split may duplicate work. It says nothing about
-// permissions, content freshness or the cost of today's task.
-pub(super) fn covered_locally(session: &Session, before: &[super::Message], width: usize) -> bool {
+// Older summaries can coexist with a new, fully visible decision. Never
+// mine them for instructions, cost, delegation rights or prior ownership.
+fn visible_boundary(
+    context: &PreparedContext,
+    reply: &super::Message,
+    input: &super::Message,
+) -> bool {
+    matches!(context.messages.as_slice(), [.., previous, current] if previous == reply && current == input)
+        && !context
+            .compressed_message_ids
+            .iter()
+            .any(|id| id == &reply.id || id == &input.id)
+}
+
+fn separate_items(text: &str) -> bool {
+    if text.len() > 8192 || text.contains("```") {
+        return false;
+    }
+    let mut first = None;
+    for line in text.lines().map(str::trim) {
+        let Some(item) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| {
+                let (number, item) = line.split_once(". ")?;
+                (number.len() <= 3
+                    && !number.is_empty()
+                    && number.bytes().all(|c| c.is_ascii_digit()))
+                .then_some(item)
+            })
+        else {
+            continue;
+        };
+        let item = item.trim();
+        if item.is_empty() || item.contains("://") {
+            continue;
+        }
+        if *first.get_or_insert(item) != item {
+            return true;
+        }
+    }
+    false
+}
+
+// A batch of lookups costs one decision round, regardless of its width.
+// Count only fully witnessed rounds after all entries were read. This says
+// nothing about whether the next request has the same dependencies.
+pub(super) fn followup_rounds(
+    session: &Session,
+    context: &PreparedContext,
+    width: usize,
+) -> Option<usize> {
+    let (current, before) = session.messages.split_last()?;
     let tail = &before[before.len().saturating_sub(96)..];
-    let Some(start) = tail.iter().rposition(bamboo_domain::is_new_user_request) else {
-        return false;
-    };
-    let rows = &tail[start..];
-    let input = &rows[0];
-    let Some(mut needed) = separate_entries(&input.content) else {
-        return false;
-    };
+    let start = tail.iter().rposition(bamboo_domain::is_new_user_request)?;
+    let turn = &tail[start..];
+    let (input, rows) = turn.split_first()?;
+    let mut needed = separate_entries(&input.content)?;
+    let (answer, mut rows) = rows.split_last()?;
+    let cursor = session.session_inbox_admission()?;
+    let receipt = cursor.receipt_for(&input.id)?;
     if needed.len() != width
-        || rows.iter().any(|m| {
+        || !cursor
+            .admissions_since(&receipt.id)
+            .map(|r| r.id.as_str())
+            .eq([input.id.as_str(), current.id.as_str()])
+        || !closed_answer(answer)
+        || turn.iter().any(|m| {
             !super::team_timing::bounded(m)
                 || m.compressed
                 || m.compression_level != 0
                 || m.compressed_by_event_id.is_some()
         })
+        || !context.messages.split_last()?.1.ends_with(turn)
         || !super::super::continuity::admitted_user(session, input)
-        || session
-            .session_inbox_admission()
-            .and_then(|inbox| inbox.receipt_for(&input.id))
-            .is_none()
     {
-        return false;
+        return None;
     }
     let mut ids = HashSet::new();
-    for (i, row) in rows.iter().enumerate() {
-        if row.role != Role::Assistant {
-            continue;
+    let mut paths = HashSet::new();
+    let mut followups = 0;
+    while let Some((request, rest)) = rows.split_first() {
+        let calls = request.tool_calls.as_deref()?;
+        if request.role != Role::Assistant || calls.is_empty() || calls.len() > rest.len() {
+            return None;
         }
-        for (n, call) in row.tool_calls.iter().flatten().enumerate() {
-            if !ids.insert(&call.id) {
-                return false;
-            }
-            if call.function.name != "Read" || call.id.is_empty() || call.tool_type != "function" {
-                continue;
-            }
-            let Some(receipt) = rows.get(i + 1 + n) else {
-                continue;
-            };
-            if receipt.role != Role::Tool
+        let after_entries = needed.is_empty();
+        if after_entries {
+            followups += 1;
+        }
+        let (receipts, next) = rest.split_at(calls.len());
+        rows = next;
+        for (call, receipt) in calls.iter().zip(receipts) {
+            let meta = receipt.metadata.as_ref()?;
+            if call.id.is_empty()
+                || !ids.insert(&call.id)
+                || call.tool_type != "function"
+                || call.function.name != "Read"
+                || receipt.role != Role::Tool
                 || receipt.tool_call_id.as_deref() != Some(&call.id)
                 || receipt.tool_success != Some(true)
-                || !receipt
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|m| m["tool_name"] == "Read" && m["success"] == true)
+                || meta["tool_name"] != "Read"
+                || meta["success"] != true
             {
-                continue;
+                return None;
             }
-            let Ok(args) = unique_json(&call.function.arguments) else {
-                continue;
-            };
-            if let Some(path) = args["file_path"].as_str() {
-                needed.remove(path);
+            let path = full_read_target(&call.function.arguments, receipt)?;
+            if (!after_entries && !needed.remove(path.as_str()))
+                || !paths.insert(PathBuf::from(path))
+            {
+                return None;
             }
         }
     }
-    needed.is_empty()
+    needed.is_empty().then_some(followups)
+}
+
+// A successful Read can also be a range, a listing or an omitted result.
+// Restrict this scheduling clue to complete-looking text on file-like paths.
+// PathBuf compares components (including redundant separators and interior
+// dots) without touching the filesystem. This never proves file identity.
+fn full_read_target(arguments: &str, receipt: &super::Message) -> Option<String> {
+    let args = unique_json(arguments).ok()?;
+    let path = args["file_path"].as_str()?;
+    (args
+        .as_object()?
+        .keys()
+        .all(|k| matches!(k.as_str(), "file_path" | "offset" | "limit"))
+        && args["limit"].is_null()
+        && (args["offset"].is_null() || args["offset"] == 0)
+        && path.trim() == path
+        && file_reference(path) == Some(path)
+        && !receipt.content.trim().is_empty()
+        && receipt.content != "[Binary file omitted]"
+        && receipt.content_parts.as_ref().is_none_or(Vec::is_empty)
+        && !receipt.content.lines().any(|line| {
+            line.starts_with("[TRUNCATED]") || line.starts_with("[... tool output truncated:")
+        }))
+    .then(|| path.to_owned())
 }
 
 // Separate lines with a single file reference each are candidate entry

@@ -1,22 +1,17 @@
 //! Anthropic response projection for an already admitted Root run.
 
-use std::time::Duration;
-
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::TokenUsage;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
-use tokio::time::Instant;
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     app_state::AppState,
     handlers::llm_compat::{
         activation,
-        selected_output::{
-            check_finish, response, visible_text, Observation, OutputError, MODEL, REVISED,
-            UNAVAILABLE,
-        },
+        selected_output::{response, visible_text, Observation, OutputError, OutputEvent, MODEL},
     },
 };
 
@@ -63,14 +58,7 @@ fn output_error(error: OutputError) -> Value {
 }
 
 pub(super) fn invalid_body() -> HttpResponse {
-    let error = OutputError {
-        status: StatusCode::BAD_REQUEST,
-        code: "unsupported_bamboo_activation_body",
-        message: "Messages completion requires model=bamboo-agent, empty messages/tools, a positive max_tokens, and optional stream",
-    };
-    HttpResponse::build(error.status)
-        .insert_header(("Cache-Control", "no-store"))
-        .json(output_error(error))
+    activation::invalid_completion(error_body, "Messages completion requires model=bamboo-agent, empty messages/tools, a positive max_tokens, and optional stream")
 }
 
 fn event(kind: &str, mut body: Value) -> Bytes {
@@ -84,58 +72,31 @@ fn stream(
 ) -> impl Stream<Item = Result<Bytes, actix_web::Error>> {
     async_stream::stream! {
         yield Ok(event("message_start", json!({"message": message(&id, json!([]), None, None)})));
-        let mut updates = Box::pin(observation.updates(true));
-        let mut sent = String::new();
-        let mut heartbeat = tokio::time::interval_at(
-            Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        loop {
-            let update = tokio::select! {
-                update = updates.next() => update.unwrap_or(Err(UNAVAILABLE)),
-                _ = heartbeat.tick() => {
-                    yield Ok(event("ping", json!({})));
-                    continue;
-                }
-            };
-            let snapshot = match update {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    yield Ok(event("error", output_error(error)));
-                    return;
-                }
-            };
-            let finish = snapshot.final_status.map(|_| check_finish(&snapshot));
-            let text = visible_text(&snapshot);
-            let Some(delta) = text.strip_prefix(sent.as_str()) else {
-                yield Ok(event("error", output_error(finish.and_then(Result::err).unwrap_or(REVISED))));
-                return;
-            };
-            if !delta.is_empty() {
-                if sent.is_empty() {
-                    yield Ok(event("content_block_start", json!({
-                        "index": 0, "content_block": {"type": "text", "text": ""},
+        let mut events = Box::pin(observation.events(MissedTickBehavior::Burst));
+        while let Some(update) = events.next().await {
+            match update {
+                OutputEvent::Heartbeat => yield Ok(event("ping", json!({}))),
+                OutputEvent::Delta { first, delta } => {
+                    if first {
+                        yield Ok(event("content_block_start", json!({
+                            "index": 0, "content_block": {"type": "text", "text": ""},
+                        })));
+                    }
+                    yield Ok(event("content_block_delta", json!({
+                        "index": 0, "delta": {"type": "text_delta", "text": delta},
                     })));
                 }
-                yield Ok(event("content_block_delta", json!({
-                    "index": 0, "delta": {"type": "text_delta", "text": delta},
-                })));
-                sent = text;
-            }
-            if let Some(finish) = finish {
-                if let Err(error) = finish {
-                    yield Ok(event("error", output_error(error)));
-                    return;
+                OutputEvent::Completed { sent, snapshot } => {
+                    if !sent.is_empty() {
+                        yield Ok(event("content_block_stop", json!({"index": 0})));
+                    }
+                    yield Ok(event("message_delta", json!({
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                        "usage": usage(snapshot.provider_usage),
+                    })));
+                    yield Ok(event("message_stop", json!({})));
                 }
-                if !sent.is_empty() {
-                    yield Ok(event("content_block_stop", json!({"index": 0})));
-                }
-                yield Ok(event("message_delta", json!({
-                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
-                    "usage": usage(snapshot.provider_usage),
-                })));
-                yield Ok(event("message_stop", json!({})));
-                return;
+                OutputEvent::Failed { error, .. } => yield Ok(event("error", output_error(error))),
             }
         }
     }

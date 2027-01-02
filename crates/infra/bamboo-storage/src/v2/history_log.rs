@@ -1,6 +1,7 @@
 //! JSONL transcripts. Main is the commit point for BOTH streams and the Inbox
 //! cursor. A reader uses exactly the committed prefix, never the physical EOF.
 //! All mutations run inside the existing physical session writer.
+use bamboo_domain::io_error::optional_io;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,10 +22,8 @@ pub(crate) fn save_legacy(path: &Path, bytes: &[u8]) -> io::Result<()> {
     super::replace_blocking(path, bytes, Some(prepare(path, bytes)?), |_| Ok(()))
 }
 pub(crate) fn delete_legacy(path: &Path) -> io::Result<bool> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(bytes) = optional_io(fs::read(path))? else {
+        return Ok(false);
     };
     let mut logs = Vec::new();
     // Explicit deletion also works for damaged legacy files. Only follow
@@ -81,17 +80,14 @@ impl Tail {
 }
 
 #[derive(Deserialize)]
-struct Payload<'a> {
-    #[serde(borrow)]
-    messages: Option<&'a RawValue>,
-    #[serde(borrow)]
-    provider_transcript: Option<Native<'a>>,
+struct Payload<Messages, Groups = Messages> {
+    messages: Option<Messages>,
+    provider_transcript: Option<Native<Groups>>,
 }
 
 #[derive(Deserialize)]
-struct Native<'a> {
-    #[serde(borrow)]
-    groups: Option<&'a RawValue>,
+struct Native<Groups> {
+    groups: Option<Groups>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +117,7 @@ pub(super) fn is_log(name: &str) -> bool {
 }
 
 fn fields(bytes: &[u8]) -> io::Result<Vec<(Stream, &RawValue)>> {
-    let payload: Payload<'_> = serde_json::from_slice(bytes)?;
+    let payload: Payload<&RawValue> = serde_json::from_slice(bytes)?;
     let mut fields = Vec::with_capacity(2);
     if let Some(value) = payload.messages {
         fields.push((Stream::Messages, value));
@@ -197,11 +193,59 @@ pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
+struct WriteArray<'a> {
+    stream: Stream,
+    raw: &'a str,
+    items: Vec<&'a RawValue>,
+}
+
+// Reads can encounter manifests. Writes borrow both streams' rows during
+// the initial scan, except for the literal placeholder of preencoded messages.
+fn write_arrays(bytes: &[u8], preencoded: bool) -> io::Result<Vec<WriteArray<'_>>> {
+    let mut arrays = Vec::with_capacity(2);
+    let (messages, provider) = if preencoded {
+        let payload: Payload<&RawValue, Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+        let raw = payload.messages.ok_or_else(invalid)?.get();
+        if raw != "[]" {
+            return Err(invalid());
+        }
+        arrays.push(WriteArray {
+            stream: Stream::Messages,
+            raw,
+            items: Vec::new(),
+        });
+        (None, payload.provider_transcript)
+    } else {
+        let payload: Payload<Vec<&RawValue>> = serde_json::from_slice(bytes)?;
+        (payload.messages, payload.provider_transcript)
+    };
+    for (stream, items) in [
+        (Stream::Messages, messages),
+        (Stream::Provider, provider.and_then(|p| p.groups)),
+    ] {
+        let Some(items) = items else { continue };
+        // An empty array stays inline. For nonempty arrays Serde gives us
+        // the exact outer item spans, excluding the surrounding whitespace.
+        if let (Some(first), Some(last)) = (items.first(), items.last()) {
+            let begin = first.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            let end = last.get().as_ptr() as usize - bytes.as_ptr() as usize + last.get().len();
+            let left = memchr::memrchr(b'[', &bytes[..begin]).ok_or_else(invalid)?;
+            let right = end + memchr::memchr(b']', &bytes[end..]).ok_or_else(invalid)?;
+            arrays.push(WriteArray {
+                stream,
+                raw: std::str::from_utf8(&bytes[left..=right]).map_err(|_| invalid())?,
+                items,
+            });
+        }
+    }
+    arrays.sort_by_key(|array| array.raw.as_ptr());
+    Ok(arrays)
+}
+
 // Normal rows are literal JSON objects. Preserve the exact syntax of older
 // multiline entries and unknown fields for the byte-preserving Actor ports.
 // A string row quotes the original fragment including any surrounding space.
-fn lines(array: &str) -> io::Result<Vec<u8>> {
-    let items: Vec<&RawValue> = serde_json::from_str(array)?;
+fn lines(array: &str, items: &[&RawValue]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(array.len());
     let mut start = 1;
     for (index, item) in items.iter().enumerate() {
@@ -273,10 +317,14 @@ impl quick_cache::Weighter<Uuid, Arc<Verified>> for Weight {
         }
     }
 }
+const HISTORY_CACHE_BYTES: usize = 48 * 1024 * 1024;
+
 // The first argument estimates the item count for sharding. The actual
 // admission and eviction budget charges owned capacity or borrowed row bytes.
 static RECENT: LazyLock<quick_cache::sync::Cache<Uuid, Arc<Verified>, Weight>> =
-    LazyLock::new(|| quick_cache::sync::Cache::with_weighter(4, 48 * 1024 * 1024, Weight));
+    LazyLock::new(|| {
+        quick_cache::sync::Cache::with_weighter(4, HISTORY_CACHE_BYTES as u64, Weight)
+    });
 
 fn checksum(hash: &Context) -> String {
     hex::encode(hash.clone().finish().as_ref())
@@ -297,8 +345,19 @@ fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
     prefix
 }
 
+// Escaping quotes and newlines can double the allocation beyond the row
+// budget even when the serialized transcript still fits. Compact only on
+// this miss path and charge the capacity the allocator actually returns.
+fn rows_for_cache(mut bytes: Vec<u8>, budget: usize) -> Option<Vec<u8>> {
+    let eligible = 64 * 1024..=budget;
+    if bytes.capacity() > budget && eligible.contains(&bytes.len()) {
+        bytes.shrink_to_fit();
+    }
+    eligible.contains(&bytes.capacity()).then_some(bytes)
+}
+
 fn cache_rows(generation: Uuid, bytes: Vec<u8>, hash: Context) {
-    if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
+    if let Some(bytes) = rows_for_cache(bytes, HISTORY_CACHE_BYTES) {
         RECENT.insert(
             generation,
             Arc::new(Verified {
@@ -426,11 +485,22 @@ pub(super) fn history_was_replaced(error: &io::Error) -> bool {
 // A current read can straddle a durable replacement: Main was read before
 // rename, but the old generation was retired before we could open it.
 // Snapshot, index and writer reads must stay tied to their original bytes.
-pub(super) fn hydrate_current(
+pub(super) fn hydrate_current(main: &Path, bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+    Ok(hydrate_snapshot(main, bytes, limit)?.bytes)
+}
+
+/// The range, if present, is the logical top-level messages array produced
+/// by this read. It never describes an inline field or the provider stream.
+pub(super) struct Hydrated {
+    pub(super) bytes: Vec<u8>,
+    pub(super) messages: Option<(Uuid, std::ops::Range<usize>)>,
+}
+
+pub(super) fn hydrate_snapshot(
     main: &Path,
     mut bytes: Vec<u8>,
     limit: usize,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Hydrated> {
     const MAX_REPLACEMENTS: usize = 3;
     let mut replacements = 0;
     loop {
@@ -481,7 +551,7 @@ pub(super) fn hydrate_observed(
     limit: usize,
     observe: impl FnMut(Stream, &Path, &File, u64),
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, limit, observe, None, |_| {})
+    Ok(hydrate_inner(main, bytes, limit, observe, None, |_| {})?.bytes)
 }
 
 // JSONL objects occupy the same bytes in the hydrated snapshot, except
@@ -618,7 +688,7 @@ pub(super) fn checked(
     bytes: Vec<u8>,
     logs: &mut Vec<CheckedLog>,
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, usize::MAX, |_, _, _, _| {}, Some(logs), |_| {})
+    Ok(hydrate_inner(main, bytes, usize::MAX, |_, _, _, _| {}, Some(logs), |_| {})?.bytes)
 }
 fn hydrate_inner(
     main: &Path,
@@ -627,16 +697,20 @@ fn hydrate_inner(
     mut observe: impl FnMut(Stream, &Path, &File, u64),
     mut checked: Option<&mut Vec<CheckedLog>>,
     mut on_open_error: impl FnMut(&Path),
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Hydrated> {
     let bytes = if !cold_main::is_archived(&bytes) && bytes.contains(&0) {
         super::checkpoint_log::decode(bytes, limit)?
     } else {
         bytes
     };
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
-        return Ok(bytes);
+        return Ok(Hydrated {
+            bytes,
+            messages: None,
+        });
     }
     let mut result = Vec::new();
+    let mut messages = None;
     let mut start = 0;
     for (kind, value) in fields(&bytes)? {
         let Some(prefix) = reference(value)? else {
@@ -647,6 +721,7 @@ fn hydrate_inner(
         let path = kind.path(main, prefix.generation);
         let mut file = open(&path, false).inspect_err(|_| on_open_error(&path))?;
         observe(kind, &path, &file, prefix.bytes);
+        let array_start = result.len();
         let rows = read_array(
             &mut file,
             &prefix,
@@ -655,6 +730,9 @@ fn hydrate_inner(
             bytes.len() - offset,
             checked.is_some(),
         )?;
+        if kind == Stream::Messages {
+            messages = Some((prefix.generation, array_start..result.len()));
+        }
         if let Some(logs) = &mut checked {
             logs.push(CheckedLog {
                 generation: prefix.generation,
@@ -667,13 +745,19 @@ fn hydrate_inner(
         start = offset + value.get().len();
     }
     if start == 0 {
-        return Ok(bytes);
+        return Ok(Hydrated {
+            bytes,
+            messages: None,
+        });
     }
     result.extend_from_slice(&bytes[start..]);
     if result.len() > limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    Ok(result)
+    Ok(Hydrated {
+        bytes: result,
+        messages,
+    })
 }
 
 // Caches of recent messages, status and recovery candidates must observe
@@ -822,9 +906,28 @@ impl Pending {
 pub(super) fn encode_session(
     session: &mut bamboo_domain::Session,
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    // Reserve for the text and typical envelope to avoid doubling the
-    // buffer when serializing the closing fields of a large message.
-    let capacity = session.messages.iter().map(|m| m.content.len() + 256).sum();
+    // Include the large text fields serialized alongside content. A short
+    // answer can still carry a long tool call or a multipart attachment.
+    // Allow for the JSON envelope of each message, part and call without
+    // scanning the strings to count escapes.
+    let capacity = session
+        .messages
+        .iter()
+        .map(|m| {
+            let mut bytes = m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 256;
+            for part in m.content_parts.as_deref().unwrap_or_default() {
+                bytes += 64
+                    + match part {
+                        bamboo_domain::MessagePart::Text { text } => text.len(),
+                        bamboo_domain::MessagePart::ImageUrl { image_url } => image_url.url.len(),
+                    };
+            }
+            for call in m.tool_calls.as_deref().unwrap_or_default() {
+                bytes += 128 + call.function.arguments.len();
+            }
+            bytes
+        })
+        .sum();
     let mut rows = Vec::with_capacity(capacity);
     for message in &session.messages {
         serde_json::to_writer(&mut rows, message)?;
@@ -895,15 +998,11 @@ pub(super) fn prepare_against(
     }
     let mut start = 0;
     if !cold_main::is_archived(bytes) {
-        for (kind, value) in fields(bytes)? {
+        for array in write_arrays(bytes, rows.is_some())? {
+            let kind = array.stream;
             let data = match kind {
-                Stream::Messages if rows.is_some() => {
-                    if value.get() != "[]" {
-                        return Err(invalid());
-                    }
-                    rows.take().ok_or_else(invalid)?
-                }
-                _ => lines(value.get())?,
+                Stream::Messages if rows.is_some() => rows.take().ok_or_else(invalid)?,
+                _ => lines(array.raw, &array.items)?,
             };
             if data.is_empty() {
                 continue;
@@ -916,10 +1015,10 @@ pub(super) fn prepare_against(
                     old.remove(i);
                 }
             }
-            let offset = value.get().as_ptr() as usize - bytes.as_ptr() as usize;
+            let offset = array.raw.as_ptr() as usize - bytes.as_ptr() as usize;
             pending.main.extend_from_slice(&bytes[start..offset]);
             serde_json::to_writer(&mut pending.main, &prefix)?;
-            start = offset + value.get().len();
+            start = offset + array.raw.len();
         }
     }
     if rows.is_some() {

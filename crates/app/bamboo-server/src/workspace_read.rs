@@ -1,5 +1,6 @@
 //! Handle-relative read primitives for validated workspaces. Callers own
 //! authorization, file selection and byte limits.
+use bamboo_domain::io_error::permission_denied;
 use cap_std::{
     ambient_authority,
     fs::{Dir, File, Metadata},
@@ -11,7 +12,7 @@ use std::{
 };
 
 fn denied(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+    permission_denied(message)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,8 +38,7 @@ pub(crate) fn file_metadata(metadata: &Metadata) -> io::Result<(FileIdentity, u6
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn file_metadata(_: &Metadata) -> io::Result<(FileIdentity, u64)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "Workspace file identity is unavailable",
     ))
 }
@@ -64,8 +64,7 @@ fn open_child_directory(parent: &Dir, name: &Path) -> io::Result<Dir> {
 
 #[cfg(not(any(unix, windows)))]
 fn open_child_directory(_: &Dir, _: &Path) -> io::Result<Dir> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "No-follow file reads are unavailable",
     ))
 }
@@ -154,8 +153,7 @@ fn open_leaf(parent: &Dir, name: &Path) -> io::Result<File> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (parent, name);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        Err(bamboo_domain::io_error::unsupported(
             "No-follow file reads are unavailable",
         ))
     }

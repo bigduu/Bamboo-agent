@@ -471,61 +471,6 @@ impl ChildSessionAdapter {
         Some(result)
     }
 
-    pub(super) async fn append_child_draft(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        message: &str,
-    ) -> Result<Session, ChildSessionError> {
-        let scheduler = self.scheduler()?;
-        let _launch_guard = scheduler.lock_child_launch(child_id).await;
-        let runners = self.agent_runners.read().await;
-        let runner_active = runners.get(child_id).is_some_and(|runner| {
-            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
-        });
-        let saved = self
-            .persistence
-            .mutate_runtime_session_and_publish(
-                child_id,
-                || None,
-                |latest| {
-                    if latest.kind != SessionKind::Child {
-                        return Err(ChildSessionError::NotChildSession(child_id.to_owned()));
-                    }
-                    if latest.parent_session_id.as_deref() != Some(parent_id) {
-                        return Err(ChildSessionError::NotChildOfParent {
-                            child_id: child_id.to_owned(),
-                            parent_id: parent_id.to_owned(),
-                        });
-                    }
-                    if runner_active
-                        || latest.recoverable_child_launch_generation().is_some()
-                        || matches!(
-                            latest.last_run_status().as_deref(),
-                            Some("running" | "suspended")
-                        )
-                    {
-                        return Err(steering_input(
-                            "child generation is active; use send_message for live correction",
-                        ));
-                    }
-                    bamboo_engine::session_app::child_session::apply_child_draft_message(
-                        latest, message,
-                    )
-                },
-                |saved| {
-                    self.sessions_cache.publish(saved.clone());
-                },
-            )
-            .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to append draft child message: {error}"
-                ))
-            })??;
-        saved.ok_or_else(|| ChildSessionError::NotFound(child_id.to_owned()))
-    }
-
     pub(super) async fn commit_child_steering_draft(
         &self,
         child: &Session,
@@ -544,7 +489,7 @@ impl ChildSessionAdapter {
             .await
             .map_err(steering_io)?
             .ok_or_else(|| steering_input("Child steering draft target changed"))?;
-        self.finish_child_save(&saved, Ok(()))?;
+        self.sessions_cache.publish(saved.clone());
         Ok(saved)
     }
 }

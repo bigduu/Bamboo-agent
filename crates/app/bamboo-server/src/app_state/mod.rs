@@ -72,6 +72,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bamboo_config::patch::ReloadMode;
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -561,8 +562,7 @@ impl AppState {
         let transaction = tokio::spawn(async move {
             let _io = io;
             let event = tokio::task::spawn_blocking(move || {
-                bamboo_config::ensure_provider_mcp_migration_ready(&app_data_dir)
-                    .map_err(ConfigSectionMutationError::Store)?;
+                bamboo_config::ensure_provider_mcp_migration_ready(&app_data_dir)?;
                 let facade = facade.as_ref().ok_or_else(|| {
                     ConfigSectionMutationError::Invalid(
                         "model-limit section writes require the modular configuration facade"
@@ -612,8 +612,8 @@ pub(crate) mod host_gold_origin;
 pub(crate) mod live_retry;
 pub(crate) use config_application::ConfigApplicationState;
 mod config_runtime;
-pub(crate) use config_runtime::ConfigSectionMutationError;
 pub(crate) use config_runtime::CredentialBackedResetCommit;
+pub(crate) use config_runtime::{mcp_credential_refs, ConfigSectionMutationError};
 pub(crate) use config_runtime::{ConfigLiveHealth, McpEditor};
 pub mod init;
 pub mod parent_approval_reviewer;
@@ -666,15 +666,27 @@ mod supervised_root_outcome_tests;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConfigUpdateEffects {
-    pub reload_provider: bamboo_config::patch::ReloadMode,
-    pub reconcile_mcp: bamboo_config::patch::ReloadMode,
+    pub reload_provider: ReloadMode,
+    pub reconcile_mcp: ReloadMode,
+}
+
+impl ConfigUpdateEffects {
+    pub(crate) const REQUIRE_PROVIDER: Self = Self {
+        reload_provider: ReloadMode::Strict,
+        reconcile_mcp: ReloadMode::None,
+    };
+
+    pub(crate) const TRY_MCP: Self = Self {
+        reload_provider: ReloadMode::None,
+        reconcile_mcp: ReloadMode::BestEffort,
+    };
 }
 
 impl Default for ConfigUpdateEffects {
     fn default() -> Self {
         Self {
-            reload_provider: bamboo_config::patch::ReloadMode::None,
-            reconcile_mcp: bamboo_config::patch::ReloadMode::None,
+            reload_provider: ReloadMode::None,
+            reconcile_mcp: ReloadMode::None,
         }
     }
 }

@@ -3,9 +3,7 @@
 use super::*;
 use crate::handlers::agent::paced_loop::{self, LoopChatInput};
 use bamboo_domain::ProjectId;
-use bamboo_engine::project_context::{
-    ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
-};
+use bamboo_engine::project_context::{ProjectContextResolver, WorkspaceSource};
 use bamboo_engine::session_app::types::ChatTurnInput;
 
 pub(super) struct Preview {
@@ -19,16 +17,11 @@ pub(super) struct Preview {
 }
 
 pub(super) fn invalid_identity(session_id: &str, raw: &str, message: &str) -> HttpResponse {
-    HttpResponse::BadRequest().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "invalid_project_identity",
-            "message": format!(
-                "Session carries an invalid Project identity '{raw}': {message}"
-            )
-        },
+    HttpResponse::BadRequest().json(crate::error::api_error_body!(
+        "invalid_project_identity",
+        format!("Session carries an invalid Project identity '{raw}': {message}"),
         "session_id": session_id,
-    }))
+    ))
 }
 
 struct Membership {
@@ -120,13 +113,9 @@ impl Chat<'_> {
             return Err(Box::new(response));
         }
 
-        let project = match ProjectContextResolver::session_project_identity(&existing) {
-            SessionProjectIdentity::Assigned(id) => Some(id),
-            SessionProjectIdentity::Unassigned => None,
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(invalid_identity(session_id, &raw, &message).into())
-            }
-        };
+        let project = ProjectContextResolver::checked_project_id(&existing, |raw, message| {
+            Box::new(invalid_identity(session_id, &raw, &message))
+        })?;
         Ok(Some(Membership {
             project,
             workspace: crate::project_context::session_workspace_override(&existing),
@@ -145,14 +134,13 @@ impl Chat<'_> {
             match state.project_store.get(project_id) {
                 Ok(project) if project.status == bamboo_domain::ProjectStatus::Active => {}
                 Ok(_) => {
-                    return Err(Box::new(HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_archived",
-                            "message": "Sessions can only be created in an active Project"
-                        },
-                        "project_id": project_id,
-                    }))));
+                    return Err(Box::new(HttpResponse::Conflict().json(
+                        crate::error::api_error_body!(
+                            "project_archived",
+                            "Sessions can only be created in an active Project",
+                            "project_id": project_id,
+                        ),
+                    )));
                 }
                 Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {
                     return Err(Box::new(json_error(
@@ -169,16 +157,15 @@ impl Chat<'_> {
                 }
             }
             if current.is_some() && existing_project_id != Some(project_id) {
-                return Err(Box::new(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "session_project_reassignment_required",
-                        "message": "Chat cannot change Project membership; use PATCH /sessions/{id}"
-                    },
-                    "session_id": session_id,
-                    "current_project_id": existing_project_id,
-                    "requested_project_id": project_id,
-                }))));
+                return Err(Box::new(HttpResponse::Conflict().json(
+                    crate::error::api_error_body!(
+                        "session_project_reassignment_required",
+                        "Chat cannot change Project membership; use PATCH /sessions/{id}",
+                        "session_id": session_id,
+                        "current_project_id": existing_project_id,
+                        "requested_project_id": project_id,
+                    ),
+                )));
             }
         }
 
@@ -242,15 +229,12 @@ impl Chat<'_> {
         ) {
             Ok(selection) => selection,
             Err(error) => {
-                return Err(Box::new(HttpResponse::BadRequest().json(
-                    serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "root_thinking_mode_conflict",
-                            "message": error.to_string(),
-                        }
-                    }),
-                )));
+                return Err(Box::new(
+                    HttpResponse::BadRequest().json(crate::error::api_error_body!(
+                        "root_thinking_mode_conflict",
+                        error.to_string(),
+                    )),
+                ));
             }
         };
         #[cfg(test)]
@@ -314,8 +298,8 @@ impl Chat<'_> {
             } else {
                 WorkspaceSource::Session
             };
-            project_preflight.metadata.insert(
-                bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+            project_preflight.set_raw_metadata(
+                bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY,
                 source.as_str().to_string(),
             );
         } else if let Some(workspace) = configured_default_workspace.as_deref() {

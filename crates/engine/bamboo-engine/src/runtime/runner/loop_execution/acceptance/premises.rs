@@ -4,28 +4,20 @@
 //! Common literals may coincide and opaque scripts can hide shared rules.
 //! The root can claim one inline reminder per invocation without replaying
 //! work, disabling tools, or scheduling another generation.
-use std::{collections::HashMap, sync::LazyLock};
-
-use regex::Regex;
+use std::collections::HashMap;
 
 const MAX_TERMS: usize = 64;
 
 // Deliberately recognize only simple script-emitting heredocs. A read, a
 // diagnostic that merely prints a number, or an opaque binary isn't a writer.
-static WRITE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|&&|;)[ \t]*(?:cat\b[^;\n]*>|tee[ \t]+\S+)").unwrap());
-static INTERPRETER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|&&|;)[ \t]*(?:\S*/)?(?:python[0-9.]*|node|perl|ruby|lua|(?:ba)?sh)(?:[ \t]+-[a-zA-Z]*)*[ \t]*$").unwrap()
-});
-static CHECK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:assert|assert_eq|assertEqual|expect|cmp|diff)\b|==|!=").unwrap()
-});
-static HERE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)^[^\n]*?<<-?[ \t]*['"]?([A-Za-z_]\w*)['"]?[^\n]*\n"#).unwrap()
-});
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)\b").unwrap()
-});
+regex_patterns! {
+    WRITE = r"(?:^|&&|;)[ \t]*(?:cat\b[^;\n]*>|tee[ \t]+\S+)";
+    INTERPRETER =
+        r"(?:^|&&|;)[ \t]*(?:\S*/)?(?:python[0-9.]*|node|perl|ruby|lua|(?:ba)?sh)(?:[ \t]+-[a-zA-Z]*)*[ \t]*$";
+    CHECK = r"\b(?:assert|assert_eq|assertEqual|expect|cmp|diff)\b|==|!=";
+    HERE = r#"(?m)^[^\n]*?<<-?[ \t]*['"]?([A-Za-z_]\w*)['"]?[^\n]*\n"#;
+    NUMBER = r"(?i)\b(?:0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)\b";
+}
 
 #[derive(Default)]
 pub(super) struct Premises {

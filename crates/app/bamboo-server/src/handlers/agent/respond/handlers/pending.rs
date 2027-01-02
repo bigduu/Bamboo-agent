@@ -1,10 +1,13 @@
-use actix_web::{http::header, http::StatusCode, web, HttpRequest, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Result};
+use bamboo_agent_core::tools::result_handler::{browser_download_preview, browser_eval_preview};
 use bamboo_agent_core::{PendingQuestion, Role, Session};
+use bamboo_domain::JsonFields;
 use bamboo_tools::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use bamboo_tools::permission::{
     PermissionConfig, PermissionDecisionKind, PermissionDecisionReceipt, PermissionEvaluation,
     PermissionOutcome, PermissionRequest, PermissionType,
 };
+use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::error::json_error;
@@ -29,13 +32,9 @@ pub(super) struct PendingInteraction {
     pub(super) permission_request: Option<PermissionRequest>,
 }
 
-fn request_matches_pending(
-    request: &PermissionRequest,
-    session: &Session,
-    pending: &PendingQuestion,
-) -> bool {
+fn request_matches_pending(request: &PermissionRequest, session: &Session, call: &str) -> bool {
     request.session_id == session.id
-        && request.request_id == pending.tool_call_id
+        && request.request_id == call
         && !request.request_generation.trim().is_empty()
 }
 
@@ -58,54 +57,46 @@ fn is_private_browser_download_request(request: &PermissionRequest) -> bool {
         && parts.next().is_none()
 }
 
-fn persisted_permission_payload(
-    session: &Session,
+fn latest_tool_result<'a>(
+    session: &'a Session,
     tool_call_id: &str,
-) -> Option<serde_json::Value> {
-    let message = session.messages.iter().rev().find(|message| {
+) -> Option<&'a bamboo_agent_core::Message> {
+    session.messages.iter().rev().find(|message| {
         matches!(&message.role, Role::Tool) && message.tool_call_id.as_deref() == Some(tool_call_id)
-    })?;
-    let payload = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
-    (payload.get("status").and_then(serde_json::Value::as_str)
-        == Some("awaiting_permission_approval"))
-    .then_some(payload)
+    })
+}
+
+fn persisted_permission_payload(session: &Session, tool_call_id: &str) -> Option<Value> {
+    let message = latest_tool_result(session, tool_call_id)?;
+    let payload = serde_json::from_str::<Value>(&message.content).ok()?;
+    (payload.str_field("status") == Some("awaiting_permission_approval")).then_some(payload)
 }
 
 pub(super) fn persisted_permission_request(
     session: &Session,
     tool_call_id: &str,
 ) -> Option<PermissionRequest> {
-    let message = session.messages.iter().rev().find(|message| {
-        matches!(&message.role, Role::Tool) && message.tool_call_id.as_deref() == Some(tool_call_id)
-    })?;
+    let message = latest_tool_result(session, tool_call_id)?;
     let from_metadata = message.metadata_value("permission_request").cloned();
     from_metadata
         .or_else(|| {
-            serde_json::from_str::<serde_json::Value>(&message.content)
+            serde_json::from_str::<Value>(&message.content)
                 .ok()
                 .as_ref()
                 .and_then(|payload| payload.get("permission_request"))
                 .cloned()
         })
         .and_then(|request| serde_json::from_value::<PermissionRequest>(request).ok())
-        .filter(|request| {
-            request.session_id == session.id
-                && request.request_id == tool_call_id
-                && !request.request_generation.trim().is_empty()
-        })
+        .filter(|request| request_matches_pending(request, session, tool_call_id))
 }
 
 pub(super) fn persisted_permission_decision_receipt(
     session: &Session,
     tool_call_id: &str,
 ) -> Option<PermissionDecisionReceipt> {
-    let message = session.messages.iter().rev().find(|message| {
-        matches!(&message.role, Role::Tool) && message.tool_call_id.as_deref() == Some(tool_call_id)
-    })?;
+    let message = latest_tool_result(session, tool_call_id)?;
     let receipt = message
-        .metadata
-        .as_ref()?
-        .get("permission_decision_receipt")?
+        .metadata_value("permission_decision_receipt")?
         .clone();
     serde_json::from_value::<PermissionDecisionReceipt>(receipt)
         .ok()
@@ -121,17 +112,17 @@ pub(super) fn resolve_pending_interaction(
     pending: &PendingQuestion,
     in_memory_request: Option<PermissionRequest>,
 ) -> PendingInteraction {
-    let in_memory_request =
-        in_memory_request.filter(|request| request_matches_pending(request, session, pending));
-    let persisted_payload = persisted_permission_payload(session, &pending.tool_call_id);
-    let persisted_request = persisted_permission_request(session, &pending.tool_call_id)
-        .filter(|request| request_matches_pending(request, session, pending));
-    let permission_request = in_memory_request.or(persisted_request);
-    let kind = if permission_request.is_some() || persisted_payload.is_some() {
-        PendingInteractionKind::Permission
-    } else {
-        PendingInteractionKind::Clarification
-    };
+    let id = &pending.tool_call_id;
+    let permission_request = in_memory_request
+        .filter(|request| request_matches_pending(request, session, id))
+        .or_else(|| persisted_permission_request(session, id));
+    // A malformed typed payload still parks a permission, never a free-form question.
+    let kind =
+        if permission_request.is_some() || persisted_permission_payload(session, id).is_some() {
+            PendingInteractionKind::Permission
+        } else {
+            PendingInteractionKind::Clarification
+        };
 
     PendingInteraction {
         kind,
@@ -141,7 +132,10 @@ pub(super) fn resolve_pending_interaction(
 
 const MAX_PENDING_TOOL_ARGUMENT_BYTES: usize = 16 * 1024;
 
-fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> Option<&'a str> {
+fn pending_assistant_call<'a>(
+    session: &'a Session,
+    tool_call_id: &str,
+) -> Option<&'a bamboo_agent_core::ToolCall> {
     session.messages.iter().rev().find_map(|message| {
         if !matches!(&message.role, Role::Assistant) {
             return None;
@@ -151,19 +145,16 @@ fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> O
             .as_ref()?
             .iter()
             .find(|tool_call| tool_call.id == tool_call_id)
-            .map(|tool_call| tool_call.function.arguments.as_str())
     })
 }
 
-pub(super) fn pending_tool_arguments_exact(
-    session: &Session,
-    tool_call_id: &str,
-) -> Option<serde_json::Value> {
+fn pending_tool_argument_text<'a>(session: &'a Session, tool_call_id: &str) -> Option<&'a str> {
+    pending_assistant_call(session, tool_call_id).map(|call| call.function.arguments.as_str())
+}
+
+pub(super) fn pending_tool_arguments_exact(session: &Session, tool_call_id: &str) -> Option<Value> {
     let arguments = pending_tool_argument_text(session, tool_call_id)?;
-    Some(
-        serde_json::from_str(arguments)
-            .unwrap_or_else(|_| serde_json::Value::String(arguments.to_string())),
-    )
+    Some(serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string())))
 }
 
 /// Re-evaluate a parked operation against the current policy without consuming
@@ -181,8 +172,8 @@ pub(super) fn refresh_request_for_current_policy(
     if request.policy_revision == config.policy_revision() {
         return Some(request.clone());
     }
-    let tool_args = pending_tool_arguments_exact(session, pending.tool_call_id.as_str())
-        .unwrap_or(serde_json::Value::Null);
+    let tool_args =
+        pending_tool_arguments_exact(session, pending.tool_call_id.as_str()).unwrap_or(Value::Null);
     match config.evaluate(PermissionEvaluation {
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
@@ -236,15 +227,12 @@ pub(super) fn refresh_request_for_current_policy(
     }
 }
 
-fn pending_tool_arguments(
-    session: &Session,
-    tool_call_id: &str,
-) -> Option<(serde_json::Value, bool)> {
+fn pending_tool_arguments(session: &Session, tool_call_id: &str) -> Option<(Value, bool)> {
     let arguments = pending_tool_argument_text(session, tool_call_id)?;
     if arguments.len() <= MAX_PENDING_TOOL_ARGUMENT_BYTES {
         return Some((
             serde_json::from_str(arguments)
-                .unwrap_or_else(|_| serde_json::Value::String(arguments.to_string())),
+                .unwrap_or_else(|_| Value::String(arguments.to_string())),
             false,
         ));
     }
@@ -255,62 +243,69 @@ fn pending_tool_arguments(
     }
     let mut preview = arguments[..boundary].to_string();
     preview.push('…');
-    Some((serde_json::Value::String(preview), true))
+    Some((Value::String(preview), true))
 }
 
 fn is_browser_display_tool_name(tool_name: &str) -> bool {
-    tool_name
+    bamboo_domain::tool_name_suffix(tool_name)
         .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser"))
+        .eq_ignore_ascii_case("browser")
 }
 
-fn is_browser_eval_display_tool_name(tool_name: &str) -> bool {
-    tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser_eval"))
+fn is_browser_eval_preview(pending: &PendingQuestion, request: Option<&PermissionRequest>) -> bool {
+    let is_eval = |name: &str| {
+        bamboo_domain::tool_name_suffix(name)
+            .trim()
+            .eq_ignore_ascii_case("browser_eval")
+    };
+    is_eval(&pending.tool_name) || request.is_some_and(|request| is_eval(&request.tool_name))
+}
+
+fn is_private_browser_file_request(request: &PermissionRequest) -> bool {
+    PermissionRequest::is_private_browser_file_resource(&request.tool_name, &request.resource)
 }
 
 /// Return only a display copy. The original assistant arguments stay in the
 /// session for exact decision validation and approved replay, but private
-/// browser input and page script source must not reach permission previews.
+/// browser input, page script source and member briefs must not reach previews.
 fn pending_tool_arguments_for_display(
     session: &Session,
     pending: &PendingQuestion,
     request: Option<&PermissionRequest>,
-) -> Option<(serde_json::Value, bool, bool)> {
-    if is_browser_eval_display_tool_name(&pending.tool_name)
-        || request.is_some_and(|request| is_browser_eval_display_tool_name(&request.tool_name))
-    {
-        let raw = pending_tool_argument_text(session, pending.tool_call_id.as_str())?;
-        if raw.len() > MAX_PENDING_TOOL_ARGUMENT_BYTES {
-            return Some((serde_json::json!({"arguments":"[omitted]"}), true, false));
+) -> Option<(Value, bool, bool)> {
+    // A refresh can outlive its typed request. Treat any retained member
+    // identity as private and omit inconsistent, malformed or oversized input.
+    let call = pending_assistant_call(session, &pending.tool_call_id)?;
+    let raw = call.function.arguments.as_str();
+    let name = bamboo_domain::canonical_tool_name(&call.function.name);
+    let parked = bamboo_domain::canonical_tool_name(&pending.tool_name);
+    let typed = request.map(|r| bamboo_domain::canonical_tool_name(&r.tool_name));
+    let member = |n: &str| n == "SubAgent" || n.eq_ignore_ascii_case("read_assignment_brief");
+    if member(&name) || member(&parked) || typed.as_deref().is_some_and(member) {
+        let omitted = (serde_json::json!({"arguments":"[omitted]"}), true, false);
+        if name != parked
+            || typed.is_some_and(|typed| typed != name)
+            || raw.len() > MAX_PENDING_TOOL_ARGUMENT_BYTES
+        {
+            return Some(omitted);
         }
-        let parsed: serde_json::Value = match serde_json::from_str(raw) {
-            Ok(parsed) => parsed,
-            Err(_) => return Some((serde_json::json!({"arguments":"[omitted]"}), true, false)),
+        let Ok(args @ Value::Object(_)) = serde_json::from_str(raw) else {
+            return Some(omitted);
         };
         return Some((
-            serde_json::json!({
-                "code":"[redacted]",
-                "expected_url":"[redacted]",
-                "expected_epoch":parsed.get("expected_epoch").and_then(serde_json::Value::as_u64),
-            }),
+            bamboo_agent_core::tools::tool_start_arguments_for_display(&name, &args),
             false,
             false,
         ));
     }
-    if !is_browser_display_tool_name(&pending.tool_name) {
+    let eval = is_browser_eval_preview(pending, request);
+    if !eval && !is_browser_display_tool_name(&pending.tool_name) {
         return pending_tool_arguments(session, pending.tool_call_id.as_str())
             .map(|(args, truncated)| (args, truncated, false));
     }
-    let raw = pending_tool_argument_text(session, pending.tool_call_id.as_str())?;
-    if request.is_some_and(|request| {
-        PermissionRequest::is_private_browser_file_resource(&request.tool_name, &request.resource)
-    }) {
+    // Eval always takes precedence, including mismatched parked grants.
+    let request = request.filter(|_| !eval);
+    if request.is_some_and(is_private_browser_file_request) {
         // The parked request identifies the private action for normal,
         // oversized, and auto-repaired original arguments alike. Keep the
         // original bytes in the session and send one fixed display copy.
@@ -336,26 +331,22 @@ fn pending_tool_arguments_for_display(
         ));
     }
     let parked_focused = request.is_some_and(PermissionRequest::is_focused_browser_input);
-    if raw.len() > MAX_PENDING_TOOL_ARGUMENT_BYTES {
+    let Some(parsed) = (raw.len() <= MAX_PENDING_TOOL_ARGUMENT_BYTES)
+        .then(|| serde_json::from_str::<Value>(raw).ok())
+        .flatten()
+    else {
         return Some((
             serde_json::json!({"arguments":"[omitted]"}),
             true,
             parked_focused,
         ));
-    }
-    let parsed: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            return Some((
-                serde_json::json!({"arguments":"[omitted]"}),
-                true,
-                parked_focused,
-            ));
-        }
     };
+    if eval {
+        return Some((browser_eval_preview(&parsed), false, false));
+    }
     if parked_focused || bamboo_tools::permission::is_focused_browser_input("browser", &parsed) {
         return Some((
-            match parsed.get("action").and_then(serde_json::Value::as_str) {
+            match parsed.str_field("action") {
                 Some("type") => serde_json::json!({"action":"type","text":"[redacted]"}),
                 Some("key" | "press") => serde_json::json!({
                     "action":parsed["action"],
@@ -376,15 +367,8 @@ fn pending_tool_arguments_for_display(
     if bamboo_tools::permission::is_native_browser_select("browser", &parsed) {
         return Some((serde_json::json!({"action":"select_option"}), false, false));
     }
-    if parsed.get("action").and_then(serde_json::Value::as_str) == Some("download") {
-        let mut display = serde_json::json!({"action":"download"});
-        if let Some(epoch) = parsed
-            .get("expected_epoch")
-            .and_then(serde_json::Value::as_u64)
-        {
-            display["expected_epoch"] = serde_json::json!(epoch);
-        }
-        return Some((display, false, false));
+    if parsed.str_field("action") == Some("download") {
+        return Some((browser_download_preview(&parsed), false, false));
     }
     if bamboo_tools::permission::is_private_browser_file_input("browser", &parsed) {
         return Some((
@@ -448,9 +432,7 @@ pub async fn list_supervisor_approval_cards(
         MAX_APPROVAL_CANDIDATES, MAX_APPROVAL_CARDS,
     };
 
-    crate::handlers::agent::tickets::user(&state, &request)
-        .await
-        .map_err(crate::handlers::agent::tickets::TicketHttpError::from)?;
+    crate::handlers::owner_access::require_owner(&state, &request).await?;
     let supervisor = state
         .storage
         .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
@@ -530,9 +512,9 @@ pub async fn list_supervisor_approval_cards(
             }
         }
     }
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(serde_json::json!({ "approvals": approvals })))
+    Ok(crate::handlers::no_store_json(
+        serde_json::json!({ "approvals": approvals }),
+    ))
 }
 
 pub(crate) fn capture_approval_handoff(
@@ -580,7 +562,7 @@ fn pending_question_display(
     state: &AppState,
     session: &Session,
     expected_generation: Option<&str>,
-) -> serde_json::Value {
+) -> Value {
     match session.pending_question.as_ref() {
         Some(pending) => {
             let matches_generation = |request: &PermissionRequest| {
@@ -616,81 +598,44 @@ fn pending_question_display(
                 // re-evaluation so a 409 refresh can actually advance.
                 config.register_pending_request(request.clone());
             }
-            let bounded_tool_arguments = (interaction.kind == PendingInteractionKind::Permission)
-                .then(|| {
-                    pending_tool_arguments_for_display(
-                        session,
-                        pending,
-                        interaction.permission_request.as_ref(),
-                    )
-                })
-                .flatten();
-            let tool_arguments = bounded_tool_arguments
-                .as_ref()
-                .map(|(arguments, _, _)| arguments.clone());
-            let tool_arguments_truncated = bounded_tool_arguments
-                .as_ref()
-                .is_some_and(|(_, truncated, _)| *truncated);
-            // A parked browser approval may outlive a missing or undecodable
-            // request. Never reuse its original question when the action
-            // cannot be inspected safely; it may quote private input.
-            let browser_arguments_unavailable = interaction.kind
-                == PendingInteractionKind::Permission
-                && (is_browser_display_tool_name(&pending.tool_name)
-                    || is_browser_eval_display_tool_name(&pending.tool_name)
-                    || interaction
-                        .permission_request
-                        .as_ref()
-                        .is_some_and(|request| {
-                            is_browser_eval_display_tool_name(&request.tool_name)
-                        }))
-                && bounded_tool_arguments
-                    .as_ref()
-                    .is_none_or(|(_, truncated, _)| *truncated);
-            let focused_browser_input = interaction
-                .permission_request
-                .as_ref()
-                .is_some_and(PermissionRequest::is_focused_browser_input)
-                || bounded_tool_arguments
-                    .as_ref()
-                    .is_some_and(|(_, _, focused)| *focused);
+            let request = interaction.permission_request.as_ref();
+            let permission = interaction.kind == PendingInteractionKind::Permission;
+            let browser = is_browser_display_tool_name(&pending.tool_name);
+            let browser_eval = is_browser_eval_preview(pending, request);
+            let (tool_arguments, tool_arguments_truncated, focused) = if permission {
+                pending_tool_arguments_for_display(session, pending, request)
+            } else {
+                None
+            }
+            .map_or((None, false, false), |(args, truncated, focused)| {
+                (Some(args), truncated, focused)
+            });
+            // Never reuse a parked browser question if its input cannot be
+            // inspected safely. It may quote private data.
+            let browser_arguments_unavailable = permission
+                && (browser || browser_eval)
+                && (tool_arguments.is_none() || tool_arguments_truncated);
+            let focused_browser_input =
+                request.is_some_and(PermissionRequest::is_focused_browser_input) || focused;
             let native_browser_select = tool_arguments.as_ref().is_some_and(|arguments| {
                 bamboo_tools::permission::is_native_browser_select("browser", arguments)
             });
             let dialog_response = tool_arguments
                 .as_ref()
-                .and_then(|arguments| arguments.get("action").and_then(serde_json::Value::as_str))
+                .and_then(|arguments| arguments.str_field("action"))
                 == Some("dialog_respond");
-            let browser_eval = is_browser_eval_display_tool_name(&pending.tool_name)
-                || interaction
-                    .permission_request
+            let browser_download = (browser
+                && tool_arguments
                     .as_ref()
-                    .is_some_and(|request| is_browser_eval_display_tool_name(&request.tool_name));
-            let browser_download = (is_browser_display_tool_name(&pending.tool_name)
-                && tool_arguments.as_ref().is_some_and(|arguments| {
-                    arguments.get("action").and_then(serde_json::Value::as_str) == Some("download")
-                }))
-                || interaction
-                    .permission_request
-                    .as_ref()
-                    .is_some_and(is_private_browser_download_request);
-            let browser_tool_name_for_display = is_browser_display_tool_name(&pending.tool_name)
-                || interaction
-                    .permission_request
-                    .as_ref()
-                    .is_some_and(|request| is_browser_display_tool_name(&request.tool_name));
+                    .and_then(|args| args.str_field("action"))
+                    == Some("download"))
+                || request.is_some_and(is_private_browser_download_request);
+            let browser_tool_name_for_display = browser
+                || request.is_some_and(|request| is_browser_display_tool_name(&request.tool_name));
             let private_browser_file_input = !browser_download
-                && (tool_arguments.as_ref().is_some_and(|arguments| {
-                    bamboo_tools::permission::is_private_browser_file_input("browser", arguments)
-                }) || interaction
-                    .permission_request
-                    .as_ref()
-                    .is_some_and(|request| {
-                        PermissionRequest::is_private_browser_file_resource(
-                            &request.tool_name,
-                            &request.resource,
-                        )
-                    }));
+                && (tool_arguments.as_ref().is_some_and(|args| {
+                    bamboo_tools::permission::is_private_browser_file_input("browser", args)
+                }) || request.is_some_and(is_private_browser_file_request));
             let permission_request_for_display =
                 interaction.permission_request.map(|mut request| {
                     let private_browser_resource = request.has_private_browser_resource();
@@ -793,7 +738,7 @@ fn pending_question_display(
 mod http_tests {
     use super::*;
     use crate::test_http::TestApp as _;
-    use actix_web::{http::StatusCode, test, web};
+    use actix_web::{http::header, http::StatusCode, test, web};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -1656,6 +1601,116 @@ mod http_tests {
         request.resource = format!("browser:17:download:css:{}", "a".repeat(64));
         request.permission_type = PermissionType::WriteFile;
         assert!(!is_private_browser_download_request(&request));
+    }
+
+    #[actix_web::test]
+    async fn get_pending_question_hides_shared_brief_without_changing_replay() {
+        let temp = tempdir().unwrap();
+        let state = AppState::test_data(temp.path()).await;
+        let original = serde_json::json!({"message":"task","shared_brief":{"title":"private-title","text":"private-body"}});
+        let masked = serde_json::json!({"message":"task","shared_brief":"[redacted]"});
+        let omitted = serde_json::json!({"arguments":"[omitted]"});
+        let plain = serde_json::json!({"message":"task"});
+        for (index, (name, raw, expected)) in [
+            ("SubAgent", original.to_string(), masked.clone()),
+            ("default::teamAgent", original.to_string(), masked),
+            (
+                "SubAgent",
+                r#"{"shared_brief":{"text":"private-body"#.into(),
+                omitted.clone(),
+            ),
+            ("SubAgent", r#""private-string""#.into(), omitted.clone()),
+            (
+                "SubAgent",
+                format!("private-{}", "界".repeat(MAX_PENDING_TOOL_ARGUMENT_BYTES)),
+                omitted,
+            ),
+            (
+                "read_assignment_brief",
+                original.to_string(),
+                serde_json::json!({}),
+            ),
+            ("SubAgent", plain.to_string(), plain),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_id = format!("brief-preview-{index}");
+            let call_id = format!("pending-{index}");
+            let mut request = permission_request(&session_id, &call_id);
+            request.tool_name = bamboo_domain::canonical_tool_name(name);
+            let mut session = Session::new(&session_id, "test-model");
+            session
+                .messages
+                .push(assistant_named_tool_call(name, &call_id, &raw));
+            session.messages.push(permission_tool_result(
+                &call_id,
+                serde_json::to_value(request).unwrap(),
+            ));
+            session.set_pending_question_with_source(
+                call_id.clone(),
+                name.into(),
+                "Approve this task?".into(),
+                vec!["Approve".into(), "Deny".into()],
+                false,
+                PendingQuestionSource::PauseTool,
+            );
+            state.save_and_cache_session(&mut session).await;
+            let response = get_pending_question(state.clone(), web::Path::from(session_id))
+                .await
+                .unwrap();
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["interaction_kind"], "permission");
+            assert_eq!(body["tool_arguments"], expected);
+            assert_eq!(
+                body["tool_arguments_truncated"],
+                expected.get("arguments").is_some()
+            );
+            assert!(!body.to_string().contains("private-"));
+            assert_eq!(
+                pending_tool_argument_text(&session, &call_id),
+                Some(raw.as_str())
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn pending_shared_brief_omits_mismatched_tool_identities() {
+        for (assistant, parked, typed) in [
+            ("SubAgent", "Bash", "Bash"),
+            ("Bash", "default::SubSession", "Bash"),
+            ("Bash", "Bash", "SubAgent"),
+        ] {
+            let mut session = Session::new("mismatch", "test-model");
+            session.messages.push(assistant_named_tool_call(
+                assistant,
+                "c",
+                r#"{"shared_brief":"private"}"#,
+            ));
+            session.set_pending_question_with_source(
+                "c".into(),
+                parked.into(),
+                "Approve?".into(),
+                vec![],
+                false,
+                PendingQuestionSource::PauseTool,
+            );
+            let mut request = permission_request("mismatch", "c");
+            request.tool_name = typed.into();
+            let display = pending_tool_arguments_for_display(
+                &session,
+                session.pending_question.as_ref().unwrap(),
+                Some(&request),
+            )
+            .unwrap();
+            assert_eq!(
+                display,
+                (serde_json::json!({"arguments":"[omitted]"}), true, false)
+            );
+        }
     }
 
     #[actix_web::test]

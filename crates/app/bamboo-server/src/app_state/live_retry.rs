@@ -3,6 +3,7 @@
 //! HTTP can select an existing offer, but cannot create the producer offer,
 //! Root writer, proof, or execution identity. Restart drops all offers.
 
+use bamboo_domain::poison::recover_silently;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,14 +100,8 @@ impl Entry {
 
     fn retire_offer(&self, result: ContinueResult) {
         self.gate.cancel_if_pending();
-        self.offer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        self.resources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        recover_silently(self.offer.lock()).take();
+        recover_silently(self.resources.lock()).take();
         self.resolve(result);
     }
 }
@@ -140,9 +135,7 @@ pub(crate) struct LiveRetryBridge {
 
 impl LiveRetryBridge {
     fn offers(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Entry>>> {
-        self.offers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        recover_silently(self.offers.lock())
     }
 
     fn remove_locked(map: &mut HashMap<String, Arc<Entry>>, entry: &Arc<Entry>) {
@@ -339,11 +332,7 @@ impl LiveRetryBridge {
             }
             let winner = !entry.claimed.swap(true, Ordering::SeqCst);
             let resources = if winner {
-                entry
-                    .resources
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
+                recover_silently(entry.resources.lock()).take()
             } else {
                 None
             };
@@ -396,10 +385,7 @@ impl LiveRetryBridge {
             if callback_entry.token.is_cancelled() || callback_entry.deadline <= Instant::now() {
                 return Err(io::Error::other("run cancelled or offer expired"));
             }
-            let offer = callback_entry
-                .offer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let offer = recover_silently(callback_entry.offer.lock())
                 .take()
                 .ok_or_else(|| io::Error::other("producer offer already consumed"))?;
             offer.approve(callback_proof)?;
@@ -475,9 +461,7 @@ impl LiveBootstrapHost for BoundLiveBootstrapHost {
         inbox: Arc<dyn SessionInboxPort>,
         offer: LiveBootstrapOffer,
     ) -> io::Result<Box<dyn Send>> {
-        if owner.fence != self.owner.fence
-            || owner.created_at != self.owner.created_at
-            || owner.conversation_generation != self.owner.conversation_generation
+        if owner != self.owner
             || !Arc::ptr_eq(&persistence, &self.persistence)
             || !Arc::ptr_eq(&inbox, &self.inbox)
             || !offer.matches_proof(&proof)

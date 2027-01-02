@@ -4,10 +4,10 @@ use tokio::sync::mpsc;
 
 use bamboo_llm::provider::LLMStream;
 use bamboo_llm::types::LLMChunk;
-use bamboo_metrics::{ForwardStatus, MetricsCollector};
+use bamboo_metrics::MetricsCollector;
 
 use super::sse::{done_marker_bytes, error_chunk_bytes, openai_chunk_bytes};
-use crate::handlers::llm_compat::usage::{build_estimated_usage, estimate_completion_tokens};
+use crate::handlers::llm_compat::usage::{build_estimated_usage, estimate_text_tokens};
 
 pub(super) struct StreamWorkerArgs {
     pub(super) stream_result: LLMStream,
@@ -77,14 +77,8 @@ async fn run_stream_worker(mut args: StreamWorkerArgs) {
             Err(error) => {
                 tracing::error!("Stream error: {}", error);
                 let message = error.to_string();
-                args.metrics.forward_completed(
-                    args.forward_id.clone(),
-                    chrono::Utc::now(),
-                    None,
-                    ForwardStatus::Error,
-                    None,
-                    Some(message.clone()),
-                );
+                args.metrics
+                    .forward_failed(args.forward_id.clone(), message.clone());
                 error_message = Some(message);
                 break;
             }
@@ -105,17 +99,10 @@ async fn run_stream_worker(mut args: StreamWorkerArgs) {
         }
         let _ = args.tx.send(Ok(done_marker_bytes())).await;
 
-        let completion_tokens = estimate_completion_tokens(&streamed_text);
-        args.metrics.forward_completed(
+        let completion_tokens = estimate_text_tokens(&streamed_text);
+        args.metrics.forward_succeeded(
             args.forward_id,
-            chrono::Utc::now(),
-            Some(200),
-            ForwardStatus::Success,
-            Some(build_estimated_usage(
-                args.estimated_prompt_tokens,
-                completion_tokens,
-            )),
-            None,
+            build_estimated_usage(args.estimated_prompt_tokens, completion_tokens),
         );
     }
 }

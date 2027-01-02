@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_domain::SessionKind;
 use serde_json::json;
 
 mod batches;

@@ -40,7 +40,7 @@ async fn scope(
     view.workspace = session
         .workspace_path_meta()
         .or_else(|| session.workspace.clone());
-    view.metadata.insert(KEY.into(), raw.clone());
+    view.set_raw_metadata(KEY, raw.clone());
     tokio::task::spawn_blocking(move || {
         if let (Some(root), Some(peer)) = (only_root, view.workspace.as_deref()) {
             let other = std::path::Path::new(peer);

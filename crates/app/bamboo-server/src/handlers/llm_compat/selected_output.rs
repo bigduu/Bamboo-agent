@@ -27,7 +27,7 @@ pub(crate) struct OutputError {
     pub(crate) message: &'static str,
 }
 
-pub(crate) const UNAVAILABLE: OutputError = OutputError {
+const UNAVAILABLE: OutputError = OutputError {
     status: StatusCode::GONE,
     code: "selected_output_unavailable",
     message: "Complete output for this selected run is no longer available",
@@ -39,7 +39,7 @@ const CHANGED: OutputError = OutputError {
     message: "Selected output identity or conversation generation changed",
 };
 
-pub(crate) const REVISED: OutputError = OutputError {
+const REVISED: OutputError = OutputError {
     status: StatusCode::CONFLICT,
     code: "selected_output_revised",
     message: "The selected run revised text already sent to this stream",
@@ -108,6 +108,22 @@ async fn generation(
                 UNAVAILABLE.code
             },
         })
+}
+
+pub(crate) enum OutputEvent {
+    Heartbeat,
+    Delta {
+        first: bool,
+        delta: String,
+    },
+    Completed {
+        sent: String,
+        snapshot: Box<SelectedRunOutputSnapshot>,
+    },
+    Failed {
+        sent: String,
+        error: OutputError,
+    },
 }
 
 pub(crate) struct Observation {
@@ -199,7 +215,57 @@ impl Observation {
         Ok(snapshot)
     }
 
-    pub(crate) fn updates(
+    pub(crate) fn events(
+        self,
+        missed_ticks: MissedTickBehavior,
+    ) -> impl Stream<Item = OutputEvent> {
+        async_stream::stream! {
+            let updates = self.updates(true);
+            futures::pin_mut!(updates);
+            let mut sent = String::new();
+            let interval = Duration::from_secs(15);
+            let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
+            heartbeat.set_missed_tick_behavior(missed_ticks);
+
+            let error = loop {
+                let update = tokio::select! {
+                    update = updates.next() => update.unwrap_or(Err(UNAVAILABLE)),
+                    _ = heartbeat.tick() => {
+                        yield OutputEvent::Heartbeat;
+                        continue;
+                    }
+                };
+                let snapshot = match update {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => break error,
+                };
+                let finish = snapshot.final_status.map(|_| check_finish(&snapshot));
+                let mut text = visible_text(&snapshot);
+                if !text.starts_with(&sent) {
+                    // Do not expose revised text. A terminal run error takes precedence.
+                    break finish.and_then(Result::err).unwrap_or(REVISED);
+                }
+                if text.len() > sent.len() {
+                    let first = sent.is_empty();
+                    // Reuse the snapshot buffer for the delta and grow the prefix in place.
+                    text.drain(..sent.len());
+                    sent.push_str(&text);
+                    yield OutputEvent::Delta { first, delta: text };
+                }
+                match finish {
+                    None => continue,
+                    Some(Err(error)) => break error,
+                    Some(Ok(())) => {
+                        yield OutputEvent::Completed { sent, snapshot: Box::new(snapshot) };
+                        return;
+                    }
+                }
+            };
+            yield OutputEvent::Failed { sent, error };
+        }
+    }
+
+    fn updates(
         self,
         send_progress: bool,
     ) -> impl Stream<Item = Result<SelectedRunOutputSnapshot, OutputError>> {
@@ -251,7 +317,7 @@ impl Observation {
     }
 }
 
-pub(crate) fn check_finish(snapshot: &SelectedRunOutputSnapshot) -> Result<(), OutputError> {
+fn check_finish(snapshot: &SelectedRunOutputSnapshot) -> Result<(), OutputError> {
     if snapshot.suspended {
         return Err(OutputError {
             status: StatusCode::CONFLICT,

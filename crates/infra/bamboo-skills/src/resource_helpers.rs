@@ -3,6 +3,7 @@
 //! Path normalization, text truncation/paging, and file listing
 //! utilities used by the skill runtime tool implementations.
 
+use bamboo_domain::io_error::invalid_data;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use tokio::sync::{oneshot, Semaphore};
@@ -44,20 +45,10 @@ pub fn normalize_relative_resource_path(raw: &str) -> Result<PathBuf, String> {
 ///
 /// Returns `(truncated_text, was_truncated)`.
 pub fn truncate_text(content: &str, max_chars: usize) -> (&str, bool) {
-    if max_chars == 0 {
-        return ("", !content.is_empty());
+    match content.char_indices().nth(max_chars) {
+        Some((index, _)) => (&content[..index], true),
+        None => (content, false),
     }
-
-    let boundary = content
-        .char_indices()
-        .nth(max_chars)
-        .map(|(index, _)| index);
-
-    if let Some(index) = boundary {
-        return (&content[..index], true);
-    }
-
-    (content, false)
 }
 
 /// Page through text lines with offset and optional limit.
@@ -168,16 +159,12 @@ fn walk_skill_resources(
 
         let displayed = display_relative_path(relative);
         if displayed.len() > max_relative_path_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "workflow resource relative path exceeds limit",
             ));
         }
         if resources.len() >= max_resources {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "workflow resource count exceeds limit",
-            ));
+            return Err(invalid_data("workflow resource count exceeds limit"));
         }
         resources.push(displayed);
     }

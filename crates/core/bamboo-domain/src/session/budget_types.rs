@@ -121,26 +121,12 @@ pub struct CompressionThresholds {
 
 impl TokenBudget {
     pub fn new(max_context_tokens: u32, max_output_tokens: u32, strategy: BudgetStrategy) -> Self {
-        let safety_margin = calculate_safety_margin(max_context_tokens);
-        Self {
+        Self::with_safety_margin(
             max_context_tokens,
-            context_window_is_estimate: false,
             max_output_tokens,
-            max_input_tokens: None,
-            output_reserve_tokens: None,
             strategy,
-            safety_margin,
-            compression_trigger_percent: default_compression_trigger_percent(),
-            compression_target_percent: default_compression_target_percent(),
-            working_reserve_tokens: default_working_reserve_tokens(),
-            fallback_trigger_percent: default_fallback_trigger_percent(),
-            prompt_cache_min_tool_output_chars: default_prompt_cache_min_tool_output_chars(),
-            prompt_cache_head_chars: default_prompt_cache_head_chars(),
-            prompt_cache_tail_chars: default_prompt_cache_tail_chars(),
-            prompt_cache_recent_user_turns: default_prompt_cache_recent_user_turns(),
-            prompt_cache_recent_tool_chains: default_prompt_cache_recent_tool_chains(),
-            max_tool_output_tokens: 0,
-        }
+            calculate_safety_margin(max_context_tokens),
+        )
     }
 
     pub fn with_safety_margin(

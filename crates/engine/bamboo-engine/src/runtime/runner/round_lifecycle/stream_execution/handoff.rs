@@ -1,6 +1,7 @@
 //! Decisions where Root can avoid retracing a delegated branch. Use the
-//! current transcript only. A chat receipt is not proof of ongoing work, and
-//! a report from a reused actor need not answer its latest assignment.
+//! visible transcript and its exact Host usage observation. A chat receipt
+//! is not proof of ongoing work. A report from a reused actor need not
+//! answer its latest assignment.
 use super::{
     ordinary_projection_root, team_outcome, team_timing, AgentLoopConfig, Message, PreparedContext,
     Role, Session, ToolSchema,
@@ -13,59 +14,84 @@ use crate::session_app::{
         team_review::{accepted_chat, completion_key},
     },
 };
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment. Combine supported fields with your Read. Only reopen gaps, conflicts, changes or required checks. Never guess paths.";
-const REVISITED: &str = "[Delta review] Your Read used a path mentioned in the assignment. Match the unverified reply to this assignment before tracing further. Recheck only gaps, conflicts, changes or required checks. Never guess paths.";
+const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment and your Read. Reopen only gaps, conflicts, changes or required checks. Never guess paths.";
+const REVISITED: &str = "[Delta review] You read a path mentioned in the assignment. Check the unverified reply first. Reopen only gaps, conflicts, changes or required checks. Never guess paths.";
 const WINDOW: usize = 96;
 
-const ASSIGNED: &str = "[Input ownership] Leave the last batch's accepted chat assignments to their owners, including linked inputs. Advance separate work. Revisit assigned inputs for gaps, conflicts, changes or required checks.";
-const DELIVERED: &str = "[Member findings] Match the unverified report to this turn's assignment. Combine supported findings with your own work now if sufficient. Reopen only specific gaps, conflicts, changed inputs or required checks.";
-const AFTER_LOCAL_READ: &str = "[Member findings] Match this unverified report to the current assignment. Merge supported findings. Recheck only gaps, conflicts, changes or required checks. Follow exact authorized paths from the user request or your own Read results. Never guess paths.";
+const ASSIGNED: &str = "[Input ownership] Leave assigned inputs and links to their owners. Do your part. Recheck only gaps, conflicts, changes or required checks.";
+const OWNER_PENDING: &str = "[Owner pending] No reply yet. Do your part. If blocked, use only available waiting options. Save budget for conflicts and required checks.";
+const DELIVERED: &str = "[Member findings] Check the unverified reply against the assignment. Reuse supported findings. Reopen only gaps, conflicts, changes or required checks.";
+const AFTER_LOCAL_READ: &str = "Check the unverified reply and merge supported findings. ";
+const CHECKS: &str = "For gaps, conflicts, changes or required checks only, use authorized paths from the user or your own Read results. Never guess paths.";
+const DECISION: &str = "Check the unverified reply against the task. If covered, answer now. ";
+const PREVIOUS_READ: &str = "Last turn you read a path named in a prior assignment. ";
 
 // The Host can resume from a Child outcome without a new Human activation.
 // Bind the exact sequence of inbox rows starting at the latest human input,
-// including any intervening outcomes. Never reach into another request.
-fn current_turn<'a>(session: &'a Session, context: &PreparedContext) -> Option<&'a [Message]> {
+// including any intervening outcomes. For optional feedback require the
+// previous input and all rows since it to survive in that same visible tail.
+fn turn<'a>(
+    session: &'a Session,
+    context: &PreparedContext,
+    previous: bool,
+) -> Option<(&'a Message, &'a [Message])> {
     let rows = &session.messages[session.messages.len().saturating_sub(WINDOW)..];
-    let start = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
-    let turn = &rows[start..];
-    let input = &turn[0];
+    let current = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
+    let (start, end) = if previous {
+        (
+            rows[..current]
+                .iter()
+                .rposition(bamboo_domain::is_new_user_request)?,
+            current,
+        )
+    } else {
+        (current, rows.len())
+    };
+    let suffix = &rows[start..];
+    let input = &suffix[0];
     let cursor = session.session_inbox_admission()?;
     let first = cursor.receipt_for(&input.id)?;
     if cursor.last_observed_sequence != cursor.last_admitted_sequence
-        || !turn.iter().all(|row| {
+        || !suffix.iter().all(|row| {
             team_timing::bounded(row)
                 && !row.compressed
                 && row.compressed_by_event_id.is_none()
                 && row.compression_level == 0
         })
-        || !context.messages.ends_with(turn)
+        || !context.messages.ends_with(suffix)
         || !super::super::continuity::admitted_user(session, input)
         || !cursor
             .admissions_since(&first.id)
             .map(|item| item.id.as_str())
-            .eq(turn
+            .eq(suffix
                 .iter()
                 .filter(|r| r.role == Role::User)
                 .map(|r| r.id.as_str()))
     {
         return None;
     }
-    Some(&turn[1..])
+    Some((input, &rows[start + 1..end]))
+}
+
+struct ReadReview {
+    batches: usize,
+    first_overlap: Option<usize>,
 }
 
 // After a report, review the first local batch and the first literal path
 // overlap. Never infer which files the member read. The paired tool replies
 // have already been checked by advice. Replay only an unbroken Read suffix.
-fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
+fn review_reads(rows: &[Message], assignment: &str) -> Option<ReadReview> {
     let mut batches = 0;
-    let mut overlap = false;
+    let mut first_overlap = None;
     for row in &rows[rows.iter().rposition(team_outcome)? + 1..] {
         match row.role {
             Role::Assistant => {
                 let calls = row.tool_calls.as_deref()?;
-                if calls.is_empty() || overlap {
+                if calls.is_empty() {
                     return None;
                 }
                 batches += 1;
@@ -77,7 +103,9 @@ fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
                     let path = args["file_path"]
                         .as_str()
                         .filter(|p| !p.trim().is_empty())?;
-                    overlap |= mentions_path(assignment, path);
+                    if first_overlap.is_none() && mentions_path(assignment, path) {
+                        first_overlap = Some(batches);
+                    }
                 }
             }
             Role::Tool
@@ -87,11 +115,184 @@ fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if overlap {
-        Some(REVISITED.into())
-    } else {
-        (batches == 1).then(|| COMPARE.into())
+    Some(ReadReview {
+        batches,
+        first_overlap,
+    })
+}
+
+struct Handoff {
+    owners: HashMap<String, String>,
+    reports: HashMap<String, String>,
+    local_read: bool,
+    read_only: bool,
+    assigned: bool,
+    follows_assignment: bool,
+}
+
+// This is a decision threshold, not a price. Ignore short prompt deltas
+// (several times the whole advisory) even when the cached prefix is huge.
+const MIN_MISSES: u32 = 512;
+
+fn slot(
+    session: &Session,
+    config: &AgentLoopConfig,
+) -> Option<crate::session_cache::SessionCacheEntry> {
+    let entry = config
+        .session_model_router
+        .as_ref()?
+        .sessions
+        .get(&session.id)?;
+    (entry.read().created_at == session.created_at).then_some(entry)
+}
+
+// Only hash bounded visible fields. No path, reply, or model identifiers
+// leave the turn. A new generation, replacement or edit invalidates the hit.
+fn fingerprint(
+    session: &Session,
+    input: &Message,
+    rows: &[Message],
+    id: &str,
+    answer: &str,
+) -> Option<[u8; 32]> {
+    if id.is_empty() || id.len() > 256 || answer.len() > 64 * 1024 {
+        return None;
     }
+    let scope = bamboo_domain::DerivedSessionScope::for_session(session)?;
+    let mut hash = Sha256::new();
+    hash.update(scope.generation());
+    hash.update(serde_json::to_vec(&(&scope.session_id, id, answer)).ok()?);
+    let mut seen = HashSet::from([id]);
+    for row in std::iter::once(input).chain(rows) {
+        if row.id.is_empty() || row.id.len() > 256 || !seen.insert(row.id.as_str()) {
+            return None;
+        }
+        hash.update(
+            serde_json::to_vec(&(
+                &row.id,
+                row.created_at,
+                &row.role,
+                &row.content,
+                &row.tool_calls,
+                &row.tool_call_id,
+                row.tool_success,
+            ))
+            .ok()?,
+        );
+        if team_outcome(row) {
+            let meta = row.metadata.as_ref()?;
+            hash.update(completion_key(
+                meta,
+                meta["child_session_id"].as_str()?,
+                &session.id,
+            )?);
+        }
+    }
+    Some(hash.finalize().into())
+}
+
+// Only a visible, successful answer call after a delivered report and a
+// local Read can be relevant. Neither budget estimates nor session totals
+// establish this call's usage. Cache writes are not cache hits.
+pub(super) fn remember(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+    ir: &super::PromptIR,
+    output: &crate::runtime::stream::handler::StreamHandlingOutput,
+    usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+) -> Option<()> {
+    let usage = usage?;
+    let input_tokens = u32::try_from(usage.input_tokens?).ok()?;
+    let misses = input_tokens.checked_sub(u32::try_from(usage.cache_read_input_tokens?).ok()?)?;
+    let identity = output.visible_message.as_ref()?;
+    if misses < MIN_MISSES
+        || usage
+            .total_tokens
+            .is_some_and(|total| total < u64::from(input_tokens))
+        || usage
+            .cache_creation_input_tokens
+            .is_some_and(|created| created > u64::from(misses))
+        || session.messages.last()?.metadata_value("tool_name")? != "Read"
+        || !context.compressed_message_ids.is_empty()
+        || !eligible(session, config, context)
+    {
+        return None;
+    }
+    let entry = slot(session, config)?;
+    let (input, rows) = turn(session, context, false)?;
+    if !rows.iter().any(team_outcome) {
+        return None;
+    }
+    team_timing::measure(session, ir)?;
+    let key = fingerprint(session, input, rows, &identity.message_id, &output.content)?;
+    entry
+        .handoff_usage
+        .store(Some(std::sync::Arc::new((key, misses))));
+    Some(())
+}
+
+enum Prior {
+    Path,
+    Metered(u32),
+}
+
+// Feedback is about the Root's own behavior. Neither the earlier answer
+// nor the earlier member, its evidence or its scope carries over.
+fn previous_overlap(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+    current: &Handoff,
+) -> Option<Prior> {
+    if !context.compressed_message_ids.is_empty() {
+        return None;
+    }
+    let (input, rows) = turn(session, context, true)?;
+    let (answer, rows) = rows.split_last()?;
+    if answer.role != Role::Assistant
+        || answer.content.trim().is_empty()
+        || answer.has_tool_calls()
+        || answer.phase == Some(super::MessagePhase::Commentary)
+        || crate::session_app::execute::is_hidden_from_ui(answer)
+        || super::is_interrupted_assistant_output(answer)
+        || answer
+            .metadata_value("output_truncated")
+            .is_some_and(|flag| flag != false)
+    {
+        return None;
+    }
+    let prior = observe(session, rows)?;
+    if !prior.read_only
+        || prior.owners.len() != 1
+        || current.reports.values().next() == Some(prior.reports.values().next()?)
+        || review_reads(rows, prior.owners.values().next()?)?
+            .first_overlap
+            .is_none()
+    {
+        return None;
+    }
+    let metered = slot(session, config)
+        .and_then(|entry| entry.handoff_usage.load_full())
+        .filter(|usage| {
+            Some(usage.0) == fingerprint(session, input, rows, &answer.id, &answer.content)
+        });
+    Some(metered.map_or(Prior::Path, |usage| Prior::Metered(usage.1)))
+}
+
+fn eligible(session: &Session, config: &AgentLoopConfig, context: &PreparedContext) -> bool {
+    session.root_orchestration_prompt_enabled()
+        && session.task_list.is_none()
+        && !session.has_runtime_wait()
+        && !session.has_pending_question()
+        && !session.has_pending_injected_messages()
+        && config.active_goal().is_none()
+        && config.effective_counted_loop().is_none()
+        && config.paced_loop_turn.is_none()
+        && !context.truncation_occurred
+        && session.allows_model_tool_execution("Read")
+        && ordinary_projection_root(session, config)
+        && ordinary_root_writer(config, session).is_some()
 }
 
 pub(super) fn advice(
@@ -114,7 +315,9 @@ pub(super) fn advice(
                     .as_ref()
                     .is_some_and(|m| m["tool_name"] == "SubAgent")
             });
-    let review = !dispatched
+    // The first separate Read batch after an accepted chat is also a
+    // decision point. Do not add the same reminder to later local batches.
+    let progress = !dispatched
         && last.role == Role::Tool
         && last
             .metadata
@@ -125,36 +328,76 @@ pub(super) fn advice(
             .iter()
             .rev()
             .take(WINDOW)
-            .find(|row| row.role == Role::User)
-            .is_some_and(team_outcome);
-    if !(team_outcome(last) || dispatched || review)
-        || !session.root_orchestration_prompt_enabled()
-        || session.task_list.is_some()
-        || session.has_runtime_wait()
-        || session.has_pending_question()
-        || session.has_pending_injected_messages()
-        || config.active_goal().is_some()
-        || config.effective_counted_loop().is_some()
-        || config.paced_loop_turn.is_some()
-        || context.truncation_occurred
-        || !session.allows_model_tool_execution("Read")
+            .find(|m| {
+                m.role == Role::User
+                    || (m.role == Role::Tool
+                        && m.metadata
+                            .as_ref()
+                            .is_some_and(|v| v["tool_name"] == "SubAgent"))
+            })
+            .is_some_and(|m| m.role == Role::Tool || team_outcome(m));
+    if !(team_outcome(last) || dispatched || progress)
         || !wire.iter().any(|tool| tool.function.name == "Read")
-        || !ordinary_projection_root(session, config)
+        || !eligible(session, config, context)
     {
         return None;
     }
-    ordinary_root_writer(config, session)?;
-    let rows = current_turn(session, context)?;
+    let (_, rows) = turn(session, context, false)?;
+    let state = observe(session, rows)?;
+    let single = state.owners.len() == 1;
+    if team_outcome(last) {
+        // Reconsider before the first batch of duplicate Reads. Do not
+        // suggest answering while another dispatched owner is outstanding.
+        if !state.local_read {
+            return Some(DELIVERED.into());
+        }
+        let (history, decision) = if !single || !state.read_only {
+            ("", AFTER_LOCAL_READ)
+        } else {
+            match previous_overlap(session, config, context, &state) {
+                Some(Prior::Metered(n)) => return Some(format!(
+                    "[Member findings] Last answer call: {n} input tokens missed cache. You read a path in that assignment. Match needs to this unverified reply. If covered, answer now. For gaps, conflicts, changes or required checks use only authorized user or Read paths. Never guess paths."
+                )),
+                Some(Prior::Path) => (PREVIOUS_READ, DECISION),
+                None => ("", DECISION),
+            }
+        };
+        Some(format!("[Member findings] {history}{decision}{CHECKS}"))
+    } else if progress && single && state.reports.is_empty() && state.follows_assignment {
+        if state.read_only {
+            if let Some(Prior::Metered(n)) = previous_overlap(session, config, context, &state) {
+                return Some(format!(
+                    "[Owner pending] No reply yet. Last answer call: {n} input tokens missed cache after you read a path named in that assignment. Stay on your own inputs. If blocked, use only available waiting options. Reserve required checks."
+                ));
+            }
+        }
+        Some(OWNER_PENDING.into())
+    } else if progress && single && state.reports.len() == 1 {
+        let review = review_reads(rows, state.owners.values().next()?)?;
+        if review.first_overlap == Some(review.batches) {
+            Some(REVISITED.into())
+        } else {
+            (review.batches == 1).then(|| COMPARE.into())
+        }
+    } else {
+        state.assigned.then(|| ASSIGNED.into())
+    }
+}
+
+fn observe(session: &Session, rows: &[Message]) -> Option<Handoff> {
     let mut owners = HashMap::new();
     let mut call_ids = HashSet::new();
-    let mut reports = HashSet::new();
+    let mut reports = HashMap::new();
     let mut pending: &[bamboo_domain::ToolCall] = &[];
     let mut batch = false;
     let mut chat = false;
     let mut local_read = false;
+    let mut read_only = true;
+    let mut follows_assignment = false;
     for (i, row) in rows.iter().enumerate() {
         match row.role {
             Role::Assistant if pending.is_empty() => {
+                follows_assignment = batch && chat;
                 pending = row.tool_calls.as_deref()?;
                 batch = !pending.is_empty();
                 chat = false;
@@ -164,13 +407,14 @@ pub(super) fn advice(
                 pending = remaining;
                 let meta = row.metadata.as_ref()?;
                 if call.id.is_empty()
-                    || (review && !call_ids.insert(&call.id))
+                    || !call_ids.insert(&call.id)
                     || row.tool_call_id.as_deref() != Some(&call.id)
                     || meta["tool_name"] != call.function.name
                 {
                     return None;
                 }
                 let success = row.tool_success == Some(true) && meta["success"] == true;
+                read_only &= success && call.tool_type == "function";
                 if success && call.function.name == "SubAgent" {
                     if let Some((actor, assignment)) = accepted_chat(rows, i) {
                         if owners.insert(actor, assignment).is_some() {
@@ -181,6 +425,28 @@ pub(super) fn advice(
                     }
                 }
                 let read = success && call.function.name == "Read";
+                let pending_read = follows_assignment && reports.is_empty();
+                if read_only || pending_read {
+                    let valid_read = read
+                        && call.tool_type == "function"
+                        && !row.content.trim().is_empty()
+                        && unique_json(&call.function.arguments)
+                            .ok()
+                            .is_some_and(|args| {
+                                args["file_path"]
+                                    .as_str()
+                                    .is_some_and(|path| !path.trim().is_empty())
+                            });
+                    read_only &=
+                        valid_read
+                            || (call.function.name == "SubAgent"
+                                && unique_json(&call.function.arguments).ok().is_some_and(
+                                    |args| args["intent"] == "wait" && args.get("action").is_none(),
+                                ));
+                    if pending_read {
+                        follows_assignment = valid_read;
+                    }
+                }
                 local_read |= read;
                 batch &= read;
             }
@@ -190,27 +456,22 @@ pub(super) fn advice(
                 if !complete
                     || meta["child_output_truncated"] == true
                     || !owners.contains_key(&actor)
-                    || !reports.insert(actor.clone())
+                    || reports.contains_key(&actor)
                 {
                     return None;
                 }
-                completion_key(meta, &actor, &session.id)?;
+                let source = completion_key(meta, &actor, &session.id)?;
+                reports.insert(actor, source);
             }
             _ => return None,
         }
     }
-    if team_outcome(last) {
-        // Root may know just the entry point of a delegated chain. The
-        // member's Read count cannot supply filenames or widen access.
-        let advice = if local_read {
-            AFTER_LOCAL_READ
-        } else {
-            DELIVERED
-        };
-        Some(advice.into())
-    } else if review && pending.is_empty() && owners.len() == 1 && reports.len() == 1 {
-        delta_review(rows, owners.values().next()?)
-    } else {
-        (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())
-    }
+    pending.is_empty().then_some(Handoff {
+        owners,
+        reports,
+        local_read,
+        read_only,
+        assigned: batch && chat,
+        follows_assignment: batch && follows_assignment,
+    })
 }

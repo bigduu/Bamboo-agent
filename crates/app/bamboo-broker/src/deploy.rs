@@ -15,6 +15,7 @@
 //! [`DeployedAgent`] kills the launched process on drop / `shutdown`.
 
 use async_trait::async_trait;
+use bamboo_domain::ResultContext;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
@@ -255,11 +256,11 @@ async fn feed_spec_to_process(handle: &mut DeployedAgent, spec_json: &str) -> Br
     stdin
         .write_all(spec_json.as_bytes())
         .await
-        .map_err(|error| BrokerError::Transport(format!("write spec to stdin: {error}")))?;
+        .map_err_context("write spec to stdin", BrokerError::Transport)?;
     stdin
         .shutdown()
         .await
-        .map_err(|error| BrokerError::Transport(format!("close worker stdin: {error}")))
+        .map_err_context("close worker stdin", BrokerError::Transport)
 }
 
 /// Send SIGTERM to `pid` by shelling out to `kill -TERM` — deliberately NOT
@@ -612,33 +613,14 @@ impl SshDeployer {
         self
     }
 
-    /// Common ssh connection flags (host-key TOFU, optional port/identity) shared
-    /// by the control commands (hash check, chmod) and the launch.
-    fn ssh_conn_flags(&self) -> Vec<String> {
+    /// SSH uses -p for the port, SCP uses -P. Both use the same identity and host key policy.
+    fn connection_flags(&self, port_flag: &str) -> Vec<String> {
         let mut a = vec![
             "-o".to_string(),
             "StrictHostKeyChecking=accept-new".to_string(),
         ];
         if let Some(p) = self.port {
-            a.push("-p".into());
-            a.push(p.to_string());
-        }
-        if let Some(id) = &self.identity_file {
-            a.push("-i".into());
-            a.push(id.clone());
-        }
-        a
-    }
-
-    /// Common scp connection flags — same host-key TOFU, port (`-P`) and
-    /// identity as [`SshDeployer::ssh_conn_flags`].
-    fn scp_conn_flags(&self) -> Vec<String> {
-        let mut a = vec![
-            "-o".to_string(),
-            "StrictHostKeyChecking=accept-new".to_string(),
-        ];
-        if let Some(p) = self.port {
-            a.push("-P".into());
+            a.push(port_flag.into());
             a.push(p.to_string());
         }
         if let Some(id) = &self.identity_file {
@@ -651,7 +633,7 @@ impl SshDeployer {
     /// Run a one-shot remote command over ssh and return its full output
     /// (stdout + exit status) so callers can fail closed on it.
     async fn ssh_output(&self, remote_cmd: &str) -> BrokerResult<std::process::Output> {
-        let mut args = self.ssh_conn_flags();
+        let mut args = self.connection_flags("-p");
         args.push(self.host.clone());
         args.push(ssh_script(remote_cmd));
         Command::new(&self.ssh_bin)
@@ -833,7 +815,7 @@ impl SshDeployer {
     /// creates the file, so a 0600 target stays 0600 — but verify rather than
     /// assume, and fail closed (#1276).
     async fn upload_secret(&self, local: &Path, remote_path: &str) -> BrokerResult<()> {
-        let mut scp_args = self.scp_conn_flags();
+        let mut scp_args = self.connection_flags("-P");
         scp_args.push(local.to_string_lossy().into_owned());
         scp_args.push(format!("{}:{}", self.host, remote_path));
         let status = Command::new(&self.scp_bin)
@@ -865,7 +847,7 @@ impl SshDeployer {
     /// deployment ends (#1276).
     fn purge_argv(&self, dir: &str) -> Vec<String> {
         let mut args = vec![self.ssh_bin.clone()];
-        args.extend(self.ssh_conn_flags());
+        args.extend(self.connection_flags("-p"));
         args.push(self.host.clone());
         args.push(ssh_script(&format!("rm -rf {}", sh_quote(dir))));
         args
@@ -889,7 +871,7 @@ impl SshDeployer {
             None
         };
         let mut a = vec!["-tt".to_string()];
-        a.extend(self.ssh_conn_flags());
+        a.extend(self.connection_flags("-p"));
         if let Some((p, _)) = &tunnel {
             // A worker must never launch against an unrelated listener if
             // the SSH server refuses to bind the requested loopback port.

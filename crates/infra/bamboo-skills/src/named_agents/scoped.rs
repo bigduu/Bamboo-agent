@@ -1,5 +1,6 @@
 //! One immutable host observation, not a profile application or permission grant.
 use super::*;
+use bamboo_domain::json_size;
 use bamboo_domain::ProjectId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -221,9 +222,8 @@ impl ScopedNamedAgentCatalog {
     fn checked(self, limits: NamedAgentLimits) -> Result<Self, NamedAgentDiagnosticCode> {
         // Include retained identity strings as well as definitions and the
         // exact serialized public response. Tiny budgets may fit no response.
-        let mut bytes = serde_json::to_vec(&self.metadata)
-            .map_err(|_| NamedAgentDiagnosticCode::AggregateLimitExceeded)?
-            .len();
+        let mut bytes = json_size::measure(&self.metadata)
+            .map_err(|_| NamedAgentDiagnosticCode::AggregateLimitExceeded)?;
         for (key, (identity, definition)) in &self.definitions {
             bytes = bytes.saturating_add(key.len() + definition.content_bytes());
             bytes = bytes.saturating_add(identity.name.len() + identity.revision.len());

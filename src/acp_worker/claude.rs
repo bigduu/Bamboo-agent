@@ -1,6 +1,7 @@
 //! Translate provisioned Claude policy to the qualified ACP adapter.
 use super::*;
 use async_trait::async_trait;
+use bamboo_domain::ResultContext;
 use bamboo_subagent::executor::ChildExecutor;
 use std::collections::BTreeSet;
 
@@ -181,11 +182,10 @@ impl ClaudeProfile {
             serde_json::from_value::<bamboo_tools::permission::SerializablePermissionConfig>(
                 context.policy.clone(),
             )
-            .map_err(|error| {
-                ClaudePermissionActivationError::Invalid(format!(
-                    "decode Claude permission policy: {error}"
-                ))
-            })?;
+            .map_err_context(
+                "decode Claude permission policy",
+                ClaudePermissionActivationError::Invalid,
+            )?;
         if let Some(reason) = bamboo_tools::permission::explicit_deny_policy_reason(&policy) {
             return Err(ClaudePermissionActivationError::ExplicitDeny {
                 message: format!(
@@ -298,13 +298,11 @@ impl ChildExecutor for ClaudeProfile {
         let logical_session_id = spec
             .permission_policy
             .as_ref()
-            .map(|context| context.session_id.trim())
-            .filter(|session_id| !session_id.is_empty())
+            .and_then(|context| bamboo_domain::trim_nonempty(&context.session_id))
             .or_else(|| {
                 spec.logical_session
                     .as_ref()
-                    .map(|identity| identity.session_id.trim())
-                    .filter(|session_id| !session_id.is_empty())
+                    .and_then(|identity| bamboo_domain::trim_nonempty(&identity.session_id))
             })
             .unwrap_or("claude_code")
             .to_string();

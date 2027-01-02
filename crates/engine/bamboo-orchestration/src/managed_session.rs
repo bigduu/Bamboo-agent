@@ -8,7 +8,9 @@ use std::{future::Future, time::Duration};
 
 pub mod approval;
 pub mod approval_handoff;
+pub mod board;
 mod git_delivery;
+pub mod goal;
 mod handoff;
 pub mod project_worker;
 pub use git_delivery::GitDeliveryClaim;
@@ -149,6 +151,7 @@ pub fn notification_candidates(
     };
     outcomes.validate()?;
     let mut candidates = Vec::new();
+    let mut visible_pauses = std::collections::BTreeSet::new();
     for fact in &outcomes.facts {
         let result = fact.material_notification_result(session);
         let blocker = metadata
@@ -159,13 +162,16 @@ pub fn notification_candidates(
             continue;
         }
         let suspended = result == Some(bamboo_domain::SupervisedRootOutcomeResult::Suspended);
-        if suspended && blocker.is_none() && has_owned_background_wait(session, fact) {
+        if blocker.is_none()
+            && (fact.child_wait.is_some()
+                || (suspended && has_owned_background_wait(session, fact)))
+        {
             continue;
         }
         for input in outcomes.material_inputs(fact) {
-            // An inherited subscription already received its approval pause.
-            // Report the eventual result or a new durable task blocker.
-            if suspended && !fact.inputs.contains(input) {
+            // A child wait can precede the first human decision. Deduplicate
+            // visible pauses per subscription, excluding silent runtime waits.
+            if suspended && !visible_pauses.insert(input.receipt_id.as_str()) {
                 continue;
             }
             let Some(origin) = input.supervisor_origin.as_ref() else {
@@ -194,11 +200,7 @@ pub fn notification_candidates(
 pub fn notification_source_settled(session: &Session, hint: &str) -> bool {
     use bamboo_domain::SupervisedRootOutcomeResult::{Cancelled, Completed, Failed, Suspended};
 
-    let Some(outcomes) = session
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-    else {
+    let Some(outcomes) = session.supervised_root_outcomes() else {
         return false;
     };
     let background_wait_run = session

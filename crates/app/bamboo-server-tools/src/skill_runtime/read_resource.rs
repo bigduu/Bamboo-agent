@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use bamboo_skills::resource_helpers::{
 use bamboo_skills::runtime_metadata::LAST_RESOURCE_READ_SUMMARY_METADATA_KEY;
 use bamboo_skills::SkillManager;
 
-use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome};
 
 use super::{
     skill_access_error_to_tool_error, validate_runtime_activation,
@@ -54,13 +55,10 @@ impl ReadSkillResourceTool {
 
 #[async_trait]
 impl Tool for ReadSkillResourceTool {
-    fn name(&self) -> &str {
-        "read_skill_resource"
-    }
-
-    fn description(&self) -> &str {
-        "Read a resource file under a skill directory by relative resource_path."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "read_skill_resource",
+        "Read a resource file under a skill directory by relative resource_path.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -92,19 +90,14 @@ impl Tool for ReadSkillResourceTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: ReadSkillResourceArgs = serde_json::from_value(args).map_err(|err| {
-            ToolError::InvalidArguments(format!("Invalid read_skill_resource args: {err}"))
-        })?;
+        let parsed: ReadSkillResourceArgs = serde_json::from_value(args).map_err_context(
+            "Invalid read_skill_resource args",
+            ToolError::InvalidArguments,
+        )?;
         let skill_id = parsed.skill_id.trim();
-        if skill_id.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "skill_id must be a non-empty string",
-            ));
-        }
+        ToolError::invalid_if(skill_id.is_empty(), "skill_id must be a non-empty string")?;
 
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::execution("read_skill_resource requires a session_id in tool context")
-        })?;
+        let session_id = ctx.require_session_id("read_skill_resource")?;
         let store = self.access.skill_store(ctx.session_id()).await?;
         if !validate_runtime_activation(&self.access, store.as_ref(), session_id, skill_id).await? {
             access_control::ensure_skill_allowed(&self.access, skill_id, ctx.session_id())
@@ -117,9 +110,10 @@ impl Tool for ReadSkillResourceTool {
 
         let resource_path = normalize_relative_resource_path(&parsed.resource_path)
             .map_err(ToolError::InvalidArguments)?;
-        if resource_path == Path::new("SKILL.md") {
-            return Err(ToolError::invalid_arguments("Use load_skill for SKILL.md instructions; read_skill_resource is for auxiliary files"));
-        }
+        ToolError::invalid_if(
+            resource_path == Path::new("SKILL.md"),
+            "Use load_skill for SKILL.md instructions; read_skill_resource is for auxiliary files",
+        )?;
 
         let (bytes, payload_descriptor) = store
             .read_pinned_skill_resource_with_descriptor(session_id, skill_id, &resource_path)
@@ -161,8 +155,8 @@ impl Tool for ReadSkillResourceTool {
                     if let Some(mut session) =
                         self.access.session_for_context(Some(session_id)).await
                     {
-                        session.metadata.insert(
-                            LAST_RESOURCE_READ_SUMMARY_METADATA_KEY.to_string(),
+                        session.set_raw_metadata(
+                            LAST_RESOURCE_READ_SUMMARY_METADATA_KEY,
                             summary.to_string(),
                         );
                         self.access.session_repo.save_and_cache(&mut session).await;
@@ -191,8 +185,10 @@ impl Tool for ReadSkillResourceTool {
             }),
         };
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, result.to_string()).with_display_preference("Collapsible"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            result.to_string(),
+            "Collapsible",
         ))
     }
 }

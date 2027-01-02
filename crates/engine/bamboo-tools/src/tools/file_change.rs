@@ -1,7 +1,9 @@
 mod line_diff;
 pub(crate) use line_diff::LineDiff;
 pub mod receipt;
-use bamboo_agent_core::ToolError;
+use super::read_tracker::{self, MutationSlot};
+use bamboo_agent_core::{ToolCtx, ToolError};
+use bamboo_domain::ResultContext;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -81,9 +83,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
     content: &str,
     expectation: AtomicWriteExpectation<'_>,
 ) -> Result<(), ToolError> {
-    if !path.is_absolute() {
-        return Err(ToolError::invalid_arguments("file path must be absolute"));
-    }
+    ToolError::invalid_if(!path.is_absolute(), "file path must be absolute")?;
 
     let target = path.to_owned();
     let parent = tokio::task::spawn_blocking(move || {
@@ -94,14 +94,13 @@ pub(crate) async fn atomic_write_text_with_expectation(
                 bamboo_config::paths::path_to_display_string(&target)
             ))
         })?;
-        std::fs::create_dir_all(parent).map_err(|error| {
-            ToolError::Execution(format!("Failed to create parent directory: {error}"))
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err_context("Failed to create parent directory", ToolError::Execution)?;
         ensure_no_symlink_components(&target)?;
         Ok::<_, ToolError>(parent.to_owned())
     })
     .await
-    .map_err(|error| ToolError::Execution(format!("File preparation worker failed: {error}")))??;
+    .map_err_context("File preparation worker failed", ToolError::Execution)??;
 
     let tmp_path = parent.join(format!(
         ".{}.tmp-{}",
@@ -115,23 +114,17 @@ pub(crate) async fn atomic_write_text_with_expectation(
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .await
-            .map_err(|error| {
-                ToolError::Execution(format!("Failed to create temporary file: {error}"))
-            })?;
+            .await.map_err_context("Failed to create temporary file", ToolError::Execution)?;
 
         tmp_file
             .write_all(content_bytes)
-            .await
-            .map_err(|error| ToolError::Execution(format!("Failed to write temporary file: {error}")))?;
+            .await.map_err_context("Failed to write temporary file", ToolError::Execution)?;
         tmp_file
             .flush()
-            .await
-            .map_err(|error| ToolError::Execution(format!("Failed to flush temporary file: {error}")))?;
+            .await.map_err_context("Failed to flush temporary file", ToolError::Execution)?;
         tmp_file
             .sync_all()
-            .await
-            .map_err(|error| ToolError::Execution(format!("Failed to sync temporary file: {error}")))?;
+            .await.map_err_context("Failed to sync temporary file", ToolError::Execution)?;
 
         let writer = crate::parallel::reserve_replacement(path).await;
         if let Ok(metadata) = tokio::fs::symlink_metadata(path).await {
@@ -166,22 +159,12 @@ pub(crate) async fn atomic_write_text_with_expectation(
                 }
             }
             AtomicWriteExpectation::Exact(expected) => {
-                let file = tokio::fs::File::open(path).await.map_err(|error| {
-                    ToolError::Execution(format!(
-                        "Target file changed before atomic replacement; call Read again: {error}"
-                    ))
-                })?;
+                let file = tokio::fs::File::open(path).await.map_err_context("Target file changed before atomic replacement; call Read again", ToolError::Execution)?;
                 let max_bytes = u64::try_from(expected.len()).unwrap_or(u64::MAX);
                 let mut reader = file.take(max_bytes.saturating_add(1));
                 let mut current = Vec::new();
-                reader.read_to_end(&mut current).await.map_err(|error| {
-                    ToolError::Execution(format!(
-                        "Target file changed before atomic replacement; call Read again: {error}"
-                    ))
-                })?;
-                if current != expected {
-                    return Err(ToolError::execution("Target file changed before atomic replacement; call Read again"));
-                }
+                reader.read_to_end(&mut current).await.map_err_context("Target file changed before atomic replacement; call Read again", ToolError::Execution)?;
+                ToolError::fail_if(current != expected, "Target file changed before atomic replacement; call Read again")?;
             }
         }
 
@@ -202,17 +185,13 @@ pub(crate) async fn atomic_write_text_with_expectation(
                             "Failed to replace target file (rename failed with {error}; remove failed with {remove_error})"
                         ))
                     })?;
-                    std::fs::rename(&tmp_path, &path).map_err(|rename_error| {
-                        ToolError::Execution(format!(
-                            "Failed to replace target file after remove: {rename_error}"
-                        ))
-                    })
+                    std::fs::rename(&tmp_path, &path).map_err_context("Failed to replace target file after remove", ToolError::Execution)
                 }
                 Err(error) => Err(ToolError::Execution(format!(
                     "Failed to atomically replace target file: {error}"
                 ))),
             }
-        }).await.map_err(|error| ToolError::Execution(format!("File replacement worker failed: {error}")))?
+        }).await.map_err_context("File replacement worker failed", ToolError::Execution)?
     }
     .await;
 
@@ -227,6 +206,37 @@ pub(crate) async fn atomic_write_text_with_expectation(
     }
 
     write_result
+}
+
+/// Keep the verified Read bytes as both checkpoint source and replacement
+/// precondition. Only a session creating a new file has a slot without bytes.
+pub(super) async fn commit_text(
+    ctx: &ToolCtx,
+    operation: &str,
+    file_path: &str,
+    previous: Option<&[u8]>,
+    slot: Option<&MutationSlot>,
+    updated: &str,
+) -> Result<Value, ToolError> {
+    let path = Path::new(file_path);
+    let mut checkpoint = create_checkpoint(path, previous).await?;
+    let expectation = match (slot, previous) {
+        (None, _) => AtomicWriteExpectation::Unchecked,
+        (Some(_), None) => AtomicWriteExpectation::Missing,
+        (Some(_), Some(bytes)) => AtomicWriteExpectation::Exact(bytes),
+    };
+    atomic_write_text_with_expectation(path, updated, expectation).await?;
+    read_tracker::verify_committed_write(operation, file_path, slot, updated.as_bytes()).await?;
+    receipt::record(
+        ctx,
+        operation,
+        path,
+        previous,
+        updated.as_bytes(),
+        &mut checkpoint,
+    )
+    .await;
+    Ok(checkpoint)
 }
 
 pub async fn create_checkpoint(
@@ -251,18 +261,17 @@ pub async fn create_checkpoint(
 
     tokio::fs::create_dir_all(&checkpoint_root)
         .await
-        .map_err(|error| {
-            ToolError::Execution(format!("Failed to create checkpoint directory: {error}"))
-        })?;
+        .map_err_context(
+            "Failed to create checkpoint directory",
+            ToolError::Execution,
+        )?;
 
     let checkpoint_path = checkpoint_root.join(format!(
         "{timestamp}-{checkpoint_id}-{file_name}.checkpoint"
     ));
     tokio::fs::write(&checkpoint_path, bytes)
         .await
-        .map_err(|error| {
-            ToolError::Execution(format!("Failed to write checkpoint file: {error}"))
-        })?;
+        .map_err_context("Failed to write checkpoint file", ToolError::Execution)?;
 
     Ok(json!({
         "created": true,

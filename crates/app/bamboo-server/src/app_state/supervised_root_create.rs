@@ -9,9 +9,7 @@ use bamboo_agent_core::tools::{ToolError, ToolResult};
 use bamboo_agent_core::workspace_state::{
     preview_default_session_workspace_dir, preview_pin_workspace_path,
 };
-use bamboo_domain::{
-    RootThinkingMode, Session, SessionActivationDisposition, Storage, SupervisorReference,
-};
+use bamboo_domain::{ResultContext, RootThinkingMode, Session, Storage, SupervisorReference};
 use bamboo_engine::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
 use bamboo_engine::ticket_runtime::{self, TicketDispatchBinding};
 use bamboo_engine::{SessionMessenger, SessionMessengerError, SessionRepository};
@@ -23,10 +21,10 @@ use tokio::sync::RwLock;
 
 #[path = "supervised_root_create_authority.rs"]
 mod authority;
-use authority::CreationAuthority;
 #[cfg(test)]
 pub(super) use authority::HostRootFirstInputPort;
 pub(super) use authority::ProjectManagerRootProof;
+use authority::{CreationAuthority, CreationPublication};
 
 use super::session_create_operations::{
     key_digest, payload_fingerprint, SessionCreateOperationRecord, SessionCreateOperationStore,
@@ -90,12 +88,13 @@ fn blocked(
     target: Option<&str>,
     stage: &str,
     code: &str,
-    message: impl ToString,
+    message: impl Into<String>,
 ) -> ToolResult {
+    let message = message.into();
     ToolResult::text(false, json!({
         "action":"create", "operation_id":operation_id,
         "target_session_id":target, "stage":stage, "code":code,
-        "message":message.to_string(), "admitted":null,
+        "message":message, "admitted":null,
         "retry":"Inspect this exact operation/target; retry the complete unchanged request after resolving the blocker. Do not allocate a second worker to recover an uncertain creation."
     }).to_string())
 }
@@ -154,15 +153,13 @@ impl SupervisedRootCreatePort for SupervisedRootCreator {
         request: SupervisedRootCreateRequest,
     ) -> Result<ToolResult, ToolError> {
         request.validate()?;
-        // A response timeout or cancelled originating tool future must not drop
-        // the operation claim between the three existing durable boundaries.
-        let service = self.clone();
-        let supervisor = supervisor.clone();
-        tokio::spawn(async move { service.create_inner(&supervisor, request).await })
-            .await
-            .map_err(|error| {
-                ToolError::Execution(format!("supervised Root creation task failed: {error}"))
-            })?
+        self.spawn_creation(
+            CreationAuthority::legacy_supervisor(supervisor.clone()),
+            request,
+            None,
+            "supervised Root creation task failed",
+        )
+        .await
     }
 }
 
@@ -182,8 +179,7 @@ impl SupervisedRootCreator {
             .inspect_supervisor_scope(supervisor)
             .await
             .map_err(ToolError::execution)?;
-        let projects: Vec<_> = self.projects.list()
-            .map_err(|error| ToolError::Execution(format!("Project catalog unavailable: {error}")))?
+        let projects: Vec<_> = self.projects.list().map_err_context("Project catalog unavailable", ToolError::Execution)?
             .into_iter().map(|project| json!({
                 "id":project.id,"name":project.name,"status":project.status,
                 "project_path":project.project_path,"workspace_bindings":project.workspace_bindings,
@@ -229,42 +225,47 @@ impl SupervisedRootCreator {
             .ok_or_else(|| ToolError::execution("managed Work target missing"))?;
         request.thinking_mode = target.thinking_mode;
         request.validate()?;
-        if request.project_id.is_none() {
-            return Err(ToolError::invalid_arguments(
-                "managed Work Root creation requires a Project and workspace",
-            ));
-        }
+        ToolError::invalid_if(
+            request.project_id.is_none(),
+            "managed Work Root creation requires a Project and workspace",
+        )?;
         let authority = CreationAuthority::Supervisor {
             reference: target
                 .supervisor()
                 .ok_or_else(|| ToolError::execution("managed Work Supervisor missing"))?,
             original_caller: Some(target.caller.clone()),
         };
-        let creator = self.clone();
         let managed = ManagedRootCreation {
             service: service.clone(),
             spec: spec.clone(),
             dispatch: dispatch.clone(),
         };
+        self.spawn_creation(
+            authority,
+            request,
+            Some(managed),
+            "managed Work Root creation task failed",
+        )
+        .await
+    }
+
+    // All entry points detach after admission. A cancelled caller must not drop
+    // the operation claim between reservation, publication and first input.
+    async fn spawn_creation(
+        &self,
+        authority: CreationAuthority,
+        request: SupervisedRootCreateRequest,
+        managed: Option<ManagedRootCreation>,
+        context: &'static str,
+    ) -> Result<ToolResult, ToolError> {
+        let creator = self.clone();
         tokio::spawn(async move {
             creator
-                .create_authorized_inner(&authority, request, Some(&managed))
+                .create_authorized_inner(&authority, request, managed.as_ref())
                 .await
         })
         .await
-        .map_err(|error| {
-            ToolError::Execution(format!("managed Work Root creation task failed: {error}"))
-        })?
-    }
-
-    async fn create_inner(
-        &self,
-        supervisor: &SupervisorReference,
-        request: SupervisedRootCreateRequest,
-    ) -> Result<ToolResult, ToolError> {
-        let authority = CreationAuthority::legacy_supervisor(supervisor.clone());
-        self.create_authorized_inner(&authority, request, None)
-            .await
+        .map_err_context(context, ToolError::Execution)?
     }
 
     async fn create_authorized_inner(
@@ -273,17 +274,8 @@ impl SupervisedRootCreator {
         mut request: SupervisedRootCreateRequest,
         managed: Option<&ManagedRootCreation>,
     ) -> Result<ToolResult, ToolError> {
-        if request.thinking_mode == Some(RootThinkingMode::Ultra)
-            && !matches!(
-                authority,
-                CreationAuthority::Supervisor {
-                    original_caller: Some(_),
-                    ..
-                }
-            )
-        {
-            return Err(ToolError::invalid_arguments("Ultra creation requires an observed Supervisor creating an independent execution Session"));
-        }
+        ToolError::invalid_if(request.thinking_mode == Some(RootThinkingMode::Ultra)
+            && authority.observed_supervisor().is_none(), "Ultra creation requires an observed Supervisor creating an independent execution Session")?;
         let operation_id = request.operation_id;
         let (digest, reserved_id, mut fingerprint) = authority.operation_identity(&request)?;
         if let Some(managed) = managed {
@@ -301,9 +293,11 @@ impl SupervisedRootCreator {
                 ))
             }
         };
-        let _claim = self.operations.lock(&digest).await.map_err(|error| {
-            ToolError::Execution(format!("creation claim unavailable: {error}"))
-        })?;
+        let _claim = self
+            .operations
+            .lock(&digest)
+            .await
+            .map_err_context("creation claim unavailable", ToolError::Execution)?;
         if let Some(managed) = managed {
             ticket_runtime::require_dispatch_permission(&managed.service, &managed.dispatch)
                 .map_err(ToolError::execution)?;
@@ -315,7 +309,7 @@ impl SupervisedRootCreator {
         } else {
             self.operations.load_claimed(&digest).await
         }
-        .map_err(|error| ToolError::Execution(format!("creation receipt unavailable: {error}")))?;
+        .map_err_context("creation receipt unavailable", ToolError::Execution)?;
         if let Some(existing) = &existing {
             if existing.session_id != reserved_id {
                 return Ok(blocked(
@@ -375,11 +369,10 @@ impl SupervisedRootCreator {
                 // The original executing caller and operation payload were
                 // validated above. Pin that receipt before any terminal return.
                 operation.expires_at = None;
-                self.operations.save(operation).await.map_err(|error| {
-                    ToolError::Execution(format!(
-                        "Host creation receipt retention unavailable: {error}"
-                    ))
-                })?;
+                self.operations.save(operation).await.map_err_context(
+                    "Host creation receipt retention unavailable",
+                    ToolError::Execution,
+                )?;
             }
         }
         if let Some(operation) = existing
@@ -402,13 +395,7 @@ impl SupervisedRootCreator {
         let mut operation = existing.unwrap_or_else(|| {
             let mut operation =
                 SessionCreateOperationRecord::pending(digest, fingerprint, reserved_id);
-            if matches!(
-                authority,
-                CreationAuthority::Supervisor {
-                    original_caller: None,
-                    ..
-                }
-            ) && managed.is_none()
+            if !authority.retains_operation() && managed.is_none()
             {
                 operation.supervisor_execution_permission_mode = Some(
                     bamboo_orchestration::managed_session::DEFAULT_SUPERVISOR_EXECUTION_PERMISSION_MODE,
@@ -417,6 +404,49 @@ impl SupervisedRootCreator {
             operation
         });
         let id = operation.session_id.clone();
+        if request.ready_from.is_some()
+            && (managed.is_some()
+                || !matches!(
+                    authority,
+                    CreationAuthority::Supervisor {
+                        original_caller: Some(_),
+                        ..
+                    }
+                ))
+        {
+            return Err(ToolError::invalid_arguments(
+                "ready_from requires an observed Supervisor creating independent work",
+            ));
+        }
+        // A replay must use the reserved snapshot even if the caller has
+        // moved to a newer Task version. Fresh selections are loaded below.
+        if replayed
+            && (operation.goal_tasks.as_ref().map(|graph| &graph.source)
+                != request.ready_from.as_ref()
+                || operation
+                    .goal_tasks
+                    .as_ref()
+                    .is_some_and(|graph| graph.validate().is_err()))
+        {
+            return Ok(blocked(
+                operation_id,
+                Some(&id),
+                "receipt",
+                "invalid_task_snapshot",
+                "The reserved Task snapshot is missing or invalid",
+            ));
+        }
+        // Until reservation, a failed workspace check can name a target only on replay.
+        let workspace_target = replayed.then_some(id.as_str());
+        let workspace_blocked = |code: &str, message: String| {
+            Ok(blocked(
+                operation_id,
+                workspace_target,
+                "workspace",
+                code,
+                message,
+            ))
+        };
         let workspace = if let Some(path) = request.workspace_path.as_deref() {
             match crate::project_context::validate_explicit_session_workspace_with_resolver(
                 &self.projects,
@@ -425,38 +455,18 @@ impl SupervisedRootCreator {
                 &self.workspace,
             ) {
                 Ok(workspace) => workspace,
-                Err(error) => {
-                    return Ok(blocked(
-                        operation_id,
-                        replayed.then_some(id.as_str()),
-                        "workspace",
-                        workspace_code(&error),
-                        error,
-                    ))
-                }
+                Err(error) => return workspace_blocked(workspace_code(&error), error.to_string()),
             }
         } else {
             match self.standalone_workspace(&id) {
                 Ok(workspace) => workspace,
                 Err(error) => {
-                    return Ok(blocked(
-                        operation_id,
-                        replayed.then_some(id.as_str()),
-                        "workspace",
-                        "workspace_invalid",
-                        error,
-                    ));
+                    return workspace_blocked("workspace_invalid", error.to_string());
                 }
             }
         };
         if let Err(error) = authority.validate_workspace(&request, &workspace) {
-            return Ok(blocked(
-                operation_id,
-                replayed.then_some(id.as_str()),
-                "workspace",
-                error.code,
-                error.message,
-            ));
+            return workspace_blocked(error.code, error.message);
         }
         let model =
             managed.and_then(|managed| managed.spec.managed_root.as_ref().map(|root| &root.model));
@@ -464,8 +474,8 @@ impl SupervisedRootCreator {
             .build_candidate(&operation, &request, &workspace, authority, model)
             .await?;
         if let Some(managed) = managed {
-            candidate.metadata.insert(
-                ticket_runtime::TICKET_DISPATCH_KEY.into(),
+            candidate.set_raw_metadata(
+                ticket_runtime::TICKET_DISPATCH_KEY,
                 serde_json::to_string(&managed.dispatch).map_err(ToolError::execution)?,
             );
         } else {
@@ -474,72 +484,69 @@ impl SupervisedRootCreator {
                 .refresh_session_prompt_read_only(&mut candidate)
                 .await
             {
-                return Ok(blocked(
-                    operation_id,
-                    replayed.then_some(id.as_str()),
-                    "workspace",
-                    "project_context_unavailable",
-                    error,
-                ));
+                return workspace_blocked("project_context_unavailable", error.to_string());
             }
             if request.project_id.is_none()
                 && candidate.workspace_path_meta().as_deref()
                     != Some(bamboo_config::paths::path_to_display_string(&workspace).as_str())
             {
-                return Ok(blocked(
-                    operation_id,
-                    replayed.then_some(id.as_str()),
-                    "workspace",
+                return workspace_blocked(
                     "workspace_invalid",
-                    "Standalone Session workspace changed during resolution",
-                ));
+                    "Standalone Session workspace changed during resolution".into(),
+                );
             }
         }
         if !replayed && !matches!(authority, CreationAuthority::ProjectManager { .. }) {
             // Reserve the same UUID and immutable birth before any Root/link
             // side effect, reusing the normal creation operation store/claim.
-            let save = match authority {
-                CreationAuthority::Supervisor {
-                    original_caller: Some(caller),
-                    ..
-                } if managed.is_none() => {
+            let save = match authority.observed_supervisor() {
+                Some(caller) if managed.is_none() => {
                     let reserved = &mut operation;
                     let worker = &mut candidate;
                     self.store
-                        .with_supervisor_dispatch_permission_mode(caller, |mode| async move {
-                            reserved.supervisor_execution_permission_mode = Some(mode);
-                            self.operations.save(reserved).await?;
-                            worker
-                                .agent_runtime_state
-                                .get_or_insert_with(Default::default)
-                                .set_permission_mode(mode);
-                            Ok(())
-                        })
+                        .with_supervisor_dispatch_reservation(
+                            caller,
+                            request.ready_from.as_ref(),
+                            |mode, snapshot| async move {
+                                reserved.goal_tasks = snapshot;
+                                reserved.supervisor_execution_permission_mode = Some(mode);
+                                self.operations.save(reserved).await?;
+                                worker
+                                    .agent_runtime_state
+                                    .get_or_insert_with(Default::default)
+                                    .set_permission_mode(mode);
+                                Ok(())
+                            },
+                        )
                         .await
                 }
                 _ => self.operations.save(&operation).await,
             };
             save.map_err(|error| {
+                if request.ready_from.is_some() && error.kind() == io::ErrorKind::InvalidInput {
+                    return ToolError::invalid_arguments(error);
+                }
                 ToolError::Execution(format!("creation reservation unavailable: {error}"))
             })?;
         }
+        let creation_blocked = |stage: &str, code: &str, message: String| {
+            Ok(blocked(operation_id, Some(&id), stage, code, message))
+        };
         let relation = match authority
             .create_root(self, &request, &candidate, replayed, &operation)
             .await
         {
             Ok(relation) => relation,
             Err(error) => {
-                return Ok(blocked(
-                    operation_id,
-                    Some(&id),
+                return creation_blocked(
                     if authority.is_host() {
                         "creation"
                     } else {
                         "creation_or_link"
                     },
                     io_code(&error),
-                    error,
-                ))
+                    error.to_string(),
+                )
             }
         };
         if let Some(managed) = managed {
@@ -561,34 +568,22 @@ impl SupervisedRootCreator {
                         == Some(&managed.dispatch)
             });
             if !matches {
-                return Ok(blocked(
-                    operation_id,
-                    Some(&id),
+                return creation_blocked(
                     "creation",
                     "work_root_conflict",
-                    "The canonical Root differs from its reserved Work lifetime",
-                ));
+                    "The canonical Root differs from its reserved Work lifetime".into(),
+                );
             }
         }
         if operation.status == StoredOperationStatus::Succeeded {
             let Some(delivery) = operation.supervised_delivery.as_ref() else {
-                return Ok(blocked(
-                    operation_id,
-                    Some(&id),
+                return creation_blocked(
                     "receipt",
                     "authority_invalid",
-                    "Completed creation has no first-input receipt",
-                ));
+                    "Completed creation has no first-input receipt".into(),
+                );
             };
-            return Ok(completed(
-                &request,
-                &candidate,
-                relation.state_revision,
-                relation.link_revision,
-                relation.linked,
-                delivery,
-                true,
-            ));
+            return Ok(completed(&request, &candidate, relation, delivery, true));
         }
         if let Some(section_id) = managed
             .and_then(|creation| creation.spec.managed_root.as_ref())
@@ -612,54 +607,41 @@ impl SupervisedRootCreator {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    return Ok(blocked(
-                        operation_id,
-                        Some(&id),
+                    return creation_blocked(
                         "section",
                         "project_section_pending",
-                        error,
-                    ))
+                        error.to_string(),
+                    )
                 }
             }
         }
         // Repair only rebuildable projections, then merge through the existing
         // no-regression repository. Never replace an active cache snapshot.
         if let Err(error) = self.publish_created(&id).await {
-            return Ok(blocked(
-                operation_id,
-                Some(&id),
+            return creation_blocked(
                 "creation_projection",
                 "projection_pending",
-                error,
-            ));
+                error.to_string(),
+            );
         }
         // A preflight never replaces the concrete port's final held-lock
         // authority. Keep the original caller/token through that handoff.
         if let Err(error) = authority.validate_request(self, &request).await {
-            return Ok(blocked(
-                operation_id,
-                Some(&id),
-                "first_input",
-                error.code,
-                error.message,
-            ));
+            return creation_blocked("first_input", error.code, error.message);
         }
         if let Some(managed) = managed {
             ticket_runtime::require_dispatch_permission(&managed.service, &managed.dispatch)
                 .map_err(ToolError::execution)?;
         }
-        let result = authority.first_input(self, &request, &candidate).await;
+        let result = authority
+            .first_input(self, &request, &candidate, operation.goal_tasks.as_deref())
+            .await;
         let (receipt, activation) = match result {
             Ok(receipt) => (
                 receipt.delivery,
-                match receipt.activation {
-                    Some(SessionActivationDisposition::ActiveNotified) => "active_notified",
-                    Some(SessionActivationDisposition::ActivationReserved) => "activation_reserved",
-                    Some(SessionActivationDisposition::ActivationCoalesced) => {
-                        "activation_coalesced"
-                    }
-                    None => "delivery_not_pending",
-                },
+                receipt
+                    .activation
+                    .map_or("delivery_not_pending", |activation| activation.as_str()),
             ),
             Err(SessionMessengerError::Activation { receipt, .. }) => {
                 (receipt, "activation_pending")
@@ -668,13 +650,7 @@ impl SupervisedRootCreator {
                 (receipt, "activation_retry_required")
             }
             Err(error) => {
-                return Ok(blocked(
-                    operation_id,
-                    Some(&id),
-                    "first_input",
-                    "first_input_pending",
-                    error,
-                ))
+                return creation_blocked("first_input", "first_input_pending", error.to_string())
             }
         };
         let delivery = SupervisedRootDelivery {
@@ -694,15 +670,7 @@ impl SupervisedRootCreator {
                 operation.expires_at = None;
             }
         }
-        let mut response = completed(
-            &request,
-            &candidate,
-            relation.state_revision,
-            relation.link_revision,
-            relation.linked,
-            &delivery,
-            replayed,
-        );
+        let mut response = completed(&request, &candidate, relation, &delivery, replayed);
         if self.operations.save(&operation).await.is_err() {
             // Admission is known durable even if this outer projection failed.
             let mut value: Value =
@@ -759,9 +727,9 @@ impl SupervisedRootCreator {
                 .map_err(ToolError::invalid_arguments)?;
         }
         if request.project_id.is_none() {
-            candidate.metadata.insert(
-                WORKSPACE_SOURCE_METADATA_KEY.into(),
-                WorkspaceSource::Session.as_str().into(),
+            candidate.set_raw_metadata(
+                WORKSPACE_SOURCE_METADATA_KEY,
+                WorkspaceSource::Session.as_str(),
             );
         }
         // The existing reservation supplies an immutable retry birth as well
@@ -783,16 +751,12 @@ impl SupervisedRootCreator {
                 &candidate,
             )
             .map_err(|reason| ToolError::InvalidArguments(reason.into()))?;
-            candidate
-                .metadata
-                .insert(project_worker::FIRST_INPUT_KEY.into(), first.to_string());
+            candidate.set_raw_metadata(project_worker::FIRST_INPUT_KEY, first.to_string());
             project_worker::WORKER_ORIGIN
         } else {
             "supervisor_created"
         };
-        candidate
-            .metadata
-            .insert("session.origin.v1".into(), origin.into());
+        candidate.set_raw_metadata("session.origin.v1", origin);
         Ok(candidate)
     }
 
@@ -861,12 +825,15 @@ impl SupervisedRootCreator {
 fn completed(
     request: &SupervisedRootCreateRequest,
     target: &Session,
-    state_revision: u64,
-    link_revision: Option<u64>,
-    linked: Option<bool>,
+    relation: CreationPublication,
     delivery: &SupervisedRootDelivery,
     replayed: bool,
 ) -> ToolResult {
+    let CreationPublication {
+        state_revision,
+        link_revision,
+        linked,
+    } = relation;
     let mut response = json!({
         "action":"create", "operation_id":request.operation_id, "target_session_id":target.id,
         "project_id":request.project_id, "created_durable":true, "linked":linked,

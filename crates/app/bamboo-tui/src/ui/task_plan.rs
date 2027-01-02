@@ -1,4 +1,5 @@
-use ratatui::layout::Rect;
+use super::layout::centered_area;
+use crate::text::styled_line;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
@@ -16,7 +17,9 @@ pub fn render(f: &mut Frame, app: &App) {
         return;
     };
     let screen = f.area();
-    let area = centered_rect(96, screen.height.saturating_sub(2).max(1), screen);
+    // Keep the task pane's saturating width on very wide terminals.
+    let width = screen.width.saturating_mul(96) / 100;
+    let area = centered_area(screen, width, screen.height.saturating_sub(2).max(1));
     let inner_width = area.width.saturating_sub(2) as usize;
     let inner_height = area.height.saturating_sub(2) as usize;
     let lines = task_plan_lines(app, inner_width, inner_height);
@@ -80,22 +83,22 @@ fn task_plan_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>>
 
     let connection = app.active_connection_status();
     if connection == ConnectionStatus::Offline {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             " ○ Offline — showing the last authoritative snapshot; refresh will retry",
             colors::warning(),
-        )));
+        ));
     }
     if app.chat.task_progress.loading {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             " ◌ Synchronizing task and plan state...",
             colors::inactive(),
-        )));
+        ));
     }
     if let Some(error) = &app.chat.task_progress.error {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(" ! {}", clip_cells(error, width.saturating_sub(3))),
             colors::error(),
-        )));
+        ));
     }
 
     let content_height = height.saturating_sub(lines.len() + footer.len());
@@ -119,7 +122,7 @@ fn task_plan_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>>
     lines.extend(
         footer
             .into_iter()
-            .map(|line| Line::from(Span::styled(clip_cells(&line, width), footer_style()))),
+            .map(|line| styled_line(clip_cells(&line, width), footer_style())),
     );
     lines.truncate(height);
     lines
@@ -156,19 +159,19 @@ fn task_lines(
         )));
     }
     if let Some(completion) = &state.completion_summary {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(
                 " Completion: {}",
                 clip_cells(completion, width.saturating_sub(13))
             ),
             colors::success(),
-        )));
+        ));
     }
     if ordered.is_empty() {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             " No task list has been created for this session.",
             colors::inactive(),
-        )));
+        ));
         return lines;
     }
 
@@ -211,10 +214,7 @@ fn task_lines(
             ),
         ]));
     }
-    lines.push(Line::from(Span::styled(
-        " ─ Selected task ─",
-        colors::subtle(),
-    )));
+    lines.push(styled_line(" ─ Selected task ─", colors::subtle()));
     lines.extend(task_detail_lines(ordered[selected].1, width, detail_budget));
     lines
 }
@@ -408,17 +408,6 @@ fn short_session(session_id: Option<&str>) -> String {
     session_id
         .map(|id| id.chars().take(12).collect())
         .unwrap_or_else(|| "not started".to_string())
-}
-
-fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let width = area.width.saturating_mul(percent_x).saturating_div(100);
-    let height = height.min(area.height);
-    Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    )
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Argument parsing / validation helpers for [`MemoryTool`].
 
+use bamboo_domain::JsonFields;
 use std::collections::HashSet;
 
 use bamboo_agent_core::tools::ToolError;
@@ -15,14 +16,10 @@ impl MemoryTool {
         args: serde_json::Value,
         plan_read_only: bool,
     ) -> Result<MemoryArgs, ToolError> {
-        if args.get("section_id").is_some() {
-            return Err(ToolError::invalid_arguments("section_id comes from Bamboo's server-side assignment. Select the scope with scope=section."));
-        }
-        if plan_read_only
-            && !args
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|action| {
+        ToolError::invalid_if(args.get("section_id").is_some(), "section_id comes from Bamboo's server-side assignment. Select the scope with scope=section.")?;
+        ToolError::fail_if(
+            plan_read_only
+                && !args.str_field("action").is_some_and(|action| {
                     matches!(
                         action,
                         "session_read"
@@ -31,24 +28,20 @@ impl MemoryTool {
                             | "session_clear"
                             | "session_list_topics"
                     )
-                })
-        {
-            return Err(ToolError::execution(
-                "Plan Mode permits only Session note operations through memory",
-            ));
-        }
+                }),
+            "Plan Mode permits only Session note operations through memory",
+        )?;
         if let Some(action @ ("reflect" | "lessons")) = args["action"].as_str() {
             let fields: &[&str] = if action == "reflect" {
                 &["action", "scope", "kind", "title", "content", "triggers"]
             } else {
                 &["action", "scope", "query"]
             };
-            if args
-                .as_object()
-                .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
-            {
-                return Err(ToolError::invalid_arguments("Unexpected learning argument; only the host may provide evidence or identities"));
-            }
+            ToolError::invalid_if(
+                args.as_object()
+                    .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str()))),
+                "Unexpected learning argument; only the host may provide evidence or identities",
+            )?;
         }
         serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid memory args: {error}")))
@@ -83,9 +76,7 @@ impl MemoryTool {
         let mut length = query.chars().count();
         for alias in aliases {
             let alias = alias.trim();
-            if alias.is_empty() {
-                return Err(ToolError::invalid_arguments("aliases must be nonblank"));
-            }
+            ToolError::invalid_if(alias.is_empty(), "aliases must be nonblank")?;
             length += 1 + alias.chars().count();
             if length > MAX_MEMORY_QUERY_CHARS {
                 return Err(ToolError::InvalidArguments(format!(

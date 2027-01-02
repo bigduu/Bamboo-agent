@@ -8,9 +8,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::CompressionResult;
 
 /// Minimum result length (chars) before compression kicks in.
 const MIN_COMPRESS_LEN: usize = 4_000;
@@ -32,31 +30,8 @@ static GREP_LINE_NUM_RE: LazyLock<Regex> =
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    let compressed = compress_grep_output(raw_result);
-    let (capped, was_capped) = filters::cap_lines(&compressed, MAX_LINES);
-
-    let was_compressed = was_capped || compressed.len() < raw_result.len();
-
-    if !was_compressed {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    CompressionResult {
-        compressed: capped,
-        was_compressed: true,
-    }
+pub(crate) fn compress(raw: &str) -> CompressionResult {
+    super::compress_text(raw, MIN_COMPRESS_LEN, MAX_LINES, &[compress_grep_output])
 }
 
 // ── Grep Output Compression ──────────────────────────────────────────────────
@@ -171,7 +146,7 @@ mod tests {
             }
         }
         input.push_str("--\nsrc/b.rs-20-context line\n");
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         let text = result.compressed;
         for name in ["a", "b"] {
@@ -190,7 +165,7 @@ mod tests {
     #[test]
     fn hidden_matches_single_line_range() {
         let input = format!("src/file.rs:50:match {}\n", "x".repeat(250)).repeat(16);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed

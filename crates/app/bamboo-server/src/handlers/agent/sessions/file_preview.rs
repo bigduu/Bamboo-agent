@@ -2,10 +2,7 @@
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
-use actix_web::{
-    http::{header, StatusCode},
-    web, HttpRequest, HttpResponse,
-};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_config::paths::path_to_display_string;
 use bamboo_domain::{ProjectId, ProjectStatus, SessionKind};
 use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
@@ -46,7 +43,7 @@ async fn handler(
     if !crate::handlers::agent::actor_snapshot::host_owner_authorized(&state, &req).await {
         return HttpResponse::Unauthorized().finish();
     }
-    let mut reply = match preview(&state, &session_id, request.into_inner()).await {
+    let reply = match preview(&state, &session_id, request.into_inner()).await {
         Ok((mime, bytes)) => HttpResponse::Ok()
             .content_type(mime)
             .insert_header(("Content-Disposition", "attachment"))
@@ -55,11 +52,7 @@ async fn handler(
             .body(bytes),
         Err(status) => HttpResponse::build(status).finish(),
     };
-    reply.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    reply
+    crate::handlers::no_store(reply)
 }
 
 type Preview = Result<(&'static str, Vec<u8>), StatusCode>;

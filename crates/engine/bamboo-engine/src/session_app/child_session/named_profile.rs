@@ -4,12 +4,17 @@ use bamboo_domain::{
     session::tool_authority::TICKET_CREATOR_ROLE, ProviderModelRef, Role, Session,
 };
 use bamboo_skills::named_agents::{
-    NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
+    BuiltinDelegate, NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::ChildSessionError;
+
+pub(crate) mod delegation;
+
+/// Fixed refusal for an unavailable inspection grant. Never append catalog,
+/// workspace or capability details to this model-facing identifier.
+pub const DELEGATION_UNAVAILABLE: &str = "named_delegation_unavailable";
 
 pub const NAMED_PROFILE_BINDING_KEY: &str = "child.named_profile.v1";
 /// Display-only label on the Worker replica with a Host-installed native tool
@@ -46,6 +51,7 @@ pub struct ResolvedChildProfile {
     prompt: String,
     model: Option<ProviderModelRef>,
     tools: Vec<String>,
+    delegate_to_builtin: Option<BuiltinDelegate>,
     inspection_role: bool,
     parent_id: String,
     parent_created_at: chrono::DateTime<chrono::Utc>,
@@ -65,7 +71,7 @@ fn rejected() -> ChildSessionError {
 }
 
 fn hash(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
+    bamboo_domain::sha256_hex(text.as_bytes())
 }
 
 /// Host-only creation from the exact preflight snapshot. No model tool can supply it.
@@ -111,7 +117,7 @@ impl ResolvedChildProfile {
                             .model_ref
                             .as_ref()
                             .map(|model| model.provider.as_str())
-                            .or_else(|| parent.metadata.get("provider_name").map(String::as_str))
+                            .or_else(|| parent.raw_metadata("provider_name"))
                             .unwrap_or(default_provider),
                         hint,
                     )
@@ -160,6 +166,7 @@ impl ResolvedChildProfile {
             prompt: definition.system_prompt().to_owned(),
             model,
             tools,
+            delegate_to_builtin: definition.delegate_to_builtin(),
             inspection_role,
             parent_id: parent.id.clone(),
             parent_created_at: parent.created_at,
@@ -230,24 +237,28 @@ impl ResolvedChildProfile {
         let mut tools = self.tools;
         if let Some(binding) = read_binding(parent)? {
             tools.retain(|tool| binding.tools.contains(tool));
+            if binding.delegate_to_builtin.is_some() {
+                // Native inspection only. Preserve the independent peer port.
+                tools.retain(|tool| INSPECTION_TOOLS.contains(&tool.as_str()));
+            }
         }
+        let delegate_to_builtin = self.delegate_to_builtin.filter(|_| {
+            child
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|r| !r.read_only)
+        });
         let binding = Binding {
-            version: 1,
+            version: if delegate_to_builtin.is_some() { 2 } else { 1 },
+            delegate_to_builtin,
             name: self.identity.name,
             source: serde_json::to_value(self.identity.source).map_err(|_| rejected())?,
             project_id: self.identity.project_id.map(|id| id.to_string()),
-            scope_project_id:
-                match crate::project_context::ProjectContextResolver::session_project_identity(
-                    child,
-                ) {
-                    crate::project_context::SessionProjectIdentity::Assigned(id) => {
-                        Some(id.to_string())
-                    }
-                    crate::project_context::SessionProjectIdentity::Unassigned => None,
-                    crate::project_context::SessionProjectIdentity::Invalid { .. } => {
-                        return Err(rejected())
-                    }
-                },
+            scope_project_id: crate::project_context::ProjectContextResolver::checked_project_id(
+                child,
+                |_, _| rejected(),
+            )?
+            .map(|id| id.to_string()),
             revision: self.identity.revision,
             child_id: child.id.clone(),
             child_created_at: child.created_at,
@@ -255,15 +266,12 @@ impl ResolvedChildProfile {
             root_id: child.root_session_id.clone(),
             model: child.model.clone(),
             model_ref: child.model_ref.clone(),
-            read_only: child
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|r| r.read_only),
+            read_only: child.runtime_read_only(),
             prompt_sha256: hash(base),
             tools,
         };
-        child.metadata.insert(
-            NAMED_PROFILE_BINDING_KEY.into(),
+        child.set_raw_metadata(
+            NAMED_PROFILE_BINDING_KEY,
             serde_json::to_string(&binding).map_err(|_| rejected())?,
         );
         Ok(())
@@ -274,6 +282,8 @@ impl ResolvedChildProfile {
 #[serde(deny_unknown_fields)]
 struct Binding {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegate_to_builtin: Option<BuiltinDelegate>,
     name: String,
     source: serde_json::Value,
     project_id: Option<String>,
@@ -306,7 +316,13 @@ fn read_binding(session: &Session) -> Result<Option<Binding>, ChildSessionError>
     };
     let source_valid =
         binding.source == "builtin" || binding.source == "global" || binding.source == "project";
-    if binding.version != 1
+    if !matches!(
+        (binding.version, binding.delegate_to_builtin),
+        (1, None) | (2, Some(_))
+    ) || (binding.delegate_to_builtin.is_some()
+        && (binding.source == "builtin"
+            || binding.read_only
+            || session.subagent_type().as_deref() != Some(binding.name.as_str())))
         || !source_valid
         || binding.child_id != session.id
         || binding.child_created_at != session.created_at
@@ -332,11 +348,7 @@ fn read_binding(session: &Session) -> Result<Option<Binding>, ChildSessionError>
             .collect::<std::collections::BTreeSet<_>>()
             .len()
             != binding.tools.len()
-        || binding.read_only
-            != session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|r| r.read_only)
+        || binding.read_only != session.runtime_read_only()
         || session
             .metadata
             .get("base_system_prompt")
@@ -374,6 +386,12 @@ pub fn has_named_profile(session: &Session) -> bool {
 /// Host-generated packet for ordinary named assignments. Ticket creators
 /// and callers with explicit context use their own packets.
 pub(super) fn default_context() -> bamboo_domain::ChildContextPacket {
+    chat_context_v3()
+}
+
+// Frozen for v3 presentation and replay. Extend the default above, leaving
+// this packet unchanged so new fields require a complete assignment frame.
+pub(super) fn chat_context_v3() -> bamboo_domain::ChildContextPacket {
     bamboo_domain::ChildContextPacket {
                 version: 1,
                 objective: "Complete the task described in task_brief.".into(),
@@ -404,10 +422,12 @@ pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<
         return None;
     }
     let packet = bamboo_domain::ChildContextBinding::from_session(child).ok()??;
-    let resolved = default_context()
+    let context = default_context();
+    let resolved = context
         .resolve(parent, child.metadata.get("assignment_prompt")?)
         .ok()?;
-    let assignment = super::opening::reconstruct(child, &resolved.required_brief)?;
+    let assignment =
+        super::opening::reconstruct_assignment(child, &resolved.required_brief, Some(&context))?;
     let mut expected =
         bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
     expected.bind_host_budget(child).ok()?;
@@ -448,7 +468,7 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
         | TICKET_CREATOR_ROLE
         | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
         _ => {
-            if child.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+            if child.raw_metadata("spawned_by") != Some("SubAgent")
                 || role.len() > 128
                 || role.trim() != role
                 || !super::delivery::dispatch_only(parent)
@@ -484,7 +504,7 @@ pub(crate) fn is_ticket_creator(session: &Session) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use tests::test_explorer;
+pub(crate) use tests::{builtin_profile, test_coordinator, test_explorer};
 
 #[cfg(test)]
 mod tests {
@@ -541,7 +561,7 @@ mod tests {
         child
     }
 
-    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
+    pub(crate) fn builtin_profile(parent: &Session, name: &str) -> ResolvedChildProfile {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
@@ -557,13 +577,12 @@ mod tests {
             .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
             .unwrap()
             .clone();
-        let profile = ResolvedChildProfile::from_catalog(
-            id.clone(),
-            catalog.get(&id).unwrap(),
-            parent,
-            "openai",
-        )
-        .unwrap();
+        ResolvedChildProfile::from_catalog(id.clone(), catalog.get(&id).unwrap(), parent, "openai")
+            .unwrap()
+    }
+
+    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
+        let profile = builtin_profile(parent, name);
         let mut child = bound(profile, parent);
         child.set_subagent_type(name);
         child
@@ -601,6 +620,72 @@ mod tests {
         install_context(parent, builtin(parent, "explorer", task), default_context())
     }
 
+    pub(crate) fn test_coordinator(parent: &Session) -> Session {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::write(
+            home.join("agents/coordinator.md"),
+            definition(
+                "coordinator",
+                "delegate_to_builtin: explorer\ntools:\n  allow: [Read]\n  deny: [Bash]",
+            ),
+        )
+        .unwrap();
+        let mut child = bound(selected(&home, "coordinator", parent), parent);
+        child.set_subagent_type("coordinator");
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        child.metadata.insert(
+            "external.agent_id".into(),
+            crate::external_agents::config::LOCAL_ACTOR_AGENT_ID.into(),
+        );
+        child
+            .metadata
+            .insert("assignment_prompt".into(), "Check one input".into());
+        install_context(parent, child, default_context())
+    }
+
+    #[test]
+    fn bounded_delegation_requires_a_complete_local_opt_in() {
+        let root = Session::new("root", "model");
+        let member = test_coordinator(&root);
+        assert_eq!(delegation::target(&member), Some(BuiltinDelegate::Explorer));
+        assert!(delegation::target(&test_explorer(&root, "Check")).is_none());
+        let mut old = member.clone();
+        let mut binding = read_binding(&old).unwrap().unwrap();
+        binding.version = 1;
+        old.metadata.insert(
+            NAMED_PROFILE_BINDING_KEY.into(),
+            serde_json::to_string(&binding).unwrap(),
+        );
+        assert!(validate_named_profile(&old).is_err());
+        binding.delegate_to_builtin = None;
+        old.metadata.insert(
+            NAMED_PROFILE_BINDING_KEY.into(),
+            serde_json::to_string(&binding).unwrap(),
+        );
+        validate_named_profile(&old).unwrap();
+        assert_eq!(delegation::target(&old), None);
+        for key in [
+            NATIVE_LEAF_ROLE_HINT,
+            "external.agent_id",
+            bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
+            bamboo_domain::TICKET_DISPATCH_KEY,
+            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
+            "lifecycle",
+            bamboo_domain::CHILD_PACKET_BINDING_KEY,
+        ] {
+            let mut changed = member.clone();
+            changed.metadata.insert(key.into(), "other".into());
+            assert!(delegation::target(&changed).is_none(), "{key}");
+        }
+        let mut swapped = member;
+        swapped.set_subagent_type("other");
+        assert!(validate_named_profile(&swapped).is_err());
+    }
+
     #[test]
     fn compact_chat_reconstructs_only_the_bound_default_task() {
         use super::super::opening::{chat_title, Opening, CHAT_RESPONSIBILITY};
@@ -611,26 +696,46 @@ mod tests {
         child
             .metadata
             .insert("responsibility".into(), CHAT_RESPONSIBILITY.into());
-        Opening::Member.record(&mut child);
-        let data = default_context().resolve(&parent, task).unwrap();
-        let text = format!(
-            "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
-            data.required_brief
-        );
-        let mut binding =
-            bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
-                .unwrap();
-        binding.bind_host_budget(&child).unwrap();
-        binding.install(&mut child).unwrap();
-        child.add_message(binding.assignment_message());
-        assert_eq!(default_read_context(&parent, &child).unwrap(), text);
-        let mut changed = child.clone();
-        changed
-            .metadata
-            .insert("responsibility".into(), "unrelated".into());
-        assert!(default_read_context(&parent, &changed).is_none());
-        child.messages.last_mut().unwrap().content.push('!');
-        assert!(default_read_context(&parent, &child).is_none());
+        for version in ["v2", "v3"] {
+            let mut child = child.clone();
+            Opening::Member.record(&mut child);
+            let data = default_context().resolve(&parent, task).unwrap();
+            let text = if version == "v2" {
+                child
+                    .metadata
+                    .insert("child.chat_opening".into(), version.into());
+                format!(
+                    "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
+                    data.required_brief
+                )
+            } else {
+                task.to_owned()
+            };
+            let mut binding =
+                bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
+                    .unwrap();
+            binding.bind_host_budget(&child).unwrap();
+            binding.install(&mut child).unwrap();
+            child.add_message(binding.assignment_message());
+            assert_eq!(default_read_context(&parent, &child).unwrap(), text);
+            for (key, value) in [
+                ("responsibility", "unrelated"),
+                ("assignment_prompt", "Read ledger.log and more"),
+                (
+                    "child.chat_opening",
+                    if version == "v2" { "v3" } else { "v2" },
+                ),
+            ] {
+                let mut changed = child.clone();
+                changed.metadata.insert(key.into(), value.into());
+                assert!(
+                    default_read_context(&parent, &changed).is_none(),
+                    "{version}: {key}"
+                );
+            }
+            child.messages.last_mut().unwrap().content.push('!');
+            assert!(default_read_context(&parent, &child).is_none());
+        }
     }
 
     #[test]

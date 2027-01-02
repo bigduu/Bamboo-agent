@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::v2::DefaultWriterGuards;
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
     is_root_compaction_lease_owner, AgentRuntimeState, AgentStatusState, SessionKind,
 };
@@ -29,8 +30,7 @@ fn completion_source_run(session: &Session) -> io::Result<Option<String>> {
         &value
     };
     let run = source
-        .get("activation_run_id")
-        .and_then(|id| id.as_str())
+        .str_field("activation_run_id")
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| conflict("Child completion source identity is unavailable"))?;
     Ok(Some(run.into()))
@@ -51,9 +51,7 @@ pub(super) fn terminal_status(status: ActorActivationStatus) -> Option<&'static 
 
 fn pending_delivery(session: &Session) -> bool {
     session
-        .metadata
-        .get("runtime.child_completion_source_v1")
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .metadata_json::<serde_json::Value>("runtime.child_completion_source_v1")
         .is_some_and(|source| source.get("pending_confirmation").is_some())
 }
 
@@ -68,32 +66,11 @@ pub(super) fn same_terminal_class(left: &str, right: &str) -> bool {
 }
 
 fn runtime_status(session: &Session) -> Option<AgentStatusState> {
-    let legacy = session
-        .metadata
-        .get("agent.runtime.state")
-        .and_then(|raw| serde_json::from_str::<AgentRuntimeState>(raw).ok());
-    session
-        .agent_runtime_state
-        .as_ref()
-        .or(legacy.as_ref())
-        .map(|state| state.status)
+    session.runtime_state().map(|state| state.status)
 }
 
 pub(super) fn runtime_identity(session: &Session) -> io::Result<Option<String>> {
-    let legacy = session
-        .metadata
-        .get("agent.runtime.state")
-        .map(|raw| serde_json::from_str::<AgentRuntimeState>(raw))
-        .transpose()
-        .map_err(|_| conflict("runtime identity mirror is invalid"))?;
-    let typed = session.agent_runtime_state.as_ref();
-    if typed
-        .zip(legacy.as_ref())
-        .is_some_and(|(a, b)| a.run_id != b.run_id)
-    {
-        return Err(conflict("runtime identity mirror differs"));
-    }
-    Ok(typed.or(legacy.as_ref()).map(|state| state.run_id.clone()))
+    session.checked_runtime_id().map_err(conflict)
 }
 
 pub(super) fn idle_control_state(session: &Session) -> bool {
@@ -157,11 +134,7 @@ impl SessionStoreV2 {
         if !include(&entry) {
             return Ok(None);
         }
-        let project = session
-            .project_id_meta()
-            .map(ProjectId::parse)
-            .transpose()
-            .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
+        let project = actor_project(session).map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&record, &marker, session, project.as_ref()).map_err(storage)?;
         Ok(Some(entry))
     }
@@ -458,8 +431,8 @@ impl SessionStoreV2 {
         if let Some(prior) = observed
             .filter(|activation| !activation.status.is_live() && activation.run_id != run_id)
         {
-            after.metadata.insert(
-                HOST_PRIOR_ACTIVATION.into(),
+            after.set_raw_metadata(
+                HOST_PRIOR_ACTIVATION,
                 serde_json::to_string(&prior.fence())?,
             );
         }
@@ -474,9 +447,8 @@ impl SessionStoreV2 {
                 .agent_runtime_state
                 .get_or_insert_with(|| AgentRuntimeState::new(&after.id));
             state.status = AgentStatusState::Initializing;
-            after
-                .metadata
-                .insert("agent.runtime.state".into(), serde_json::to_string(state)?);
+            let raw = serde_json::to_string(state)?;
+            after.set_raw_metadata("agent.runtime.state", raw);
         }
         after.updated_at = Utc::now();
         self.commit_runtime_projection(&latest, &after, &rel, &guards)
@@ -526,10 +498,7 @@ impl SessionStoreV2 {
             .map_err(io::Error::other)?
             .and_then(|entry| entry.activation)
         {
-            let prior = latest
-                .metadata
-                .get(HOST_PRIOR_ACTIVATION)
-                .and_then(|raw| serde_json::from_str::<ActorActivationFence>(raw).ok());
+            let prior = latest.metadata_json::<ActorActivationFence>(HOST_PRIOR_ACTIVATION);
             if activation.status.is_live() || prior.as_ref() != Some(&activation.fence()) {
                 return Ok(None);
             }
@@ -750,13 +719,13 @@ impl SessionStoreV2 {
         let mut after = latest.clone();
         // A negative replay fence, never completion or Worker-stop authority.
         // Include unactivated Host repairs without inventing an Actor fence.
-        after.metadata.insert(
-            "runtime.reconciled_terminal_generation".into(),
+        after.set_raw_metadata(
+            "runtime.reconciled_terminal_generation",
             latest.child_launch_generation().to_string(),
         );
         if let Some(fence) = recovered_fence {
-            after.metadata.insert(
-                "runtime.reconciled_activation_fence".into(),
+            after.set_raw_metadata(
+                "runtime.reconciled_activation_fence",
                 serde_json::to_string(&fence)?,
             );
         }
@@ -807,9 +776,7 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let Some(fence) = expected
-            .metadata
-            .get("runtime.reconciled_activation_fence")
-            .and_then(|raw| serde_json::from_str::<ActorActivationFence>(raw).ok())
+            .metadata_json::<ActorActivationFence>("runtime.reconciled_activation_fence")
             .filter(|fence| expected.host_run_id() == Some(fence.run_id.as_str()))
         else {
             return Ok(None);
@@ -905,10 +872,8 @@ impl SessionStoreV2 {
             if let Some(marker) =
                 latest.and_then(|s| s.metadata.get("runtime.reconciled_terminal_generation"))
             {
-                observed_incoming.metadata.insert(
-                    "runtime.reconciled_terminal_generation".into(),
-                    marker.clone(),
-                );
+                observed_incoming
+                    .set_raw_metadata("runtime.reconciled_terminal_generation", marker.clone());
             }
         }
         if observed_incoming.kind == bamboo_domain::SessionKind::Root {
@@ -967,9 +932,7 @@ impl SessionStoreV2 {
         }) {
             match latest.metadata.get(HOST_PRIOR_ACTIVATION) {
                 Some(fence) => {
-                    candidate
-                        .metadata
-                        .insert(HOST_PRIOR_ACTIVATION.into(), fence.clone());
+                    candidate.set_raw_metadata(HOST_PRIOR_ACTIVATION, fence.clone());
                 }
                 None => {
                     candidate.metadata.remove(HOST_PRIOR_ACTIVATION);

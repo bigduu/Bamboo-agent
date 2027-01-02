@@ -133,8 +133,7 @@ impl App {
             String::new()
         };
         let context_id = self.chat.context_id;
-        let client = self.client.clone();
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let mut rows = Vec::new();
             for attempt in 0..4 {
                 if attempt > 0 {
@@ -153,12 +152,12 @@ impl App {
                     Err(_) => break,
                 }
             }
-            let _ = tx.send(AppEvent::ChatTurnHistory {
+            AppEvent::ChatTurnHistory {
                 context_id,
                 session_id,
                 local_input,
                 rows,
-            });
+            }
         });
     }
 
@@ -327,21 +326,17 @@ impl App {
         self.chat.run_status.mark_stopping();
         self.record_activity(ActivityKind::Run, NoticeLevel::Warn, "Stopping run");
         self.status_message = "Stopping...".to_string();
-        let client = self.client.clone();
         let stream_epoch = self.sse_epoch;
         let turn_id = self.chat.ensure_current_turn_id().to_owned();
         self.chat.stop_requested_turn_id = Some(turn_id.clone());
-        tokio::spawn(async move {
-            let r = client
-                .stop(&sid, run_id.as_deref())
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::StopFinished {
+        self.spawn_request(tx, async move |client| {
+            let r = loaded(client.stop(&sid, run_id.as_deref()).await);
+            AppEvent::StopFinished {
                 session_id: sid,
                 turn_id,
                 stream_epoch,
                 result: r,
-            });
+            }
         });
     }
 }

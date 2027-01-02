@@ -2,7 +2,7 @@
 "use strict";
 
 const { execFileSync } = require("node:child_process");
-const { FEATURE_CHECKS, githubRead } = require("./release-source.cjs");
+const { FEATURE_CHECKS, githubRead, featureLog } = require("./release-source.cjs");
 const batches = require("./dev-batch.cjs");
 const scheduler = require("./dev-schedule.cjs");
 const repo = "bigduu/Bamboo-agent";
@@ -29,7 +29,7 @@ const query = `query {
             contexts(first: 100) {
               pageInfo { hasNextPage }
               nodes {
-                ... on CheckRun { id name status conclusion completedAt externalId checkSuite { app { databaseId } } }
+                ... on CheckRun { id name detailsUrl status conclusion completedAt externalId checkSuite { app { databaseId } } }
                 ... on StatusContext { context state }
               }
             }
@@ -47,13 +47,72 @@ function complete(connection) {
   return connection.nodes;
 }
 
+// Failed sources never become eligible. A writer can ask for a new head only
+// when the original CI run failed before testing its stale merge snapshot.
+const sourceSync = "checks failed; verify stale Validation Source with --sync";
+
+function sourceFailure(checks) {
+  const failed = checks.filter(c => c.conclusion === "FAILURE");
+  if (failed.length !== FEATURE_CHECKS.length || checks.some(c => c.context ? c.state !== "SUCCESS" :
+    c.status !== "COMPLETED" || !["SUCCESS", "NEUTRAL", "SKIPPED", "FAILURE"].includes(c.conclusion))) return {};
+  const url = failed.find(c => c.name === "Validation Source")?.detailsUrl;
+  const match = /^https:\/\/github\.com\/bigduu\/Bamboo-agent\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)$/.exec(url);
+  if (!match || !FEATURE_CHECKS.every(name => {
+    const jobs = checks.filter(c => c.name === name || c.context === name);
+    return jobs.length === 1 && jobs[0].conclusion === "FAILURE" && jobs[0].checkSuite?.app?.databaseId === 15368 &&
+      jobs[0].detailsUrl?.startsWith(url.slice(0, url.lastIndexOf("/") + 1));
+  })) return {};
+  return { failedSource: { run: Number(match[1]), job: Number(match[2]) } };
+}
+
+function verifySourceSync(api, row, dev) {
+  const { run, job } = row.failedSource;
+  const reject = () => { throw new Error("Cannot confirm a stale PR event base. No branch updated."); };
+  if (![run, job].every(Number.isSafeInteger)) reject();
+  const ci = api.get("actions/runs/" + run);
+  const source = api.get("actions/jobs/" + job);
+  const member = ci.pull_requests?.length === 1 && ci.pull_requests[0];
+  if (ci.id !== run || !Number.isSafeInteger(ci.run_attempt) || ci.run_attempt < 1 ||
+      !Number.isSafeInteger(ci.workflow_id) || ci.workflow_id < 1 ||
+      ci.path !== ".github/workflows/ci.yml" || ci.event !== "pull_request" ||
+      ci.repository?.full_name !== repo || ci.head_repository?.full_name !== repo ||
+      ci.head_branch !== row.branch || ci.workflow_id !== api.get("actions/workflows/ci.yml").id ||
+      member?.number !== row.number || member.head?.sha !== row.head || member.head.ref !== row.branch ||
+      member.base?.ref !== "dev" || !sha.test(member.base.sha) ||
+      source.id !== job || source.run_id !== run || source.name !== "Validation Source" ||
+      ![ci, source].every(r => r.status === "completed" && r.conclusion === "failure" &&
+        r.head_sha === row.head && r.run_attempt === ci.run_attempt) ||
+      !source.steps?.some(s => s.name === "Check source documentation admission" && s.conclusion === "failure")) reject();
+
+  const log = api.log(job);
+  const unique = pattern => {
+    const hits = [...log.matchAll(pattern)];
+    if (hits.length !== 1) reject();
+    return hits[0][1];
+  };
+  const tested = unique(/Event source: ([0-9a-f]{40}); full validation: false/g);
+  const base = unique(/ PR_BASE_SHA: ([0-9a-f]{40})\s*$/gm);
+  if (base !== member.base.sha || unique(/ PR_HEAD_SHA: ([0-9a-f]{40})\s*$/gm) !== row.head ||
+      !/check_source_documentation\.py: error: (?:Stale PR event base\.|Cannot inspect the candidate Git tree \(Git exit 128\)\.)/.test(log)) reject();
+  const merge = api.get("git/commits/" + tested);
+  if (merge.sha !== tested || merge.parents?.length !== 2 || !sha.test(merge.parents[0].sha) ||
+      merge.parents[0].sha === base || merge.parents[1].sha !== row.head) reject();
+
+  // Recheck reviews and the current failure after fetching the evidence. The
+  // update itself uses expected_head_sha and never registers the resulting head.
+  const fresh = api.read();
+  const current = fresh.prs.find(p => p.number === row.number);
+  if (fresh.dev !== dev || current?.head !== row.head || current.branch !== row.branch ||
+      classify(current).reason !== sourceSync || current.failedSource.run !== run || current.failedSource.job !== job) reject();
+}
+
 function queueCheck(rollup) {
   const contexts = rollup?.contexts;
   if (contexts?.pageInfo?.hasNextPage !== false || !Array.isArray(contexts.nodes)) return {};
   const checks = contexts.nodes;
   const completed = checks.every(c => c.context ? c.state === "SUCCESS" :
     c.status === "COMPLETED" && ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion));
-  if (!completed) return {};
+  if (!completed) return sourceFailure(checks);
   const result = name => {
     const matches = checks.filter(c => c.name === name || c.context === name);
     if (matches.length === 1 && matches[0].checkSuite?.app?.databaseId === 15368) return matches[0];
@@ -130,6 +189,7 @@ function github(request = gh, write = request) {
       console.error(message);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
     },
+    log: request === gh ? featureLog : id => request(`repos/${repo}/actions/jobs/${id}/logs`),
     verify: (candidate, options) => require("./dev-source.cjs").verifyCandidate(candidate, options),
     get: request === gh ? githubRead : route => JSON.parse(request(`repos/${repo}/${route}`)),
     post: (route, payload) => JSON.parse(write("--method", "POST", `repos/${repo}/${route}`, "--input", "-", payload)),
@@ -163,7 +223,12 @@ function classify(pr, generated = false) {
     return skip("changes requested");
   }
   if (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") return skip("conflicts");
-  if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
+  if (["FAILURE", "ERROR"].includes(pr.checks)) {
+    if (pr.checks === "FAILURE" && pr.failedSource && pr.batch === undefined && pr.mergeable === "MERGEABLE" &&
+        pr.mergeState === "BEHIND" && pr.labels.includes("review:agent") && !pr.labels.includes("review:needed") &&
+        [null, "APPROVED"].includes(pr.review)) return skip(sourceSync);
+    return skip("checks failed");
+  }
   if (pr.labels.includes("review:needed") || (!generated && !pr.labels.includes("review:agent")) ||
       ![null, "APPROVED"].includes(pr.review)) {
     if (pr.syncedAt !== undefined && !pr.reviewExpired && !pr.grant) {
@@ -407,7 +472,8 @@ function run(argv, api = github(), env = process.env) {
   if (!argv.length) return status(queue, initial.dev);
   if (initial.server) {
     const row = queue.rows.find(p => p.number === Number(number) && p.head === head);
-    if (row?.reason !== scheduler.syncReason) throw new Error("The server integrates reviewed changes. Use --land instead.");
+    if (row?.reason === sourceSync) verifySourceSync(api, row, initial.dev);
+    else if (row?.reason !== scheduler.syncReason) throw new Error("The server integrates reviewed changes. Use --land instead.");
     api.update(row.number, head);
     return "Requested a fresh sync. Review and submit the new head separately.";
   }

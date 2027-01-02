@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -22,7 +23,7 @@ use crate::{
     app_state::AppState,
     error::AppError,
     handlers::settings::credential_action::{
-        credential_status_view, CredentialState, CredentialStatusView,
+        credential_status_view, section_credential, CredentialState, CredentialStatusView,
     },
 };
 use bamboo_config::{Config, DeviceCredential};
@@ -279,11 +280,10 @@ fn server_password_required(req: &HttpRequest) -> bool {
 }
 
 pub(crate) fn ensure_password_can_be_cleared(req: &HttpRequest) -> Result<(), AppError> {
-    if server_password_required(req) {
-        return Err(AppError::bad_request(
-            "This Bamboo listener requires an access password. Change the password instead.",
-        ));
-    }
+    AppError::bad_request_if(
+        server_password_required(req),
+        "This Bamboo listener requires an access password. Change the password instead.",
+    )?;
     Ok(())
 }
 
@@ -425,7 +425,7 @@ pub(crate) async fn prepare_startup_access_password(
     let exact = app_state
         .read_exact_credential_section(bamboo_config::SectionId::AccessControl)
         .await
-        .map_err(|error| format!("Cannot load the Bamboo access password: {error}"))?;
+        .error_context("Cannot load the Bamboo access password")?;
     if exact.config.access_control.as_ref().is_some_and(|access| {
         access.repair_required || (access.password_enabled && !saved_password_usable)
     }) {
@@ -465,7 +465,7 @@ impl StartupAccessPasswordUpdate {
                 Ok(())
             })
             .await
-            .map_err(|error| format!("Cannot save the Bamboo access password: {error}"))?;
+            .error_context("Cannot save the Bamboo access password")?;
         Ok(())
     }
 }
@@ -485,9 +485,7 @@ fn verify_password(config: &Config, password: &str) -> bool {
         return false;
     };
 
-    compute_password_hash(password, salt)
-        .map(|computed| computed == hash)
-        .unwrap_or(false)
+    compute_password_hash(password, salt).is_some_and(|computed| computed == hash)
 }
 
 // ── v2-P2 per-device tokens (#181) ──────────────────────────────────────────
@@ -591,8 +589,16 @@ fn has_active_devices(config: &Config) -> bool {
     config
         .access_control
         .as_ref()
-        .map(|access| access.devices.iter().any(|d| !d.revoked))
-        .unwrap_or(false)
+        .is_some_and(|access| access.devices.iter().any(|d| !d.revoked))
+}
+
+// Durable intent is distinct from a usable verifier. An unreadable password
+// must not silently reopen remote access.
+fn access_password_enabled(config: &Config) -> bool {
+    config
+        .access_control
+        .as_ref()
+        .is_some_and(|access| access.password_enabled)
 }
 
 fn access_repair_required(config: &Config) -> bool {
@@ -843,10 +849,7 @@ pub(crate) fn bootstrap_access_snapshot(
     config: &Config,
     req: &HttpRequest,
 ) -> BootstrapAccessSnapshot {
-    let password_enabled = config
-        .access_control
-        .as_ref()
-        .is_some_and(|access| access.password_enabled);
+    let password_enabled = access_password_enabled(config);
     let device_auth_enabled = has_active_devices(config);
     let repair_required = access_repair_required(config)
         || (server_password_required(req) && !has_usable_access_password(config));
@@ -912,13 +915,7 @@ impl ManualLocalIntegrationGrant {
     pub(super) fn still_authorized(&self, config: &Config) -> bool {
         !access_repair_required(config)
             && match self {
-                Self::Open => {
-                    !config
-                        .access_control
-                        .as_ref()
-                        .is_some_and(|access| access.password_enabled)
-                        && !has_active_devices(config)
-                }
+                Self::Open => !access_password_enabled(config) && !has_active_devices(config),
                 Self::Cookie(value) => {
                     access_verification_cookie_value(config).as_ref() == Some(value)
                 }
@@ -988,7 +985,7 @@ async fn authorize_access(req: &HttpRequest) -> Result<(), AppError> {
         return Ok(());
     }
 
-    let config = app_state.config.read().await.clone();
+    let config = app_state.config.read().await;
     if request_is_authorized(req, &config) {
         return Ok(());
     }
@@ -998,11 +995,7 @@ async fn authorize_access(req: &HttpRequest) -> Result<(), AppError> {
 }
 
 fn build_access_status(config: &Config, req: &HttpRequest) -> AccessStatusResponse {
-    let password_enabled = config
-        .access_control
-        .as_ref()
-        .map(|access| access.password_enabled)
-        .unwrap_or(false);
+    let password_enabled = access_password_enabled(config);
     let local_bypass = is_local_request(req);
     // v2-P2 (#181): once any device is paired, public access requires a
     // credential even if the root password itself is unset — the device tokens
@@ -1019,36 +1012,6 @@ fn build_access_status(config: &Config, req: &HttpRequest) -> AccessStatusRespon
     }
 }
 
-fn build_exact_access_status(
-    config: &Config,
-    _statuses: &[bamboo_config::CredentialStatus],
-    _health: &bamboo_config::CredentialStoreHealth,
-    req: &HttpRequest,
-) -> AccessStatusResponse {
-    // Durable `password_enabled` is the authentication intent. Missing or
-    // unreadable verifier material is a degraded repair state, not permission
-    // to silently reopen remote access; verification will simply fail closed.
-    let password_enabled = config
-        .access_control
-        .as_ref()
-        .is_some_and(|access| access.password_enabled);
-    let has_device = config
-        .access_control
-        .as_ref()
-        .is_some_and(|access| access.devices.iter().any(|device| !device.revoked));
-    let repair_required = access_repair_required(config);
-    let local_bypass = is_local_request(req);
-    AccessStatusResponse {
-        password_enabled,
-        local_bypass,
-        requires_password: (server_password_required(req)
-            || password_enabled
-            || has_device
-            || repair_required)
-            && !local_bypass,
-    }
-}
-
 pub async fn get_access_status(
     req: HttpRequest,
     app_state: web::Data<AppState>,
@@ -1061,26 +1024,15 @@ pub async fn get_access_status(
     let reference = config
         .access_control
         .as_ref()
-        .and_then(|access| access.password_credential_ref.clone());
-    let statuses = exact.metadata.credential_statuses;
-    let credential_health = exact.metadata.credential_health;
-    let credential = reference.as_ref().and_then(|reference| {
-        statuses
-            .iter()
-            .find(|status| &status.credential_ref == reference)
-    });
+        .and_then(|access| access.password_credential_ref.as_ref());
     let expected_configured = config
         .access_control
         .as_ref()
         .is_some_and(|access| access.password_configured);
-    let credential = credential_status_view(
-        reference.as_ref(),
-        expected_configured,
-        credential,
-        &credential_health,
-    );
+    let credential = section_credential(&exact.metadata, reference, expected_configured);
+    let credential_health = exact.metadata.credential_health;
     Ok(HttpResponse::Ok().json(AccessStatusEnvelope {
-        runtime: build_exact_access_status(&config, &statuses, &credential_health, &req),
+        runtime: build_access_status(&config, &req),
         revision: section.revision,
         status: section.status,
         source_kind: section.source_kind,
@@ -1104,25 +1056,22 @@ pub async fn verify_access_password(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let password = payload.password.trim();
-    if password.is_empty() {
-        return Err(AppError::bad_request("password is required"));
-    }
+    AppError::bad_request_if(password.is_empty(), "password is required")?;
 
     // #190: per-IP brute-force throttle. A local/desktop request is exempt
     // (`root_throttle_key` returns None) so the desktop never locks itself out.
     // If the key is in cooldown, reject with 429 + Retry-After BEFORE comparing.
     let throttle_key = root_throttle_key(&req);
-    if let Some(key) = throttle_key.as_deref() {
-        if let RootGuardDecision::Cooldown { retry_after_secs } =
-            app_state.root_password_guard.check(key)
-        {
-            return Ok(too_many_requests_response(retry_after_secs));
-        }
+    if let Some(response) = app_state
+        .root_password_guard
+        .cooldown_response(throttle_key.as_deref())
+    {
+        return Ok(response);
     }
 
     // A transport denial must not depend on the password or change the failure count.
     let transport = AccessCookieTransport::from_request(&req)?;
-    let config = app_state.config.read().await.clone();
+    let config = app_state.config.read().await;
     if !verify_password(&config, password) {
         if let Some(key) = throttle_key.as_deref() {
             app_state.root_password_guard.record_failure(key);
@@ -1153,33 +1102,29 @@ pub async fn update_access_password(
     if matches!(action, AccessPasswordAction::Clear) {
         ensure_password_can_be_cleared(&req)?;
     }
-    if !payload.value.is_empty() && !payload.new_password.is_empty() {
-        return Err(AppError::bad_request(
-            "password replace must use either value or new_password, not both",
-        ));
-    }
+    AppError::bad_request_if(
+        !payload.value.is_empty() && !payload.new_password.is_empty(),
+        "password replace must use either value or new_password, not both",
+    )?;
     let replacement = if payload.value.is_empty() {
         payload.new_password.trim()
     } else {
         payload.value.trim()
     };
-    if matches!(action, AccessPasswordAction::Replace) && replacement.is_empty() {
-        return Err(AppError::bad_request(
-            "password replace requires a nonempty value",
-        ));
-    }
-    if matches!(action, AccessPasswordAction::Replace)
-        && bamboo_config::patch::is_masked_api_key(replacement)
-    {
-        return Err(AppError::bad_request("password value must not be a mask"));
-    }
-    if matches!(action, AccessPasswordAction::Clear)
-        && !(payload.value.is_empty() && payload.new_password.is_empty())
-    {
-        return Err(AppError::bad_request(
-            "password clear must not include a replacement value",
-        ));
-    }
+    AppError::bad_request_if(
+        matches!(action, AccessPasswordAction::Replace) && replacement.is_empty(),
+        "password replace requires a nonempty value",
+    )?;
+    AppError::bad_request_if(
+        matches!(action, AccessPasswordAction::Replace)
+            && bamboo_config::patch::is_masked_api_key(replacement),
+        "password value must not be a mask",
+    )?;
+    AppError::bad_request_if(
+        matches!(action, AccessPasswordAction::Clear)
+            && !(payload.value.is_empty() && payload.new_password.is_empty()),
+        "password clear must not include a replacement value",
+    )?;
 
     let expected_revision = payload.expected_revision;
     let current_password = payload.current_password.trim().to_string();
@@ -1198,10 +1143,7 @@ pub async fn update_access_password(
                 // Authorize against the exact durable AccessControl generation
                 // installed by the AppState updater. A stale process-local
                 // verifier must never authorize replacing a newer password.
-                let password_already_enabled = config
-                    .access_control
-                    .as_ref()
-                    .is_some_and(|access| access.password_enabled);
+                let password_already_enabled = access_password_enabled(config);
                 if password_already_enabled && !local_bypass {
                     if current_password.is_empty() {
                         return Err(AppError::Unauthorized(
@@ -1290,9 +1232,7 @@ pub async fn pair_device(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let label = payload.label.trim();
-    if label.is_empty() {
-        return Err(AppError::bad_request("label is required"));
-    }
+    AppError::bad_request_if(label.is_empty(), "label is required")?;
 
     let code = payload.code.trim();
     let root_password = payload.root_password.trim();
@@ -1323,24 +1263,16 @@ async fn pair_device_with_root_password(
     // (`root_throttle_key` returns None). If in cooldown, reject with 429 +
     // Retry-After BEFORE comparing the password.
     let throttle_key = root_throttle_key(req);
-    if let Some(key) = throttle_key.as_deref() {
-        if let RootGuardDecision::Cooldown { retry_after_secs } =
-            app_state.root_password_guard.check(key)
-        {
-            return Ok(too_many_requests_response(retry_after_secs));
-        }
+    if let Some(response) = app_state
+        .root_password_guard
+        .cooldown_response(throttle_key.as_deref())
+    {
+        return Ok(response);
     }
 
-    let config = app_state.config.read().await.clone();
-
-    let password_enabled = config
-        .access_control
-        .as_ref()
-        .map(|access| access.password_enabled)
-        .unwrap_or(false);
-    if !password_enabled {
-        return Err(AppError::bad_request("set an access password first: the owner root password is required to authorize device pairing"));
-    }
+    let config = app_state.config.read().await;
+    let password_enabled = access_password_enabled(&config);
+    AppError::bad_request_if(!password_enabled, "set an access password first: the owner root password is required to authorize device pairing")?;
 
     if !verify_password(&config, root_password) {
         if let Some(key) = throttle_key.as_deref() {
@@ -1349,6 +1281,7 @@ async fn pair_device_with_root_password(
         return Err(AppError::Unauthorized("invalid root password".to_string()));
     }
 
+    drop(config);
     // Correct password resets this key's counter.
     if let Some(key) = throttle_key.as_deref() {
         app_state.root_password_guard.record_success(key);
@@ -1417,19 +1350,22 @@ async fn persist_new_device(app_state: &AppState, label: &str) -> Result<HttpRes
                 // Preserve every existing field + already-paired devices: append,
                 // never replace.
                 let access = config.access_control.get_or_insert_with(Default::default);
-                access.devices.push(credential.clone());
+                access.devices.push(credential);
                 Ok(())
             },
         )
         .await?;
 
-    // NOTE: `token` is the plaintext credential — it is returned to the client
-    // here ONCE and is never logged.
-    Ok(HttpResponse::Ok().json(PairDeviceResponse {
+    Ok(paired_device_response(device_id, token))
+}
+
+// Only return plaintext on successful pairing or rotation. Do not log it.
+fn paired_device_response(device_id: String, device_token: String) -> HttpResponse {
+    HttpResponse::Ok().json(PairDeviceResponse {
         device_id,
-        device_token: token,
+        device_token,
         expires_hint: "rotate-on-demand",
-    }))
+    })
 }
 
 // ── v2-P2 pairing codes + brute-force guard (#181, slice 2) ──────────────────
@@ -1601,6 +1537,13 @@ pub enum RootGuardDecision {
 }
 
 impl RootPasswordGuard {
+    fn cooldown_response(&self, key: Option<&str>) -> Option<HttpResponse> {
+        let RootGuardDecision::Cooldown { retry_after_secs } = self.check(key?) else {
+            return None;
+        };
+        Some(too_many_requests_response(retry_after_secs))
+    }
+
     /// Check whether `key` is currently locked. Clears an elapsed cooldown (and
     /// its failure count) as a side effect so a recovered key returns `Allow`.
     pub fn check(&self, key: &str) -> RootGuardDecision {
@@ -1751,18 +1694,15 @@ impl DeviceSummary {
 /// `GET /v2/devices` — list paired devices (GATED). Returns the summary DTO with
 /// NO secret material.
 pub async fn list_devices(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let config = app_state.config.read().await.clone();
-    let devices: Vec<DeviceSummary> = config
+    let devices: Vec<_> = app_state
+        .config
+        .read()
+        .await
         .access_control
-        .as_ref()
-        .map(|access| {
-            access
-                .devices
-                .iter()
-                .map(DeviceSummary::from_credential)
-                .collect()
-        })
-        .unwrap_or_default();
+        .iter()
+        .flat_map(|access| &access.devices)
+        .map(DeviceSummary::from_credential)
+        .collect();
     Ok(HttpResponse::Ok().json(devices))
 }
 
@@ -1776,42 +1716,7 @@ pub async fn revoke_device(
     path: web::Path<String>,
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    let device_id = path.into_inner();
-
-    // Existence check up front so an unknown id is a clean 404 without a
-    // (no-op) persist.
-    {
-        let config = app_state.config.read().await;
-        let exists = config
-            .access_control
-            .as_ref()
-            .map(|access| access.devices.iter().any(|d| d.device_id == device_id))
-            .unwrap_or(false);
-        if !exists {
-            return Err(AppError::NotFound(format!("unknown device {device_id}")));
-        }
-    }
-
-    let target = device_id.clone();
-    let expected_revision = access_section_revision(&app_state)?;
-    app_state
-        .update_access_control_credentials(
-            expected_revision,
-            false,
-            BTreeSet::new(),
-            move |config| {
-                if let Some(access) = config.access_control.as_mut() {
-                    if let Some(device) = access.devices.iter_mut().find(|d| d.device_id == target)
-                    {
-                        device.revoked = true;
-                    }
-                }
-                Ok(())
-            },
-        )
-        .await?;
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({ "device_id": device_id, "revoked": true })))
+    change_device(&app_state, path.into_inner(), DeviceChange::Revoke).await
 }
 
 /// `POST /v2/devices/{device_id}/rotate` — issue a NEW token for the SAME device
@@ -1825,40 +1730,57 @@ pub async fn rotate_device(
     path: web::Path<String>,
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
-    let device_id = path.into_inner();
+    change_device(&app_state, path.into_inner(), DeviceChange::Rotate).await
+}
 
-    // Existence check up front so an unknown id is a clean 404 without persisting
-    // a no-op config snapshot.
+enum DeviceChange {
+    Revoke,
+    Rotate,
+}
+
+async fn change_device(
+    app_state: &AppState,
+    device_id: String,
+    change: DeviceChange,
+) -> Result<HttpResponse, AppError> {
+    // Return 404 before issuing a token or persisting a no-op revision.
+    if !app_state
+        .config
+        .read()
+        .await
+        .access_control
+        .as_ref()
+        .is_some_and(|access| access.devices.iter().any(|d| d.device_id == device_id))
     {
-        let config = app_state.config.read().await;
-        let exists = config
-            .access_control
-            .as_ref()
-            .map(|access| access.devices.iter().any(|d| d.device_id == device_id))
-            .unwrap_or(false);
-        if !exists {
-            return Err(AppError::NotFound(format!("unknown device {device_id}")));
-        }
+        return Err(AppError::NotFound(format!("unknown device {device_id}")));
     }
-
-    // Generate a brand-new credential, then graft its secret material onto the
-    // existing device row (reusing `issue_device_token` for the fresh salt+hash).
-    let (fresh, token) = issue_device_token("");
-
+    let (intents, fresh, token) = match change {
+        DeviceChange::Revoke => (BTreeSet::new(), None, None),
+        DeviceChange::Rotate => {
+            let (fresh, token) = issue_device_token("");
+            (
+                BTreeSet::from([device_id.clone()]),
+                Some(fresh),
+                Some(token),
+            )
+        }
+    };
     let target = device_id.clone();
-    let expected_revision = access_section_revision(&app_state)?;
     app_state
         .update_access_control_credentials(
-            expected_revision,
+            access_section_revision(app_state)?,
             false,
-            BTreeSet::from([device_id.clone()]),
+            intents,
             move |config| {
-                if let Some(access) = config.access_control.as_mut() {
-                    if let Some(device) = access.devices.iter_mut().find(|d| d.device_id == target)
-                    {
-                        device.token_hash = fresh.token_hash.clone();
-                        device.token_salt = fresh.token_salt.clone();
-                        device.revoked = false;
+                let device = config
+                    .access_control
+                    .as_mut()
+                    .and_then(|access| access.devices.iter_mut().find(|d| d.device_id == target));
+                if let Some(device) = device {
+                    device.revoked = fresh.is_none();
+                    if let Some(fresh) = fresh {
+                        device.token_hash = fresh.token_hash;
+                        device.token_salt = fresh.token_salt;
                         device.last_used_at = None;
                     }
                 }
@@ -1867,12 +1789,12 @@ pub async fn rotate_device(
         )
         .await?;
 
-    // NOTE: `token` is the plaintext credential — returned ONCE, never logged.
-    Ok(HttpResponse::Ok().json(PairDeviceResponse {
-        device_id,
-        device_token: token,
-        expires_hint: "rotate-on-demand",
-    }))
+    Ok(match token {
+        Some(token) => paired_device_response(device_id, token),
+        None => {
+            HttpResponse::Ok().json(serde_json::json!({ "device_id": device_id, "revoked": true }))
+        }
+    })
 }
 
 #[cfg(test)]

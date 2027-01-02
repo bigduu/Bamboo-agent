@@ -1,5 +1,6 @@
 //! First publication of a draft and the receipt that identifies its create call.
 
+use bamboo_domain::io_error::{already_exists, would_block};
 use bamboo_domain::{AdmissionCommit, AdmissionGate, IdleChildDraftCall};
 
 use super::*;
@@ -34,7 +35,7 @@ impl SessionStoreV2 {
         validate_session_id(parent_id)?;
         validate_session_id(root_id)?;
         if !IdleChildDraftCall::supports_parent(expected) || id == root_id || id == parent_id {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "idle Child draft requires its original parent",
             ));
         }
@@ -55,8 +56,7 @@ impl SessionStoreV2 {
             SessionKind::Root => root_dir.clone(),
             SessionKind::Child => root_dir.join("children").join(parent_id),
         };
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
         // Authoritative nested writes take the direct ancestor before the
         // Child and the tree. Keep those physical guards through publication.
         let parent_writer = self.acquire_session_maintenance_lock(parent_id).await?;
@@ -65,7 +65,7 @@ impl SessionStoreV2 {
             .load_session_from_dir_strict_view(&parent_dir, parent_id, expected.kind, root_id, true)
             .await?
             .filter(|parent| call.matches_parent(parent))
-            .ok_or_else(|| other_io_error("idle Child draft parent changed"))?;
+            .ok_or_else(|| Error::other("idle Child draft parent changed"))?;
         let guards = Arc::new((parent_writer, child_writer, task, lifecycle));
         match fs::symlink_metadata(&directory).await {
             Ok(metadata) => {
@@ -76,8 +76,7 @@ impl SessionStoreV2 {
                         .ok()
                         != Some(call.request_sha256())
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
+                    return Err(already_exists(
                         "idle Child draft call conflicts with an existing child or different input",
                     ));
                 }
@@ -96,7 +95,7 @@ impl SessionStoreV2 {
                             && parent.spawn_depth.checked_add(1) == Some(child.spawn_depth)
                     })
                     .ok_or_else(|| {
-                        other_io_error("idle Child draft receipt has no matching canonical Child")
+                        Error::other("idle Child draft receipt has no matching canonical Child")
                     })?;
                 // Reconfirm the name after a previous writer's interrupted
                 // directory sync, before returning a reconciled receipt.
@@ -115,8 +114,7 @@ impl SessionStoreV2 {
                     .await?
                     .is_some()
                 {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock,
-                        "the original call is bound to an existing resident; retry the original call"));
+                    return Err(would_block("the original call is bound to an existing resident; retry the original call"));
                 }
                 if admission.is_cancelled() {
                     return Err(cancelled());
@@ -129,7 +127,7 @@ impl SessionStoreV2 {
                     || child.project_id_meta() != parent.project_id_meta()
                     || parent.spawn_depth.checked_add(1) != Some(child.spawn_depth)
                 {
-                    return Err(other_io_error("idle Child draft does not match its parent"));
+                    return Err(Error::other("idle Child draft does not match its parent"));
                 }
                 reject_incompatible_session_write(child)?;
                 self.validate_authority_for_save(child).await?;
@@ -177,7 +175,7 @@ impl SessionStoreV2 {
                     let children = root_dir.join("children");
                     match fs::symlink_metadata(&children).await {
                         Ok(metadata) if metadata.is_dir() => {}
-                        Ok(_) => return Err(other_io_error("Child collection is not a directory")),
+                        Ok(_) => return Err(Error::other("Child collection is not a directory")),
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             fs::create_dir(&children).await?;
                             sync_parent_directory_entry(&children).await?;
@@ -205,7 +203,7 @@ impl SessionStoreV2 {
                             AdmissionCommit::Committed(sync) => sync,
                             AdmissionCommit::Cancelled => Err(cancelled()),
                             AdmissionCommit::AlreadyCommitted => {
-                                Err(other_io_error("idle Child draft gate was already used"))
+                                Err(Error::other("idle Child draft gate was already used"))
                             }
                         }
                     })
@@ -237,9 +235,8 @@ impl SessionStoreV2 {
     ) -> io::Result<ActorTreeWriteGuard> {
         let tree = self.acquire_actor_tree_write_guard(root_id).await?;
         if parent.kind == SessionKind::Child {
-            let invalid = |error| {
-                other_io_error(format!("idle Child draft parent lineage changed ({error})"))
-            };
+            let invalid =
+                |error| Error::other(format!("idle Child draft parent lineage changed ({error})"));
             let actor = bamboo_domain::ActorSession::from_session(parent).map_err(invalid)?;
             self.validate_actor_control_lineage(&actor)
                 .await

@@ -4,13 +4,10 @@
 //! preferences file — or one written by an older client that omits a key —
 //! still notifies on everything. Preferences are persisted as pretty JSON.
 
+use bamboo_domain::io_error::invalid_data;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-
-fn default_true() -> bool {
-    true
-}
 
 /// Per-user notification opt-in flags.
 ///
@@ -34,30 +31,23 @@ fn default_true() -> bool {
 /// `on_run_failed`); frontends must always PUT back a full, freshly-fetched
 /// copy rather than a hand-built partial one.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct NotificationPreferences {
     /// Master switch. When `false`, nothing is ever notified.
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Notify when the agent needs free-form clarification from the user.
-    #[serde(default = "default_true")]
     pub on_clarification: bool,
     /// Notify when a tool requires explicit user approval.
-    #[serde(default = "default_true")]
     pub on_tool_approval: bool,
     /// Notify when context usage reaches a critical level.
-    #[serde(default = "default_true")]
     pub on_context_pressure: bool,
     /// Notify when a background sub-agent task completes.
-    #[serde(default = "default_true")]
     pub on_subagent_complete: bool,
     /// Notify when a background shell/command (Bash `run_in_background`) finishes.
-    #[serde(default = "default_true")]
     pub on_background_task_complete: bool,
     /// Notify when a run finishes successfully (`AgentEvent::Complete`).
-    #[serde(default = "default_true")]
     pub on_run_complete: bool,
     /// Notify when a run fails (`AgentEvent::Error`).
-    #[serde(default = "default_true")]
     pub on_run_failed: bool,
 }
 
@@ -110,8 +100,7 @@ impl NotificationPreferences {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let json = serde_json::to_string_pretty(self).map_err(invalid_data)?;
         std::fs::write(path, json)
     }
 }

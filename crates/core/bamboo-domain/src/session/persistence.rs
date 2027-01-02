@@ -1,3 +1,4 @@
+use crate::JsonFields;
 use std::io;
 use std::sync::Arc;
 
@@ -82,23 +83,61 @@ pub struct RootInboxAdmission {
 /// would shrink the transcript.  Keep the durable ordering and append only the
 /// live messages whose ids are not durable yet.
 pub fn append_missing_runtime_messages(session: &mut Session, durable: &Session) -> usize {
-    let mut seen = durable
-        .messages
-        .iter()
-        .map(|message| message.id.clone())
-        .collect::<std::collections::HashSet<_>>();
-    let missing = session
-        .messages
-        .iter()
-        .filter(|message| seen.insert(message.id.clone()))
-        .cloned()
-        .collect::<Vec<_>>();
-    let appended = missing.len();
-    session.messages = durable.messages.iter().cloned().chain(missing).collect();
+    // Keep matching messages in place. An ID alone does not establish that
+    // the runner still has the durable content or compression state.
+    let mut prefix = 0;
+    for (live, saved) in session.messages.iter_mut().zip(&durable.messages) {
+        if live.id != saved.id {
+            break;
+        }
+        if live != saved {
+            live.clone_from(saved);
+        } else if saved.metadata.is_some() {
+            // Equal JSON values can serialize differently (e.g. signed zero).
+            live.metadata.clone_from(&saved.metadata);
+        }
+        prefix += 1;
+    }
+
+    let appended = merge_message_suffix(&mut session.messages, &durable.messages, prefix);
     // Provider-native groups are message-anchored and append-only as well. A
     // concurrent durable prefix must not be erased by a stale runner save, and
     // a runner's newly completed group must remain paired with its new message.
     session.merge_provider_transcript_from_durable(durable);
+    appended
+}
+
+fn merge_message_suffix(
+    live: &mut Vec<crate::Message>,
+    durable: &[crate::Message],
+    prefix: usize,
+) -> usize {
+    if live.len() == prefix {
+        live.extend_from_slice(&durable[prefix..]);
+        return 0;
+    }
+
+    // One new reply only needs a membership check. Keep it in place unless
+    // its ID already occurs anywhere in the durable transcript.
+    if prefix == durable.len() && live.len() == prefix + 1 {
+        if durable.iter().any(|saved| saved.id == live[prefix].id) {
+            live.pop();
+            return 0;
+        }
+        return 1;
+    }
+
+    let mut seen = durable
+        .iter()
+        .map(|message| message.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let missing = live
+        .drain(prefix..)
+        .filter(|message| seen.insert(message.id.clone()))
+        .collect::<Vec<_>>();
+    let appended = missing.len();
+    live.extend_from_slice(&durable[prefix..]);
+    live.extend(missing);
     appended
 }
 
@@ -128,16 +167,27 @@ pub fn merge_session_inbox_admission(session: &mut Session, durable: &Session) {
 /// making a cursor/tombstone incapable of outliving its transcript entry.
 pub fn restore_missing_admitted_inbox_messages(session: &mut Session, durable: &Session) -> usize {
     let admission = durable.session_inbox_admission();
+    // When the runner still has every durable ID, no admitted message can be
+    // missing. Avoid scanning the cursor and transcript for each row. Leave
+    // histories without a cursor on the existing marker-only path.
+    if admission.is_some()
+        && session.messages.len() >= durable.messages.len()
+        && durable
+            .messages
+            .iter()
+            .zip(&session.messages)
+            .all(|(saved, current)| saved.id == current.id)
+    {
+        return 0;
+    }
+
     let mut restored = 0;
     for (durable_index, message) in durable.messages.iter().enumerate() {
         let typed_marker = message
             .metadata_value("session_message")
             .is_some_and(|marker| {
-                marker.get("id").and_then(serde_json::Value::as_str) == Some(message.id.as_str())
-                    && marker
-                        .get("target_session_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(durable.id.as_str())
+                marker.str_field("id") == Some(message.id.as_str())
+                    && marker.str_field("target_session_id") == Some(durable.id.as_str())
                     && crate::SessionMessageId::parse(message.id.clone()).is_ok()
             });
         let recent_cursor = admission.is_some_and(|state| state.contains_str(&message.id));
@@ -177,6 +227,53 @@ pub fn restore_missing_admitted_inbox_messages(session: &mut Session, durable: &
     restored
 }
 
+// Arc must forward *every* override, including methods with a fallback.
+// Keep the required save and all optional operations in one declaration.
+// The two call arms distinguish `fn name` from `async fn name`.
+macro_rules! persistence_port {
+    (
+        $(#[$doc:meta])*
+        pub trait $port:ident: Send + Sync {
+            $(#[$save_doc:meta])*
+            async fn $save:ident(&self, $session:ident: $session_ty:ty) -> $saved:ty;
+            $(
+                $(#[$attr:meta])*
+                $kind:ident $name_or_fn:ident $($async_name:ident)?
+                (&$this:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty $body:block
+            )*
+        }
+    ) => {
+        $(#[$doc])*
+        pub trait $port: Send + Sync {
+            $(#[$save_doc])*
+            async fn $save(&self, $session: $session_ty) -> $saved;
+            $(
+                $(#[$attr])*
+                $kind $name_or_fn $($async_name)? (&$this $(, $arg: $ty)*) -> $ret $body
+            )*
+        }
+
+        #[async_trait::async_trait]
+        impl<T: $port + ?Sized> $port for Arc<T> {
+            async fn $save(&self, $session: $session_ty) -> $saved {
+                (**self).$save($session).await
+            }
+            $(
+                $kind $name_or_fn $($async_name)? (&$this $(, $arg: $ty)*) -> $ret {
+                    persistence_port!(@call $kind $name_or_fn $($async_name)? ($this $(, $arg)*))
+                }
+            )*
+        }
+    };
+    (@call fn $name:ident ($this:ident $(, $arg:ident)*)) => {
+        (**$this).$name($($arg),*)
+    };
+    (@call async fn $name:ident ($this:ident $(, $arg:ident)*)) => {
+        (**$this).$name($($arg),*).await
+    };
+}
+
+persistence_port! {
 /// Port for runtime (non-authoritative) session persistence.
 ///
 /// Implementors must:
@@ -185,6 +282,9 @@ pub fn restore_missing_admitted_inbox_messages(session: &mut Session, durable: &
 ///   `metadata_version`) before writing, so UI edits are never clobbered.
 #[async_trait::async_trait]
 pub trait RuntimeSessionPersistence: Send + Sync {
+    /// Persist the session, merging any newer authoritative metadata from disk.
+    async fn save_runtime_session(&self, session: &mut Session) -> io::Result<()>;
+
     /// An execution-private binding, never reconstructed from mutable state.
     fn inherited_child_wait(&self) -> Option<InheritedChildWait> {
         None
@@ -307,9 +407,6 @@ pub trait RuntimeSessionPersistence: Send + Sync {
     ) -> io::Result<Option<RootActorExecutionBinding>> {
         Ok(None)
     }
-
-    /// Persist the session, merging any newer authoritative metadata from disk.
-    async fn save_runtime_session(&self, session: &mut Session) -> io::Result<()>;
 
     /// Whether this private writer supports the physical profile check.
     fn supports_bound_startup_session(&self) -> bool {
@@ -834,6 +931,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         Ok(())
     }
 }
+}
 
 /// Ownership passed from the canonical repository into one concrete runtime.
 /// The runtime owns renewal and finish; dropping an execution must release its
@@ -892,432 +990,192 @@ impl Drop for RootActorExecutionBinding {
     }
 }
 
-#[async_trait::async_trait]
-impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T> {
-    fn inherited_child_wait(&self) -> Option<InheritedChildWait> {
-        (**self).inherited_child_wait()
+#[cfg(test)]
+mod arc_forwarding_tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    struct Writer;
+
+    #[async_trait::async_trait]
+    impl RuntimeSessionPersistence for Writer {
+        async fn save_runtime_session(&self, _: &mut Session) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn records_model_call_usage(&self) -> bool {
+            true
+        }
+
+        async fn append_token_usage_record(
+            &self,
+            session_id: &str,
+            json_line: &str,
+        ) -> io::Result<()> {
+            assert_eq!((session_id, json_line), ("s", "{}"));
+            Err(io::ErrorKind::Interrupted.into())
+        }
     }
 
-    fn bind_inherited_child_wait(
-        &self,
-        inherited: InheritedChildWait,
-    ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        (**self).bind_inherited_child_wait(inherited)
+    #[test]
+    fn arc_forwards_sync_and_async_overrides_instead_of_reusing_defaults() {
+        let writer: Arc<dyn RuntimeSessionPersistence> = Arc::new(Writer);
+        assert!(RuntimeSessionPersistence::records_model_call_usage(&writer));
+        let mut result = RuntimeSessionPersistence::append_token_usage_record(&writer, "s", "{}");
+        assert!(matches!(
+            result.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(err)) if err.kind()==io::ErrorKind::Interrupted
+        ));
     }
+}
 
-    fn root_actor_writer(&self) -> Option<crate::RootActorRuntimeWrite> {
-        (**self).root_actor_writer()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, SessionMessageEnvelope};
 
-    fn records_model_call_usage(&self) -> bool {
-        (**self).records_model_call_usage()
-    }
-
-    async fn commit_model_call_usage(
-        &self,
-        session_id: &str,
-        session_birth: chrono::DateTime<chrono::Utc>,
-        call: crate::ProviderModelCallUsage,
-    ) -> io::Result<()> {
-        (**self)
-            .commit_model_call_usage(session_id, session_birth, call)
-            .await
-    }
-
-    async fn publish_observation_usage(
-        &self,
-        session_id: &str,
-        session_birth: chrono::DateTime<chrono::Utc>,
-        call: crate::ProviderModelCallUsage,
-    ) -> io::Result<()> {
-        (**self)
-            .publish_observation_usage(session_id, session_birth, call)
-            .await
-    }
-
-    fn records_root_model_call_usage(&self) -> bool {
-        (**self).records_root_model_call_usage()
-    }
-
-    async fn commit_root_model_call_usage(
-        &self,
-        session_id: &str,
-        session_birth: chrono::DateTime<chrono::Utc>,
-        call: crate::ProviderModelCallUsage,
-    ) -> io::Result<()> {
-        (**self)
-            .commit_root_model_call_usage(session_id, session_birth, call)
-            .await
-    }
-
-    fn bind_root_inbox_receipt(
-        &self,
-        receipt: crate::SessionInboxReceipt,
-    ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        (**self).bind_root_inbox_receipt(receipt)
-    }
-
-    fn bind_paced_loop_inbox_receipt(
-        &self,
-        receipt: crate::SessionInboxReceipt,
-    ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        (**self).bind_paced_loop_inbox_receipt(receipt)
-    }
-
-    fn root_inbox_receipt(&self) -> Option<&crate::SessionInboxReceipt> {
-        (**self).root_inbox_receipt()
-    }
-
-    fn root_actor_execution_required(&self, session: &Session) -> bool {
-        (**self).root_actor_execution_required(session)
-    }
-
-    async fn bind_root_actor_execution(
-        &self,
-        session: &Session,
-        run_id: &str,
-    ) -> io::Result<Option<RootActorExecutionBinding>> {
-        (**self).bind_root_actor_execution(session, run_id).await
-    }
-
-    async fn bind_root_actor_after_update(
-        &self,
-        session: &Session,
-        run_id: &str,
-        predecessor: &crate::ActorActivationFence,
-    ) -> io::Result<Option<RootActorExecutionBinding>> {
-        (**self)
-            .bind_root_actor_after_update(session, run_id, predecessor)
-            .await
-    }
-
-    async fn bind_root_actor_compaction(
-        &self,
-        session: &Session,
-        run_id: &str,
-    ) -> io::Result<Option<RootActorExecutionBinding>> {
-        (**self).bind_root_actor_compaction(session, run_id).await
-    }
-
-    async fn save_runtime_session(&self, session: &mut Session) -> io::Result<()> {
-        (**self).save_runtime_session(session).await
-    }
-
-    fn supports_bound_startup_session(&self) -> bool {
-        (**self).supports_bound_startup_session()
-    }
-
-    async fn save_bound_startup_session(
-        &self,
-        session: &mut Session,
-        expected: &Session,
-    ) -> io::Result<()> {
-        (**self).save_bound_startup_session(session, expected).await
-    }
-
-    async fn save_finalized_runtime_session(&self, session: &mut Session) -> io::Result<()> {
-        (**self).save_finalized_runtime_session(session).await
-    }
-
-    async fn save_finalized_runtime_with_inherited_child_wait(
-        &self,
-        session: &mut Session,
-        inherited: &crate::session::runtime_state::WaitingForChildrenState,
-    ) -> io::Result<()> {
-        (**self)
-            .save_finalized_runtime_with_inherited_child_wait(session, inherited)
-            .await
-    }
-
-    async fn seed_runtime_activation(&self, session: &mut Session) -> io::Result<()> {
-        (**self).seed_runtime_activation(session).await
-    }
-
-    async fn record_permission_posture_activation(
-        &self,
-        session_id: &str,
-        expected_audit_revision: Option<u64>,
-        seed: &PermissionAuditSeed,
-    ) -> io::Result<Option<Session>> {
-        (**self)
-            .record_permission_posture_activation(session_id, expected_audit_revision, seed)
-            .await
-    }
-
-    async fn save_runtime_control_plane(&self, session: &mut Session) -> io::Result<()> {
-        (**self).save_runtime_control_plane(session).await
-    }
-
-    async fn save_task_plan(&self, session: &mut Session) -> io::Result<()> {
-        (**self).save_task_plan(session).await
-    }
-
-    async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
-        (**self).load_runtime_control_plane(session_id).await
-    }
-
-    async fn commit_task_status_updates(
-        &self,
-        expected: &Session,
-        task_list: &TaskList,
-        minimum_version: u64,
-    ) -> io::Result<Option<u64>> {
-        (**self)
-            .commit_task_status_updates(expected, task_list, minimum_version)
-            .await
-    }
-
-    async fn commit_inferred_task_progress(
-        &self,
-        session: &mut Session,
-        task_list: &TaskList,
-        minimum_version: u64,
-    ) -> io::Result<Option<u64>> {
-        (**self)
-            .commit_inferred_task_progress(session, task_list, minimum_version)
-            .await
-    }
-
-    async fn update_task_list_control_plane(
-        &self,
-        session_id: &str,
-        task_list: &TaskList,
-        version: &str,
-    ) -> io::Result<bool> {
-        (**self)
-            .update_task_list_control_plane(session_id, task_list, version)
-            .await
-    }
-
-    async fn update_task_list_control_plane_if_version(
-        &self,
-        session_id: &str,
-        expected_version: &str,
-        expected_task_list: &TaskList,
-        task_list: &TaskList,
-        version: &str,
-    ) -> io::Result<bool> {
-        (**self)
-            .update_task_list_control_plane_if_version(
-                session_id,
-                expected_version,
-                expected_task_list,
-                task_list,
-                version,
+    #[test]
+    fn checkpoint_without_new_messages_keeps_concurrent_history_and_provider_route() {
+        let mut durable = Session::new("root", "model");
+        durable.messages.push(Message::user("first"));
+        let mut runner = durable.clone();
+        durable.messages.push(Message::assistant("saved", None));
+        durable
+            .activate_provider_transcript_route(
+                crate::ProviderFamily::OpenAi,
+                crate::ProviderProtocol::OpenAiResponsesV1,
+                &"a".repeat(64),
             )
-            .await
+            .unwrap();
+        assert_ne!(runner.provider_transcript, durable.provider_transcript);
+
+        for _ in 0..2 {
+            assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+            assert_eq!(runner.messages, durable.messages);
+            assert_eq!(runner.provider_transcript, durable.provider_transcript);
+        }
     }
 
-    async fn update_task_list_control_planes_if_version(
-        &self,
-        session_id: &str,
-        shared_session_id: &str,
-        expected_version: &str,
-        expected_task_list: &TaskList,
-        task_list: &TaskList,
-        version: &str,
-    ) -> io::Result<bool> {
-        (**self)
-            .update_task_list_control_planes_if_version(
-                session_id,
-                shared_session_id,
-                expected_version,
-                expected_task_list,
-                task_list,
-                version,
-            )
-            .await
+    #[test]
+    fn checkpoint_drops_a_single_reply_reusing_an_earlier_id() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("first"), Message::assistant("second", None)];
+        let mut runner = durable.clone();
+        let mut duplicate = runner.messages[0].clone();
+        duplicate.content = "stale".into();
+        runner.messages.push(duplicate);
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+        assert_eq!(runner.messages, durable.messages);
     }
 
-    async fn checkpoint_runtime_session(&self, session: &mut Session) -> io::Result<()> {
-        (**self).checkpoint_runtime_session(session).await
+    #[test]
+    fn checkpoint_reuses_matching_history_and_moves_new_messages() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("x".repeat(64 * 1024))];
+        let mut runner = durable.clone();
+        runner.messages.push(Message::assistant("answer", None));
+        let history = runner.messages[0].content.as_ptr();
+        let reply = runner.messages[1].content.as_ptr();
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages[0].content.as_ptr(), history);
+        assert_eq!(runner.messages[1].content.as_ptr(), reply);
+        assert_eq!(runner.messages[0], durable.messages[0]);
+        assert_eq!(runner.messages[1].content, "answer");
     }
 
-    async fn checkpoint_live_bootstrap(
-        &self,
-        session: &Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        gate: crate::AdmissionGate,
-    ) -> io::Result<crate::LiveBootstrapProof> {
-        (**self)
-            .checkpoint_live_bootstrap(session, inbox, gate)
-            .await
+    #[test]
+    fn checkpoint_keeps_durable_edits_and_duplicates_before_first_missing_reply() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("original"), Message::assistant("later", None)];
+        let mut runner = durable.clone();
+        let new = Message::user("new");
+        runner.messages.insert(1, new.clone());
+        let mut duplicate = new.clone();
+        duplicate.content = "ignored".into();
+        runner.messages.push(duplicate);
+
+        durable.messages[0].content = "edited".into();
+        durable.messages[0].compressed = true;
+        durable.messages.insert(1, Message::user("concurrent"));
+        durable.messages.push(durable.messages[0].clone());
+        let mut expected = durable.messages.clone();
+        expected.push(new);
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages, expected);
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 1);
+        assert_eq!(runner.messages, expected);
     }
 
-    async fn confirm_live_bootstrap(
-        &self,
-        proof: &crate::LiveBootstrapProof,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        publish: crate::RootActorRuntimeEventPublisher,
-    ) -> io::Result<()> {
-        (**self).confirm_live_bootstrap(proof, inbox, publish).await
+    #[test]
+    fn checkpoint_retains_exact_durable_metadata_when_numbers_compare_equal() {
+        let mut durable = Session::new("root", "model");
+        durable.messages = vec![Message::user("same")];
+        durable.messages[0].metadata = Some(serde_json::json!({"value": -0.0}));
+        let mut runner = durable.clone();
+        runner.messages[0].metadata = Some(serde_json::json!({"value": 0.0}));
+
+        assert_eq!(append_missing_runtime_messages(&mut runner, &durable), 0);
+        assert_eq!(
+            serde_json::to_vec(&runner.messages).unwrap(),
+            serde_json::to_vec(&durable.messages).unwrap()
+        );
     }
 
-    async fn claim_scoped_loop_controls(
-        &self,
-        session: &Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        active_run_id: &str,
-        limit: usize,
-    ) -> io::Result<Vec<crate::ScopedLoopControlClaim>> {
-        (**self)
-            .claim_scoped_loop_controls(session, inbox, active_run_id, limit)
-            .await
+    fn durable_history() -> Session {
+        let mut durable = Session::new("root", "model");
+        let old = SessionMessageEnvelope::user_input(&durable.id, "outside the cursor");
+        let recent = SessionMessageEnvelope::user_input(&durable.id, "recent");
+        durable.messages = vec![
+            Message::system("start"),
+            old.to_provider_message().unwrap(),
+            recent.to_provider_message().unwrap(),
+        ];
+        durable.session_inbox_admission_mut().record(recent.id, 2);
+        durable
     }
 
-    async fn checkpoint_scoped_loop_control(
-        &self,
-        session: &mut Session,
-        bindings: &[crate::ScopedLoopControlBinding],
-        activation: Arc<dyn crate::SessionActivationPort>,
-        input: Option<(
-            Arc<dyn crate::SessionInboxPort>,
-            crate::ScopedLoopControlClaim,
-        )>,
-    ) -> io::Result<()> {
-        (**self)
-            .checkpoint_scoped_loop_control(session, bindings, activation, input)
-            .await
+    #[test]
+    fn matching_ids_keep_runner_edits_and_new_suffix() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages[1].content = "edited".into();
+        runner.messages.push(Message::assistant("reply", None));
+        let before = runner.messages.clone();
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            0
+        );
+        assert_eq!(runner.messages, before);
     }
 
-    async fn load_loop_control_checkpoint(&self, session_id: &str) -> io::Result<Option<Session>> {
-        (**self).load_loop_control_checkpoint(session_id).await
+    #[test]
+    fn shorter_prefix_restores_missing_admitted_tail() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages.pop();
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            1
+        );
+        assert_eq!(runner.messages, durable.messages);
     }
 
-    async fn admit_root_runtime_startup(
-        &self,
-        session: &mut Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        startup: &crate::SessionRuntimeStartup,
-        run_id: &str,
-    ) -> io::Result<crate::Message> {
-        (**self)
-            .admit_root_runtime_startup(session, inbox, startup, run_id)
-            .await
-    }
-
-    async fn observe_empty_root_turn(
-        &self,
-        session: &Session,
-        storage: &Arc<dyn crate::storage::Storage>,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        active_run_id: Option<&str>,
-    ) -> io::Result<Option<Box<Session>>> {
-        (**self)
-            .observe_empty_root_turn(session, storage, inbox, active_run_id)
-            .await
-    }
-
-    async fn observe_root_turn_controls(
-        &self,
-        session: &Session,
-        storage: &Arc<dyn crate::storage::Storage>,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        active_run_id: Option<&str>,
-    ) -> io::Result<Option<crate::RootTurnControls>> {
-        (**self)
-            .observe_root_turn_controls(session, storage, inbox, active_run_id)
-            .await
-    }
-
-    async fn admit_root_inbox(
-        &self,
-        session: &mut Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        active_run_id: Option<&str>,
-    ) -> io::Result<Option<RootInboxAdmission>> {
-        (**self)
-            .admit_root_inbox(session, inbox, active_run_id)
-            .await
-    }
-
-    async fn admit_root_inbox_for_turn(
-        &self,
-        session: &mut Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        active_run_id: Option<&str>,
-    ) -> io::Result<Option<RootInboxAdmission>> {
-        (**self)
-            .admit_root_inbox_for_turn(session, inbox, active_run_id)
-            .await
-    }
-
-    async fn admit_managed_work_input(
-        &self,
-        session: &mut Session,
-        inbox: Arc<dyn crate::SessionInboxPort>,
-        run_id: &str,
-        expected: &crate::SessionMessageId,
-    ) -> io::Result<RootInboxAdmission> {
-        (**self)
-            .admit_managed_work_input(session, inbox, run_id, expected)
-            .await
-    }
-
-    async fn checkpoint_retrieval_window(
-        &self,
-        expected_base: &Session,
-        staged: &mut Session,
-    ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        (**self)
-            .checkpoint_retrieval_window(expected_base, staged)
-            .await
-    }
-
-    async fn checkpoint_prompt_rewrite(
-        &self,
-        expected_base: &Session,
-        staged: &mut Session,
-    ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        (**self)
-            .checkpoint_prompt_rewrite(expected_base, staged)
-            .await
-    }
-
-    async fn checkpoint_manual_archive_rejection(
-        &self,
-        expected_base: &Session,
-        staged: &mut Session,
-    ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        (**self)
-            .checkpoint_manual_archive_rejection(expected_base, staged)
-            .await
-    }
-
-    async fn checkpoint_manual_archive_consumption(
-        &self,
-        expected_base: &Session,
-        staged: &mut Session,
-    ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        (**self)
-            .checkpoint_manual_archive_consumption(expected_base, staged)
-            .await
-    }
-
-    async fn load_runtime_session(&self, session_id: &str) -> io::Result<Option<Session>> {
-        (**self).load_runtime_session(session_id).await
-    }
-
-    async fn load_runtime_admission_snapshot(
-        &self,
-        session_id: &str,
-    ) -> io::Result<Option<Session>> {
-        (**self).load_runtime_admission_snapshot(session_id).await
-    }
-
-    async fn clear_legacy_pending_messages(
-        &self,
-        session_id: &str,
-        expected: &[serde_json::Value],
-    ) -> io::Result<bool> {
-        (**self)
-            .clear_legacy_pending_messages(session_id, expected)
-            .await
-    }
-
-    async fn append_token_usage_record(&self, session_id: &str, json_line: &str) -> io::Result<()> {
-        (**self)
-            .append_token_usage_record(session_id, json_line)
-            .await
+    #[test]
+    fn reordered_same_length_restores_evicted_marker_next_to_its_predecessor() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages.remove(1);
+        runner.messages.swap(0, 1);
+        let reply = Message::assistant("reply", None);
+        runner.messages.push(reply.clone());
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            1
+        );
+        let [start, old, recent]: [Message; 3] = durable.messages.try_into().unwrap();
+        assert_eq!(runner.messages, [recent, start, old, reply]);
     }
 }

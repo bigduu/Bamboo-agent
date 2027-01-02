@@ -2,6 +2,92 @@ use super::*;
 use crate::v2::{durable_atomic_write_blocking, DurableWritePhase, SessionStoreV2};
 use bamboo_domain::{Message, Session, Storage};
 
+#[test]
+fn history_rows_reserve_space_for_assistant_reasoning() -> io::Result<()> {
+    let mut session = Session::new("reasoning-rows", "model");
+    for _ in 0..8 {
+        session.add_message(Message::assistant_with_reasoning(
+            "answer",
+            None,
+            Some("r".repeat(16 * 1024)),
+        ));
+    }
+    let mut expected = Vec::new();
+    for message in &session.messages {
+        serde_json::to_writer(&mut expected, message)?;
+        expected.push(b'\n');
+    }
+    let (_, rows) = encode_session(&mut session)?;
+    assert_eq!(rows, expected);
+    // These plain strings should fit the text estimate plus the usual envelope.
+    assert!(rows.capacity() <= rows.len() + session.messages.len() * 256);
+    Ok(())
+}
+
+#[test]
+fn history_rows_reserve_space_for_parts_and_tool_arguments() -> io::Result<()> {
+    use bamboo_domain::{ImageUrlRef, MessagePart, ToolCall};
+
+    let text = "x".repeat(16 * 1024);
+    let part = MessagePart::Text { text: text.clone() };
+    let image = MessagePart::ImageUrl {
+        image_url: ImageUrlRef {
+            url: format!("data:image/png;base64,{text}"),
+            detail: None,
+        },
+    };
+    let call =
+        |id| ToolCall::function(id, "Write", serde_json::json!({"content":text}).to_string());
+    for message in [
+        Message::user_with_parts("summary", vec![part]),
+        Message::user_with_parts("summary", vec![image]),
+        Message::assistant("", Some(vec![call("a"), call("b")])),
+    ] {
+        let mut session = Session::new("large-rows", "model");
+        let mut expected = Vec::new();
+        // With a power-of-two row count, repeated doubling can happen to fit.
+        for _ in 0..13 {
+            session.add_message(message.clone());
+            serde_json::to_writer(&mut expected, &message)?;
+            expected.push(b'\n');
+        }
+        let (_, rows) = encode_session(&mut session)?;
+        assert_eq!(rows, expected);
+        assert!(
+            rows.capacity() <= rows.len() + session.messages.len() * 512,
+            "used {} of {} bytes",
+            rows.len(),
+            rows.capacity()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_rows_retained_after_excess_reservation() -> io::Result<()> {
+    let mut session = Session::new("rows", "model");
+    session.add_message(Message::user("a\"b\n".repeat(32 * 1024)));
+    let (_, rows) = encode_session(&mut session)?;
+    let budget = rows.len();
+    let mut inflated = Vec::with_capacity(budget + 1);
+    inflated.extend_from_slice(&rows);
+    let retained = rows_for_cache(inflated, budget).expect("encoded rows fit the budget");
+    assert_eq!(retained, rows);
+    assert_eq!(retained.capacity(), budget);
+    assert!(rows_for_cache(retained, budget - 1).is_none());
+    Ok(())
+}
+
+#[test]
+fn ordinary_row_allocations_keep_their_capacity() {
+    let mut rows = Vec::with_capacity(128 * 1024);
+    rows.resize(96 * 1024, b'x');
+    let capacity = rows.capacity();
+    let retained = rows_for_cache(rows, capacity).unwrap();
+    assert_eq!(retained.capacity(), capacity);
+    assert!(rows_for_cache(vec![0; 1024], capacity).is_none());
+}
+
 fn stream(main: &Path, kind: Stream) -> PathBuf {
     let bytes = fs::read(main).unwrap();
     let (_, raw) = fields(&bytes)
@@ -21,7 +107,7 @@ async fn root_and_child_append_in_place_and_reopen_after_interrupted_tail() -> i
     for mut session in [root, child] {
         session.add_message(Message::user("中文\r\nline2"));
         store.save_session(&session).await?;
-        let main = store.session_json_path(&session.id).await?.unwrap();
+        let main = store.session_json_path(&session.id).await.unwrap();
         assert!(!fs::read_to_string(&main)?.contains("line2"));
         let log = stream(&main, Stream::Messages);
         let initial = fs::read(&log)?;
@@ -120,7 +206,7 @@ async fn active_root_read_outlives_repeated_history_replacement() -> io::Result<
     let mut root = Session::new("active-history", "model");
     root.add_message(Message::user("original"));
     store.save_session(&root).await?;
-    let main = store.session_json_path(&root.id).await?.unwrap();
+    let main = store.session_json_path(&root.id).await.unwrap();
     let mut revisions = std::collections::VecDeque::new();
     for i in 1..=4 {
         root.messages[0].content = format!("revision {i}");
@@ -217,6 +303,108 @@ fn current_read_follows_retired_logs_but_rejects_broken_commits() -> io::Result<
 }
 
 #[test]
+fn provider_rows_preserve_nested_arrays_and_original_spacing() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let snapshot = br#"{"extra":[1],"provider_transcript":{"groups" : [
+  {"items":[{"text":"] , [ \"quoted\"","value":1e0}]},
+  {"items":[[],{"after":true}]}
+ ],"later":[0]},"messages":[ {"n":1} ],"last":[]}"#;
+    durable_atomic_write_blocking(&main, snapshot, |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&main, usize::MAX)?, snapshot);
+    let physical = fs::read_to_string(stream(&main, Stream::Provider))?;
+    assert_eq!(physical.lines().count(), 2);
+    assert_eq!(
+        serde_json::from_str::<String>(physical.lines().next().unwrap())?,
+        "\n  {\"items\":[{\"text\":\"] , [ \\\"quoted\\\"\",\"value\":1e0}]}"
+    );
+    Ok(())
+}
+
+#[test]
+fn preencoded_messages_and_provider_groups_round_trip_through_inline_append() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let initial = br#"{"messages":[],"provider_transcript":{"groups":[{"a":1}]}}"#;
+    let next = br#"{"messages":[],"provider_transcript":{"groups":[{"a":1},{"b":2}]}}"#;
+    let rows = b"{\"n\":1}\n".to_vec();
+    let first = prepare_against(&main, initial, Some(rows.clone()), true, None)?;
+    let update = prepare_against(&main, next, Some(rows), true, Some(&first.main))?;
+    let expected = br#"{"messages":[{"n":1}],"provider_transcript":{"groups":[{"a":1},{"b":2}]}}"#;
+    assert_eq!(hydrate(&main, update.main.clone(), usize::MAX)?, expected);
+    assert!(update.created.is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_provider_groups_stay_inline_and_non_object_rows_are_rejected() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    for groups in ["[ ]", "null", "[]"] {
+        let snapshot = format!(r#"{{"provider_transcript":{{"groups":{groups}}}}}"#);
+        let result = prepare(&main, snapshot.as_bytes())?;
+        assert_eq!(result.main, snapshot.as_bytes());
+        assert!(result.created.is_empty());
+    }
+    for groups in ["{}", "[null]", r#"[{"first":1},[2]]"#, r#"["{}"]"#] {
+        let snapshot = format!(r#"{{"provider_transcript":{{"groups":{groups}}}}}"#);
+        assert!(prepare(&main, snapshot.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_message_rows_preserve_nested_syntax_and_outer_whitespace() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let rows = [
+        r#"
+  {"text":"你好 ] , [ \"quoted\"","items":[[],[1e0]]} "#,
+        r#"
+  {"items":[{"n":-0.0}],"unknown":true}
+ "#,
+    ];
+    let snapshot = format!(
+        r#"{{"before":[],"messages" : [{}],"after":[1],"provider_transcript":{{"groups":[{{"b":2}}]}}}}"#,
+        rows.join(",")
+    );
+    durable_atomic_write_blocking(&main, snapshot.as_bytes(), |_| Ok(()))?;
+    assert_eq!(
+        cold_main::read_blocking(&main, usize::MAX)?,
+        snapshot.as_bytes()
+    );
+    let physical = fs::read_to_string(stream(&main, Stream::Messages))?;
+    let fragments: Vec<String> = physical
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(fragments, rows);
+    Ok(())
+}
+
+#[test]
+fn only_preencoded_messages_require_a_literal_empty_array() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    for snapshot in [r#"{}"#, r#"{"messages":null}"#, r#"{"messages":[ ]}"#] {
+        let pending = prepare(&main, snapshot.as_bytes())?;
+        assert_eq!(pending.main, snapshot.as_bytes());
+        assert!(pending.created.is_empty());
+        assert!(prepare_with_rows(&main, snapshot.as_bytes(), Some(vec![])).is_err());
+    }
+    let populated = br#"{"messages":[{"n":1}]}"#;
+    assert!(prepare_with_rows(&main, populated, Some(b"{}\n".to_vec())).is_err());
+    for invalid in [
+        r#"{"messages":{}}"#,
+        r#"{"messages":[null]}"#,
+        r#"{"messages":[{},[]]}"#,
+    ] {
+        assert!(prepare(&main, invalid.as_bytes()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn both_streams_commit_together_and_rotate_on_edits() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("session.json");
@@ -309,7 +497,7 @@ async fn jsonl_root_append_bytes() -> io::Result<()> {
     for mib in [1, 10, 35] {
         session.messages = vec![Message::user("r".repeat(mib * 1024 * 1024))];
         store.save_session(&session).await?;
-        let main = store.session_json_path(&session.id).await?.unwrap();
+        let main = store.session_json_path(&session.id).await.unwrap();
         let log = stream(&main, Stream::Messages);
         let initial = fs::metadata(&log)?.len();
         session.add_message(Message::assistant("short reply", None));

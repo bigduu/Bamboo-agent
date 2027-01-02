@@ -1,6 +1,7 @@
 use bamboo_agent_core::{
     GoldConfidence, PendingQuestion, PendingQuestionSource, Session, ToolCall,
 };
+use bamboo_domain::JsonFields;
 
 use super::GOLD_AUTO_ANSWER_TOOL_NAME;
 
@@ -43,8 +44,7 @@ pub(crate) fn session_is_awaiting_clarification(session: &Session) -> bool {
         .agent_runtime_state
         .as_ref()
         .and_then(|state| state.suspension.as_ref())
-        .map(|suspension| suspension.reason.as_str() == "awaiting_clarification")
-        .unwrap_or(false)
+        .is_some_and(|suspension| suspension.reason.as_str() == "awaiting_clarification")
 }
 
 pub(crate) fn normalized_pending_tool_name(tool_name: &str) -> String {
@@ -80,22 +80,17 @@ pub(crate) fn parse_gold_auto_answer_decision(
             continue;
         };
 
-        let apply = args
-            .get("apply")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
+        let apply = args.bool_field("apply").unwrap_or(false);
         let answer = args
-            .get("answer")
-            .and_then(|value| value.as_str())
+            .str_field("answer")
             .and_then(bamboo_domain::trim_nonempty_owned);
-        let confidence = match args.get("confidence").and_then(|value| value.as_str()) {
+        let confidence = match args.str_field("confidence") {
             Some("high") => GoldConfidence::High,
             Some("medium") => GoldConfidence::Medium,
             _ => GoldConfidence::Low,
         };
         let reasoning = args
-            .get("reasoning")
-            .and_then(|value| value.as_str())
+            .str_field("reasoning")
             .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or("Gold auto-answer produced no reasoning")
             .to_string();

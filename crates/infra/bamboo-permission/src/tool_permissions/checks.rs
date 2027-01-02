@@ -1,49 +1,46 @@
 use super::*;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
+use PermissionError::InvalidArguments;
 
 type CheckResult = Result<Option<Vec<PermissionContext>>, PermissionError>;
 
 pub(super) fn requested_access(args: &Value) -> CheckResult {
     let reason = required_string_arg(args, "reason")?.trim();
     if reason.is_empty() {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "Missing or invalid 'reason' parameter".to_string(),
         ));
     }
     let permissions = args
-        .get("permissions")
-        .and_then(Value::as_array)
+        .array_field("permissions")
         .filter(|permissions| !permissions.is_empty())
-        .ok_or_else(|| {
-            PermissionError::InvalidArguments("Missing or invalid 'permissions' array".to_string())
-        })?;
+        .ok_or_else(|| InvalidArguments("Missing or invalid 'permissions' array".to_string()))?;
     if permissions.len() > MAX_PROACTIVE_PERMISSION_BATCH {
-        return Err(PermissionError::InvalidArguments(format!(
+        return Err(InvalidArguments(format!(
             "'permissions' array cannot contain more than {MAX_PROACTIVE_PERMISSION_BATCH} items"
         )));
     }
     let mut contexts = Vec::with_capacity(permissions.len());
     for (index, permission) in permissions.iter().enumerate() {
         let permission_type = permission
-            .get("type")
-            .and_then(Value::as_str)
+            .str_field("type")
             .and_then(parse_requested_permission_type)
             .ok_or_else(|| {
-                PermissionError::InvalidArguments(format!(
+                InvalidArguments(format!(
                     "permissions[{index}] has an invalid permission type"
                 ))
             })?;
         let resource = permission
-            .get("resource")
-            .and_then(Value::as_str)
+            .str_field("resource")
             .and_then(bamboo_domain::trim_nonempty)
             .ok_or_else(|| {
-                PermissionError::InvalidArguments(format!(
+                InvalidArguments(format!(
                     "permissions[{index}] is missing a non-empty resource"
                 ))
             })?;
         let description = permission
-            .get("description")
-            .and_then(Value::as_str)
+            .str_field("description")
             .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or_else(|| permission_type.description());
         contexts.push(PermissionContext::new(
@@ -55,14 +52,12 @@ pub(super) fn requested_access(args: &Value) -> CheckResult {
     Ok(Some(contexts))
 }
 
-pub(super) fn shell(tool_name: &str, args: &Value) -> CheckResult {
+pub(super) fn shell(tool_name: &str, args: &Value) -> Result<PermissionContext, PermissionError> {
     let command = shell_command(tool_name, args)
-        .ok_or_else(|| {
-            PermissionError::InvalidArguments("Missing or invalid shell command parameter".into())
-        })?
+        .ok_or_else(|| InvalidArguments("Missing or invalid shell command parameter".into()))?
         .trim();
     if command.is_empty() {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "Missing or invalid 'command' parameter".to_string(),
         ));
     }
@@ -104,11 +99,11 @@ pub(super) fn shell(tool_name: &str, args: &Value) -> CheckResult {
         description = format!("{} (note: {})", description, security.summary());
     }
 
-    Ok(Some(vec![PermissionContext::new(
+    Ok(PermissionContext::new(
         permission_type,
         command,
         description,
-    )]))
+    ))
 }
 
 pub(super) fn memory(tool_name: &str, args: &Value) -> CheckResult {
@@ -147,8 +142,7 @@ pub(super) fn memory(tool_name: &str, args: &Value) -> CheckResult {
         ]
     };
     let scope = args
-        .get("scope")
-        .and_then(Value::as_str)
+        .str_field("scope")
         .map(str::trim)
         .map(str::to_ascii_lowercase);
     let scoped_durable_contexts = || match scope.as_deref() {
@@ -170,10 +164,7 @@ pub(super) fn memory(tool_name: &str, args: &Value) -> CheckResult {
         "merge" | "split" | "consolidate" => Some(ambiguous_durable_contexts()),
         "purge"
             if scope.as_deref() != Some("section")
-                && args
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.trim().is_empty()) =>
+                && args.str_field("id").is_some_and(|id| !id.trim().is_empty()) =>
         {
             Some(ambiguous_durable_contexts())
         }
@@ -183,42 +174,38 @@ pub(super) fn memory(tool_name: &str, args: &Value) -> CheckResult {
     Ok(write_contexts)
 }
 
-pub(super) fn browser_eval(args: &Value) -> CheckResult {
+pub(super) fn browser_eval(args: &Value) -> Result<PermissionContext, PermissionError> {
     if args.get("session_id").is_some() || args.get("instance").is_some() {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "browser_eval is bound to the current chat workbench".into(),
         ));
     }
     let code = required_string_arg(args, "code")?;
     if code.trim().is_empty() || code.len() > 8 * 1024 {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "browser_eval code must be nonempty and at most 8 KiB".into(),
         ));
     }
     let epoch = args
-        .get("expected_epoch")
-        .and_then(Value::as_u64)
+        .u64_field("expected_epoch")
         .filter(|epoch| *epoch < ISOLATED_BROWSER_EPOCH)
-        .ok_or_else(|| {
-            PermissionError::InvalidArguments("browser_eval requires a safe expected_epoch".into())
-        })?;
+        .ok_or_else(|| InvalidArguments("browser_eval requires a safe expected_epoch".into()))?;
     let expected_url = required_string_arg(args, "expected_url")?;
     if expected_url.len() > 8 * 1024 {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "browser_eval expected_url exceeds 8 KiB".into(),
         ));
     }
     let display_origin = if expected_url == "about:blank" {
         "about:blank".to_string()
     } else {
-        let parsed = url::Url::parse(expected_url).map_err(|error| {
-            PermissionError::InvalidArguments(format!("invalid browser_eval URL: {error}"))
-        })?;
+        let parsed = url::Url::parse(expected_url)
+            .map_err_context("invalid browser_eval URL", InvalidArguments)?;
         if !matches!(parsed.scheme(), "http" | "https")
             || !parsed.username().is_empty()
             || parsed.password().is_some()
         {
-            return Err(PermissionError::InvalidArguments(
+            return Err(InvalidArguments(
                 "browser_eval requires an http(s) URL without credentials or about:blank".into(),
             ));
         }
@@ -230,98 +217,76 @@ pub(super) fn browser_eval(args: &Value) -> CheckResult {
     let fingerprint_input =
         serde_json::to_string(&(expected_url, code)).expect("two strings always serialize as JSON");
     let fingerprint = browser_persistent_fingerprint("browser-eval-v1", &fingerprint_input)?;
-    Ok(Some(vec![PermissionContext::new(
+    Ok(PermissionContext::new(
         PermissionType::BrowserInteraction,
         format!("browser_eval:{epoch}:{fingerprint}"),
         format!(
             "Execute browser page JavaScript on {display_origin}. {BROWSER_PAGE_TRAFFIC_NOTICE}"
         ),
-    )]))
+    ))
 }
 
 pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
     let isolated = isolated_browser_request(args)?;
     let action = required_string_arg(args, "action")?;
     if action != "set_file_input" && args.get("data_base64").is_some() {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "browser file bytes require set_file_input".into(),
         ));
     }
-    let mut permissions = match action {
+    let mut context = match action {
         "close_isolated" if isolated => {
             let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "close_isolated requires expected_epoch".into(),
-                    )
-                })?;
-            Ok(Some(vec![PermissionContext::new(
+                .u64_field("expected_epoch")
+                .ok_or_else(|| InvalidArguments("close_isolated requires expected_epoch".into()))?;
+            PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser:{epoch}:close_isolated:instance"),
                 "Close this chat's isolated browser",
-            )]))
+            )
         }
         "navigate" => {
             let raw = required_string_arg(args, "url")?;
-            let url = url::Url::parse(raw).map_err(|error| {
-                PermissionError::InvalidArguments(format!("invalid browser URL: {error}"))
-            })?;
+            let url =
+                url::Url::parse(raw).map_err_context("invalid browser URL", InvalidArguments)?;
             if !matches!(url.scheme(), "http" | "https")
                 || !url.username().is_empty()
                 || url.password().is_some()
             {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "browser navigation requires an http(s) URL without credentials".into(),
                 ));
             }
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 PermissionType::HttpRequest,
                 url.as_str(),
                 format!(
                     "Navigate browser to {}. {BROWSER_PAGE_TRAFFIC_NOTICE}",
                     url.origin().ascii_serialization()
                 ),
-            )]))
+            )
         }
         "hover" | "drag" => {
-            let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "browser interaction requires expected_epoch from a snapshot".into(),
-                    )
-                })?;
+            let epoch = interaction_epoch(args)?;
             let (target, description) = browser_pointer_target(action, args)?;
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser:{epoch}:{action}:{target}"),
                 description,
-            )]))
+            )
         }
         "dialog_respond" => {
-            let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "browser dialog response requires expected_epoch".into(),
-                    )
-                })?;
+            let epoch = args.u64_field("expected_epoch").ok_or_else(|| {
+                InvalidArguments("browser dialog response requires expected_epoch".into())
+            })?;
             let dialog_id = required_string_arg(args, "dialog_id")?;
-            if dialog_id.len() != 24
-                || !dialog_id
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Err(PermissionError::InvalidArguments(
+            if !bamboo_domain::browser_input::valid_handle(dialog_id) {
+                return Err(InvalidArguments(
                     "browser dialog_id must be a 24-character lowercase hex ID".into(),
                 ));
             }
-            let accept = args.get("accept").and_then(Value::as_bool).ok_or_else(|| {
-                PermissionError::InvalidArguments("browser dialog response requires accept".into())
+            let accept = args.bool_field("accept").ok_or_else(|| {
+                InvalidArguments("browser dialog response requires accept".into())
             })?;
             let text = match args.get("text") {
                 None | Some(Value::Null) => None,
@@ -329,13 +294,11 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
                     value
                         .as_str()
                         .filter(|text| text.encode_utf16().count() <= 4096)
-                        .ok_or_else(|| {
-                            PermissionError::InvalidArguments("invalid browser dialog text".into())
-                        })?,
+                        .ok_or_else(|| InvalidArguments("invalid browser dialog text".into()))?,
                 ),
             };
             if !accept && text.is_some() {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "dismissed browser dialog cannot include text".into(),
                 ));
             }
@@ -344,23 +307,16 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
                 Some(text) => browser_persistent_fingerprint("dialog-response-v1", text)?,
                 None => "none".to_string(),
             };
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser:{epoch}:dialog_respond:{dialog_id}:{choice}:{text_identity}"),
                 "Answer pending browser dialog",
-            )]))
+            )
         }
         "download" => {
-            let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "browser interaction requires expected_epoch from a snapshot".into(),
-                    )
-                })?;
+            let epoch = interaction_epoch(args)?;
             let fields = args.as_object().ok_or_else(|| {
-                PermissionError::InvalidArguments(
+                InvalidArguments(
                     "browser download accepts only a CSS selector and expected_epoch".into(),
                 )
             })?;
@@ -370,17 +326,17 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
                     "action" | "instance" | "selector" | "expected_epoch"
                 )
             }) {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "browser download accepts only a CSS selector and expected_epoch".into(),
                 ));
             }
             let selector = browser_pointer_selector(args, "selector")?;
             let fingerprint = browser_persistent_fingerprint("download-selector-v1", selector)?;
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser:{epoch}:download:css:{fingerprint}"),
                 "Download from selected browser element",
-            )]))
+            )
         }
         "set_file_input" => {
             validate_browser_file_input(args)?;
@@ -393,45 +349,44 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
             ]);
             let fingerprint =
                 browser_persistent_fingerprint("file-input-v1", &identity.to_string())?;
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser:{epoch}:set_file_input:upload:{fingerprint}"),
                 "Set one in-memory browser file input",
-            )]))
+            )
         }
         "click" | "click_at" | "fill" | "select_option" | "type" | "press" | "key" | "scroll"
         | "history" | "viewport" | "new_tab" | "activate_tab" | "close_tab" => {
-            browser_interaction(tool_name, action, args)
+            browser_interaction(tool_name, action, args)?
         }
-        "tabs" | "snapshot" | "screenshot" => Ok(None),
-        _ => Err(PermissionError::InvalidArguments(
-            "unknown browser action".into(),
-        )),
-    }?;
+        "tabs" | "snapshot" | "screenshot" => return Ok(None),
+        _ => return Err(InvalidArguments("unknown browser action".into())),
+    };
     if isolated {
-        for context in permissions.iter_mut().flatten() {
-            context
-                .operation_description
-                .insert_str(0, "Isolated browser · ");
-        }
+        context
+            .operation_description
+            .insert_str(0, "Isolated browser · ");
     }
-    Ok(permissions)
+    Ok(Some(vec![context]))
 }
 
 // Keep the outer browser handler responsible for isolation labels on every action.
-fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResult {
+fn interaction_epoch(args: &Value) -> Result<u64, PermissionError> {
+    args.u64_field("expected_epoch").ok_or_else(|| {
+        InvalidArguments("browser interaction requires expected_epoch from a snapshot".into())
+    })
+}
+
+fn browser_interaction(
+    tool_name: &str,
+    action: &str,
+    args: &Value,
+) -> Result<PermissionContext, PermissionError> {
     let focused_input = is_focused_browser_input(tool_name, args);
     // Bind remembered grants to the page generation. Navigation
     // increments the epoch, so a selector approved on one site
     // cannot silently carry authority to the next site.
-    let epoch = args
-        .get("expected_epoch")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            PermissionError::InvalidArguments(
-                "browser interaction requires expected_epoch from a snapshot".into(),
-            )
-        })?;
+    let epoch = interaction_epoch(args)?;
     let semantic = if matches!(action, "click" | "fill" | "press") {
         browser_semantic_target(args)?
     } else {
@@ -446,30 +401,27 @@ fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResu
         },
         "select_option" => {
             if args.get("target").is_some_and(|value| !value.is_null()) {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "browser select_option accepts only a CSS selector".into(),
                 ));
             }
             let selector = required_string_arg(args, "selector")?;
             if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "browser select requires a bounded CSS selector".into(),
                 ));
             }
             let values = args
-                .get("values")
-                .and_then(Value::as_array)
+                .array_field("values")
                 .filter(|values| (1..=16).contains(&values.len()))
                 .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "browser select requires 1..16 option values".into(),
-                    )
+                    InvalidArguments("browser select requires 1..16 option values".into())
                 })?;
             if values
                 .iter()
                 .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
             {
-                return Err(PermissionError::InvalidArguments(
+                return Err(InvalidArguments(
                     "browser select option values must be bounded strings".into(),
                 ));
             }
@@ -485,36 +437,28 @@ fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResu
                     .as_str()
                     .filter(|selector| !selector.trim().is_empty())
                     .ok_or_else(|| {
-                        PermissionError::InvalidArguments(
-                            "browser press selector must be nonempty".into(),
-                        )
+                        InvalidArguments("browser press selector must be nonempty".into())
                     })?
                     .to_string(),
             },
         },
-        "scroll" => args
-            .get("selector")
-            .and_then(Value::as_str)
-            .unwrap_or("page")
-            .to_string(),
+        "scroll" => args.str_field("selector").unwrap_or("page").to_string(),
         "history" => {
             let direction = required_string_arg(args, "direction")?;
             if !matches!(direction, "back" | "forward" | "reload") {
-                return Err(PermissionError::InvalidArguments(
-                    "invalid browser history direction".into(),
-                ));
+                return Err(InvalidArguments("invalid browser history direction".into()));
             }
             direction.to_string()
         }
         "viewport" => {
-            let width = args.get("width").and_then(Value::as_u64);
-            let height = args.get("height").and_then(Value::as_u64);
+            let width = args.u64_field("width");
+            let height = args.u64_field("height");
             match (width, height) {
                 (Some(width @ 320..=1200), Some(height @ 240..=1000)) => {
                     format!("{width}x{height}")
                 }
                 _ => {
-                    return Err(PermissionError::InvalidArguments(
+                    return Err(InvalidArguments(
                         "browser viewport must be within 320..1200 by 240..1000".into(),
                     ));
                 }
@@ -525,24 +469,18 @@ fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResu
                 args.get(name)
                     .and_then(Value::as_f64)
                     .filter(|value| value.is_finite() && *value >= 0.0)
-                    .ok_or_else(|| {
-                        PermissionError::InvalidArguments(format!(
-                            "browser requires nonnegative {name}"
-                        ))
-                    })
+                    .ok_or_else(|| InvalidArguments(format!("browser requires nonnegative {name}")))
             };
             let x = coordinate("x")?;
             let y = coordinate("y")?;
             let button = match args.get("button") {
                 None => "left",
-                Some(value) => value.as_str().ok_or_else(|| {
-                    PermissionError::InvalidArguments("invalid browser button".into())
-                })?,
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| InvalidArguments("invalid browser button".into()))?,
             };
             if !matches!(button, "left" | "right" | "middle") {
-                return Err(PermissionError::InvalidArguments(
-                    "invalid browser button".into(),
-                ));
+                return Err(InvalidArguments("invalid browser button".into()));
             }
             format!("{x},{y},{button}")
         }
@@ -591,11 +529,11 @@ fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResu
     } else {
         target
     };
-    Ok(Some(vec![PermissionContext::new(
+    Ok(PermissionContext::new(
         PermissionType::BrowserInteraction,
         format!("browser:{epoch}:{action}:{target}"),
         description,
-    )]))
+    ))
 }
 
 pub(super) fn subagent(args: &Value) -> CheckResult {
@@ -605,7 +543,7 @@ pub(super) fn subagent(args: &Value) -> CheckResult {
     // the tool for parent questions, replies and inspections.
     if args["intent"] == "wait" && args.get("until").is_some_and(Value::is_object) {
         let wait: bamboo_domain::ConditionWait = serde_json::from_value(args["until"].clone())
-            .map_err(|_| PermissionError::InvalidArguments("Invalid condition wait".into()))?;
+            .map_err(|_| InvalidArguments("Invalid condition wait".into()))?;
         if wait.conditions.iter().any(|c| c.kind.forge()) {
             return Ok(Some(vec![PermissionContext::new(PermissionType::HttpRequest,
                         "https://api.github.com/graphql","Observe GitHub delivery status for the current workspace origin until the wait deadline")]));
@@ -614,36 +552,29 @@ pub(super) fn subagent(args: &Value) -> CheckResult {
     let Some(action) = subagent_permission_action(args)? else {
         return Ok(None);
     };
-    match action.as_str() {
+    let (kind, description) = match action.as_str() {
         "create"
             if args.get("action").is_none()
-                && args.get("role").and_then(Value::as_str)
+                && args.str_field("role")
                     == Some(bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE) =>
         {
-            // The server binds this reserved role to a one-shot, tool-free
-            // draft publisher with its own write-scope and feature checks.
-            Ok(None)
+            return Ok(None)
         }
-        // Spawn / run / drive a child agent = independent compute + full toolset.
-        "create" | "run" | "send_message" => Ok(Some(vec![PermissionContext::new(
+        "create" | "run" | "send_message" => (
             PermissionType::ExecuteCommand,
-            format!("SubAgent {action}"),
-            format!("SubAgent {action}: spawn/run a child agent session"),
-        )])),
-        // Mutate an already-created child session.
-        "update" | "cancel" => Ok(Some(vec![PermissionContext::new(
-            PermissionType::WriteFile,
-            format!("SubAgent {action}"),
-            format!("SubAgent {action}: modify a child session"),
-        )])),
-        "delete" => Ok(Some(vec![PermissionContext::new(
-            PermissionType::DeleteOperation,
-            "SubAgent delete",
-            "SubAgent delete: remove a child session",
-        )])),
-        // Wait and read-only actions need no permission context.
-        _ => Ok(None),
-    }
+            "spawn/run a child agent session",
+        ),
+        "update" | "cancel" => (PermissionType::WriteFile, "modify a child session"),
+        "delete" => (PermissionType::DeleteOperation, "remove a child session"),
+        _ => return Ok(None),
+    };
+    let resource = format!("SubAgent {action}");
+    let description = format!("{resource}: {description}");
+    Ok(Some(vec![PermissionContext::new(
+        kind,
+        resource,
+        description,
+    )]))
 }
 
 pub(super) fn session_control(args: &Value) -> CheckResult {
@@ -659,7 +590,7 @@ pub(super) fn session_control(args: &Value) -> CheckResult {
     if action == "decide_approval" {
         let target = required_string_arg(args, "target_session_id")?;
         bamboo_domain::validate_supervisor_target_id(target)
-            .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
+            .map_err(|error| InvalidArguments(error.into()))?;
         // The native Host owns the exact timed, one-shot authority.
         // Requiring a second permission request here would delegate
         // the approval of an approval.
@@ -670,9 +601,7 @@ pub(super) fn session_control(args: &Value) -> CheckResult {
             args.get("target_ref").unwrap_or(&Value::Null),
         )
         .map_err(|_| {
-            PermissionError::InvalidArguments(
-                "session_control observe_run requires a valid target_ref".into(),
-            )
+            InvalidArguments("session_control observe_run requires a valid target_ref".into())
         })?;
         let supplied_id = args
             .get("target_session_id")
@@ -680,16 +609,16 @@ pub(super) fn session_control(args: &Value) -> CheckResult {
             .transpose()?;
         target
             .validate_root_run_target_id(supplied_id)
-            .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
+            .map_err(|error| InvalidArguments(error.into()))?;
         return Ok(None);
     }
     if matches!(action, "wait_run" | "cancel") {
         let target = required_string_arg(args, "target_session_id")?;
         bamboo_domain::validate_supervisor_target_id(target)
-            .map_err(|error| PermissionError::InvalidArguments(error.into()))?;
+            .map_err(|error| InvalidArguments(error.into()))?;
         let run = required_string_arg(args, "expected_run_id")?;
         if !bamboo_domain::valid_session_run_id(run) {
-            return Err(PermissionError::InvalidArguments(format!(
+            return Err(InvalidArguments(format!(
                 "session_control {action} requires a valid expected_run_id"
             )));
         }
@@ -706,13 +635,11 @@ pub(super) fn session_control(args: &Value) -> CheckResult {
         let request = args
             .get("request")
             .filter(|request| request.is_object())
-            .ok_or_else(|| {
-                PermissionError::InvalidArguments("session_control create requires request".into())
-            })?;
+            .ok_or_else(|| InvalidArguments("session_control create requires request".into()))?;
         return root_creation_permissions(request, "session_control create");
     }
     if action != "followup" {
-        return Err(PermissionError::InvalidArguments(
+        return Err(InvalidArguments(
             "unsupported session_control action".into(),
         ));
     }

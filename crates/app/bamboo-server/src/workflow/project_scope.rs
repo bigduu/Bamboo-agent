@@ -2,8 +2,8 @@
 use std::{path::PathBuf, sync::Arc};
 
 use bamboo_agent_core::workspace_state::WorkspaceResolver;
-use bamboo_engine::{project_context::SessionProjectIdentity, WorkflowRunError};
-use bamboo_skills::SkillStore;
+use bamboo_engine::WorkflowRunError;
+use bamboo_skills::{SessionSkillScope, SkillStore};
 
 use super::WorkflowRunAccess;
 
@@ -80,24 +80,19 @@ impl WorkflowRunAccess {
             resolved.execution_workspace,
             "workflow_durable_context",
         );
-        let store = if let Some(project_id) = resolved.project_id.as_ref() {
-            let project_home = scope.projects.paths().project_home(project_id);
-            self.skills
-                .store_for_project_workspace(
-                    project_id,
-                    &project_home,
-                    resolved.catalog_workspace.as_deref(),
-                )
-                .await
-        } else {
-            self.skills
-                .store_for_workspace(resolved.catalog_workspace.as_deref())
-                .await
-        }
-        .map_err(|_| WorkflowRunError::Preflight("workflow catalog is unavailable".to_string()))?;
+        let catalog = SessionSkillScope {
+            workspace: resolved.catalog_workspace,
+            project: resolved.project_id.map(|id| {
+                let home = scope.projects.paths().project_home(&id);
+                (id, home)
+            }),
+        };
+        let store = catalog.store(&self.skills).await.map_err(|_| {
+            WorkflowRunError::Preflight("workflow catalog is unavailable".to_string())
+        })?;
         Ok(WorkflowStartContext {
             store,
-            project_id: resolved.project_id,
+            project_id: catalog.project.map(|(id, _)| id),
             workspace_trusted: false,
             automatic_opted_in: automatic_opted_in(&session),
         })
@@ -118,22 +113,12 @@ pub(super) fn resolve_durable_workflow_scope(
     projects: &bamboo_projects::ProjectStore,
     workspace_resolver: &WorkspaceResolver,
 ) -> Result<ResolvedWorkflowScope, WorkflowRunError> {
-    let project_id =
-        match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-            session,
-        ) {
-            SessionProjectIdentity::Assigned(project_id) => Some(project_id),
-            SessionProjectIdentity::Unassigned => None,
-            SessionProjectIdentity::Invalid { .. } => {
-                return Err(WorkflowRunError::Preflight(
-                    "invalid workflow Project identity".to_string(),
-                ))
-            }
-        };
+    let project_id = bamboo_engine::project_context::ProjectContextResolver::checked_project_id(
+        session,
+        |_, _| WorkflowRunError::Preflight("invalid workflow Project identity".to_string()),
+    )?;
     let persisted_workspace = (session
-        .metadata
-        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str)
+        .raw_metadata(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
         != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
     .then(|| {
         session.workspace_path_meta().or_else(|| {

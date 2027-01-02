@@ -5,9 +5,7 @@
 //! operation before replacing this placeholder with a durable receipt.
 
 use async_trait::async_trait;
-use bamboo_agent_core::{
-    Tool, ToolClass, ToolCtx, ToolError, ToolMutability, ToolOutcome, ToolResult,
-};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolMutability, ToolOutcome};
 use serde_json::json;
 
 pub const LOOP_CONTROL_TOOL_NAME: &str = "loop_control";
@@ -33,18 +31,15 @@ impl Default for LoopControlTool {
 
 #[async_trait]
 impl Tool for LoopControlTool {
-    fn name(&self) -> &str {
-        LOOP_CONTROL_TOOL_NAME
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        LOOP_CONTROL_TOOL_NAME,
         "Read or control this session's bounded loop only when the host explicitly enabled ExecuteRequest.loop_control(config). \
          status requires only action. start requires operation_id (UUID), expected_revision, objective, max_iterations and max_total_rounds; expected_generation is optional. \
          update requires operation_id, generation (UUID), expected_revision and at least one of objective/max_iterations/max_total_rounds. stop requires operation_id, generation and expected_revision. \
          Mutations use generation/control-revision compare-and-swap and an idempotent operation_id; read status before constructing a command. Receipts are bounded to 64 operations in the current generation; retired generations are stale. \
          Host ceilings, consumed budgets and user cancellation always take priority: a command cannot grant authority, overlap execution, restore a stopped run or increase the host's finite limits. \
-         Updates may only tighten current limits without dropping below consumption. A new objective applies no earlier than the next iteration admission; only one pending objective is allowed. A pending objective needs one future iteration and at least two remaining rounds during an active iteration (its terminal answer, then the new objective), or one before the first iteration. max_total_rounds is the absolute parent-round cap for this entire activation, including rounds already consumed before start, and grants no new rounds. Start is only for work that can complete without human questions, new approvals, asynchronous child work or background shell commands; incompatible waits are refused without approval or a waiter. Unexpected detached tool execution aborts the generation with stop unconfirmed; a previously observed Running in this activation also refuses Start. Interactive work requires a later ordinary activation outside this generation. This tool alone validates a command; only a durable owner receipt confirms application. No pause, resume, cadence or other-session target is supported."
-    }
+         Updates may only tighten current limits without dropping below consumption. A new objective applies no earlier than the next iteration admission; only one pending objective is allowed. A pending objective needs one future iteration and at least two remaining rounds during an active iteration (its terminal answer, then the new objective), or one before the first iteration. max_total_rounds is the absolute parent-round cap for this entire activation, including rounds already consumed before start, and grants no new rounds. Start is only for work that can complete without human questions, new approvals, asynchronous child work or background shell commands; incompatible waits are refused without approval or a waiter. Unexpected detached tool execution aborts the generation with stop unconfirmed; a previously observed Running in this activation also refuses Start. Interactive work requires a later ordinary activation outside this generation. This tool alone validates a command; only a durable owner receipt confirms application. No pause, resume, cadence or other-session target is supported.",
+    );
 
     fn classify(&self, args: &serde_json::Value) -> ToolClass {
         match parse_loop_control_request(&args.to_string()) {
@@ -123,12 +118,11 @@ impl Tool for LoopControlTool {
             .ok_or_else(|| {
                 ToolError::execution("loop_control requires the current session context")
             })?;
-        if ctx.plan_read_only && !matches!(request, LoopControlRequest::Status) {
-            return Err(ToolError::execution(
-                "Plan mode: loop_control mutation blocked",
-            ));
-        }
-        Ok(ToolOutcome::Completed(ToolResult::text(true, json!({
+        ToolError::fail_if(
+            ctx.plan_read_only && !matches!(request, LoopControlRequest::Status),
+            "Plan mode: loop_control mutation blocked",
+        )?;
+        Ok(ToolOutcome::text_with_display(true, json!({
                 "action": request.action(),
                 "session_id": session_id,
                 "status": "validated",
@@ -136,7 +130,7 @@ impl Tool for LoopControlTool {
                 "requires_owner_apply": true,
                 "message": "loop_control command validated only; the current session runner must apply it and return a durable receipt before ToolComplete."
             })
-            .to_string()).with_display_preference("json")))
+            .to_string(), "json"))
     }
 }
 

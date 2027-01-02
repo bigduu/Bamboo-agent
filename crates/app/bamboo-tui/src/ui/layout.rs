@@ -1,3 +1,4 @@
+use crate::text::styled_line;
 use std::cell::RefCell;
 
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
@@ -7,12 +8,14 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use crate::api::types::{PermissionDecisionKind, ReasoningEffort, ScheduleClockKind};
+use crate::api::types::{
+    CatalogModelCapabilities, PermissionDecisionKind, ReasoningEffort, ScheduleClockKind,
+};
 use crate::app::{
     ActiveQuestion, ActiveQuestionKind, ActivityKind, App, CommandPaletteEntry,
-    CommandPaletteHitbox, CommandPaletteTrigger, ConnectionStatus, ModelPickerHitbox,
-    ModelPickerHitboxKind, NoticeLevel, PermissionStage, QuestionOptionHitbox, RunPhase,
-    ScheduleCadenceEdit, ScheduleCadenceKind, SessionActivityStatus, SessionPickerMode, Tab,
+    CommandPaletteHitbox, CommandPaletteTrigger, ConnectionStatus, ModelPicker,
+    ModelPickerHitboxKind, NoticeLevel, PermissionStage, RowHitbox, RunPhase, ScheduleCadenceEdit,
+    ScheduleCadenceKind, SessionActivityStatus, SessionChange, SessionEditState, Tab,
 };
 use crate::keymap::{ActionContext, ActionId};
 use crate::schedule_form::{parse_schedule_once_at, ScheduleField, ScheduleTriggerKind};
@@ -109,7 +112,7 @@ pub fn render_session_strip(f: &mut Frame, area: Rect, app: &App) {
         let marker = if activity.active { "◆" } else { "" };
         let item = format!(
             " {marker}{} {}{unread}",
-            short_session_id(&activity.session_id),
+            crate::app::short_session_id(&activity.session_id),
             activity.status.glyph(),
         );
         if used + item.chars().count() > area.width as usize {
@@ -133,20 +136,13 @@ pub fn render_session_strip(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn short_session_id(session_id: &str) -> String {
-    session_id
-        .strip_prefix("@local:")
-        .map(|id| format!("draft:{id}"))
-        .unwrap_or_else(|| session_id.chars().take(8).collect())
-}
-
 pub fn render_terminal_too_small(f: &mut Frame, app: &App) {
     let area = f.area();
     let lines = vec![
-        Line::from(Span::styled(
+        styled_line(
             "Terminal too small",
             Style::default().add_modifier(Modifier::BOLD),
-        )),
+        ),
         Line::raw(format!(
             "Current: {}x{} · minimum: {}x{}",
             area.width,
@@ -174,6 +170,22 @@ pub fn render_terminal_too_small(f: &mut Frame, app: &App) {
             .wrap(Wrap { trim: false }),
         popup,
     );
+}
+
+fn connection_badge(connection: ConnectionStatus) -> (String, Style) {
+    let color = match connection {
+        ConnectionStatus::Online => colors::success(),
+        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => colors::warning(),
+        ConnectionStatus::Unknown | ConnectionStatus::Offline => colors::error(),
+    };
+    (
+        format!(
+            "{} {}",
+            connection.glyph(),
+            connection.label().to_uppercase()
+        ),
+        Style::default().fg(color),
+    )
 }
 
 pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
@@ -206,9 +218,7 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
     // session context. Legacy/manual states (including older tests and servers)
     // retain the previous streaming/question fallback until the reducer has
     // observed a generation.
-    let typed_run = app.chat.run_status.generation > 0
-        || app.chat.run_status.phase != RunPhase::Idle
-        || app.chat.run_status.run_id.is_some();
+    let typed_run = app.chat.run_status.has_typed_run();
     if typed_run {
         let phase = app.active_run_phase();
         let run_id = app
@@ -243,24 +253,7 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
 
         // Keep the connection and other critical badges ahead of verbose
         // activity so they survive compact clipping.
-        let connection = app.active_connection_status();
-        let connection_style = match connection {
-            ConnectionStatus::Online => Style::default().fg(colors::success()),
-            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {
-                Style::default().fg(colors::warning())
-            }
-            ConnectionStatus::Unknown | ConnectionStatus::Offline => {
-                Style::default().fg(colors::error())
-            }
-        };
-        items.push((
-            format!(
-                "{} {}",
-                connection.glyph(),
-                connection.label().to_uppercase()
-            ),
-            connection_style,
-        ));
+        items.push(connection_badge(app.active_connection_status()));
 
         if app.chat.plan_mode || app.chat.run_status.plan.active {
             items.push(("PLAN".to_string(), theme::bold(colors::warning())));
@@ -366,24 +359,7 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
     }
 
     if !typed_run {
-        let connection = app.active_connection_status();
-        let connection_style = match connection {
-            ConnectionStatus::Online => Style::default().fg(colors::success()),
-            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => {
-                Style::default().fg(colors::warning())
-            }
-            ConnectionStatus::Unknown | ConnectionStatus::Offline => {
-                Style::default().fg(colors::error())
-            }
-        };
-        items.push((
-            format!(
-                "{} {}",
-                connection.glyph(),
-                connection.label().to_uppercase()
-            ),
-            connection_style,
-        ));
+        items.push(connection_badge(app.active_connection_status()));
     }
 
     if !app.status_message.is_empty() {
@@ -394,12 +370,10 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
     }
 
     if !app.chat.model.is_empty() {
-        let model = app
-            .chat
-            .provider
-            .as_deref()
-            .map(|provider| format!("{provider}/{}", app.chat.model))
-            .unwrap_or_else(|| app.chat.model.clone());
+        let model = app.chat.provider.as_deref().map_or_else(
+            || app.chat.model.clone(),
+            |provider| format!("{provider}/{}", app.chat.model),
+        );
         items.push((
             format!("model {model}"),
             Style::default().fg(colors::inactive()),
@@ -559,50 +533,10 @@ pub fn render_help(f: &mut Frame, app: &App) {
         }
     }
 
-    let height = screen.height.min(26);
-    // The popup, not the terminal, is the limiting viewport. Reserve its two
-    // border rows plus header/footer and both possible overflow indicators so
-    // the close/scroll actions can never be pushed out on a tall narrow PTY.
-    let inner_height = height.saturating_sub(2) as usize;
-    let viewport = inner_height.saturating_sub(4).max(1);
-    let max_scroll = entries.len().saturating_sub(viewport);
-    let max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
-    app.help_max_scroll.set(max_scroll);
-    let start = app.help_scroll.min(max_scroll) as usize;
-    let end = (start + viewport).min(entries.len());
-    let mut lines = vec![Line::from(Span::styled(
-        format!(
-            " Keybindings · rows {}-{} of {}",
-            if entries.is_empty() { 0 } else { start + 1 },
-            end,
-            entries.len()
-        ),
-        theme::bold(colors::brand()),
-    ))];
-    if start > 0 {
-        lines.push(Line::raw(format!("  ↑ {start} earlier")));
-    }
-    lines.extend(
-        entries[start..end]
-            .iter()
-            .map(|line| Line::raw(clip_cells(line, content_width))),
-    );
-    if end < entries.len() {
-        lines.push(Line::raw(format!("  ↓ {} later", entries.len() - end)));
-    }
-    lines.push(Line::raw(format!(
-        "  {}/{} · {}/{} · {} close",
-        app.key_hint(ActionContext::Help, ActionId::NavigateUp),
-        app.key_hint(ActionContext::Help, ActionId::NavigateDown),
-        app.key_hint(ActionContext::Help, ActionId::PageUp),
-        app.key_hint(ActionContext::Help, ActionId::PageDown),
-        app.key_hint(ActionContext::Help, ActionId::Cancel),
-    )));
-
-    let area = centered_rect(94, height, screen);
-    f.render_widget(Clear, area);
-    let help = Paragraph::new(lines).block(theme::bordered(colors::brand()));
-    f.render_widget(help, area);
+    let rows = entries
+        .iter()
+        .map(|line| Line::raw(clip_cells(line, content_width)));
+    render_scroll_panel(f, app, ScrollPanel::Help, rows);
 }
 
 /// Notification-log overlay (`Ctrl+L`): recent status messages newest-first,
@@ -612,36 +546,35 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
     let screen = f.area();
     let popup_width = ((screen.width as u32 * 94 / 100) as u16).max(1);
     let content_width = popup_width.saturating_sub(4) as usize;
-    let has_typed_run = app.chat.run_status.generation > 0
-        || app.chat.run_status.phase != RunPhase::Idle
-        || app.chat.run_status.run_id.is_some();
+    let has_typed_run = app.chat.run_status.has_typed_run();
     let structured_activity = has_typed_run
         || app
             .notifications
             .iter()
             .any(|entry| entry.kind != ActivityKind::Notice);
     let mut entries: Vec<Line> = Vec::new();
+    let push_wrapped = |entries: &mut Vec<Line>, prefix: String, value: &str, color| {
+        let width = display_width(&prefix);
+        let mut lines =
+            crate::text::wrapped_lines(value, content_width.saturating_sub(width).max(1))
+                .into_iter();
+        entries.push(Line::from(vec![
+            Span::styled(prefix, colors::subtle()),
+            Span::styled(lines.next().unwrap_or_default(), color),
+        ]));
+        entries.extend(lines.map(|line| {
+            Line::from(vec![
+                Span::raw(" ".repeat(width)),
+                Span::styled(line, color),
+            ])
+        }));
+    };
     {
         let mut push_full_value = |label: &str, value: &str, color| {
-            if value.is_empty() {
-                return;
+            if !value.is_empty() {
+                push_wrapped(&mut entries, format!("  {label}: "), value, color);
             }
-            let prefix = format!("  {label}: ");
-            let continuation = " ".repeat(display_width(&prefix));
-            let text_width = content_width.saturating_sub(display_width(&prefix)).max(1);
-            let wrapped = crate::text::wrapped_lines(value, text_width);
-            entries.push(Line::from(vec![
-                Span::styled(prefix, colors::subtle()),
-                Span::styled(wrapped.first().cloned().unwrap_or_default(), color),
-            ]));
-            entries.extend(wrapped.into_iter().skip(1).map(|line| {
-                Line::from(vec![
-                    Span::raw(continuation.clone()),
-                    Span::styled(line, color),
-                ])
-            }));
         };
-
         push_full_value(
             "session",
             app.chat.session_id.as_deref().unwrap_or(""),
@@ -691,15 +624,11 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
             if let Some(reason) = app.chat.run_status.terminal_reason.as_deref() {
                 push_full_value("terminal reason", reason, colors::error());
             }
-            if let Some(tool) = app
-                .chat
-                .run_status
-                .current_tool()
-                .or_else(|| app.chat.run_status.tools.back())
-            {
+            let current = app.chat.run_status.current_tool();
+            if let Some(tool) = current.or_else(|| app.chat.run_status.tools.back()) {
                 push_full_value("tool id", &tool.id, colors::inactive());
                 push_full_value(
-                    if app.chat.run_status.current_tool().is_some() {
+                    if current.is_some() {
                         "current tool"
                     } else {
                         "last tool"
@@ -785,10 +714,10 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
             push_full_value("selected session title", &session.title, colors::inactive());
             push_full_value("selected session model", &session.model, colors::inactive());
         }
-        if let Some(model) = app
+        if let Some((picker, model)) = app
             .model_picker
             .as_ref()
-            .and_then(|picker| picker.selected_model())
+            .and_then(|p| Some((p, p.selected_model()?)))
         {
             push_full_value(
                 "selected model name",
@@ -815,26 +744,23 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
                     model
                         .capabilities
                         .supports_streaming
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
+                        .map_or_else(|| "unknown".to_string(), |value| value.to_string())
                 ),
                 colors::inactive(),
             );
-            if let Some(picker) = app.model_picker.as_ref() {
-                push_full_value(
-                    "selected reasoning draft",
-                    &format!(
-                        "{} ({})",
-                        picker.reasoning_label(),
-                        if picker.reasoning_effort.is_some() {
-                            "session override"
-                        } else {
-                            "provider default"
-                        }
-                    ),
-                    colors::inactive(),
-                );
-            }
+            push_full_value(
+                "selected reasoning draft",
+                &format!(
+                    "{} ({})",
+                    picker.reasoning_label(),
+                    if picker.reasoning_effort.is_some() {
+                        "session override"
+                    } else {
+                        "provider default"
+                    }
+                ),
+                colors::inactive(),
+            );
         }
         let current_error = match app.tab {
             Tab::Chat => None,
@@ -844,60 +770,32 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
             Tab::Skills => app.skills.error.as_deref(),
             Tab::Config => app.config.error.as_deref(),
         };
-        if let Some(error) = current_error {
-            push_full_value("view error", error, colors::error());
+        let mut show_error = |label: &str, error: Option<&str>| {
+            if let Some(error) = error {
+                push_full_value(label, error, colors::error());
+            }
+        };
+        show_error("view error", current_error);
+        if let Some(question) = &app.pending_question {
+            show_error("question error", question.error.as_deref());
         }
-        if let Some(error) = app
-            .pending_question
-            .as_ref()
-            .and_then(|question| question.error.as_deref())
-        {
-            push_full_value("question error", error, colors::error());
-        }
-        if let Some(error) = app
-            .model_picker
-            .as_ref()
-            .and_then(|picker| picker.error.as_deref())
-        {
-            push_full_value("model error", error, colors::error());
-        }
-        if let Some(error) = app
-            .session_picker
-            .as_ref()
-            .and_then(|picker| picker.error.as_deref())
-        {
-            push_full_value("session error", error, colors::error());
+        if let Some(picker) = &app.model_picker {
+            show_error("model error", picker.error.as_deref());
         }
         if let Some(picker) = &app.session_picker {
-            let mutation_error = match &picker.mode {
-                SessionPickerMode::Rename { error, .. }
-                | SessionPickerMode::Pinning { error, .. } => error.as_deref(),
-                SessionPickerMode::Browse => None,
-            };
-            if let Some(error) = mutation_error {
-                push_full_value("session mutation error", error, colors::error());
+            show_error("session error", picker.error.as_deref());
+            if let Some(edit) = &picker.edit {
+                show_error("session mutation error", edit.state.error());
             }
         }
-        if let Some(error) = app
-            .command_palette
-            .as_ref()
-            .and_then(|palette| palette.error.as_deref())
-        {
-            push_full_value("command error", error, colors::error());
+        if let Some(palette) = &app.command_palette {
+            show_error("command error", palette.error.as_deref());
         }
-        if let Some(error) = app
-            .config_editor
-            .as_ref()
-            .and_then(|editor| editor.error.as_deref())
-        {
-            push_full_value("editor error", error, colors::error());
+        if let Some(editor) = &app.config_editor {
+            show_error("editor error", editor.error.as_deref());
         }
-        if let Some(error) = app
-            .schedule_form
-            .as_ref()
-            .and_then(|form| form.error.as_deref())
-        {
-            push_full_value("form error", error, colors::error());
+        if let Some(form) = &app.schedule_form {
+            show_error("form error", form.error.as_deref());
         }
     }
 
@@ -908,15 +806,10 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
         entries.push(Line::raw("  (nothing yet)"));
     } else {
         let push_entry = |entries: &mut Vec<Line>, n: &crate::app::Notification| {
-            let (tag, color) = match n.level {
-                NoticeLevel::Info => ("info", colors::inactive()),
-                NoticeLevel::Warn => ("warn", colors::warning()),
-                NoticeLevel::Error => ("err ", colors::error()),
-            };
-            let marker = match n.level {
-                NoticeLevel::Info => "i",
-                NoticeLevel::Warn => "!",
-                NoticeLevel::Error => "x",
+            let (tag, marker, color) = match n.level {
+                NoticeLevel::Info => ("info", "i", colors::inactive()),
+                NoticeLevel::Warn => ("warn", "!", colors::warning()),
+                NoticeLevel::Error => ("err ", "x", colors::error()),
             };
             let prefix = if structured_activity {
                 format!(
@@ -929,64 +822,35 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
                 // when no typed activity exists (including its golden tests).
                 format!("  {} {marker} {tag}  ", n.at.format("%H:%M:%S"))
             };
-            let continuation = " ".repeat(display_width(&prefix));
-            let text_width = content_width.saturating_sub(display_width(&prefix)).max(1);
-            let wrapped = crate::text::wrapped_lines(&n.text, text_width);
-            entries.push(Line::from(vec![
-                Span::styled(prefix, colors::subtle()),
-                Span::styled(wrapped.first().cloned().unwrap_or_default(), color),
-            ]));
-            entries.extend(wrapped.into_iter().skip(1).map(|line| {
-                Line::from(vec![
-                    Span::raw(continuation.clone()),
-                    Span::styled(line, color),
-                ])
-            }));
+            push_wrapped(entries, prefix, &n.text, color);
         };
-
         if structured_activity {
-            let mut groups: Vec<(
-                Option<String>,
-                Option<String>,
-                Vec<&crate::app::Notification>,
-            )> = Vec::new();
+            // Retain first-seen order, including distinct missing and empty identifiers.
+            let mut groups: Vec<(_, Vec<_>)> = Vec::new();
             for notification in app.notifications.iter().rev() {
-                let key = (&notification.session_id, &notification.run_id);
-                if let Some((_, _, group)) = groups.iter_mut().find(|(session, run, _)| {
-                    session.as_ref() == key.0.as_ref() && run.as_ref() == key.1.as_ref()
-                }) {
+                let key = (
+                    notification.session_id.as_deref(),
+                    notification.run_id.as_deref(),
+                );
+                if let Some((_, group)) = groups.iter_mut().find(|(ids, _)| *ids == key) {
                     group.push(notification);
                 } else {
-                    groups.push((
-                        notification.session_id.clone(),
-                        notification.run_id.clone(),
-                        vec![notification],
-                    ));
+                    groups.push((key, vec![notification]));
                 }
             }
-            for (group_index, (session_id, run_id, group)) in groups.into_iter().enumerate() {
+
+            for (group_index, ((session_id, run_id), group)) in groups.into_iter().enumerate() {
                 if group_index > 0 {
                     entries.push(Line::raw(""));
                 }
-                let session = session_id
-                    .as_deref()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "system".to_string());
-                let run = run_id
-                    .as_deref()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "pending".to_string());
+                let session = session_id.unwrap_or("system");
+                let run = run_id.unwrap_or("pending");
                 let header = format!("session {session} · run {run}");
                 let header_width = content_width.saturating_sub(2).max(1);
                 entries.extend(
                     crate::text::wrapped_lines(&header, header_width)
                         .into_iter()
-                        .map(|line| {
-                            Line::from(Span::styled(
-                                format!("  {line}"),
-                                theme::bold(colors::brand()),
-                            ))
-                        }),
+                        .map(|line| styled_line(format!("  {line}"), theme::bold(colors::brand()))),
                 );
                 for notification in group {
                     push_entry(&mut entries, notification);
@@ -999,62 +863,91 @@ pub fn render_notifications(f: &mut Frame, app: &App) {
         }
     }
 
-    let height = screen.height.min(32);
-    let inner_height = height.saturating_sub(2) as usize;
-    // Header, fixed action footer and both optional overflow indicators.
-    let viewport_rows = inner_height.saturating_sub(4).max(1);
-    let max_scroll = entries.len().saturating_sub(viewport_rows);
-    let max_scroll = u16::try_from(max_scroll).unwrap_or(u16::MAX);
-    app.notification_max_scroll.set(max_scroll);
-    let start = app.notification_scroll.min(max_scroll) as usize;
-    let end = (start + viewport_rows).min(entries.len());
-    let mut lines = vec![Line::from(Span::styled(
-        format!(
-            " {} · rows {}-{} of {}",
-            if structured_activity {
-                "Activity center"
-            } else {
-                "Notifications"
-            },
-            if entries.is_empty() { 0 } else { start + 1 },
-            end,
-            entries.len()
-        ),
-        theme::bold(colors::brand()),
-    ))];
-    if start > 0 {
-        lines.push(Line::raw(format!("  ↑ {start} newer lines")));
-    }
-    lines.extend(entries[start..end].iter().cloned());
-    if end < entries.len() {
-        lines.push(Line::raw(format!(
-            "  ↓ {} older lines",
-            entries.len() - end
-        )));
-    }
-    lines.push(Line::raw(format!(
-        "  {}/{} · {}/{} · {} jump to latest session · {} close",
-        app.key_hint(ActionContext::Notifications, ActionId::NavigateUp),
-        app.key_hint(ActionContext::Notifications, ActionId::NavigateDown),
-        app.key_hint(ActionContext::Notifications, ActionId::PageUp),
-        app.key_hint(ActionContext::Notifications, ActionId::PageDown),
-        app.key_hint(ActionContext::Notifications, ActionId::Activate),
-        app.key_hint(ActionContext::Notifications, ActionId::Cancel),
-    )));
+    let panel = if structured_activity {
+        ScrollPanel::Activity
+    } else {
+        ScrollPanel::Notifications
+    };
+    render_scroll_panel(f, app, panel, entries.into_iter());
+}
 
+enum ScrollPanel {
+    Help,
+    Notifications,
+    Activity,
+}
+
+fn render_scroll_panel<'a>(
+    f: &mut Frame,
+    app: &App,
+    panel: ScrollPanel,
+    entries: impl ExactSizeIterator<Item = Line<'a>>,
+) {
+    let (heading, title) = match panel {
+        ScrollPanel::Help => ("Keybindings", None),
+        ScrollPanel::Notifications => ("Notifications", Some(" Log ")),
+        ScrollPanel::Activity => ("Activity center", Some(" Activity ")),
+    };
+    let log = !matches!(panel, ScrollPanel::Help);
+    let (offset, limit, context) = if log {
+        (
+            app.notification_scroll,
+            &app.notification_max_scroll,
+            ActionContext::Notifications,
+        )
+    } else {
+        (app.help_scroll, &app.help_max_scroll, ActionContext::Help)
+    };
+    let screen = f.area();
+    let height = screen.height.min(if log { 32 } else { 26 });
+    // Reserve two borders, the header, the footer and both overflow indicators
+    // even on a tall, narrow terminal where the popup height is capped.
+    let viewport = usize::from(height.saturating_sub(6).max(1));
+    let total = entries.len();
+    let max_scroll = u16::try_from(total.saturating_sub(viewport)).unwrap_or(u16::MAX);
+    limit.set(max_scroll);
+    let start = usize::from(offset.min(max_scroll));
+    let end = (start + viewport).min(total);
+    let first = if total == 0 { 0 } else { start + 1 };
+    let mut lines = vec![styled_line(
+        format!(" {heading} · rows {first}-{end} of {total}"),
+        theme::bold(colors::brand()),
+    )];
+    if start > 0 {
+        let label = if log { "newer lines" } else { "earlier" };
+        lines.push(Line::raw(format!("  ↑ {start} {label}")));
+    }
+    lines.extend(entries.skip(start).take(viewport));
+    if end < total {
+        let label = if log { "older lines" } else { "later" };
+        lines.push(Line::raw(format!("  ↓ {} {label}", total - end)));
+    }
+    let key = |id| app.key_hint(context, id);
+    let jump = if log {
+        format!("{} jump to latest session · ", key(ActionId::Activate))
+    } else {
+        String::new()
+    };
+    lines.push(Line::raw(format!(
+        "  {}/{} · {}/{} · {jump}{} close",
+        key(ActionId::NavigateUp),
+        key(ActionId::NavigateDown),
+        key(ActionId::PageUp),
+        key(ActionId::PageDown),
+        key(ActionId::Cancel)
+    )));
     let area = centered_rect(94, height, screen);
     f.render_widget(Clear, area);
-    let block = theme::bordered(colors::brand()).title(if structured_activity {
-        " Activity "
+    let block = theme::bordered(colors::brand());
+    let paragraph = Paragraph::new(lines);
+    let widget = if let Some(title) = title {
+        paragraph
+            .block(block.title(title))
+            .wrap(Wrap { trim: false })
     } else {
-        " Log "
-    });
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+        paragraph.block(block)
+    };
+    f.render_widget(widget, area);
 }
 
 /// Startup-only y/n prompt offered when the initial health check fails
@@ -1071,10 +964,10 @@ pub fn render_serve_offer(f: &mut Frame, app: &App) {
     let popup_width = ((f.area().width as u32 * 90 / 100) as u16).max(1);
     let value_width = popup_width.saturating_sub(6) as usize;
     let lines = vec![
-        Line::from(Span::styled(
+        styled_line(
             " Local server not reachable",
             theme::bold(colors::warning()),
-        )),
+        ),
         Line::raw(""),
         Line::raw(format!(
             "  {}",
@@ -1112,18 +1005,15 @@ pub fn render_serve_offer(f: &mut Frame, app: &App) {
 /// Footer line shown in the question modal while the answer POST is in
 /// flight, replacing the interactive key hints (input is disabled — see
 /// `ActiveQuestion::submitting`).
-fn submitting_hint() -> Line<'static> {
-    Line::from(Span::styled(
-        "  Submitting answer\u{2026}",
-        colors::warning(),
-    ))
-}
-
-fn identity_syncing_hint() -> Line<'static> {
-    Line::from(Span::styled(
-        "  Synchronizing exact question identity\u{2026}",
-        colors::warning(),
-    ))
+fn pending_answer_hint(q: &ActiveQuestion) -> Option<Line<'static>> {
+    let text = if q.identity_syncing {
+        "  Synchronizing exact question identity\u{2026}"
+    } else if q.submitting {
+        "  Submitting answer\u{2026}"
+    } else {
+        return None;
+    };
+    Some(styled_line(text, colors::warning()))
 }
 
 fn hard_wrap_preview(value: &str, width: usize, max_lines: usize) -> (Vec<String>, bool) {
@@ -1145,26 +1035,27 @@ fn typed_question_footer(
     q: &ActiveQuestion,
     global_confirm: bool,
 ) -> Vec<Line<'static>> {
+    let key = |id| app.key_hint(ActionContext::QuestionOptions, id);
     let mut footer = Vec::new();
     if let Some(error) = &q.error {
-        footer.push(Line::from(Span::styled(
+        footer.push(styled_line(
             format!(" Error: {}", crate::text::clip_cells(error, 72)),
             colors::error(),
-        )));
+        ));
     }
-    if q.identity_syncing {
-        footer.push(identity_syncing_hint());
-    } else if q.submitting {
-        footer.push(submitting_hint());
-    } else if global_confirm {
+    if let Some(hint) = pending_answer_hint(q) {
+        footer.push(hint);
+        return footer;
+    }
+    if global_confirm {
         let reviewed = matches!(
             &q.kind,
             ActiveQuestionKind::Permission(permission) if permission.global_scope_reviewed
         );
-        footer.push(Line::from(Span::styled(
+        footer.push(styled_line(
             format!(
                 " {} {}",
-                app.key_hint(ActionContext::QuestionOptions, ActionId::Activate),
+                key(ActionId::Activate),
                 if reviewed {
                     "CONFIRM GLOBAL"
                 } else {
@@ -1172,12 +1063,7 @@ fn typed_question_footer(
                 },
             ),
             theme::bold(colors::error()),
-        )));
-        footer.push(Line::raw(format!(
-            " {} inspect exact · {} back",
-            app.key_hint(ActionContext::QuestionOptions, ActionId::InspectValue),
-            app.key_hint(ActionContext::QuestionOptions, ActionId::Cancel),
-        )));
+        ));
     } else {
         let child_needs_review = matches!(
             &q.kind,
@@ -1198,17 +1084,22 @@ fn typed_question_footer(
         };
         footer.push(Line::raw(format!(
             " {}/{} select · {} {}",
-            app.key_hint(ActionContext::QuestionOptions, ActionId::NavigateUp),
-            app.key_hint(ActionContext::QuestionOptions, ActionId::NavigateDown),
-            app.key_hint(ActionContext::QuestionOptions, ActionId::Activate),
+            key(ActionId::NavigateUp),
+            key(ActionId::NavigateDown),
+            key(ActionId::Activate),
             continue_label,
         )));
-        footer.push(Line::raw(format!(
-            " {} inspect exact · {} dismiss/back",
-            app.key_hint(ActionContext::QuestionOptions, ActionId::InspectValue),
-            app.key_hint(ActionContext::QuestionOptions, ActionId::Cancel),
-        )));
     }
+    let back = if global_confirm {
+        "back"
+    } else {
+        "dismiss/back"
+    };
+    footer.push(Line::raw(format!(
+        " {} inspect exact · {} {back}",
+        key(ActionId::InspectValue),
+        key(ActionId::Cancel)
+    )));
     footer
 }
 
@@ -1247,24 +1138,51 @@ fn labelled_preview(
         .collect()
 }
 
-fn fit_typed_modal_lines(
+fn approval_text_width(screen: Rect, inline: Option<Rect>) -> usize {
+    inline
+        .unwrap_or_else(|| centered_rect(90, screen.height, screen))
+        .width
+        .saturating_sub(4)
+        .max(1) as usize
+}
+
+fn approval_detail(label: &str, value: &str, width: usize) -> Line<'static> {
+    Line::raw(format!(
+        " {label}: {}",
+        ellipsize(value, width.saturating_sub(label.len() + 3))
+    ))
+}
+
+fn approval_choice(label: impl std::fmt::Display, selected: bool) -> Line<'static> {
+    if selected {
+        styled_line(format!(" › {label}"), theme::bold(colors::brand()))
+    } else {
+        styled_line(format!("   {label}"), Style::default())
+    }
+}
+
+fn fit_approval(
+    q: &ActiveQuestion,
+    screen: Rect,
+    inline: Option<Rect>,
     mut details: Vec<Line<'static>>,
     mut interactive: Vec<Line<'static>>,
     footer: Vec<Line<'static>>,
-    max_inner_height: usize,
-) -> (Vec<Line<'static>>, usize) {
-    // The footer and actual decision rows outrank descriptive metadata when a
-    // terminal is exceptionally short. At the supported 60x20 minimum all
-    // typed fields and all six decisions fit together.
-    let reserved = interactive.len().saturating_add(footer.len());
-    details.truncate(max_inner_height.saturating_sub(reserved));
-    if interactive.len().saturating_add(footer.len()) > max_inner_height {
-        interactive.truncate(max_inner_height.saturating_sub(footer.len()));
-    }
-    let detail_count = details.len();
+    option_rows: Vec<(usize, usize)>,
+) -> (Vec<Line<'static>>, Rect) {
+    // Keep decisions and footer ahead of descriptive metadata on short
+    // terminals. Mouse targets follow the number of detail rows retained.
+    let available =
+        (inline.unwrap_or(screen).height.saturating_sub(2) as usize).saturating_sub(footer.len());
+    details.truncate(available.saturating_sub(interactive.len()));
+    interactive.truncate(available);
+    let offset = details.len();
     details.extend(interactive);
     details.extend(footer);
-    (details, detail_count)
+    let height = (details.len() as u16 + 2).min(screen.height);
+    let area = inline.unwrap_or_else(|| centered_rect(90, height, screen));
+    place_question_options(q, area, offset, option_rows);
+    (details, area)
 }
 
 fn render_inspector_body(f: &mut Frame, area: Rect, q: &ActiveQuestion, paragraph: Paragraph<'_>) {
@@ -1280,13 +1198,42 @@ fn render_inspector_body(f: &mut Frame, area: Rect, q: &ActiveQuestion, paragrap
 }
 
 fn inspector_scroll_hint(app: &App) -> String {
+    let key = |id| app.key_hint(ActionContext::QuestionInspect, id);
     format!(
         " {}/{} or {}/{} scroll",
-        app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateUp),
-        app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateDown),
-        app.key_hint(ActionContext::QuestionInspect, ActionId::PageUp),
-        app.key_hint(ActionContext::QuestionInspect, ActionId::PageDown),
+        key(ActionId::NavigateUp),
+        key(ActionId::NavigateDown),
+        key(ActionId::PageUp),
+        key(ActionId::PageDown),
     )
+}
+
+fn inspector_sections(f: &mut Frame, block: Block<'_>, minimum: u16) -> [Rect; 3] {
+    let screen = f.area();
+    let area = centered_rect(90, screen.height.clamp(minimum, 24), screen);
+    f.render_widget(Clear, area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .areas(inner)
+}
+
+fn render_approval_inspector_footer(f: &mut Frame, app: &App, area: Rect, hint: &str) {
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::raw(inspector_scroll_hint(app)),
+            Line::raw(format!(
+                " {} copy exact · {} back{hint}",
+                app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
+                app.key_hint(ActionContext::QuestionInspect, ActionId::Cancel),
+            )),
+        ]),
+        area,
+    );
 }
 
 fn render_permission_inspector(
@@ -1295,28 +1242,15 @@ fn render_permission_inspector(
     q: &ActiveQuestion,
     permission: &crate::app::PermissionQuestion,
 ) {
-    let screen = f.area();
-    let height = screen.height.clamp(8, 24);
-    let area = centered_rect(90, height, screen);
-    f.render_widget(Clear, area);
     let block =
         theme::bordered(colors::warning()).title(format!(" {} ", permission.inspector_title()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(3),
-        ])
-        .split(inner);
+    let sections = inspector_sections(f, block, 8);
     f.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(
+            styled_line(
                 " Exact server-authoritative values (read-only)",
                 theme::bold(colors::warning()),
-            )),
+            ),
             Line::raw(" No clipped display text is used for submission."),
         ]),
         sections[0],
@@ -1341,24 +1275,18 @@ fn render_permission_inspector(
         );
     }
     render_inspector_body(f, sections[1], q, Paragraph::new(value));
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::raw(inspector_scroll_hint(app)),
-            Line::raw(format!(
-                " {} copy exact · {} back{}",
-                app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
-                app.key_hint(ActionContext::QuestionInspect, ActionId::Cancel),
-                if matches!(
-                    permission.inspect_target,
-                    Some(crate::app::PermissionInspectTarget::GlobalScope { .. })
-                ) {
-                    " (marks exact global scope reviewed)"
-                } else {
-                    ""
-                },
-            )),
-        ]),
+    render_approval_inspector_footer(
+        f,
+        app,
         sections[2],
+        if matches!(
+            permission.inspect_target,
+            Some(crate::app::PermissionInspectTarget::GlobalScope { .. })
+        ) {
+            " (marks exact global scope reviewed)"
+        } else {
+            ""
+        },
     );
 }
 
@@ -1396,6 +1324,31 @@ pub(super) fn render_inline_approval(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn place_question_options(
+    q: &ActiveQuestion,
+    area: Rect,
+    detail_count: usize,
+    option_rows: Vec<(usize, usize)>,
+) {
+    let option_bottom = area.y.saturating_add(area.height).saturating_sub(1);
+    *q.option_hitboxes.borrow_mut() = option_rows
+        .into_iter()
+        .filter_map(|(interactive_row, index)| {
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(detail_count as u16)
+                .saturating_add(interactive_row as u16);
+            (y < option_bottom).then_some(RowHitbox {
+                x: area.x.saturating_add(1),
+                y,
+                width: area.width.saturating_sub(2),
+                target: index,
+            })
+        })
+        .collect();
+}
+
 fn render_permission_question(f: &mut Frame, app: &App, q: &ActiveQuestion, inline: Option<Rect>) {
     let ActiveQuestionKind::Permission(permission) = &q.kind else {
         return;
@@ -1406,22 +1359,12 @@ fn render_permission_question(f: &mut Frame, app: &App, q: &ActiveQuestion, inli
     }
     let request = &permission.request;
     let screen = f.area();
-    let popup_width = inline.map_or_else(
-        || ((screen.width as u32 * 90 / 100) as u16).max(1),
-        |area| area.width,
-    );
-    let text_width = popup_width.saturating_sub(4).max(1) as usize;
-    let one_line = |label: &str, value: &str| {
-        Line::raw(format!(
-            " {label}: {}",
-            ellipsize(value, text_width.saturating_sub(label.len() + 3))
-        ))
-    };
+    let text_width = approval_text_width(screen, inline);
+    let one_line = |label: &str, value: &str| approval_detail(label, value, text_width);
     let matched_rule = request
         .matched_rule
         .as_ref()
-        .map(|rule| rule.id.clone())
-        .unwrap_or_else(|| "none".to_string());
+        .map_or_else(|| "none".to_string(), |rule| rule.id.clone());
     let mut details = vec![
         one_line(
             "request/session",
@@ -1504,32 +1447,24 @@ fn render_permission_question(f: &mut Frame, app: &App, q: &ActiveQuestion, inli
     let global_confirm = matches!(permission.stage, PermissionStage::GlobalConfirm { .. });
     match permission.stage {
         PermissionStage::Decision => {
-            interactive.push(Line::from(Span::styled(
+            interactive.push(styled_line(
                 if inline.is_some() {
                     " Choose a decision"
                 } else {
                     " Allowed decisions (server-authoritative):"
                 },
                 theme::bold(colors::brand()),
-            )));
+            ));
             for (index, decision) in request.allowed_decisions.iter().enumerate() {
-                let selected = index == q.selected;
                 option_rows.push((interactive.len(), index));
-                interactive.push(Line::from(Span::styled(
-                    format!(" {} {}", if selected { '›' } else { ' ' }, decision.label()),
-                    if selected {
-                        theme::bold(colors::brand())
-                    } else {
-                        Style::default()
-                    },
-                )));
+                interactive.push(approval_choice(decision.label(), index == q.selected));
             }
         }
         PermissionStage::Matcher(decision) => {
-            interactive.push(Line::from(Span::styled(
+            interactive.push(styled_line(
                 format!(" Exact matcher for {}:", decision.label()),
                 theme::bold(colors::warning()),
-            )));
+            ));
             let scope = match decision {
                 PermissionDecisionKind::AllowSession | PermissionDecisionKind::DenySession => {
                     format!("session {}", request.session_id)
@@ -1560,77 +1495,45 @@ fn render_permission_question(f: &mut Frame, app: &App, q: &ActiveQuestion, inli
                 .skip(start)
                 .take(visible)
             {
-                let is_selected = index == selected;
                 option_rows.push((interactive.len(), index));
-                interactive.push(Line::from(Span::styled(
-                    format!(
-                        " {} {} = {}",
-                        if is_selected { '›' } else { ' ' },
-                        matcher.kind.label(),
-                        ellipsize(
-                            permission.display_matcher_value(&matcher.value),
-                            text_width.saturating_sub(20)
-                        )
-                    ),
-                    if is_selected {
-                        theme::bold(colors::brand())
-                    } else {
-                        Style::default()
-                    },
-                )));
+                let value = ellipsize(
+                    permission.display_matcher_value(&matcher.value),
+                    text_width.saturating_sub(20),
+                );
+                interactive.push(approval_choice(
+                    format_args!("{} = {value}", matcher.kind.label()),
+                    index == selected,
+                ));
             }
         }
         PermissionStage::GlobalConfirm { matcher_index } => {
             let matcher = request.suggested_matchers.get(matcher_index);
-            interactive.push(Line::from(Span::styled(
+            interactive.push(styled_line(
                 " GLOBAL AUTHORIZATION CHANGES DURABLE POLICY",
                 theme::bold(colors::error()),
-            )));
+            ));
             interactive.push(one_line(
                 "global scope",
                 "every session and workspace (origin session shown above)",
             ));
             interactive.push(one_line(
                 "global matcher",
-                &matcher
-                    .map(|matcher| {
+                &matcher.map_or_else(
+                    || "missing; go back".to_string(),
+                    |matcher| {
                         format!(
                             "{} = {}",
                             matcher.kind.label(),
                             permission.display_matcher_value(&matcher.value)
                         )
-                    })
-                    .unwrap_or_else(|| "missing; go back".to_string()),
+                    },
+                ),
             ));
         }
     }
 
     let footer = typed_question_footer(app, q, global_confirm);
-    let (lines, detail_count) = fit_typed_modal_lines(
-        details,
-        interactive,
-        footer,
-        inline.unwrap_or(screen).height.saturating_sub(2) as usize,
-    );
-    let height = (lines.len() as u16 + 2).min(screen.height);
-    let area = inline.unwrap_or_else(|| centered_rect(90, height, screen));
-    let option_bottom = area.y.saturating_add(area.height).saturating_sub(1);
-    *q.option_hitboxes.borrow_mut() = option_rows
-        .into_iter()
-        .filter_map(|(interactive_row, index)| {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(detail_count as u16)
-                .saturating_add(interactive_row as u16);
-            (y < option_bottom).then_some(QuestionOptionHitbox {
-                x: area.x.saturating_add(1),
-                y,
-                width: area.width.saturating_sub(2),
-                index,
-            })
-        })
-        .collect();
+    let (lines, area) = fit_approval(q, screen, inline, details, interactive, footer, option_rows);
     if inline.is_some() {
         let inner = super::workspace::panel(f, area, " Approval required ", app.theme);
         f.render_widget(
@@ -1657,55 +1560,31 @@ fn render_child_approval_question(f: &mut Frame, app: &App, q: &ActiveQuestion) 
         return;
     };
     if q.inspecting {
-        let screen = f.area();
-        let height = screen.height.clamp(8, 24);
-        let area = centered_rect(90, height, screen);
-        f.render_widget(Clear, area);
         let block = theme::bordered(colors::warning()).title(" Child approval inspector ");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(3),
-            ])
-            .split(inner);
+        let sections = inspector_sections(f, block, 8);
         f.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled(
+                styled_line(
                     " Exact durable child identity and resource (read-only)",
                     theme::bold(colors::warning()),
-                )),
+                ),
                 Line::raw(" Approval remains disabled until this inspector is closed."),
             ]),
             sections[0],
         );
         let value = child.inspector_text();
         render_inspector_body(f, sections[1], q, Paragraph::new(value));
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::raw(inspector_scroll_hint(app)),
-                Line::raw(format!(
-                    " {} copy exact · {} back (marks exact child request reviewed)",
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::Cancel),
-                )),
-            ]),
+        render_approval_inspector_footer(
+            f,
+            app,
             sections[2],
+            " (marks exact child request reviewed)",
         );
         return;
     }
     let screen = f.area();
-    let popup_width = ((screen.width as u32 * 90 / 100) as u16).max(1);
-    let text_width = popup_width.saturating_sub(4).max(1) as usize;
-    let line = |label: &str, value: &str| {
-        Line::raw(format!(
-            " {label}: {}",
-            ellipsize(value, text_width.saturating_sub(label.len() + 3))
-        ))
-    };
+    let text_width = approval_text_width(screen, None);
+    let line = |label: &str, value: &str| approval_detail(label, value, text_width);
     let details = vec![
         line("origin parent", &child.parent_session_id),
         line("origin child", &child.child_session_id),
@@ -1718,51 +1597,20 @@ fn render_child_approval_question(f: &mut Frame, app: &App, q: &ActiveQuestion) 
         line("permission", &child.permission),
         line(child.display_resource_label(), child.display_resource()),
     ];
-    let mut interactive = vec![Line::from(Span::styled(
+    let mut interactive = vec![styled_line(
         " Allowed child decisions:",
         theme::bold(colors::warning()),
-    ))];
+    )];
     let mut option_rows = Vec::new();
     for (index, label) in ["Approve child action", "Deny child action"]
         .into_iter()
         .enumerate()
     {
         option_rows.push((interactive.len(), index));
-        interactive.push(Line::from(Span::styled(
-            format!(" {} {label}", if index == q.selected { '›' } else { ' ' }),
-            if index == q.selected {
-                theme::bold(colors::brand())
-            } else {
-                Style::default()
-            },
-        )));
+        interactive.push(approval_choice(label, index == q.selected));
     }
     let footer = typed_question_footer(app, q, false);
-    let (lines, detail_count) = fit_typed_modal_lines(
-        details,
-        interactive,
-        footer,
-        screen.height.saturating_sub(2) as usize,
-    );
-    let height = (lines.len() as u16 + 2).min(screen.height);
-    let area = centered_rect(90, height, screen);
-    let option_bottom = area.y.saturating_add(area.height).saturating_sub(1);
-    *q.option_hitboxes.borrow_mut() = option_rows
-        .into_iter()
-        .filter_map(|(interactive_row, index)| {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(detail_count as u16)
-                .saturating_add(interactive_row as u16);
-            (y < option_bottom).then_some(QuestionOptionHitbox {
-                x: area.x.saturating_add(1),
-                y,
-                width: area.width.saturating_sub(2),
-                index,
-            })
-        })
-        .collect();
+    let (lines, area) = fit_approval(q, screen, None, details, interactive, footer, option_rows);
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines)
@@ -1776,13 +1624,12 @@ fn render_unavailable_permission(f: &mut Frame, app: &App, q: &ActiveQuestion) {
         return;
     };
     let screen = f.area();
-    let popup_width = ((screen.width as u32 * 90 / 100) as u16).max(1);
-    let text_width = popup_width.saturating_sub(4).max(1) as usize;
+    let text_width = approval_text_width(screen, None);
     let mut lines = vec![
-        Line::from(Span::styled(
+        styled_line(
             " Typed permission contract unavailable — action blocked",
             theme::bold(colors::error()),
-        )),
+        ),
         Line::raw(format!(
             " session/request: {} / {}",
             ellipsize(&q.session_id, text_width / 2),
@@ -1821,6 +1668,7 @@ fn render_unavailable_permission(f: &mut Frame, app: &App, q: &ActiveQuestion) {
 /// underlying value; `v` opens a scrollable full-text inspector for the exact
 /// question or selected option, including on narrow terminals.
 pub fn render_question(f: &mut Frame, app: &App) {
+    let option_key = |id| app.key_hint(ActionContext::QuestionOptions, id);
     let Some(q) = &app.pending_question else {
         return;
     };
@@ -1844,20 +1692,8 @@ pub fn render_question(f: &mut Frame, app: &App) {
     }
 
     if q.inspecting {
-        let height = screen.height.clamp(6, 24);
-        let area = centered_rect(90, height, screen);
-        f.render_widget(Clear, area);
         let block = theme::bordered(colors::brand()).title(" Clarification text inspector ");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(3),
-            ])
-            .split(inner);
+        let sections = inspector_sections(f, block, 6);
         let (label, value) = if q.inspect_option {
             (
                 format!("Selected option {} (exact value)", q.selected + 1),
@@ -1866,62 +1702,39 @@ pub fn render_question(f: &mut Frame, app: &App) {
         } else {
             ("Question (full text)".to_string(), q.question.as_str())
         };
-        let context = q
-            .tool_name
-            .as_deref()
-            .map(|tool| format!("tool: {tool}"))
-            .unwrap_or_else(|| "tool: unknown".to_string());
+        let context = format!("tool: {}", q.tool_name.as_deref().unwrap_or("unknown"));
         f.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled(
-                    format!(" {label}"),
-                    theme::bold(colors::brand()),
-                )),
+                styled_line(format!(" {label}"), theme::bold(colors::brand())),
                 Line::raw(format!(" {context}")),
             ]),
             sections[0],
         );
         render_inspector_body(f, sections[1], q, Paragraph::new(value));
-        let inspect_scroll = inspector_scroll_hint(app);
-        let footer = if q.options.is_empty() {
-            vec![
-                Line::raw(inspect_scroll),
-                Line::raw(format!(
-                    " {} copy exact",
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue)
-                )),
-                Line::raw(format!(
-                    " {} back",
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::Cancel)
-                )),
-            ]
+        let key = |id| app.key_hint(ActionContext::QuestionInspect, id);
+        let copy = key(ActionId::CopyValue);
+        let cancel = key(ActionId::Cancel);
+        let mut footer = vec![Line::raw(inspector_scroll_hint(app))];
+        if q.options.is_empty() {
+            footer.push(Line::raw(format!(" {copy} copy exact")));
+            footer.push(Line::raw(format!(" {cancel} back")));
         } else {
-            vec![
-                Line::raw(inspect_scroll),
-                Line::raw(format!(
-                    " {} question/option",
-                    app.key_hint(
-                        ActionContext::QuestionInspect,
-                        ActionId::ToggleInspectorPane
-                    )
-                )),
-                Line::raw(format!(
-                    " {} copy exact · {} back",
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::Cancel),
-                )),
-            ]
-        };
+            footer.push(Line::raw(format!(
+                " {} question/option",
+                key(ActionId::ToggleInspectorPane)
+            )));
+            footer.push(Line::raw(format!(" {copy} copy exact · {cancel} back")));
+        }
         f.render_widget(Paragraph::new(footer), sections[2]);
         return;
     }
 
     let popup_width = (screen.width as usize * 80 / 100).max(1);
     let text_width = popup_width.saturating_sub(6).max(1);
-    let mut header = vec![Line::from(Span::styled(
+    let mut header = vec![styled_line(
         " Clarification needed",
         theme::bold(colors::brand()),
-    ))];
+    )];
     if q.tool_name.is_some() || q.source.is_some() {
         let context = format!(
             "  tool: {}  ·  source: {}",
@@ -1940,7 +1753,7 @@ pub fn render_question(f: &mut Frame, app: &App) {
     if question_truncated {
         header.push(Line::raw(format!(
             "  …  ({} inspect full question)",
-            app.key_hint(ActionContext::QuestionOptions, ActionId::InspectValue)
+            option_key(ActionId::InspectValue)
         )));
     }
     header.push(Line::raw(""));
@@ -1961,49 +1774,43 @@ pub fn render_question(f: &mut Frame, app: &App) {
         )));
     } else if let Some(buf) = &q.custom {
         body.push(Line::raw("  Custom answer:"));
-        body.push(Line::from(Span::styled(
+        body.push(styled_line(
             format!(
                 "  > {}▏",
                 crate::text::clip_tail_cells(buf, text_width.saturating_sub(1))
             ),
             colors::brand(),
-        )));
+        ));
         body.push(Line::raw(""));
-        if q.identity_syncing {
-            body.push(identity_syncing_hint());
-        } else if q.submitting {
-            body.push(submitting_hint());
-        } else if q.options.is_empty() {
-            body.push(Line::raw(format!(
-                "  {} answer · {} dismiss",
-                app.key_hint(ActionContext::QuestionCustom, ActionId::Activate),
-                app.key_hint(ActionContext::QuestionCustom, ActionId::Cancel),
-            )));
-            body.push(Line::raw(format!(
-                "  {} inspect/copy question",
-                app.key_hint(ActionContext::QuestionCustom, ActionId::InspectValue)
-            )));
+        if let Some(hint) = pending_answer_hint(q) {
+            body.push(hint);
         } else {
+            let key = |id| app.key_hint(ActionContext::QuestionCustom, id);
+            let back = if q.options.is_empty() {
+                "dismiss"
+            } else {
+                "options"
+            };
             body.push(Line::raw(format!(
-                "  {} answer · {} options",
-                app.key_hint(ActionContext::QuestionCustom, ActionId::Activate),
-                app.key_hint(ActionContext::QuestionCustom, ActionId::Cancel),
+                "  {} answer · {} {back}",
+                key(ActionId::Activate),
+                key(ActionId::Cancel)
             )));
             body.push(Line::raw(format!(
                 "  {} inspect/copy question",
-                app.key_hint(ActionContext::QuestionCustom, ActionId::InspectValue)
+                key(ActionId::InspectValue)
             )));
         }
     } else if q.options.is_empty() {
-        body.push(Line::from(Span::styled(
+        body.push(styled_line(
             "  No selectable answers were supplied and custom input is disabled.",
             colors::warning(),
-        )));
+        ));
         body.push(Line::raw(""));
         body.push(Line::raw(format!(
             "  {} inspect/copy question · {} dismiss",
-            app.key_hint(ActionContext::QuestionOptions, ActionId::InspectValue),
-            app.key_hint(ActionContext::QuestionOptions, ActionId::Cancel),
+            option_key(ActionId::InspectValue),
+            option_key(ActionId::Cancel),
         )));
     } else {
         let max_h = screen.height.min(24);
@@ -2011,13 +1818,10 @@ pub fn render_question(f: &mut Frame, app: &App) {
             2 + header.len() + 7 + usize::from(q.allow_custom) + usize::from(q.error.is_some());
         let budget = (max_h as usize).saturating_sub(reserved).max(1);
         let total = q.options.len();
-        let start = if total <= budget {
-            0
-        } else {
-            q.selected
-                .saturating_sub(budget / 2)
-                .min(total.saturating_sub(budget))
-        };
+        let start = q
+            .selected
+            .saturating_sub(budget / 2)
+            .min(total.saturating_sub(budget));
         let end = (start + budget).min(total);
         if start > 0 {
             body.push(Line::raw(format!("  ↑ {start} more")));
@@ -2033,79 +1837,59 @@ pub fn render_question(f: &mut Frame, app: &App) {
             let prefix = format!("  {marker} {}. ", i + 1);
             let option_width = text_width.saturating_sub(prefix.chars().count()).max(1);
             option_line_positions.push((body.len(), i));
-            body.push(Line::from(Span::styled(
+            body.push(styled_line(
                 format!("{prefix}{}", ellipsize(&q.options[i], option_width)),
                 style,
-            )));
+            ));
         }
         if end < total {
             body.push(Line::raw(format!("  ↓ {} more", total - end)));
         }
         body.push(Line::raw(""));
-        if q.identity_syncing {
-            body.push(identity_syncing_hint());
-        } else if q.submitting {
-            body.push(submitting_hint());
+        if let Some(hint) = pending_answer_hint(q) {
+            body.push(hint);
         } else {
             body.push(Line::raw(format!(
                 "  click option · {}/{} or wheel select",
-                app.key_hint(ActionContext::QuestionOptions, ActionId::NavigateUp),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::NavigateDown),
+                option_key(ActionId::NavigateUp),
+                option_key(ActionId::NavigateDown),
             )));
             body.push(Line::raw(format!(
                 "  {} answer · {} dismiss · quick {}…{}",
-                app.key_hint(ActionContext::QuestionOptions, ActionId::Activate),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::Cancel),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::QuickAnswer1),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::QuickAnswer9),
+                option_key(ActionId::Activate),
+                option_key(ActionId::Cancel),
+                option_key(ActionId::QuickAnswer1),
+                option_key(ActionId::QuickAnswer9),
             )));
             body.push(Line::raw(format!(
                 "  {} number · {} inspect · {} copy",
-                app.key_hint(ActionContext::QuestionOptions, ActionId::NumberAnswer),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::InspectValue),
-                app.key_hint(ActionContext::QuestionOptions, ActionId::CopyValue),
+                option_key(ActionId::NumberAnswer),
+                option_key(ActionId::InspectValue),
+                option_key(ActionId::CopyValue),
             )));
             if q.allow_custom {
                 body.push(Line::raw(format!(
                     "  {} custom answer",
-                    app.key_hint(ActionContext::QuestionOptions, ActionId::CustomAnswer)
+                    option_key(ActionId::CustomAnswer)
                 )));
             }
         }
     }
     if let Some(error) = &q.error {
-        body.push(Line::from(Span::styled(
+        body.push(styled_line(
             format!(
                 "  Error: {}",
                 ellipsize(error, text_width.saturating_sub(7))
             ),
             colors::error(),
-        )));
+        ));
     }
     let header_len = header.len();
     let mut lines = header;
     lines.extend(body);
     let height = (lines.len() as u16 + 2).min(screen.height);
     let area = centered_rect(80, height, screen);
-    let option_x = area.x.saturating_add(1);
-    let option_width = area.width.saturating_sub(2);
-    let option_bottom = area.y.saturating_add(area.height).saturating_sub(1);
-    *q.option_hitboxes.borrow_mut() = option_line_positions
-        .into_iter()
-        .filter_map(|(body_line, index)| {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(header_len as u16)
-                .saturating_add(body_line as u16);
-            (y < option_bottom).then_some(QuestionOptionHitbox {
-                x: option_x,
-                y,
-                width: option_width,
-                index,
-            })
-        })
-        .collect();
+    place_question_options(q, area, header_len, option_line_positions);
     f.render_widget(Clear, area);
     let block = theme::bordered(colors::brand()).title(" Clarification ");
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -2133,10 +1917,7 @@ pub fn render_delete_confirm(f: &mut Frame, app: &App) {
     let text_width = popup_width.saturating_sub(6) as usize;
     let (title_lines, title_truncated) = hard_wrap_preview(display_title, text_width, 4);
     let mut lines = vec![
-        Line::from(Span::styled(
-            format!(" Delete {kind}?"),
-            theme::bold(colors::error()),
-        )),
+        styled_line(format!(" Delete {kind}?"), theme::bold(colors::error())),
         Line::raw(""),
     ];
     lines.extend(
@@ -2169,6 +1950,26 @@ pub fn render_delete_confirm(f: &mut Frame, app: &App) {
         Paragraph::new(lines)
             .block(block)
             .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn render_schedule_dialog(
+    f: &mut Frame,
+    lines: Vec<Line<'_>>,
+    inner_width: u16,
+    title: &'static str,
+) {
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let screen = f.area();
+    let height = paragraph
+        .line_count(inner_width)
+        .saturating_add(2)
+        .min(usize::from(screen.height)) as u16;
+    let area = centered_rect(90, height, screen);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        paragraph.block(theme::bordered(colors::brand()).title(title)),
         area,
     );
 }
@@ -2222,13 +2023,13 @@ pub fn render_schedule_form(f: &mut Frame, app: &App) {
         ));
     }
     if let Some(error) = &form.error {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(
                 "  ! {}",
                 clip_cells(error, usize::from(inner_width).saturating_sub(4))
             ),
             colors::error(),
-        )));
+        ));
     }
     let key = |action| app.primary_key_hint(ActionContext::ScheduleForm, action);
     lines.push(Line::raw(format!(
@@ -2244,15 +2045,7 @@ pub fn render_schedule_form(f: &mut Frame, app: &App) {
         key(ActionId::Cancel),
     )));
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let height = paragraph
-        .line_count(inner_width)
-        .saturating_add(2)
-        .min(usize::from(screen.height)) as u16;
-    let area = centered_rect(90, height, screen);
-    f.render_widget(Clear, area);
-    let block = theme::bordered(colors::brand()).title(" New schedule ");
-    f.render_widget(paragraph.block(block), area);
+    render_schedule_dialog(f, lines, inner_width, " New schedule ");
 }
 
 pub(super) fn render_schedule_rename(f: &mut Frame, app: &App) {
@@ -2289,23 +2082,13 @@ pub(super) fn render_schedule_prompt(f: &mut Frame, app: &App) {
     };
     let screen = f.area();
     let area = centered_rect(90, screen.height.min(12), screen);
-    let block = theme::bordered(colors::brand()).title(" Edit task prompt ");
-    let inner = block.inner(area);
-    f.render_widget(Clear, area);
-    f.render_widget(block, area);
-    let chunks = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(u16::from(editor.error.is_some())),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    f.render_widget(&editor.textarea, chunks[0]);
-    if let Some(error) = &editor.error {
-        f.render_widget(
-            Paragraph::new(clip_cells(error, usize::from(chunks[1].width))).style(colors::error()),
-            chunks[1],
-        );
-    }
+    let status = editor_body(
+        f,
+        area,
+        " Edit task prompt ",
+        &editor.textarea,
+        editor.error.as_deref(),
+    );
     let footer = if app.schedule_prompt_is_saving() {
         " Saving…".into()
     } else {
@@ -2317,8 +2100,8 @@ pub(super) fn render_schedule_prompt(f: &mut Frame, app: &App) {
         )
     };
     f.render_widget(
-        Paragraph::new(clip_cells(&footer, usize::from(chunks[2].width))).style(colors::inactive()),
-        chunks[2],
+        Paragraph::new(clip_cells(&footer, usize::from(status.width))).style(colors::inactive()),
+        status,
     );
 }
 
@@ -2416,17 +2199,7 @@ fn render_schedule_editor(
         lines.push(Line::styled(clip_cells(&footer, width), muted));
     }
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let height = paragraph
-        .line_count(inner_width)
-        .saturating_add(2)
-        .min(usize::from(screen.height)) as u16;
-    let area = centered_rect(90, height, screen);
-    f.render_widget(Clear, area);
-    f.render_widget(
-        paragraph.block(theme::bordered(colors::brand()).title(title)),
-        area,
-    );
+    render_schedule_dialog(f, lines, inner_width, title);
 }
 
 /// Contextual session picker (`Ctrl+P` on Chat). It renders over the
@@ -2440,15 +2213,60 @@ pub fn render_session_picker(f: &mut Frame, app: &App) {
     let popup_width = ((screen.width as u32 * 94 / 100) as u16).max(1);
     let row_width = popup_width.saturating_sub(4);
     let mut session_rows = Vec::new();
-    let mut lines = vec![Line::from(Span::styled(
-        " Sessions",
-        theme::bold(colors::brand()),
-    ))];
+    let mut lines = vec![styled_line(" Sessions", theme::bold(colors::brand()))];
     // Search owns keyboard focus only in browse mode. Rename has its own
     // title editor and cursor, while pinning owns all input as an action
     // state; showing the search cursor in those modes would imply two active
     // fields even though keystrokes can reach only one of them.
-    if matches!(&picker.mode, SessionPickerMode::Browse) {
+    if let Some(edit) = &picker.edit {
+        lines.push(Line::raw(""));
+        let submitting = matches!(edit.state, SessionEditState::Submitting);
+        let context = edit.change.intent().context();
+        match &edit.change {
+            SessionChange::Rename { draft, .. } => {
+                lines.push(styled_line(" Rename session", theme::bold(colors::brand())));
+                let mut title = clip_tail_cells(draft, row_width.saturating_sub(12) as usize);
+                if !submitting {
+                    title.push('▏');
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("  Title: ", colors::subtle()),
+                    Span::styled(title, colors::brand()),
+                ]));
+            }
+            SessionChange::Pin(target) => lines.push(Line::raw(if *target {
+                "  Pinning selected session..."
+            } else {
+                "  Unpinning selected session..."
+            })),
+        }
+        if matches!(edit.state, SessionEditState::Loading) {
+            lines.push(Line::raw("  Fetching current version..."));
+        } else if submitting {
+            lines.push(Line::raw("  Saving..."));
+        }
+        if let Some(error) = edit.state.error() {
+            lines.push(styled_line(
+                format!(
+                    "  {}",
+                    clip_cells(error, row_width.saturating_sub(2) as usize)
+                ),
+                colors::error(),
+            ));
+        }
+        if !submitting {
+            lines.push(Line::raw(""));
+            let retry = app.key_hint(context, ActionId::Refresh);
+            let cancel = app.key_hint(context, ActionId::Cancel);
+            lines.push(Line::raw(match edit.change {
+                SessionChange::Rename { .. } => format!(
+                    "  {} save · {retry} refetch/retry · {cancel} keep old title",
+                    app.key_hint(context, ActionId::Activate)
+                ),
+                SessionChange::Pin(_) => format!("  {retry} refetch/retry · {cancel} cancel"),
+            }));
+        }
+    } else {
         lines.push(Line::from(vec![
             Span::styled(" Search: ", colors::subtle()),
             Span::styled(
@@ -2459,203 +2277,113 @@ pub fn render_session_picker(f: &mut Frame, app: &App) {
                 colors::brand(),
             ),
         ]));
-    }
 
-    match &picker.mode {
-        SessionPickerMode::Browse => {
-            lines.push(Line::raw(""));
-            if picker.visible.is_empty() {
-                let message = if picker.loading {
-                    "  Loading sessions..."
-                } else if picker.query.is_empty() {
-                    "  No sessions found"
-                } else {
-                    "  No matches in loaded sessions"
-                };
-                lines.push(Line::raw(message));
+        lines.push(Line::raw(""));
+        if picker.visible.is_empty() {
+            let message = if picker.loading {
+                "  Loading sessions..."
+            } else if picker.query.is_empty() {
+                "  No sessions found"
             } else {
-                let total = picker.visible.len();
-                // Reserve the border, header/search/blank, optional error,
-                // loaded count, both fixed action rows, and both possible
-                // above/below indicators before allocating list rows.
-                let fixed_rows = 2 // border
+                "  No matches in loaded sessions"
+            };
+            lines.push(Line::raw(message));
+        } else {
+            let total = picker.visible.len();
+            // Reserve the border, header/search/blank, optional error,
+            // loaded count, both fixed action rows, and both possible
+            // above/below indicators before allocating list rows.
+            let fixed_rows = 2 // border
                     + lines.len()
                     + usize::from(picker.error.is_some())
                     + 3; // loaded count + two action rows
-                let remaining = (screen.height as usize).saturating_sub(fixed_rows);
-                let selected = picker.selected.min(total.saturating_sub(1));
-                let mut start = selected;
-                let mut end = selected + 1;
-                loop {
-                    let indicators = usize::from(start > 0) + usize::from(end < total);
-                    let mut expanded = false;
-                    if start > 0 && end - (start - 1) + indicators <= remaining {
-                        start -= 1;
-                        expanded = true;
-                    }
-                    let indicators = usize::from(start > 0) + usize::from(end < total);
-                    if end < total && (end + 1) - start + indicators <= remaining {
-                        end += 1;
-                        expanded = true;
-                    }
-                    if !expanded {
-                        break;
-                    }
+            let remaining = (screen.height as usize).saturating_sub(fixed_rows);
+            let selected = picker.selected.min(total.saturating_sub(1));
+            let mut start = selected;
+            let mut end = selected + 1;
+            loop {
+                let indicators = usize::from(start > 0) + usize::from(end < total);
+                let mut expanded = false;
+                if start > 0 && end - (start - 1) + indicators <= remaining {
+                    start -= 1;
+                    expanded = true;
                 }
-                if start > 0 {
-                    lines.push(Line::raw(format!("  ↑ {start} more")));
+                let indicators = usize::from(start > 0) + usize::from(end < total);
+                if end < total && (end + 1) - start + indicators <= remaining {
+                    end += 1;
+                    expanded = true;
                 }
-                for visible_index in start..end {
-                    if let Some(session) = picker
-                        .visible
-                        .get(visible_index)
-                        .and_then(|index| picker.sessions.get(*index))
-                    {
-                        session_rows.push((lines.len(), session.id.clone()));
-                        lines.push(session_row_line_with_activity(
-                            session,
-                            visible_index == picker.selected,
-                            row_width,
-                            app.session_activity_for_summary(session),
-                        ));
-                    }
-                }
-                if end < total {
-                    lines.push(Line::raw(format!("  ↓ {} more", total - end)));
+                if !expanded {
+                    break;
                 }
             }
-            if let Some(error) = &picker.error {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  {}",
-                        clip_cells(error, row_width.saturating_sub(2) as usize)
-                    ),
-                    colors::error(),
-                )));
+            if start > 0 {
+                lines.push(Line::raw(format!("  ↑ {start} more")));
             }
-            let cap = if picker.sessions.len() >= 1_000 && picker.sessions.len() < picker.total {
-                " · memory cap reached"
-            } else {
-                ""
-            };
-            lines.push(Line::from(Span::styled(
+            for visible_index in start..end {
+                if let Some(session) = picker
+                    .visible
+                    .get(visible_index)
+                    .and_then(|index| picker.sessions.get(*index))
+                {
+                    session_rows.push((lines.len(), session.id.clone()));
+                    lines.push(session_row_line_with_activity(
+                        session,
+                        visible_index == picker.selected,
+                        row_width,
+                        app.session_activity_for_summary(session),
+                    ));
+                }
+            }
+            if end < total {
+                lines.push(Line::raw(format!("  ↓ {} more", total - end)));
+            }
+        }
+        if let Some(error) = &picker.error {
+            lines.push(styled_line(
                 format!(
-                    "  loaded {} / {}{}{}",
-                    picker.sessions.len(),
-                    picker.total,
-                    if picker.loading { " · loading" } else { "" },
-                    cap
+                    "  {}",
+                    clip_cells(error, row_width.saturating_sub(2) as usize)
                 ),
-                colors::subtle(),
-            )));
-            lines.push(Line::raw(format!(
-                "  {}/{} · {}/click open · {} rename · {} pin",
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::NavigateUp),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::NavigateDown),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Activate),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::RenameSession),
-                app.primary_key_hint(
-                    ActionContext::SessionPickerBrowse,
-                    ActionId::ToggleSessionPin
-                ),
-            )));
-            lines.push(Line::raw(format!(
-                "  {} del · {} more · {} retry · {}",
-                app.primary_key_hint(
-                    ActionContext::SessionPickerBrowse,
-                    ActionId::DeleteSelection
-                ),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::LoadMore),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Refresh),
-                app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Cancel),
-            )));
+                colors::error(),
+            ));
         }
-        SessionPickerMode::Rename {
-            draft,
-            loading_version,
-            submitting,
-            error,
-            ..
-        } => {
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                " Rename session",
-                theme::bold(colors::brand()),
-            )));
-            lines.push(Line::from(vec![
-                Span::styled("  Title: ", colors::subtle()),
-                Span::styled(
-                    if *submitting {
-                        clip_tail_cells(draft, row_width.saturating_sub(12) as usize)
-                    } else {
-                        format!(
-                            "{}▏",
-                            clip_tail_cells(draft, row_width.saturating_sub(12) as usize)
-                        )
-                    },
-                    colors::brand(),
-                ),
-            ]));
-            if *loading_version {
-                lines.push(Line::raw("  Fetching current version..."));
-            } else if *submitting {
-                lines.push(Line::raw("  Saving..."));
-            }
-            if let Some(error) = error {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  {}",
-                        clip_cells(error, row_width.saturating_sub(2) as usize)
-                    ),
-                    colors::error(),
-                )));
-            }
-            if !*submitting {
-                lines.push(Line::raw(""));
-                lines.push(Line::raw(format!(
-                    "  {} save · {} refetch/retry · {} keep old title",
-                    app.key_hint(ActionContext::SessionPickerRename, ActionId::Activate),
-                    app.key_hint(ActionContext::SessionPickerRename, ActionId::Refresh),
-                    app.key_hint(ActionContext::SessionPickerRename, ActionId::Cancel),
-                )));
-            }
-        }
-        SessionPickerMode::Pinning {
-            target,
-            loading_version,
-            submitting,
-            error,
-            ..
-        } => {
-            lines.push(Line::raw(""));
-            lines.push(Line::raw(if *target {
-                "  Pinning selected session..."
-            } else {
-                "  Unpinning selected session..."
-            }));
-            if *loading_version {
-                lines.push(Line::raw("  Fetching current version..."));
-            } else if *submitting {
-                lines.push(Line::raw("  Saving..."));
-            }
-            if let Some(error) = error {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  {}",
-                        clip_cells(error, row_width.saturating_sub(2) as usize)
-                    ),
-                    colors::error(),
-                )));
-            }
-            if !*submitting {
-                lines.push(Line::raw(""));
-                lines.push(Line::raw(format!(
-                    "  {} refetch/retry · {} cancel",
-                    app.key_hint(ActionContext::SessionPickerPinning, ActionId::Refresh),
-                    app.key_hint(ActionContext::SessionPickerPinning, ActionId::Cancel),
-                )));
-            }
-        }
+        let cap = if picker.sessions.len() >= 1_000 && picker.sessions.len() < picker.total {
+            " · memory cap reached"
+        } else {
+            ""
+        };
+        lines.push(styled_line(
+            format!(
+                "  loaded {} / {}{}{}",
+                picker.sessions.len(),
+                picker.total,
+                if picker.loading { " · loading" } else { "" },
+                cap
+            ),
+            colors::subtle(),
+        ));
+        lines.push(Line::raw(format!(
+            "  {}/{} · {}/click open · {} rename · {} pin",
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::NavigateUp),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::NavigateDown),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Activate),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::RenameSession),
+            app.primary_key_hint(
+                ActionContext::SessionPickerBrowse,
+                ActionId::ToggleSessionPin
+            ),
+        )));
+        lines.push(Line::raw(format!(
+            "  {} del · {} more · {} retry · {}",
+            app.primary_key_hint(
+                ActionContext::SessionPickerBrowse,
+                ActionId::DeleteSelection
+            ),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::LoadMore),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Refresh),
+            app.primary_key_hint(ActionContext::SessionPickerBrowse, ActionId::Cancel),
+        )));
     }
 
     let height = (lines.len() as u16 + 2).min(screen.height);
@@ -2673,6 +2401,16 @@ pub fn render_session_picker(f: &mut Frame, app: &App) {
     );
 }
 
+fn model_capabilities(c: &CatalogModelCapabilities) -> String {
+    let yes_no = |supported| if supported { "yes" } else { "no" };
+    format!(
+        "tools {} · vision {} · reasoning {}",
+        yes_no(c.supports_tools),
+        yes_no(c.supports_vision),
+        yes_no(c.supports_reasoning)
+    )
+}
+
 /// Model picker modal (`Ctrl+O` on the Chat tab): pick a model from the
 /// provider catalog. Mirrors `render_question`'s option-list windowing so the
 /// selection stays visible (and the modal never overflows the screen) no
@@ -2686,10 +2424,7 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
     let popup_width = ((screen.width as u32 * 92 / 100) as u16).max(1);
     let row_width = popup_width.saturating_sub(4) as usize;
     let header: Vec<Line> = vec![
-        Line::from(Span::styled(
-            " Select a model",
-            theme::bold(colors::brand()),
-        )),
+        styled_line(" Select a model", theme::bold(colors::brand())),
         Line::from(vec![
             Span::styled(" Search: ", colors::subtle()),
             Span::styled(
@@ -2706,61 +2441,37 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
     let mut body: Vec<Line> = Vec::new();
     let mut hitbox_specs: Vec<(ModelPickerHitboxKind, usize, usize, usize)> = Vec::new();
     picker.hitboxes.borrow_mut().clear();
-    if picker.loading && picker.models.is_empty() {
-        body.push(Line::raw("  Loading models..."));
+    let hint = |action| app.key_hint(ActionContext::ModelPicker, action);
+    let narrow = row_width < 70;
+    let empty = picker.models.is_empty();
+    if picker.visible.is_empty() || (picker.loading && empty) {
+        let message = match (picker.loading, empty, picker.query.is_empty()) {
+            (true, true, _) => "  Loading models...",
+            (true, false, _) => "  Refreshing model catalog...",
+            (false, _, true) => "  No models available",
+            (false, _, false) => "  No models match this search",
+        };
+        body.push(Line::raw(message));
         body.push(Line::raw(""));
-        body.push(Line::raw(format!(
-            "  {} cancel",
-            app.key_hint(ActionContext::ModelPicker, ActionId::Cancel)
-        )));
-    } else if picker.loading && picker.visible.is_empty() {
-        body.push(Line::raw("  Refreshing model catalog..."));
-        body.push(Line::raw(""));
-        body.push(Line::raw(format!(
-            "  {} cancel",
-            app.key_hint(ActionContext::ModelPicker, ActionId::Cancel)
-        )));
-    } else if picker.visible.is_empty() {
-        body.push(Line::raw(if picker.query.is_empty() {
-            "  No models available"
+        let cancel = hint(ActionId::Cancel);
+        if picker.loading {
+            body.push(Line::raw(format!("  {cancel} cancel")));
         } else {
-            "  No models match this search"
-        }));
-        body.push(Line::raw(""));
-        if row_width < 70 && picker.models.is_empty() {
-            body.push(Line::raw(format!(
-                "  Edit search · {} retry load",
-                app.key_hint(ActionContext::ModelPicker, ActionId::Refresh)
-            )));
-            body.push(Line::raw(format!(
-                "  {} cancel",
-                app.key_hint(ActionContext::ModelPicker, ActionId::Cancel)
-            )));
-        } else if row_width < 70 {
-            body.push(Line::raw(format!(
-                "  Edit search · {} clear",
-                app.key_hint(ActionContext::ModelPicker, ActionId::ClearInput)
-            )));
-            body.push(Line::raw(format!(
-                "  {} refresh · {} cancel",
-                app.key_hint(ActionContext::ModelPicker, ActionId::Refresh),
-                app.key_hint(ActionContext::ModelPicker, ActionId::Cancel),
-            )));
-        } else {
-            body.push(Line::raw(if picker.models.is_empty() {
-                format!(
-                    "  Edit search · {} retry load · {} cancel",
-                    app.key_hint(ActionContext::ModelPicker, ActionId::Refresh),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::Cancel),
-                )
+            let refresh = hint(ActionId::Refresh);
+            let (edit, rest) = if empty {
+                (format!("{refresh} retry load"), format!("{cancel} cancel"))
             } else {
-                format!(
-                    "  Edit search · {} clear · {} refresh · {} cancel",
-                    app.key_hint(ActionContext::ModelPicker, ActionId::ClearInput),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::Refresh),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::Cancel),
+                (
+                    format!("{} clear", hint(ActionId::ClearInput)),
+                    format!("{refresh} refresh · {cancel} cancel"),
                 )
-            }));
+            };
+            if narrow {
+                body.push(Line::raw(format!("  Edit search · {edit}")));
+                body.push(Line::raw(format!("  {rest}")));
+            } else {
+                body.push(Line::raw(format!("  Edit search · {edit} · {rest}")));
+            }
         }
     } else {
         let max_h = screen.height.min(28);
@@ -2778,7 +2489,7 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
         // both the highlighted model and recovery action visible on a short
         // screen even with 100 providers.
         let profile_rows = 9
-            + usize::from(row_width < 70)
+            + usize::from(narrow)
             + usize::from(
                 picker.reasoning_effort.is_some() && !picker.selected_supports_reasoning(),
             )
@@ -2826,10 +2537,10 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
             };
             let group = groups.get(i).map(String::as_str).unwrap_or("Provider");
             if previous_group != Some(group) {
-                body.push(Line::from(Span::styled(
+                body.push(styled_line(
                     clip_cells(&format!("  {group}"), row_width),
                     theme::bold(colors::subtle()),
-                )));
+                ));
                 previous_group = Some(group);
             }
             let selected = i == picker.selected;
@@ -2884,35 +2595,18 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
                 0,
                 row_width,
             ));
-            body.push(Line::from(Span::styled(
-                format!("{prefix}{details}  {badge}"),
-                style,
-            )));
+            body.push(styled_line(format!("{prefix}{details}  {badge}"), style));
         }
         if end < total {
             body.push(Line::raw(format!("  \u{2193} {} more", total - end)));
         }
         body.push(Line::raw(""));
         if let Some(model) = picker.selected_model() {
-            body.push(Line::from(Span::styled(
+            body.push(styled_line(
                 clip_cells(
                     &format!(
-                        "  Capabilities: tools {} · vision {} · reasoning {} · streaming {}",
-                        if model.capabilities.supports_tools {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if model.capabilities.supports_vision {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if model.capabilities.supports_reasoning {
-                            "yes"
-                        } else {
-                            "no"
-                        },
+                        "  Capabilities: {} · streaming {}",
+                        model_capabilities(&model.capabilities),
                         match model.capabilities.supports_streaming {
                             Some(true) => "yes",
                             Some(false) => "no",
@@ -2922,28 +2616,23 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
                     row_width,
                 ),
                 colors::inactive(),
-            )));
+            ));
             let context = model
                 .capabilities
                 .max_context_tokens
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+                .map_or_else(|| "unknown".to_string(), |value| value.to_string());
             let output = model
                 .capabilities
                 .max_output_tokens
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            let source = model
-                .source
-                .map(|source| source.label())
-                .unwrap_or("unknown");
-            body.push(Line::from(Span::styled(
+                .map_or_else(|| "unknown".to_string(), |value| value.to_string());
+            let source = model.source.map_or("unknown", |source| source.label());
+            body.push(styled_line(
                 clip_cells(
                     &format!("  Limits: context {context} · output {output} · source {source}"),
                     row_width,
                 ),
                 colors::subtle(),
-            )));
+            ));
         }
         let reasoning_source = if picker.reasoning_effort.is_some() {
             "session override"
@@ -2958,15 +2647,7 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
             ),
         ]));
 
-        let choices = [
-            ("default", None),
-            ("none", Some(ReasoningEffort::Disabled)),
-            ("low", Some(ReasoningEffort::Low)),
-            ("medium", Some(ReasoningEffort::Medium)),
-            ("high", Some(ReasoningEffort::High)),
-            ("xhigh", Some(ReasoningEffort::Xhigh)),
-            ("max", Some(ReasoningEffort::Max)),
-        ];
+        let choices = ModelPicker::reasoning_choices();
         let reasoning_line = header.len() + body.len();
         let mut reasoning_spans = vec![Span::raw("  ")];
         let mut reasoning_x = 2_usize;
@@ -3004,7 +2685,7 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
         }
         body.push(Line::from(reasoning_spans));
         if !picker.selected_supports_reasoning() {
-            body.push(Line::from(Span::styled(
+            body.push(styled_line(
                 clip_cells(
                     if picker.reasoning_effort.is_some() {
                         "  Unsupported override: choose default before applying"
@@ -3018,7 +2699,7 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
                 } else {
                     colors::subtle()
                 }),
-            )));
+            ));
         }
         body.push(Line::raw(""));
         if picker.applying {
@@ -3027,52 +2708,36 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
         } else {
             let apply_line = header.len() + body.len();
             hitbox_specs.push((ModelPickerHitboxKind::Apply, apply_line, 0, row_width));
-            body.push(Line::raw(clip_cells(
-                &format!(
-                    "  {}/{} or wheel/click select · {} or click apply",
-                    app.key_hint(ActionContext::ModelPicker, ActionId::NavigateUp),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::NavigateDown),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::Activate),
-                ),
-                row_width,
-            )));
-            body.push(Line::raw(clip_cells(
-                &format!(
-                    "  {}/{} reasoning{}",
-                    app.key_hint(
-                        ActionContext::ModelPicker,
-                        ActionId::PreviousReasoningEffort
-                    ),
-                    app.key_hint(ActionContext::ModelPicker, ActionId::NextReasoningEffort),
-                    if row_width < 70 {
-                        String::new()
-                    } else {
-                        format!(
-                            " · {} refresh · {} cancel",
-                            app.key_hint(ActionContext::ModelPicker, ActionId::Refresh),
-                            app.key_hint(ActionContext::ModelPicker, ActionId::Cancel),
-                        )
-                    },
-                ),
-                row_width,
-            )));
-            if row_width < 70 {
-                body.push(Line::raw(clip_cells(
-                    &format!(
-                        "  {} refresh · {} cancel",
-                        app.key_hint(ActionContext::ModelPicker, ActionId::Refresh),
-                        app.key_hint(ActionContext::ModelPicker, ActionId::Cancel),
-                    ),
-                    row_width,
-                )));
+            let mut line = |text: &str| body.push(Line::raw(clip_cells(text, row_width)));
+            line(&format!(
+                "  {}/{} or wheel/click select · {} or click apply",
+                hint(ActionId::NavigateUp),
+                hint(ActionId::NavigateDown),
+                hint(ActionId::Activate)
+            ));
+            let reasoning = format!(
+                "  {}/{} reasoning",
+                hint(ActionId::PreviousReasoningEffort),
+                hint(ActionId::NextReasoningEffort)
+            );
+            let actions = format!(
+                "{} refresh · {} cancel",
+                hint(ActionId::Refresh),
+                hint(ActionId::Cancel)
+            );
+            if narrow {
+                line(&reasoning);
+                line(&format!("  {actions}"));
+            } else {
+                line(&format!("{reasoning} · {actions}"));
             }
         }
     }
     if let Some(error) = &picker.error {
-        body.push(Line::from(Span::styled(
+        body.push(styled_line(
             clip_cells(&format!("  {error}"), row_width),
             colors::error(),
-        )));
+        ));
     }
 
     let mut lines = header;
@@ -3087,8 +2752,8 @@ pub fn render_model_picker(f: &mut Frame, app: &App) {
             if line >= inner_height || x >= inner_width {
                 return None;
             }
-            Some(ModelPickerHitbox {
-                kind,
+            Some(RowHitbox {
+                target: kind,
                 x: area.x.saturating_add(1).saturating_add(x as u16),
                 y: area.y.saturating_add(1).saturating_add(line as u16),
                 width: width.min(inner_width.saturating_sub(x)) as u16,
@@ -3149,8 +2814,8 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
             } else {
                 Style::default()
             };
-            hitboxes.push(ModelPickerHitbox {
-                kind: ModelPickerHitboxKind::Model(model_index),
+            hitboxes.push(RowHitbox {
+                target: ModelPickerHitboxKind::Model(model_index),
                 x: inner.x,
                 y: inner.y + lines.len() as u16,
                 width: inner.width,
@@ -3161,23 +2826,9 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
             lines.push(Line::styled(
                 clip_cells(
                     &format!(
-                        " {} of {total} · tools {} · vision {} · reasoning {}",
+                        " {} of {total} · {}",
                         picker.selected + 1,
-                        if model.capabilities.supports_tools {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if model.capabilities.supports_vision {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if model.capabilities.supports_reasoning {
-                            "yes"
-                        } else {
-                            "no"
-                        },
+                        model_capabilities(&model.capabilities),
                     ),
                     inner.width.into(),
                 ),
@@ -3188,20 +2839,9 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
             " Reasoning  {}",
             picker.reasoning_label()
         )));
-        let choices = [
-            ("default", None),
-            ("none", Some(ReasoningEffort::Disabled)),
-            ("low", Some(ReasoningEffort::Low)),
-            ("medium", Some(ReasoningEffort::Medium)),
-            ("high", Some(ReasoningEffort::High)),
-            ("xhigh", Some(ReasoningEffort::Xhigh)),
-            ("max", Some(ReasoningEffort::Max)),
-        ];
+        let choices = ModelPicker::reasoning_choices();
         if picker.selected_supports_reasoning() {
-            let selected = choices
-                .iter()
-                .position(|(_, effort)| *effort == picker.reasoning_effort)
-                .unwrap_or_default();
+            let selected = picker.reasoning_index();
             let mut track = vec![Span::raw(" ")];
             let mut x = inner.x + 1;
             let y = inner.y + lines.len() as u16;
@@ -3229,8 +2869,8 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
                     ("─".repeat(width), colors::inactive())
                 };
                 track.push(Span::styled(draw, color));
-                hitboxes.push(ModelPickerHitbox {
-                    kind: ModelPickerHitboxKind::Reasoning(*effort),
+                hitboxes.push(RowHitbox {
+                    target: ModelPickerHitboxKind::Reasoning(*effort),
                     x,
                     y,
                     width: width as u16,
@@ -3257,8 +2897,8 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
                 format!(" {label} ")
             };
             let width = label.len() as u16;
-            hitboxes.push(ModelPickerHitbox {
-                kind: ModelPickerHitboxKind::Reasoning(effort),
+            hitboxes.push(RowHitbox {
+                target: ModelPickerHitboxKind::Reasoning(effort),
                 x,
                 y,
                 width,
@@ -3278,8 +2918,8 @@ pub(super) fn render_model_popover(f: &mut Frame, app: &App, anchor: Rect) {
             lines.push(Line::raw(" Applying execution profile…"));
         } else {
             const APPLY: &str = " Apply ";
-            hitboxes.push(ModelPickerHitbox {
-                kind: ModelPickerHitboxKind::Apply,
+            hitboxes.push(RowHitbox {
+                target: ModelPickerHitboxKind::Apply,
                 x: inner.x + 1,
                 y: inner.y + lines.len() as u16,
                 width: APPLY.len() as u16,
@@ -3369,7 +3009,7 @@ pub(super) fn render_command_palette_at(f: &mut Frame, app: &App, anchor: Option
         visible: &palette.visible,
         selected: palette.selected,
         loading: palette.loading,
-        resolving: palette.resolving,
+        resolving: palette.resolving_key.is_some(),
         error: palette.error.as_deref(),
         disabled_reasons: &disabled_reasons,
         binding_hints: &binding_hints,
@@ -3505,7 +3145,7 @@ fn command_palette_lines(
         Style::default().fg(colors::brand())
     };
     let mut lines = vec![
-        Line::from(Span::styled(title, theme::bold(colors::brand()))),
+        styled_line(title, theme::bold(colors::brand())),
         Line::from(vec![
             Span::styled(" Search: ", colors::subtle()),
             Span::styled(
@@ -3522,18 +3162,15 @@ fn command_palette_lines(
     ];
 
     if view.resolving {
-        lines.push(Line::from(Span::styled(
-            "  Resolving preview…",
-            colors::warning(),
-        )));
+        lines.push(styled_line("  Resolving preview…", colors::warning()));
     } else if view.loading {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             clip_cells(
                 "  Loading session commands… built-ins remain available",
                 row_width,
             ),
             colors::inactive(),
-        )));
+        ));
     }
 
     let status_rows = usize::from(view.loading || view.resolving);
@@ -3550,7 +3187,7 @@ fn command_palette_lines(
     let mut item_rows = Vec::new();
 
     if total == 0 {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             if view.entries.is_empty() && !view.loading {
                 "  No commands available"
             } else if view.loading {
@@ -3559,7 +3196,7 @@ fn command_palette_lines(
                 "  No commands match this search"
             },
             colors::inactive(),
-        )));
+        ));
     } else {
         let selected = view.selected.min(total.saturating_sub(1));
         let window_len = max_items.max(1).min(total);
@@ -3568,10 +3205,7 @@ fn command_palette_lines(
             .min(total.saturating_sub(window_len));
         let end = (start + window_len).min(total);
         if start > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  ↑ {start} more"),
-                colors::subtle(),
-            )));
+            lines.push(styled_line(format!("  ↑ {start} more"), colors::subtle()));
         }
 
         for visible_index in start..end {
@@ -3628,51 +3262,48 @@ fn command_palette_lines(
                 .and_then(Option::as_deref)
                 .map(|hint| format!("[{hint}] {description}"))
                 .unwrap_or(description);
-            lines.push(Line::from(Span::styled(
+            lines.push(styled_line(
                 clip_cells(&format!("      {description}"), row_width),
                 if disabled.is_some() {
                     Style::default().fg(colors::error())
                 } else {
                     Style::default().fg(colors::inactive())
                 },
-            )));
+            ));
             if !view.resolving {
                 item_rows.push((visible_index, first_row, 2));
             }
         }
         if end < total {
-            lines.push(Line::from(Span::styled(
+            lines.push(styled_line(
                 format!("  ↓ {} more", total - end),
                 colors::subtle(),
-            )));
+            ));
         }
     }
 
     if let Some(error) = view.error {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             clip_cells(&format!("  {error}"), row_width),
             colors::error(),
-        )));
+        ));
     }
     lines.push(Line::raw(""));
     if view.resolving {
         lines.push(Line::raw("  Input paused while the preview resolves"));
-        lines.push(Line::raw(
-            view.footer
-                .map(|footer| footer[2].clone())
-                .unwrap_or_else(|| "  Esc cancel".to_string()),
-        ));
+        lines.push(Line::raw(view.footer.map_or_else(
+            || "  Esc cancel".to_string(),
+            |footer| footer[2].clone(),
+        )));
     } else if row_width < 70 {
-        lines.push(Line::raw(
-            view.footer
-                .map(|footer| footer[0].clone())
-                .unwrap_or_else(|| "  ↑/↓/wheel select · Enter use · Esc cancel".to_string()),
-        ));
-        lines.push(Line::raw(
-            view.footer
-                .map(|footer| footer[1].clone())
-                .unwrap_or_else(|| "  Ctrl+R retry/refresh · Ctrl+U clear".to_string()),
-        ));
+        lines.push(Line::raw(view.footer.map_or_else(
+            || "  ↑/↓/wheel select · Enter use · Esc cancel".to_string(),
+            |footer| footer[0].clone(),
+        )));
+        lines.push(Line::raw(view.footer.map_or_else(
+            || "  Ctrl+R retry/refresh · Ctrl+U clear".to_string(),
+            |footer| footer[1].clone(),
+        )));
     } else {
         lines.push(Line::raw(
             view.footer
@@ -3681,11 +3312,10 @@ fn command_palette_lines(
                     "  ↑/↓/PgUp/PgDn/wheel select · Enter use · Esc cancel".to_string()
                 }),
         ));
-        lines.push(Line::raw(
-            view.footer
-                .map(|footer| footer[1].clone())
-                .unwrap_or_else(|| "  Type to search · Ctrl+R refresh · Ctrl+U clear".to_string()),
-        ));
+        lines.push(Line::raw(view.footer.map_or_else(
+            || "  Type to search · Ctrl+R refresh · Ctrl+U clear".to_string(),
+            |footer| footer[1].clone(),
+        )));
     }
 
     CommandPaletteRender { lines, item_rows }
@@ -3702,18 +3332,60 @@ fn palette_type_style(command_type: &str) -> Style {
     Style::default().fg(color)
 }
 
-fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
+pub(super) fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     // u32 math so a very wide terminal (width ≥ 820) can't overflow the u16
     // multiply of `r.width * percent_x`.
     let popup_width = (r.width as u32 * percent_x as u32 / 100) as u16;
-    let x = (r.width.saturating_sub(popup_width)) / 2;
-    let y = (r.height.saturating_sub(height)) / 2;
+    centered_area(r, popup_width, height)
+}
+
+pub(super) fn centered_area(screen: Rect, width: u16, height: u16) -> Rect {
     Rect::new(
-        r.x + x,
-        r.y + y,
-        popup_width.min(r.width),
-        height.min(r.height),
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width.min(screen.width),
+        height.min(screen.height),
     )
+}
+
+pub(super) fn centered(screen: Rect, width_percent: u16, height_percent: u16) -> Rect {
+    centered_rect(
+        width_percent,
+        (u32::from(screen.height) * u32::from(height_percent) / 100) as u16,
+        screen,
+    )
+}
+
+pub(super) fn modal(f: &mut Frame, area: Rect, block: Block<'_>) -> Rect {
+    f.render_widget(Clear, area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    inner
+}
+
+/// Render the editor and optional error. Return the last row for its shortcuts.
+pub(super) fn editor_body(
+    f: &mut Frame,
+    area: Rect,
+    title: &'static str,
+    textarea: &tui_textarea::TextArea<'_>,
+    error: Option<&str>,
+) -> Rect {
+    let inner = modal(f, area, theme::bordered(colors::brand()).title(title));
+    let chunks = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(u16::from(error.is_some())),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    f.render_widget(textarea, chunks[0]);
+    if let Some(error) = error {
+        f.render_widget(
+            Paragraph::new(clip_cells(error, usize::from(chunks[1].width))).style(colors::error()),
+            chunks[1],
+        );
+    }
+    chunks[2]
 }
 
 use crate::text::display_width;

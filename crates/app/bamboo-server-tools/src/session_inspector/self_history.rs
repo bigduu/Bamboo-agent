@@ -4,6 +4,7 @@
 //! the live current-request boundary are re-derived from `ToolCtx` on every
 //! invocation.
 
+use bamboo_domain::ResultContext;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +12,7 @@ use bamboo_agent_core::tools::{
     context::assistant_tool_call_for_dispatch, ToolCtx, ToolError, ToolResult,
 };
 use bamboo_agent_core::{Message, MessagePart, Role, Session};
+use bamboo_domain::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -112,21 +114,6 @@ struct HistoryProjection<'a> {
     excluded_incomplete_protocol_messages: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum AroundSide {
-    Before,
-    After,
-}
-
-impl AroundSide {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Before => "before",
-            Self::After => "after",
-        }
-    }
-}
-
 /// Locate the current tool call and the User request that owns it.
 ///
 /// Standalone/direct tool execution has no persisted call message. In that
@@ -176,13 +163,7 @@ pub(super) async fn handle_read_current(
         1,
         HISTORY_READ_MAX_TURNS,
     )?;
-    let max_chars = bounded_value(
-        "max_chars",
-        max_chars,
-        HISTORY_READ_DEFAULT_CHARS,
-        1,
-        HISTORY_READ_MAX_CHARS,
-    )?;
+    let max_chars = bounded_chars(max_chars, HISTORY_READ_DEFAULT_CHARS)?;
 
     let session = tool.load_session(caller_session_id).await?;
     let (before_message_index, current_request_index, snapshot_digest) = resolve_snapshot(
@@ -221,23 +202,18 @@ pub(super) async fn handle_read_current(
     let mut truncation_reason: Option<&'static str> = None;
     let mut oversized_turn: Option<Value> = None;
 
-    loop {
-        if selected.len() == limit {
-            if has_more_turns(direction, position, turns.len()) {
-                truncation_reason = Some("turn_limit");
-            }
-            break;
-        }
-
-        let Some(turn_index) = next_turn_index(direction, position, turns.len()) else {
-            break;
+    while selected.len() < limit {
+        let (turn_index, next_position) = match direction {
+            HistoryReadDirection::Backward if position > 0 => (position - 1, position - 1),
+            HistoryReadDirection::Forward if position < turns.len() => (position, position + 1),
+            _ => break,
         };
         let turn = turns[turn_index];
         let turn_chars = turn.char_count();
         let turn_messages = turn.messages.len();
 
         if turn_chars > max_chars || turn_messages > HISTORY_READ_MAX_MESSAGES {
-            position = advance_position(direction, turn_index);
+            position = next_position;
             skipped_turns += 1;
             truncation_reason = Some(if turn_chars > max_chars {
                 "turn_exceeds_max_chars"
@@ -266,10 +242,14 @@ pub(super) async fn handle_read_current(
         selected.push(turn);
         returned_chars += turn_chars;
         returned_messages += turn_messages;
-        position = advance_position(direction, turn_index);
+        position = next_position;
     }
 
-    let has_more = has_more_turns(direction, position, turns.len());
+    let remaining_turns = match direction {
+        HistoryReadDirection::Backward => position,
+        HistoryReadDirection::Forward => turns.len().saturating_sub(position),
+    };
+    let has_more = remaining_turns != 0;
     let next_cursor = if has_more {
         Some(encode_cursor(&HistoryReadCursor {
             version: HISTORY_CURSOR_VERSION,
@@ -289,12 +269,8 @@ pub(super) async fn handle_read_current(
     if has_more && truncation_reason.is_none() {
         truncation_reason = Some("turn_limit");
     }
-    let remaining_turns = match direction {
-        HistoryReadDirection::Backward => position,
-        HistoryReadDirection::Forward => turns.len().saturating_sub(position),
-    };
     let complete = !has_more && truncation_reason.is_none();
-    let truncated = has_more || truncation_reason.is_some();
+    let truncated = !complete;
     let returned_turns = selected
         .into_iter()
         .map(HistoryTurn::to_json)
@@ -417,13 +393,7 @@ pub(super) async fn handle_read_slice(
     max_chars: Option<usize>,
 ) -> Result<ToolResult, ToolError> {
     validate_history_message_id(message_id)?;
-    let max_chars = bounded_value(
-        "max_chars",
-        max_chars,
-        HISTORY_SLICE_DEFAULT_CHARS,
-        1,
-        HISTORY_READ_MAX_CHARS,
-    )?;
+    let max_chars = bounded_chars(max_chars, HISTORY_SLICE_DEFAULT_CHARS)?;
     let offset = offset.unwrap_or_default();
     let session = tool.load_session(caller_session_id).await?;
     let (before_message_index, current_request_index) =
@@ -506,7 +476,7 @@ fn slice_result(
         "offset": offset,
         "next_offset": (end_offset < total_chars).then_some(end_offset),
         "total_chars": total_chars,
-        "content_sha256": hex::encode(Sha256::digest(content.as_bytes())),
+        "content_sha256": bamboo_domain::sha256_hex(content.as_bytes()),
         "content": &content[start_byte..end_byte],
     });
     if message_id != message.id {
@@ -582,27 +552,18 @@ pub(super) async fn handle_read_around(
     max_chars: Option<usize>,
 ) -> Result<ToolResult, ToolError> {
     validate_history_message_id(&message_id)?;
-    let before_turns = bounded_value(
-        "before_turns",
-        before_turns,
-        HISTORY_AROUND_DEFAULT_ADJACENT_TURNS,
-        0,
-        HISTORY_AROUND_MAX_ADJACENT_TURNS,
-    )?;
-    let after_turns = bounded_value(
-        "after_turns",
-        after_turns,
-        HISTORY_AROUND_DEFAULT_ADJACENT_TURNS,
-        0,
-        HISTORY_AROUND_MAX_ADJACENT_TURNS,
-    )?;
-    let max_chars = bounded_value(
-        "max_chars",
-        max_chars,
-        HISTORY_READ_DEFAULT_CHARS,
-        1,
-        HISTORY_READ_MAX_CHARS,
-    )?;
+    let adjacent = |name, value| {
+        bounded_value(
+            name,
+            value,
+            HISTORY_AROUND_DEFAULT_ADJACENT_TURNS,
+            0,
+            HISTORY_AROUND_MAX_ADJACENT_TURNS,
+        )
+    };
+    let before_turns = adjacent("before_turns", before_turns)?;
+    let after_turns = adjacent("after_turns", after_turns)?;
+    let max_chars = bounded_chars(max_chars, HISTORY_READ_DEFAULT_CHARS)?;
 
     let session = tool.load_session(caller_session_id).await?;
     let (before_message_index, current_request_index) =
@@ -629,132 +590,100 @@ pub(super) async fn handle_read_around(
         .and_then(|index| session.messages.get(index))
         .map(|message| message.id.as_str());
 
+    let mut returned_before_turns = 0usize;
+    let mut returned_after_turns = 0usize;
+    let mut omitted_adjacent = Vec::new();
+    let mut returned_chars = 0usize;
+    let mut returned_messages = 0usize;
+    let mut truncation_reason = None;
+    let mut oversized_anchor = None;
+    let mut returned_turns = Vec::new();
+    let note;
     if anchor_chars > max_chars || anchor_messages > HISTORY_READ_MAX_MESSAGES {
-        let reason = if anchor_chars > max_chars {
+        truncation_reason = Some(if anchor_chars > max_chars {
             "anchor_exceeds_max_chars"
         } else {
             "anchor_exceeds_max_messages"
-        };
-        return Ok(history_result(json!({
-            "contract_version": 1,
-            "action": "read_around",
-            "available": true,
-            "session_id": caller_session_id,
-            "read_before_message_index": before_message_index,
-            "current_request_message_id": current_request_message_id,
-            "anchor_message_id": message_id,
-            "anchor_message_index": anchor_message_index,
-            "anchor_turn_id": anchor_turn.messages.first().map(|message| message.message.id.as_str()),
-            "before_turns": before_turns,
-            "after_turns": after_turns,
-            "max_chars": max_chars,
-            "max_messages": HISTORY_READ_MAX_MESSAGES,
-            "candidate_before_turn_count": candidate_before_turns,
-            "candidate_after_turn_count": candidate_after_turns,
-            "returned_before_turn_count": 0,
-            "returned_after_turn_count": 0,
-            "returned_turn_count": 0,
-            "returned_message_count": 0,
-            "returned_char_count": 0,
-            "omitted_before_turn_count": candidate_before_turns,
-            "omitted_after_turn_count": candidate_after_turns,
-            "excluded_incomplete_protocol_message_count": projection.excluded_incomplete_protocol_messages,
-            "complete": false,
-            "truncated": true,
-            "truncation_reason": reason,
-            "oversized_anchor": {
-                "required_chars": anchor_chars,
-                "required_messages": anchor_messages,
-                "exceeds_max_chars": anchor_chars > max_chars,
-                "exceeds_max_messages": anchor_messages > HISTORY_READ_MAX_MESSAGES,
-            },
-            "omitted_adjacent": [],
-            "turns": [],
-            "note": "The anchor is valid, but its complete logical turn exceeds a hard response budget. No partial turn or tool protocol chain was returned."
-        })));
-    }
+        });
+        oversized_anchor = Some(json!({
+            "required_chars": anchor_chars,
+            "required_messages": anchor_messages,
+            "exceeds_max_chars": anchor_chars > max_chars,
+            "exceeds_max_messages": anchor_messages > HISTORY_READ_MAX_MESSAGES,
+        }));
+        note = "The anchor is valid, but its complete logical turn exceeds a hard response budget. No partial turn or tool protocol chain was returned.";
+    } else {
+        returned_chars = anchor_chars;
+        returned_messages = anchor_messages;
+        note = "Messages are exact bounded content from the authoritative current Session. Turns are ordered chronologically. The anchor is always complete; adjacent expansion is nearest-first with the older side as the stable tie-breaker and never crosses an omitted turn.";
 
-    let mut returned_chars = anchor_chars;
-    let mut returned_messages = anchor_messages;
-    let mut returned_before_turns = 0usize;
-    let mut returned_after_turns = 0usize;
-    let mut before_open = true;
-    let mut after_open = true;
-    let mut truncation_reason = None;
-    let mut omitted_adjacent = Vec::new();
-
-    // Expand by distance from the anchor. At equal distance the older side is
-    // the stable tie-breaker. If the nearest turn on one side cannot fit, that
-    // side closes so a farther turn can never leap over an omitted neighbor.
-    for distance in 1..=candidate_before_turns.max(candidate_after_turns) {
-        for side in [AroundSide::Before, AroundSide::After] {
-            let (requested, open, turn_index) = match side {
-                AroundSide::Before => (
+        // Expand by distance from the anchor. At equal distance the older side is
+        // the stable tie-breaker. If the nearest turn on one side cannot fit, that
+        // side closes so a farther turn can never leap over an omitted neighbor.
+        for distance in 1..=candidate_before_turns.max(candidate_after_turns) {
+            for (side, requested, returned, turn_index) in [
+                (
+                    "before",
                     candidate_before_turns,
-                    before_open,
+                    &mut returned_before_turns,
                     anchor_turn_index.saturating_sub(distance),
                 ),
-                AroundSide::After => (
+                (
+                    "after",
                     candidate_after_turns,
-                    after_open,
+                    &mut returned_after_turns,
                     anchor_turn_index.saturating_add(distance),
                 ),
-            };
-            if distance > requested || !open {
-                continue;
-            }
-
-            let turn = &projection.turns[turn_index];
-            let turn_chars = turn.char_count();
-            let turn_messages = turn.messages.len();
-            let required_total_chars = returned_chars.saturating_add(turn_chars);
-            let required_total_messages = returned_messages.saturating_add(turn_messages);
-            let exceeds_max_chars = required_total_chars > max_chars;
-            let exceeds_max_messages = required_total_messages > HISTORY_READ_MAX_MESSAGES;
-            if exceeds_max_chars || exceeds_max_messages {
-                let reason = if exceeds_max_chars {
-                    "max_chars"
-                } else {
-                    "max_messages"
-                };
-                truncation_reason.get_or_insert(reason);
-                omitted_adjacent.push(json!({
-                    "side": side.as_str(),
-                    "nearest_omitted_distance": distance,
-                    "omitted_turn_count": requested.saturating_sub(distance).saturating_add(1),
-                    "reason": reason,
-                    "turn_required_chars": turn_chars,
-                    "turn_required_messages": turn_messages,
-                    "required_total_chars": required_total_chars,
-                    "required_total_messages": required_total_messages,
-                    "exceeds_max_chars": exceeds_max_chars,
-                    "exceeds_max_messages": exceeds_max_messages,
-                }));
-                match side {
-                    AroundSide::Before => before_open = false,
-                    AroundSide::After => after_open = false,
+            ] {
+                if distance > requested || *returned != distance - 1 {
+                    continue;
                 }
-                continue;
-            }
 
-            returned_chars = required_total_chars;
-            returned_messages = required_total_messages;
-            match side {
-                AroundSide::Before => returned_before_turns += 1,
-                AroundSide::After => returned_after_turns += 1,
+                let turn = &projection.turns[turn_index];
+                let turn_chars = turn.char_count();
+                let turn_messages = turn.messages.len();
+                let required_total_chars = returned_chars.saturating_add(turn_chars);
+                let required_total_messages = returned_messages.saturating_add(turn_messages);
+                let exceeds_max_chars = required_total_chars > max_chars;
+                let exceeds_max_messages = required_total_messages > HISTORY_READ_MAX_MESSAGES;
+                if exceeds_max_chars || exceeds_max_messages {
+                    let reason = if exceeds_max_chars {
+                        "max_chars"
+                    } else {
+                        "max_messages"
+                    };
+                    truncation_reason.get_or_insert(reason);
+                    omitted_adjacent.push(json!({
+                        "side": side,
+                        "nearest_omitted_distance": distance,
+                        "omitted_turn_count": requested.saturating_sub(distance).saturating_add(1),
+                        "reason": reason,
+                        "turn_required_chars": turn_chars,
+                        "turn_required_messages": turn_messages,
+                        "required_total_chars": required_total_chars,
+                        "required_total_messages": required_total_messages,
+                        "exceeds_max_chars": exceeds_max_chars,
+                        "exceeds_max_messages": exceeds_max_messages,
+                    }));
+                    continue;
+                }
+
+                returned_chars = required_total_chars;
+                returned_messages = required_total_messages;
+                *returned += 1;
             }
         }
-    }
 
-    let first_turn = anchor_turn_index.saturating_sub(returned_before_turns);
-    let last_turn = anchor_turn_index.saturating_add(returned_after_turns);
-    let returned_turns = projection.turns[first_turn..=last_turn]
-        .iter()
-        .map(HistoryTurn::to_json)
-        .collect::<Vec<_>>();
+        let first_turn = anchor_turn_index.saturating_sub(returned_before_turns);
+        let last_turn = anchor_turn_index.saturating_add(returned_after_turns);
+        returned_turns = projection.turns[first_turn..=last_turn]
+            .iter()
+            .map(HistoryTurn::to_json)
+            .collect::<Vec<_>>();
+    }
     let omitted_before_turns = candidate_before_turns.saturating_sub(returned_before_turns);
     let omitted_after_turns = candidate_after_turns.saturating_sub(returned_after_turns);
-    let truncated = omitted_before_turns > 0 || omitted_after_turns > 0;
+    let truncated = truncation_reason.is_some();
 
     Ok(history_result(json!({
         "contract_version": 1,
@@ -783,10 +712,10 @@ pub(super) async fn handle_read_around(
         "complete": !truncated,
         "truncated": truncated,
         "truncation_reason": truncation_reason,
-        "oversized_anchor": null,
+        "oversized_anchor": oversized_anchor,
         "omitted_adjacent": omitted_adjacent,
         "turns": returned_turns,
-        "note": "Messages are exact bounded content from the authoritative current Session. Turns are ordered chronologically. The anchor is always complete; adjacent expansion is nearest-first with the older side as the stable tie-breaker and never crosses an omitted turn."
+        "note": note
     })))
 }
 
@@ -1090,6 +1019,10 @@ fn history_message_json(message: HistoryMessageRef<'_>) -> Value {
     })
 }
 
+fn bounded_chars(value: Option<usize>, default: usize) -> Result<usize, ToolError> {
+    bounded_value("max_chars", value, default, 1, HISTORY_READ_MAX_CHARS)
+}
+
 fn bounded_value(
     name: &str,
     value: Option<usize>,
@@ -1106,31 +1039,6 @@ fn bounded_value(
     Ok(value)
 }
 
-fn next_turn_index(
-    direction: HistoryReadDirection,
-    position: usize,
-    turn_count: usize,
-) -> Option<usize> {
-    match direction {
-        HistoryReadDirection::Backward => position.checked_sub(1),
-        HistoryReadDirection::Forward => (position < turn_count).then_some(position),
-    }
-}
-
-fn advance_position(direction: HistoryReadDirection, turn_index: usize) -> usize {
-    match direction {
-        HistoryReadDirection::Backward => turn_index,
-        HistoryReadDirection::Forward => turn_index.saturating_add(1),
-    }
-}
-
-fn has_more_turns(direction: HistoryReadDirection, position: usize, turn_count: usize) -> bool {
-    match direction {
-        HistoryReadDirection::Backward => position > 0,
-        HistoryReadDirection::Forward => position < turn_count,
-    }
-}
-
 fn session_binding(session_id: &str) -> String {
     sha256_hex(session_id.as_bytes())
 }
@@ -1140,22 +1048,16 @@ fn snapshot_digest(session: &Session, boundary: usize) -> Result<String, ToolErr
         .messages
         .get(..boundary)
         .ok_or_else(|| invalid_cursor("snapshot boundary is outside the Session"))?;
-    let encoded = serde_json::to_vec(messages).map_err(|error| {
-        ToolError::Execution(format!(
-            "failed to encode current-Session history snapshot: {error}"
-        ))
-    })?;
+    let encoded = serde_json::to_vec(messages).map_err_context(
+        "failed to encode current-Session history snapshot",
+        ToolError::Execution,
+    )?;
     Ok(sha256_hex(&encoded))
 }
 
-fn sha256_hex(value: &[u8]) -> String {
-    hex::encode(Sha256::digest(value))
-}
-
 fn encode_cursor(cursor: &HistoryReadCursor) -> Result<String, ToolError> {
-    let payload = serde_json::to_vec(cursor).map_err(|error| {
-        ToolError::Execution(format!("failed to encode history cursor: {error}"))
-    })?;
+    let payload = serde_json::to_vec(cursor)
+        .map_err_context("failed to encode history cursor", ToolError::Execution)?;
     let checksum = Sha256::digest(&payload);
     Ok(format!(
         "{HISTORY_CURSOR_PREFIX}.{}.{}",

@@ -15,9 +15,29 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Let a trusted editor approve or reject a tool once during the original
+  prompt with `bamboo acp --ask-client` (#5455).
+- Pin ACP sessions to an active Project with `--project-id`. Limit the
+  native Read tool to approved session directories with `--read-root`
+  (#5458, #5481).
+- Allow a trusted ACP client to append instructions to one session with
+  `bamboo acp --allow-system-prompt` (#5465).
+- Choose an approved model for the next ACP turn in one session.
+  An explicit `--model` keeps the connection pinned (#5460).
+- Send unsaved text and PNG or JPEG screenshots from ACP editors.
+  Screenshots require explicit Vision support on the selected model (#5462).
+- Resume a private native session across scheduler restarts with
+  `bamboo acp --session-dir` and ACP `session/resume`. The explicit
+  `--isolated` flag is optional with `--session-dir` (#5573, #5586).
+- Run `bamboo acp --isolated` for scheduled jobs that need existing provider
+  settings and a fresh session history for each connection (#5560).
 - Let owners opt a project goal into time-limited, read-only monitoring
   after a standalone server restarts. A paired device can check the latest
   result or revoke consent. Dispatch still requires manual resume (#5373).
+- Let a new local member with an explicit project or global profile assign
+  an inspection to a built-in explorer or reviewer and wait for its result.
+  The inspector gets a subset of the member's file tools. Both keep their
+  existing peer messaging rules (#5494).
 - Let owners opt a coding Ticket into one correction for an existing GitHub
   pull request. Project Managers report the checked commit, CI, review and
   next action. Approval and merge decisions stay with the owner (#5372).
@@ -45,16 +65,33 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Scoped worker pools support per-machine permission modes, atomic slot
   selection across concurrent parents and bounded retries before reservation (#5253).
 
+- Attach optional reference text to a new local team assignment. The member
+  sees the title and size and can read just that brief on demand (#5495).
+
 ### Changed
 
+- Shorten startup instructions for new Agent Team Workers and built-in members.
+  They can reply in plain language unless asked for a format. Coordinators get
+  shorter reminders after assigning work or receiving a reply (#5572).
+
+- Deliver a member’s first task and follow-ups through one `SubAgent` chat interface. The first message and the assignment are saved together (#5497).
 - Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
 - New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
   OpenAI accounts use Responses for this model so agent tools work on the
   first request (#3918).
+- Help an ordinary coordinator distinguish repeated batches from a single lookup, reserve room for verification and avoid rereading a member’s inputs. Shorten confirmed read notices on the model request (#5498).
 - Raised the minimum supported Rust version from 1.84 to 1.95 to match the
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
+- Local peer questions and replies can use `message_fields` to check the count
+  and format of ASCII identifiers before sending. Free text remains supported (#5496).
 
 ### Fixed
+
+- Explain blocked Nova integration upgrades and preserve the old installation
+  when the previous registration or its settings cannot be verified (#5351).
+- Keep session metrics consistent when a round finishes while its tool
+  decisions and results are being read (#5660).
+- Agent Team now checks the preceding investigation for serial lookups before suggesting a split across file entries. Explicit assignments still take priority (#5556).
 
 - Release optional retrieval evidence when it would keep the window at the
   compression trigger after archival (#5205).

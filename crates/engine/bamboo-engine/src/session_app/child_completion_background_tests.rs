@@ -794,7 +794,7 @@ mod background_outcomes {
 
     async fn publishing_sibling_at_startup(case: &str) {
         use crate::runtime::config::AgentLoopConfig;
-        use crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation;
+        use crate::runtime::runner::round_prelude::refresh_round_boundary;
         let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
         let id = "pair-publication";
         save_waiting_test_parent(
@@ -900,23 +900,22 @@ mod background_outcomes {
             tokio::select! {
                 _ = observing.notified() => (),
                 _ = OBSERVING_CHILD_PUBLICATION.scope(observing.clone(),
-                    refresh_round_boundary_with_observation(
-                        &mut parent, &mut runtime, &config, None, &cancel, None, "abandoned", false,
+                    refresh_round_boundary(
+                        &mut parent, &mut runtime, &config, None, &cancel, None, Some(("abandoned",false)),
                     )) => panic!("producer should still be parked"),
             }
             assert_eq!(inbox.inspect(id).await.unwrap(), before);
             assert_eq!(parent.messages.last().unwrap().role, Role::Tool);
         }
         {
-            let refresh = refresh_round_boundary_with_observation(
+            let refresh = refresh_round_boundary(
                 &mut parent,
                 &mut runtime,
                 &config,
                 None,
                 &cancel,
                 None,
-                "execution",
-                false,
+                Some(("execution", false)),
             );
             let observing = Arc::new(tokio::sync::Notify::new());
             let refresh = OBSERVING_CHILD_PUBLICATION.scope(observing.clone(), refresh);
@@ -1074,8 +1073,7 @@ mod background_outcomes {
     async fn observe_pair_dispatch(phase: SecondPublication) {
         use crate::runtime::config::AgentLoopConfig;
         use crate::runtime::runner::{
-            round_lifecycle::execute_llm_round,
-            round_prelude::refresh_round_boundary_with_observation,
+            round_lifecycle::execute_llm_round, round_prelude::refresh_round_boundary,
         };
         use bamboo_agent_core::ToolCall;
         use SecondPublication::*;
@@ -1141,15 +1139,14 @@ mod background_outcomes {
 
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut runtime = read_runtime_state(&parent);
-        let (_, _, admitted) = refresh_round_boundary_with_observation(
+        let (_, _, admitted) = refresh_round_boundary(
             &mut parent,
             &mut runtime,
             &config,
             None,
             &cancel,
             None,
-            "execution",
-            false,
+            Some(("execution", false)),
         )
         .await
         .unwrap();
@@ -1481,7 +1478,7 @@ mod background_outcomes {
                 let staged = child_completion_envelope(
                     &first,
                     wait.registered_at,
-                    Some("result-first".into()),
+                    Some("result-first"),
                     &presentation,
                 );
                 inbox.deliver(&staged).await.unwrap();

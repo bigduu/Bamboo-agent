@@ -242,11 +242,10 @@ fn require_incarnation(http: &HttpRequest, current: uuid::Uuid) -> Result<(), Ap
         .next()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| uuid::Uuid::parse_str(value).ok());
-    if values.next().is_some() {
-        return Err(AppError::bad_request(
-            "Expected exactly one Bamboo Host incarnation",
-        ));
-    }
+    AppError::bad_request_if(
+        values.next().is_some(),
+        "Expected exactly one Bamboo Host incarnation",
+    )?;
     match supplied {
         Some(value) if value == current => Ok(()),
         Some(_) => Err(AppError::MagpieHostChanged),
@@ -270,13 +269,11 @@ pub async fn get_bound_magpie_capability(
         .registry()
         .providers;
     let revision = providers.snapshot().revision;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(json!({
-            "version": 1,
-            "host_incarnation": state.magpie_host_incarnation,
-            "provider_revision": revision,
-        })))
+    Ok(crate::handlers::no_store_json(json!({
+        "version": 1,
+        "host_incarnation": state.magpie_host_incarnation,
+        "provider_revision": revision,
+    })))
 }
 
 async fn authorize_bound_mutation(
@@ -391,20 +388,11 @@ fn plan(req: &ConnectMagpieRequest) -> Result<(String, ProviderInstanceConfig), 
     .map_err(|_| invalid("could not serialize Magpie provider selection"))?;
     let id = format!("{PREFIX}{}", hex::encode(&Sha256::digest(signature)[..16]));
     let mut instance = ProviderInstanceConfig {
-        provider_type: provider_type.to_owned(),
         label: Some("Magpie".to_owned()),
-        api_key: String::new(),
-        api_key_encrypted: None,
-        credential_ref: None,
         base_url: Some(format!("{origin}{suffix}")),
         model: Some(req.model.clone()),
-        fast_model: None,
-        vision_model: None,
-        reasoning_effort: None,
-        responses_only_models: Vec::new(),
-        request_overrides: None,
-        enabled: true,
         extra,
+        ..ProviderInstanceConfig::empty(provider_type)
     };
     save_ownership(
         &mut instance,
@@ -584,14 +572,7 @@ fn previous_provider_is_available(config: &Config, provider: &str) -> bool {
     if config.is_retired_provider_alias(provider) {
         return false;
     }
-    let legacy = config.providers();
-    match provider {
-        "openai" => legacy.openai.is_some(),
-        "anthropic" => legacy.anthropic.is_some(),
-        "gemini" => legacy.gemini.is_some(),
-        "bodhi" => legacy.bodhi.is_some(),
-        _ => false,
-    }
+    config.providers().builtin(provider).is_some()
 }
 
 fn disconnect(candidate: &mut Config, id: &str) -> Result<(ChatStatus, Intents), MutationError> {

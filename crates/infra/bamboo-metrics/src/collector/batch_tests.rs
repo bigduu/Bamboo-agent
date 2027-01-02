@@ -8,6 +8,115 @@ use crate::types::{MetricsDateFilter, PromptMemoryExposureItem, PromptMemoryReca
 use super::*;
 
 #[tokio::test]
+async fn tool_decisions_reconcile_receipts_without_changing_executor_totals() {
+    use crate::types::{MetricsDateFilter, ToolDecision, ToolDecisionCounts};
+
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SqliteMetricsStorage::new(
+        directory.path().join("metrics.db"),
+    ));
+    let collector = MetricsCollector::spawn(storage.clone(), 90);
+    let now = Utc::now();
+    collector.session_started("s", "model", now);
+    for round in ["ordinary", "discovery", "circuit"] {
+        collector.round_started(round, "s", "model", now);
+    }
+    for (round, id, success) in [
+        ("ordinary", "reused", true),
+        ("circuit", "a", false),
+        ("circuit", "b", false),
+        ("circuit", "c", false),
+    ] {
+        collector.record_agent_event(
+            "s",
+            round,
+            &AgentEvent::ToolStart {
+                tool_call_id: id.into(),
+                tool_name: "fixture".into(),
+                arguments: serde_json::json!({"input": "not part of a decision"}),
+            },
+        );
+        collector.record_agent_event(
+            "s",
+            round,
+            &AgentEvent::ToolComplete {
+                tool_call_id: id.into(),
+                result: bamboo_domain::ToolResult {
+                    success,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    for _ in 0..2 {
+        collector.record_tool_decision("discovery", "reused", ToolDecision::DiscoverySucceeded);
+        collector.record_tool_decision("circuit", "reused", ToolDecision::RefusedBeforeDispatch);
+    }
+    // The first receipt in its round wins, even across a conflicting replay.
+    collector.record_tool_decision("discovery", "reused", ToolDecision::DiscoveryFailed);
+    collector.shutdown().await.unwrap();
+
+    let summary = storage.summary(MetricsDateFilter::default()).await.unwrap();
+    let detail = storage.session_detail("s").await.unwrap().unwrap();
+    assert_eq!(summary.total_tool_calls, 4);
+    assert_eq!(detail.session.tool_call_count, 4);
+    let calls = detail
+        .rounds
+        .iter()
+        .flat_map(|r| &r.tool_calls)
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.success == Some(true))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.success == Some(false))
+            .count(),
+        3
+    );
+    let decisions = summary.tool_decisions.unwrap();
+    assert_eq!(
+        (decisions.measured_rounds, decisions.unmeasured_rounds),
+        (3, 0)
+    );
+    assert_eq!(
+        decisions.counts,
+        ToolDecisionCounts {
+            successful_discoveries: 1,
+            refused_before_dispatch: 1,
+            ..Default::default()
+        }
+    );
+    let ordinary = detail
+        .rounds
+        .iter()
+        .find(|r| r.round_id == "ordinary")
+        .unwrap();
+    assert_eq!(ordinary.tool_decisions, Some(ToolDecisionCounts::default()));
+    assert_eq!(ordinary.tool_calls[0].success, Some(true));
+    let discovery = detail
+        .rounds
+        .iter()
+        .find(|r| r.round_id == "discovery")
+        .unwrap();
+    assert!(discovery.tool_calls.is_empty());
+    assert_eq!(
+        discovery
+            .tool_decisions
+            .as_ref()
+            .unwrap()
+            .successful_discoveries,
+        1
+    );
+}
+
+#[tokio::test]
 async fn provider_call_identifiers_are_independent_across_rounds() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("metrics.db");
@@ -423,24 +532,28 @@ async fn burst_of_256_independent_sessions_drains_complete_rounds_and_tools() {
         collector.round_started(&round, &session, "model", now);
         collector
             .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::ToolStarted {
-                tool_call_id: tool.clone(),
-                round_id: round.clone(),
-                session_id: session.clone(),
-                tool_name: "test_tool".to_string(),
-                started_at: now,
-            }))
+            .send(CollectorCommand::Mutation(MetricsWrite::Ordinary(
+                MetricsMutation::ToolStarted {
+                    tool_call_id: tool.clone(),
+                    round_id: round.clone(),
+                    session_id: session.clone(),
+                    tool_name: "test_tool".to_string(),
+                    started_at: now,
+                },
+            )))
             .unwrap();
         collector
             .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::ToolCompleted {
-                tool_call_id: tool,
-                completion: ToolCallCompletion {
-                    completed_at: now,
-                    success: true,
-                    error: None,
+            .send(CollectorCommand::Mutation(MetricsWrite::Ordinary(
+                MetricsMutation::ToolCompleted {
+                    tool_call_id: tool,
+                    completion: ToolCallCompletion {
+                        completed_at: now,
+                        success: true,
+                        error: None,
+                    },
                 },
-            }))
+            )))
             .unwrap();
         collector.round_completed(
             &round,

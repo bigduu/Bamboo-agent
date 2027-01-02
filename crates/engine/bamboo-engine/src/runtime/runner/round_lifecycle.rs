@@ -360,6 +360,18 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
     mode: CapabilityLoadingMode,
     allow_discovery: bool,
 ) -> Cow<'a, [ToolSchema]> {
+    project_request_tools(session, tool_schemas, mode, allow_discovery, None)
+}
+
+/// Both the budget pass and the live request supply the actual provider
+/// selection. Catalog-only checks without it keep complete definitions.
+fn project_request_tools<'a>(
+    session: &Session,
+    tool_schemas: &'a [ToolSchema],
+    mode: CapabilityLoadingMode,
+    allow_discovery: bool,
+    provider: Option<(&AgentLoopConfig, &RequestToolSelection)>,
+) -> Cow<'a, [ToolSchema]> {
     if !uses_sticky_fallback(mode) {
         return Cow::Borrowed(tool_schemas);
     }
@@ -400,6 +412,25 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
             gateway.function.description.push_str(
                 " For a fixed pause in seconds, query Sleep here before trying a shell. Use the job or child wait operation for completion.",
             );
+        }
+        // SubAgent is a resident but classified Deferred, so an exact lookup
+        // returns its full eligible definition. Restore it on the wire after
+        // validated discovery to avoid replaying it in the tool history too.
+        if let Some((config, RequestToolSelection::Automatic)) = provider {
+            let mut agents = projected
+                .iter_mut()
+                .filter(|s| s.function.name == "SubAgent");
+            if let (Some(agent), None) = (agents.next(), agents.next()) {
+                if !loaded.contains(&agent.function.name)
+                    && ClassifiedToolIdentity::from_schema_name(&agent.function.name)
+                        .is_some_and(|id| id.loading_class() == CapabilityLoadingClass::Deferred)
+                    && stream_execution::can_defer_condition_wait(session, config)
+                {
+                    crate::session_app::child_session::root_dispatch_schema::defer_condition_wait(
+                        agent,
+                    );
+                }
+            }
         }
         projected.push(gateway);
     }
@@ -693,14 +724,13 @@ async fn execute_observed_round(
     // Archive triggering still measures the entire active history. When no
     // evidence selector needs a preview, fit the transformed text against the
     // final provider envelope directly, including any refit after a rebase.
-    let preparation = context_preparation::RoundPreparation::for_request(
+    let mut preparation = context_preparation::RoundPreparation::for_request(
         config.context_management.strategy.archives_exact_history()
             && !context_preparation::selects_archived_evidence(config)
             && config.context_management.retrieval_window.fallback_strategy
                 == bamboo_config::ContextManagementFallbackStrategy::None
             && config.model_name.as_deref() == Some(model_name)
-            && session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            && session.has_ordinary_root_authority()
             && session.force_manual_compression.is_none()
             && observation_progress_hint.is_none()
             && output_limit_recovery.is_none_or(|p| {
@@ -712,34 +742,27 @@ async fn execute_observed_round(
                     && p.disconnect.is_none_or(|d| d.get().is_none())
             }),
     );
+    // Freeze a single display-only read for the cost projection, refits and send.
+    preparation.task_progress =
+        bamboo_orchestration::managed_session::board::task_progress::TaskProgress::read(
+            session,
+            config.storage.as_deref(),
+        )
+        .await;
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
-    let prepared = if is_recovery {
-        boxed_for_debug(|| {
-            context_preparation::prepare_output_limit_recovery_context(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-            )
-        })
-        .await?
-    } else {
-        boxed_for_debug(|| {
-            context_preparation::prepare_round_context_with_summary_deadline(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                Some((event_tx, cancel_token)),
-                &preparation,
-            )
-        })
-        .await?
-    };
+    let projection =
+        stream_execution::RequestProjection::new(config, model_name, tool_schemas, llm)
+            .with_progress(&preparation);
+    let prepared = boxed_for_debug(|| {
+        context_preparation::prepare_dispatch_context(
+            session,
+            projection,
+            session_id,
+            Some((event_tx, cancel_token)),
+            (!is_recovery).then_some(&preparation),
+        )
+    })
+    .await?;
 
     // Use model from config (provided by execute request), not from session.
     let model = config

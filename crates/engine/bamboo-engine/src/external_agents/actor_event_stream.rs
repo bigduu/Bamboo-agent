@@ -3,8 +3,6 @@
 //! never receives a worker frame, an AgentEvent body, or placement authority.
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 use super::actor_event_router::{ActorEventClass, ActorEventEnvelope};
 
@@ -43,13 +41,7 @@ pub struct PublicActorEvent {
 }
 
 pub(super) fn opaque_event_id(identity: &str) -> String {
-    let digest = Sha256::digest(identity.as_bytes());
-    let mut event_id = String::with_capacity(68);
-    event_id.push_str("ae1-");
-    for byte in digest {
-        write!(&mut event_id, "{byte:02x}").expect("String formatting cannot fail");
-    }
-    event_id
+    format!("ae1-{}", bamboo_domain::sha256_hex(identity.as_bytes()))
 }
 
 impl From<&ActorEventEnvelope> for PublicActorEvent {

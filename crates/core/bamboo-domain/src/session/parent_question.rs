@@ -3,14 +3,14 @@
 //! The Child's pending question and paired tool result are the source of truth.
 //! A copied inbox envelope or provider text is never enough to answer it.
 
+use crate::json_size;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    is_matching_session_message, ActorSession, Message, ParentRequestActor, PendingQuestion,
-    PendingQuestionSource, Role, Session, SessionKind, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionRuntimeInstruction,
+    ActorSession, Message, ParentRequestActor, PendingQuestion, PendingQuestionSource, Role,
+    Session, SessionKind, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
+    SessionMessageId, SessionMessageKind, SessionRuntimeInstruction,
 };
 
 pub const PARENT_QUESTION_VERSION: u32 = 1;
@@ -84,10 +84,7 @@ impl ParentQuestion {
         let parent_actor = ActorSession::from_session(parent).ok()?;
         let child_actor = ActorSession::from_session(child).ok()?;
         if child.kind != SessionKind::Child
-            || child_actor.parent_actor_id.as_deref() != Some(parent.id.as_str())
-            || parent_actor.root_actor_id != child_actor.root_actor_id
-            || parent_actor.project_id != child_actor.project_id
-            || parent_actor.spawn_depth.checked_add(1) != Some(child_actor.spawn_depth)
+            || !child_actor.is_direct_child_of(&parent_actor)
             || child.metadata.get("runtime.suspend_reason")?.as_str() != "awaiting_clarification"
         {
             return None;
@@ -97,40 +94,14 @@ impl ParentQuestion {
             || pending.tool_call_id.is_empty()
             || pending.tool_call_id.len() > 256
             || pending.tool_call_id.trim() != pending.tool_call_id
+            || (!pending.allow_custom && pending.options.is_empty())
+            || pending.tool_name.is_empty()
+            || pending.tool_name.len() > 256
             || pending.question.trim().is_empty()
         {
             return None;
         }
-        let (paired_index, paired) =
-            child
-                .messages
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, message)| {
-                    message.role == Role::Tool
-                        && message.tool_call_id.as_deref() == Some(pending.tool_call_id.as_str())
-                })?;
-        if paired.content != format!("Clarification needed: {}", pending.question)
-            || paired.tool_success != Some(true)
-            || paired.metadata.is_some()
-            || paired.content_parts.is_some()
-            || paired.tool_calls.is_some()
-            || (!pending.allow_custom && pending.options.is_empty())
-            || pending.tool_name.is_empty()
-            || pending.tool_name.len() > 256
-            || !child.messages[..paired_index].iter().rev().any(|message| {
-                message.role == Role::Assistant
-                    && message.tool_calls.as_ref().is_some_and(|calls| {
-                        calls.iter().any(|call| {
-                            call.id == pending.tool_call_id
-                                && call.function.name == pending.tool_name
-                        })
-                    })
-            })
-        {
-            return None;
-        }
+        let paired = Self::pending_result(child, pending)?;
         SessionMessageId::parse(&paired.id).ok()?;
         let mut question = Self {
             version: PARENT_QUESTION_VERSION,
@@ -149,10 +120,7 @@ impl ParentQuestion {
             tool_call_id: pending.tool_call_id.clone(),
             tool_name: pending.tool_name.clone(),
             tool_result_message_id: paired.id.clone(),
-            paired_result_digest: SessionMessageId::stable(
-                "direct-parent-question-result-v1",
-                &serde_json::to_value(paired).ok()?,
-            ),
+            paired_result_digest: Self::result_digest(paired)?,
             question: pending.question.clone(),
             options: pending.options.clone(),
             allow_custom: pending.allow_custom,
@@ -163,8 +131,7 @@ impl ParentQuestion {
         };
         question.id = question.stable_id();
         if question.validate_shape()
-            && serde_json::to_vec(&question.envelope())
-                .is_ok_and(|bytes| bytes.len() <= PARENT_QUESTION_MAX_BYTES)
+            && json_size::fits(&question.envelope(), PARENT_QUESTION_MAX_BYTES)
         {
             Some(question)
         } else {
@@ -187,13 +154,7 @@ impl ParentQuestion {
             serde_json::from_str(child.metadata.get(PARENT_QUESTION_REQUEST_KEY)?).ok()?;
         let child_actor = ActorSession::from_session(child).ok()?;
         let pending = child.pending_question.as_ref()?;
-        if child.kind != SessionKind::Child
-            || !recorded.validate_shape()
-            || child_actor.parent_actor_id.as_deref() != Some(recorded.parent.session_id.as_str())
-            || recorded.child.session_id != child.id
-            || recorded.child.created_at != child.created_at
-            || recorded.root_session_id != child.root_session_id
-            || recorded.project_id != child_actor.project_id
+        if !recorded.matches_child(child, &child_actor)
             || child.metadata.get("runtime.suspend_reason")?.as_str() != "awaiting_clarification"
             || pending.source != PendingQuestionSource::DirectParent
             || pending.tool_call_id != recorded.tool_call_id
@@ -204,39 +165,65 @@ impl ParentQuestion {
         {
             return None;
         }
-        let (index, paired) = child
-            .messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, message)| {
-                message.role == Role::Tool
-                    && message.tool_call_id.as_deref() == Some(recorded.tool_call_id.as_str())
-            })?;
+        let paired = Self::pending_result(child, pending)?;
         if paired.id != recorded.tool_result_message_id
             || paired.created_at != recorded.asked_at
-            || paired.content != format!("Clarification needed: {}", recorded.question)
+            || Self::result_digest(paired)? != recorded.paired_result_digest
+        {
+            return None;
+        }
+        Some(recorded)
+    }
+
+    fn matches_child(&self, child: &Session, actor: &ActorSession) -> bool {
+        child.kind == SessionKind::Child
+            && self.validate_shape()
+            && actor.parent_actor_id.as_deref() == Some(self.parent.session_id.as_str())
+            && self.child.session_id == child.id
+            && self.child.created_at == child.created_at
+            && self.root_session_id == child.root_session_id
+            && self.project_id == actor.project_id
+    }
+
+    /// Binds the complete original Tool message before replacing the placeholder.
+    pub fn result_digest(paired: &Message) -> Option<SessionMessageId> {
+        Some(SessionMessageId::stable(
+            "direct-parent-question-result-v1",
+            &serde_json::to_value(paired).ok()?,
+        ))
+    }
+
+    // Only the most recent tool result can witness this pending call. Require
+    // the matching Assistant invocation to precede that specific result.
+    fn pending_result<'a>(child: &'a Session, pending: &PendingQuestion) -> Option<&'a Message> {
+        let (paired_index, paired) =
+            child
+                .messages
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, message)| {
+                    message.role == Role::Tool
+                        && message.tool_call_id.as_deref() == Some(pending.tool_call_id.as_str())
+                })?;
+        if paired.content != format!("Clarification needed: {}", pending.question)
             || paired.tool_success != Some(true)
             || paired.metadata.is_some()
             || paired.content_parts.is_some()
             || paired.tool_calls.is_some()
-            || SessionMessageId::stable(
-                "direct-parent-question-result-v1",
-                &serde_json::to_value(paired).ok()?,
-            ) != recorded.paired_result_digest
-            || !child.messages[..index].iter().rev().any(|message| {
+            || !child.messages[..paired_index].iter().rev().any(|message| {
                 message.role == Role::Assistant
                     && message.tool_calls.as_ref().is_some_and(|calls| {
                         calls.iter().any(|call| {
-                            call.id == recorded.tool_call_id
-                                && call.function.name == recorded.tool_name
+                            call.id == pending.tool_call_id
+                                && call.function.name == pending.tool_name
                         })
                     })
             })
         {
             return None;
         }
-        Some(recorded)
+        Some(paired)
     }
 
     pub fn question_digest(
@@ -270,27 +257,32 @@ impl ParentQuestion {
     }
 
     pub fn envelope(&self) -> SessionMessageEnvelope {
-        SessionMessageEnvelope::runtime_instruction(self.id.clone(), QUESTION_SUBSYSTEM.into(), self.parent.session_id.clone(), SessionRuntimeInstruction::with_content(
-QUESTION_INSTRUCTION.into(),
-SessionMessageContent::text(format!(
-                    "Child {} asks its direct parent: {}\nReply with SubAgent(reply_to=\"{}\", message=<answer>).",
-                    self.child.session_id, self.question, self.id
-                )),
-Some(serde_json::json!({"parent_request": self})),
-), self.issued_at, None)
+        let content = format!(
+            "Child {} asks its direct parent: {}\nReply with SubAgent(reply_to=\"{}\", message=<answer>).",
+            self.child.session_id, self.question, self.id
+        );
+        SessionMessageEnvelope::runtime_instruction(
+            self.id.clone(),
+            QUESTION_SUBSYSTEM.into(),
+            self.parent.session_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                QUESTION_INSTRUCTION.into(),
+                SessionMessageContent::text(content),
+                Some(serde_json::json!({"parent_request": self})),
+            ),
+            self.issued_at,
+            None,
+        )
     }
 
     pub fn from_envelope(envelope: &SessionMessageEnvelope) -> Option<Self> {
         if envelope.kind != SessionMessageKind::RuntimeInstruction
-            || envelope.source
-                != (SessionMessageSource::Runtime {
-                    subsystem: QUESTION_SUBSYSTEM.into(),
-                })
+            || !envelope.source.is_runtime(QUESTION_SUBSYSTEM)
             || envelope.in_reply_to.is_some()
             || envelope.thread_id.is_some()
             || envelope.attempt.is_some()
             || envelope.correlation_id.is_some()
-            || serde_json::to_vec(envelope).ok()?.len() > PARENT_QUESTION_MAX_BYTES
+            || !json_size::fits(envelope, PARENT_QUESTION_MAX_BYTES)
         {
             return None;
         }
@@ -330,27 +322,8 @@ Some(serde_json::json!({"parent_request": self})),
         if &expected.id != request_id {
             return None;
         }
-        let mut found = false;
-        for message in &parent.messages {
-            if message.id != request_id.as_str() {
-                continue;
-            }
-            if found {
-                return None;
-            }
-            let marker = message.metadata.as_ref()?.get("session_message")?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone()).ok()?;
-            if !is_matching_session_message(message, &envelope)
-                || envelope.to_provider_message().ok().is_none_or(|expected| {
-                    serde_json::to_value(message).ok() != serde_json::to_value(expected).ok()
-                })
-                || Self::from_envelope(&envelope).as_ref() != Some(&expected)
-            {
-                return None;
-            }
-            found = true;
-        }
-        found.then_some(expected)
+        let envelope = SessionMessageEnvelope::from_unique_provider_message(parent, request_id)?;
+        (Self::from_envelope(&envelope).as_ref() == Some(&expected)).then_some(expected)
     }
 
     fn stable_id(&self) -> SessionMessageId {
@@ -401,8 +374,7 @@ Some(serde_json::json!({"parent_request": self})),
                         option.len() <= PARENT_ANSWER_MAX_BYTES && !option.contains('\0')
                     })))
             && self.options.iter().all(|option| !option.trim().is_empty())
-            && serde_json::to_vec(self)
-                .is_ok_and(|bytes| bytes.len() <= PARENT_QUESTION_MAX_BYTES / 2)
+            && json_size::fits(self, PARENT_QUESTION_MAX_BYTES / 2)
     }
 }
 
@@ -449,11 +421,7 @@ impl ParentQuestionResolution {
     ) -> Option<Self> {
         let parent_actor = ActorSession::from_session(parent).ok()?;
         let child_actor = ActorSession::from_session(child).ok()?;
-        if child_actor.parent_actor_id.as_deref() != Some(parent.id.as_str())
-            || parent_actor.root_actor_id != child_actor.root_actor_id
-            || parent_actor.project_id != child_actor.project_id
-            || parent_actor.spawn_depth.checked_add(1) != Some(child_actor.spawn_depth)
-        {
+        if !child_actor.is_direct_child_of(&parent_actor) {
             return None;
         }
         let resolution = Self::from_orphan_child(child, request_id)?;
@@ -477,13 +445,7 @@ impl ParentQuestionResolution {
         if resolution.version != PARENT_QUESTION_VERSION
             || resolution.request != question
             || &question.id != request_id
-            || !question.validate_shape()
-            || child.kind != SessionKind::Child
-            || child_actor.parent_actor_id.as_deref() != Some(question.parent.session_id.as_str())
-            || question.child.session_id != child.id
-            || question.child.created_at != child.created_at
-            || question.root_session_id != child.root_session_id
-            || question.project_id != child_actor.project_id
+            || !question.matches_child(child, &child_actor)
         {
             return None;
         }
@@ -509,10 +471,7 @@ impl ParentQuestionResolution {
             }
             ParentQuestionOutcome::Expired => {
                 if resolution.resolved_at < question.deadline
-                    || SessionMessageId::stable(
-                        "direct-parent-question-result-v1",
-                        &serde_json::to_value(paired).ok()?,
-                    ) != question.paired_result_digest
+                    || ParentQuestion::result_digest(paired)? != question.paired_result_digest
                 {
                     return None;
                 }
@@ -542,8 +501,7 @@ impl ParentQuestionResolution {
             }
         }));
         body.data = Some(serde_json::json!({"parent_resolution": self}));
-        (serde_json::to_vec(&envelope).ok()?.len() <= PARENT_QUESTION_TERMINAL_MAX_BYTES)
-            .then_some(envelope)
+        json_size::fits(&envelope, PARENT_QUESTION_TERMINAL_MAX_BYTES).then_some(envelope)
     }
 
     pub fn from_terminal(
@@ -558,7 +516,7 @@ impl ParentQuestionResolution {
             || terminal.thread_id.is_some()
             || terminal.attempt.is_some()
             || terminal.correlation_id.is_some()
-            || serde_json::to_vec(terminal).ok()?.len() > PARENT_QUESTION_TERMINAL_MAX_BYTES
+            || !json_size::fits(terminal, PARENT_QUESTION_TERMINAL_MAX_BYTES)
         {
             return None;
         }
@@ -591,37 +549,21 @@ impl ParentQuestionResolution {
         let ParentQuestionOutcome::Answer { text } = &self.outcome else {
             return None;
         };
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(
-                "direct-parent-question-answer-wake-v1",
-                &serde_json::json!(&self.request.id),
+        let data = serde_json::json!({
+            "request_id": self.request.id,
+            "resolved_at": self.resolved_at,
+            "answer_digest": SessionMessageId::stable(
+                "direct-parent-question-answer-v1",
+                &serde_json::json!(text),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: QUESTION_SUBSYSTEM.into(),
-            },
-            target_session_id: self.request.child.session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
-"direct_parent_clarification_answer_v1".into(),
-SessionMessageContent::text(
-                    "The direct parent answered the pending clarification. Continue from the answered tool result.",
-                ),
-Some(serde_json::json!({
-                    "request_id": self.request.id,
-                    "resolved_at": self.resolved_at,
-                    "answer_digest": SessionMessageId::stable(
-                        "direct-parent-question-answer-v1",
-                        &serde_json::json!(text),
-                    ),
-                })),
-)),
-            created_at: self.resolved_at,
-            thread_id: None,
-            in_reply_to: Some(self.request.id.clone()),
-            attempt: None,
-            correlation_id: None,
-        };
-        (serde_json::to_vec(&envelope).ok()?.len() <= PARENT_QUESTION_MAX_BYTES).then_some(envelope)
+        });
+        self.wake_envelope(
+            "direct-parent-question-answer-wake-v1",
+            &self.request.child,
+            "direct_parent_clarification_answer_v1",
+            "The direct parent answered the pending clarification. Continue from the answered tool result.",
+            data,
+        )
     }
 
     /// A deadline terminal needs its own durable parent wake. The transcript
@@ -631,33 +573,40 @@ Some(serde_json::json!({
         if !matches!(self.outcome, ParentQuestionOutcome::Expired) {
             return None;
         }
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(
-                "direct-parent-question-expiry-wake-v1",
-                &serde_json::json!(&self.request.id),
+        self.wake_envelope(
+            "direct-parent-question-expiry-wake-v1",
+            &self.request.parent,
+            "direct_parent_clarification_expired_v1",
+            "The Child clarification expired. The Child is blocked awaiting new input.",
+            serde_json::json!({
+                "request_id": self.request.id,
+                "resolved_at": self.resolved_at,
+            }),
+        )
+    }
+
+    fn wake_envelope(
+        &self,
+        namespace: &str,
+        target: &ParentRequestActor,
+        instruction: &str,
+        content: &str,
+        data: serde_json::Value,
+    ) -> Option<SessionMessageEnvelope> {
+        let mut envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(namespace, &serde_json::json!(&self.request.id)),
+            QUESTION_SUBSYSTEM.into(),
+            target.session_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                instruction.into(),
+                SessionMessageContent::text(content),
+                Some(data),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: QUESTION_SUBSYSTEM.into(),
-            },
-            target_session_id: self.request.parent.session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
-                "direct_parent_clarification_expired_v1".into(),
-                SessionMessageContent::text(
-                    "The Child clarification expired. The Child is blocked awaiting new input.",
-                ),
-                Some(serde_json::json!({
-                    "request_id": self.request.id,
-                    "resolved_at": self.resolved_at,
-                })),
-            )),
-            created_at: self.resolved_at,
-            thread_id: None,
-            in_reply_to: Some(self.request.id.clone()),
-            attempt: None,
-            correlation_id: None,
-        };
-        (serde_json::to_vec(&envelope).ok()?.len() <= PARENT_QUESTION_MAX_BYTES).then_some(envelope)
+            self.resolved_at,
+            None,
+        );
+        envelope.in_reply_to = Some(self.request.id.clone());
+        json_size::fits(&envelope, PARENT_QUESTION_MAX_BYTES).then_some(envelope)
     }
 }
 

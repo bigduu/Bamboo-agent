@@ -1,14 +1,18 @@
 use bamboo_agent_core::tools::result_handler::{
     handle_tool_result_with_clarification, ClarificationDelivery,
 };
-use bamboo_agent_core::tools::ToolHandlingOutcome;
+use bamboo_agent_core::tools::{ToolHandlingOutcome, ToolResult};
 use bamboo_agent_core::AgentEvent;
 
+use super::super::per_call::ToolExecutionApplyContext;
 use super::super::{clarification, events, task, tool_error_collector};
-use super::{goal, workspace, SuccessPathContext};
+use super::{goal, workspace, TaskProgressResult};
 
-async fn refresh_workflow_tool_side_effects(ctx: &mut SuccessPathContext<'_>) {
-    if !ctx.result.success {
+async fn refresh_workflow_tool_side_effects(
+    ctx: &mut ToolExecutionApplyContext<'_>,
+    success: bool,
+) {
+    if !success {
         return;
     }
     if ctx.tool_call.function.name == "load_skill" {
@@ -17,29 +21,21 @@ async fn refresh_workflow_tool_side_effects(ctx: &mut SuccessPathContext<'_>) {
             ctx.config,
             ctx.session_id,
             &ctx.tool_call.function.name,
-            ctx.result.success,
+            success,
         )
         .await;
         return;
     }
-    let keys: &[&str] = match ctx.tool_call.function.name.as_str() {
-        "workflow_run" => &[bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY],
-        _ => return,
-    };
+    if ctx.tool_call.function.name != "workflow_run" {
+        return;
+    }
+    let key = bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY;
     let Some(persistence) = ctx.config.persistence.as_ref() else {
         return;
     };
     match persistence.load_runtime_session(ctx.session_id).await {
         Ok(Some(latest)) => {
-            for key in keys {
-                if let Some(value) = latest.metadata.get(*key) {
-                    ctx.session
-                        .metadata
-                        .insert((*key).to_string(), value.clone());
-                } else {
-                    ctx.session.metadata.remove(*key);
-                }
-            }
+            ctx.session.copy_raw_metadata_from(&latest, key);
         }
         Ok(None) => tracing::warn!(
             "[{}] load_skill completed but no repository session was available for activation refresh",
@@ -54,17 +50,22 @@ async fn refresh_workflow_tool_side_effects(ctx: &mut SuccessPathContext<'_>) {
 }
 
 pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_result(
-    mut ctx: SuccessPathContext<'_>,
+    ctx: &mut ToolExecutionApplyContext<'_>,
+    raw_result: &ToolResult,
+    permission_replay_origin: Option<&crate::session_app::approval_replay::PermissionReplayOrigin>,
+    task_progress_result: TaskProgressResult,
+    result_checkpointed: bool,
+    tool_duration: std::time::Duration,
 ) -> bool {
     let ticket_result =
-        task::maybe_apply_ticket_task(ctx.tool_call, ctx.result, ctx.session, ctx.config).await;
-    let result = ticket_result.as_ref().unwrap_or(ctx.result);
+        task::maybe_apply_ticket_task(ctx.tool_call, raw_result, ctx.session, ctx.config).await;
+    let result = ticket_result.as_ref().unwrap_or(raw_result);
 
     // Server tools mutate a repository-owned Session clone. Pull only the
     // workflow activation namespace into the runner's live Session before the
     // next round and before any later runtime save can overwrite those changes.
-    refresh_workflow_tool_side_effects(&mut ctx).await;
-    if let Some(progress_result) = ctx.task_progress_result.result(result) {
+    refresh_workflow_tool_side_effects(ctx, raw_result.success).await;
+    if let Some(progress_result) = task_progress_result.result(result) {
         task::track_task_progress(
             ctx.task_context,
             ctx.event_tx,
@@ -101,7 +102,7 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
     if clarification::maybe_handle_user_question_tool(clarification::UserQuestionToolContext {
         defer_question: ctx.state.defer_question,
         tool_call: ctx.tool_call,
-        permission_replay_origin: ctx.permission_replay_origin,
+        permission_replay_origin,
         result,
         session: ctx.session,
         event_tx: ctx.event_tx,
@@ -112,7 +113,7 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
     })
     .await
     {
-        ctx.state.mark_awaiting_clarification();
+        ctx.state.result.awaiting_clarification = true;
         return true;
     }
 
@@ -130,8 +131,13 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
     .await;
 
     if !result.success {
-        ctx.state
-            .mark_unsuccessful_tool(&ctx.tool_call.function.name);
+        // The first soft failure is reported unless execution itself failed.
+        ctx.state.result.round_error.get_or_insert_with(|| {
+            format!(
+                "Tool \"{}\" returned an unsuccessful result",
+                ctx.tool_call.function.name
+            )
+        });
 
         // Fire-and-forget: persist soft failure for offline analysis.
         tool_error_collector::append_tool_error(tool_error_collector::soft_failure_record(
@@ -151,17 +157,17 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
         serde_json::json!({
             "tool_name": ctx.tool_call.function.name,
             "tool_call_id": ctx.tool_call.id,
-            "duration_ms": ctx.tool_duration.as_millis(),
+            "duration_ms": tool_duration.as_millis(),
             "success": result.success,
         })
     );
 
-    if ctx.result_checkpointed {
+    if result_checkpointed {
         // The owner checkpointed this immutable pair before ToolComplete.
         return false;
     }
 
-    let delivery = if ctx.state.awaiting_clarification {
+    let delivery = if ctx.state.result.awaiting_clarification {
         ClarificationDelivery::QuestionPending
     } else if ctx.state.defer_question {
         ClarificationDelivery::AfterBatch
@@ -185,11 +191,11 @@ pub(in crate::runtime::runner::tool_execution) async fn handle_successful_tool_r
 
     match outcome {
         ToolHandlingOutcome::AwaitingClarification => {
-            ctx.state.mark_awaiting_clarification();
+            ctx.state.result.awaiting_clarification = true;
             true
         }
         ToolHandlingOutcome::WaitingForChildren => {
-            ctx.state.mark_waiting_for_children();
+            ctx.state.result.waiting_for_children = true;
             // Do NOT break — remaining tool calls in this round may spawn
             // additional children. The pipeline will suspend the root agent
             // after ALL tool calls finish, once `waiting_for_children` is set.

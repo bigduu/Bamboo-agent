@@ -27,7 +27,7 @@ use bamboo_storage::SessionStoreV2;
 
 use super::init::PermissionChecker;
 use super::watchers::SessionWatchers;
-use super::{AgentRunner, ScheduleManager, ScheduleStore};
+use super::{ScheduleManager, ScheduleStore};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_base_tools(
@@ -49,8 +49,7 @@ pub(super) fn build_base_tools(
     tool_event_publisher: Arc<dyn ToolEventPublisher>,
     memory_store: bamboo_memory::memory_store::MemoryStore,
     session_messenger: Arc<bamboo_engine::SessionMessenger>,
-    agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
-    session_activation_router: Arc<bamboo_engine::SessionActivationRouter>,
+    directory: Arc<super::running_session_directory::ProjectRunningSessionDirectory>,
     root_creator: Option<
         Arc<dyn bamboo_server_tools::session_control::root_creation::SessionRootCreatePort>,
     >,
@@ -138,14 +137,7 @@ pub(super) fn build_base_tools(
     );
     let coordination_tool = Arc::new(
         bamboo_server_tools::session_coordination::SessionCoordinationTool::new(
-            Arc::new(
-                super::running_session_directory::ProjectRunningSessionDirectory {
-                    storage: storage.clone(),
-                    messenger: session_messenger.clone(),
-                    router: session_activation_router,
-                    runners: agent_runners,
-                },
-            ),
+            directory,
             storage.clone(),
             session_messenger,
         ),
@@ -294,7 +286,7 @@ impl bamboo_engine::external_agents::runtime::NativeToolCeilingSource for HostNa
             .runtime_metadata
             .as_ref()
             .and_then(|meta| meta.project_id.as_deref());
-        let legacy = session.metadata.get("project_id").map(String::as_str);
+        let legacy = session.raw_metadata("project_id");
         let parse = |raw: &str| bamboo_domain::ProjectId::parse(raw.trim()).map_err(|_| invalid());
         let typed = typed.map(parse).transpose()?;
         let legacy = legacy.map(parse).transpose()?;

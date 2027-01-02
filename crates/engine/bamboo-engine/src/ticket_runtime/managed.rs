@@ -68,28 +68,26 @@ impl ManagedWorkRuntime {
             managed_work::matches_root(target, spec, session)
                 && read_dispatch(session).ok().flatten().as_ref() == Some(&dispatch)
         };
-        if !matches(session)
-            || dispatch != dispatch_binding(&service, &dispatch.dispatch_key, spec)?
-            || intent.receipt.is_some()
-            || roster.provider_name.as_deref() != Some(target.model.provider.as_str())
-            || roster.model.as_deref() != Some(target.model.model.as_str())
-            || target.model.reasoning_effort.is_some()
-                && session.reasoning_effort != target.model.reasoning_effort
-        {
-            return Err(Error::denied(
-                "managed Work lifetime, admission, or model changed",
-            ));
-        }
+        Error::deny_if(
+            !matches(session)
+                || dispatch != dispatch_binding(&service, &dispatch.dispatch_key, spec)?
+                || intent.receipt.is_some()
+                || roster.provider_name.as_deref() != Some(target.model.provider.as_str())
+                || roster.model.as_deref() != Some(target.model.model.as_str())
+                || target.model.reasoning_effort.is_some()
+                    && session.reasoning_effort != target.model.reasoning_effort,
+            "managed Work lifetime, admission, or model changed",
+        )?;
         let writer = agent
             .persistence()
             .root_actor_writer()
             .ok_or_else(|| Error::denied("managed Work requires its exact Root writer"))?;
-        if writer.created_at != session.created_at
-            || writer.fence.run_id != run_id
-            || writer.fence.actor_id.as_str() != session.id
-        {
-            return Err(Error::denied("managed Work Actor ownership changed"));
-        }
+        Error::deny_if(
+            writer.created_at != session.created_at
+                || writer.fence.run_id != run_id
+                || writer.fence.actor_id.as_str() != session.id,
+            "managed Work Actor ownership changed",
+        )?;
         require_dispatch_permission(&service, &dispatch)?;
         let workspace = spec
             .workspace
@@ -132,13 +130,11 @@ impl ManagedWorkRuntime {
         if let Some(reason) = admitted.admission_error {
             return Err(Error::AuthorityUnavailable(reason));
         }
-        if admitted.committed_messages.len() != 1
-            || admitted.committed_messages[0].id != expected.as_str()
-        {
-            return Err(Error::denied(
-                "managed Work input was not newly admitted by this Run",
-            ));
-        }
+        Error::deny_if(
+            admitted.committed_messages.len() != 1
+                || admitted.committed_messages[0].id != expected.as_str(),
+            "managed Work input was not newly admitted by this Run",
+        )?;
         let generation = session
             .session_inbox_admission()
             .ok_or_else(|| Error::denied("managed Work input cursor missing"))?
@@ -199,8 +195,8 @@ impl ManagedWorkRun {
             .agent_runtime_state
             .get_or_insert_with(Default::default)
             .run_id = self.receipt.run_id.clone();
-        session.metadata.insert(
-            ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
+        session.set_raw_metadata(
+            ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
             self.spec.assignment_id.clone(),
         );
         plan.bind_session(session)?;

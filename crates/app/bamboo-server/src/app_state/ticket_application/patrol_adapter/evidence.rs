@@ -4,7 +4,7 @@ use super::patrol_error;
 use bamboo_config::{
     Config, LiveSection, ModelLimitsSection, PatrolModelConfig, PatrolModelProtocol,
 };
-use bamboo_domain::{Message, ProjectManifest};
+use bamboo_domain::{Message, ProjectId, ProjectManifest};
 use bamboo_llm::protocol::llama_cpp::GptOssPrompt;
 use bamboo_memory::memory_store::{
     DurableMemoryStatus, MemoryStore, ProjectMemoryRead, ProjectMemoryRef,
@@ -167,11 +167,7 @@ fn native_pins(plan: &Plan) -> Result<Vec<Option<ProjectMemoryRef>>> {
         .collect()
 }
 
-fn native_pin(
-    project: &bamboo_domain::ProjectId,
-    key: &str,
-    version: &str,
-) -> Result<Option<ProjectMemoryRef>> {
+fn native_pin(project: &ProjectId, key: &str, version: &str) -> Result<Option<ProjectMemoryRef>> {
     let pin = if key.starts_with("jiandu:") {
         let prefix = format!("jiandu:project:{project}:memory:");
         let id = key
@@ -182,9 +178,7 @@ fn native_pin(
             serde_json::json!({"project_id":project,"memory_id":id,"content_version":version}),
         )
         .map_err(|_| Error::denied("invalid adopted Jiandu source"))?;
-        if pin.source_key() != key {
-            return Err(Error::denied("invalid adopted source key"));
-        }
+        Error::deny_if(pin.source_key() != key, "invalid adopted source key")?;
         Some(pin)
     } else {
         None
@@ -218,9 +212,7 @@ fn authorized(
     {
         return Err(Error::denied("current patrol evidence scope required"));
     }
-    if service.published()?.0 != expected {
-        return Err(Error::RevisionConflict);
-    }
+    super::require_commit(service, expected)?;
     Ok(snapshot)
 }
 
@@ -413,7 +405,7 @@ impl EvidenceReader<'_> {
         F: Future<Output = Result<T>>,
     {
         let memory = self.memory_store.clone();
-        let project: bamboo_domain::ProjectId = scope
+        let project: ProjectId = scope
             .project_id
             .parse()
             .map_err(|_| Error::denied("invalid Project selector"))?;
@@ -520,7 +512,7 @@ impl EvidenceReader<'_> {
 async fn read_project(
     projects: Arc<ProjectStore>,
     root: std::path::PathBuf,
-    project: bamboo_domain::ProjectId,
+    project: ProjectId,
 ) -> Result<ProjectManifest> {
     tokio::task::spawn_blocking(move || read_project_manifest(&projects, &root, &project))
         .await
@@ -530,7 +522,7 @@ async fn read_project(
 pub(super) fn read_project_manifest(
     projects: &ProjectStore,
     root: &std::path::Path,
-    project: &bamboo_domain::ProjectId,
+    project: &ProjectId,
 ) -> Result<ProjectManifest> {
     if projects.paths().data_dir().canonicalize()? != root.canonicalize()? {
         return Err(Error::denied("Project store is outside the current Host"));
@@ -548,7 +540,7 @@ pub(super) fn current_project_manifest(
     scope: &Scope,
     source_revision: u64,
 ) -> Result<ProjectManifest> {
-    let (commit, _) = service.published()?;
+    let commit = service.published_commit()?;
     let snapshot = authorized(service, authority, scope, &commit)?;
     if snapshot.execution_facts_revision() != source_revision {
         return Err(Error::RevisionConflict);

@@ -113,6 +113,157 @@ async fn reserve_root(
     executor
 }
 
+// Pause at the actual provider boundary so each delivery is admitted on
+// the next round of one HTTP execution, without replacing the registry.
+struct InputProbe {
+    mode: bamboo_domain::CapabilityLoadingMode,
+    requests: tokio::sync::mpsc::UnboundedSender<(
+        BTreeSet<String>,
+        tokio::sync::oneshot::Sender<LLMChunk>,
+    )>,
+}
+
+#[async_trait]
+impl LLMProvider for InputProbe {
+    async fn capability_loading_mode(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> bamboo_domain::CapabilityLoadingMode {
+        self.mode
+    }
+
+    async fn chat_stream(
+        &self,
+        _: &[Message],
+        tools: &[ToolSchema],
+        _: Option<u32>,
+        _: &str,
+    ) -> Result<LLMStream, LLMError> {
+        let names = tools.iter().map(|t| t.function.name.clone()).collect();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.requests.send((names, send)).unwrap();
+        let reply = receive.await.unwrap();
+        Ok(Box::pin(futures::stream::iter([
+            Ok(reply),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+}
+
+#[actix_web::test]
+async fn native_skill_schemas_follow_current_input_in_full_and_fallback_requests() {
+    use bamboo_domain::{
+        CapabilityLoadingMode, SessionMessageContent, SessionMessageId, SessionRuntimeInstruction,
+        DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+    };
+    use bamboo_infrastructure::test_support::within_secs;
+
+    let _proof = HTTP_PROOF.lock().await;
+    for (id, mode) in [
+        (
+            "native-input-full",
+            CapabilityLoadingMode::LegacyFullCatalog,
+        ),
+        (
+            "native-input-fallback",
+            CapabilityLoadingMode::StickyFallback,
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        write_skill(home.path(), "native-proof", true);
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let state = state(home.path(), Arc::new(InputProbe { mode, requests })).await;
+        seed(&state, id).await;
+        let birth = state.storage.expect_session(id).await.created_at;
+        bindings()
+            .lock()
+            .unwrap()
+            .insert(id.into(), std::sync::Weak::new());
+        let (status, receipt) = http(&state, "/api/v1/chat", json!({
+            "session_id":id,"message":"Inspect the local proof files", "workspace_path":home.path()
+        })).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+
+        let next = SessionMessageEnvelope::user_input(id, "Inspect the next proof");
+        for round in 0..3 {
+            let (names, reply) = within_secs(30, incoming.recv()).await.unwrap();
+            let executor = bindings().lock().unwrap()[id].upgrade().unwrap();
+            assert_eq!(
+                executor.run.reservation_id,
+                receipt["run_id"].as_str().unwrap()
+            );
+            assert!(
+                executor.owns_exact_tool("skills_list") && executor.owns_exact_tool("skills_read")
+            );
+            let input = executor
+                .run
+                .current
+                .read()
+                .unwrap()
+                .current_input_id
+                .clone();
+            let expected = round != 1;
+            assert_eq!(input.is_some(), expected, "{id} round {round}");
+            if round == 2 {
+                assert_eq!(input.as_deref(), Some(next.id.as_str()));
+            }
+            assert_eq!(
+                names.contains(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME),
+                mode == CapabilityLoadingMode::StickyFallback
+            );
+            for name in ["skills_list", "skills_read"] {
+                assert_eq!(names.contains(name), expected, "{id} round {round}: {name}");
+            }
+            if round == 0 {
+                let notice = SessionMessageEnvelope::runtime_instruction(
+                    SessionMessageId::stable("skill-input-test", &json!(id)),
+                    "fixture".into(),
+                    id.into(),
+                    SessionRuntimeInstruction::with_content(
+                        "fixture_notice".into(),
+                        SessionMessageContent::text("Unrelated runtime notice"),
+                        None,
+                    ),
+                    chrono::Utc::now(),
+                    None,
+                );
+                state
+                    .session_inbox
+                    .trigger_runtime_for_target(&notice, birth)
+                    .await
+                    .unwrap();
+            } else if round == 1 {
+                state
+                    .session_inbox
+                    .deliver_with_activation_intent(
+                        &next,
+                        bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                reply
+                    .send(LLMChunk::Token("Inspection complete".into()))
+                    .unwrap();
+                break;
+            }
+            let path = home.path().join(format!("proof-{round}.txt"));
+            std::fs::write(&path, format!("local proof {round}")).unwrap();
+            reply
+                .send(LLMChunk::ToolCalls(vec![ToolCall::function(
+                    format!("input-read-{round}"),
+                    "Read",
+                    json!({"file_path":path}).to_string(),
+                )]))
+                .unwrap();
+        }
+        bindings().lock().unwrap().remove(id);
+        assert!(matches!(done(&state, id).await, AgentStatus::Completed));
+    }
+}
+
 #[actix_web::test]
 async fn native_skill_tools_explain_missing_current_user() {
     let _proof = HTTP_PROOF.lock().await;
@@ -137,6 +288,7 @@ async fn native_skill_tools_explain_missing_current_user() {
     host.observe_current_inputs(id, &execution_id, None)
         .unwrap();
 
+    let available = executor.list_tools();
     let mut results = Vec::new();
     for (name, args) in [
         ("skills_list", json!({})),
@@ -163,6 +315,7 @@ async fn native_skill_tools_explain_missing_current_user() {
             error.to_string().contains("Wait for a new User request"),
             "{name}: {error}"
         );
+        assert!(!available.iter().any(|tool| tool.function.name == name));
     }
 }
 

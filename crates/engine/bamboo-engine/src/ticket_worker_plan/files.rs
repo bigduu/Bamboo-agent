@@ -5,6 +5,7 @@ use super::*;
 use bamboo_agent_core::tools::{
     ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
 };
+use bamboo_domain::JsonFields;
 use bamboo_subagent::executor::HostBridge;
 use bamboo_tickets::{FileOperation, FileReply};
 use serde::Deserialize;
@@ -29,6 +30,25 @@ pub async fn verify_continuation_workspace(
     workspace: bamboo_tickets::ExecutionWorkspace,
 ) -> Result<()> {
     verify_git_workspace(workspace, true).await
+}
+
+// Only classify lookups of the granted checkout and its marker here. A
+// failure to launch Git or read another resource has a different remedy.
+fn worktree_lookup_error(error: std::io::Error, missing: &str) -> Error {
+    use std::io::ErrorKind;
+    let cause = match error.kind() {
+        ErrorKind::NotFound => missing,
+        ErrorKind::NotADirectory => "worktree path is not a directory",
+        ErrorKind::PermissionDenied => {
+            return Error::denied(
+                "worktree access denied, check the Host's access to the linked worktree",
+            )
+        }
+        _ => return Error::Io(error),
+    };
+    Error::invalid(format!(
+        "{cause}, restore the original linked worktree and request Host review"
+    ))
 }
 
 async fn verify_git_workspace(
@@ -57,8 +77,15 @@ async fn verify_git_workspace(
             )?)
             .canonicalize()?)
         }
-        let root = Path::new(&workspace.worktree).canonicalize()?;
-        let marker = std::fs::symlink_metadata(root.join(".git"))?;
+        let root_error = |error| worktree_lookup_error(error, "worktree is missing");
+        let root = Path::new(&workspace.worktree)
+            .canonicalize()
+            .map_err(root_error)?;
+        if !std::fs::metadata(&root).map_err(root_error)?.is_dir() {
+            return Err(root_error(std::io::ErrorKind::NotADirectory.into()));
+        }
+        let marker = std::fs::symlink_metadata(root.join(".git"))
+            .map_err(|error| worktree_lookup_error(error, "worktree is missing .git"))?;
         if !marker.is_file()
             || marker.file_type().is_symlink()
             || Path::new(&git(
@@ -270,14 +297,12 @@ impl FileEndpoint {
             ToolError::execution("local Ticket files require an owned execution scope")
         })?;
         let identity = resources.identity();
-        if identity.session_id != child.id
-            || identity.run_id != *run_id
-            || identity.child_birth != child.created_at
-        {
-            return Err(ToolError::execution(
-                "local Ticket resource identity changed",
-            ));
-        }
+        ToolError::fail_if(
+            identity.session_id != child.id
+                || identity.run_id != *run_id
+                || identity.child_birth != child.created_at,
+            "local Ticket resource identity changed",
+        )?;
         Ok(Some(resources))
     }
 
@@ -391,11 +416,10 @@ impl FileCallState {
             // Only a new proposal needs a cached Read. A retained Write
             // retries its exact callback, even after the Read cache rotates.
             if let Some(source) = args.proposal {
-                if self.hashes.get(&source.file_path) != Some(&source.sha256) {
-                    return Err(ToolError::invalid_arguments(
-                        "Read the exact patch source and use its current SHA-256 first",
-                    ));
-                }
+                ToolError::invalid_if(
+                    self.hashes.get(&source.file_path) != Some(&source.sha256),
+                    "Read the exact patch source and use its current SHA-256 first",
+                )?;
             }
         }
         if matches!(read_mode, ReadMode::Paged) && request.tool == "Read" {
@@ -495,8 +519,7 @@ impl ToolExecutor for RemoteFileExecutor {
             return Ok(outcome);
         }
         let path = args
-            .get("file_path")
-            .and_then(Value::as_str)
+            .str_field("file_path")
             .ok_or_else(|| ToolError::invalid_arguments("file_path missing"))?;
         let hash = if call.function.name == "Write" {
             self.state
@@ -536,10 +559,10 @@ impl ToolExecutor for RemoteFileExecutor {
             .expect("file retry state")
             .hashes
             .insert(path.into(), reply.sha256.clone());
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             serde_json::to_string(&reply).map_err(ToolError::execution)?,
-        )))
+        ))
     }
     async fn execute_with_context(
         &self,
@@ -663,8 +686,7 @@ impl LocalFileExecutor {
         let mut bound = call.clone();
         if matches!(name, "Edit" | "Read") {
             let relative = args
-                .get("file_path")
-                .and_then(Value::as_str)
+                .str_field("file_path")
                 .and_then(|path| {
                     std::path::Path::new(path)
                         .strip_prefix(&workspace.worktree)
@@ -811,6 +833,18 @@ impl ToolExecutor for LocalFileExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_access_denial_and_transient_io_remain_distinct() {
+        use std::io::ErrorKind;
+        let classify = |kind: ErrorKind| worktree_lookup_error(kind.into(), "worktree is missing");
+        assert!(matches!(classify(ErrorKind::PermissionDenied),
+            Error::ScopeDenied(reason) if reason.contains("check the Host's access")));
+        assert!(matches!(classify(ErrorKind::Interrupted),
+            Error::Io(error) if error.kind() == ErrorKind::Interrupted));
+        assert!(matches!(classify(ErrorKind::NotADirectory),
+            Error::InvalidTransition(reason) if reason.contains("not a directory")));
+    }
 
     #[test]
     fn retained_proposal_retries_after_read_eviction_without_admitting_changed_writes() {

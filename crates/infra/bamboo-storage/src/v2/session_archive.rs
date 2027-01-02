@@ -2,6 +2,7 @@
 //! canonical path, so the index and runtime authority never need a second
 //! commit to discover the winning representation.
 
+use bamboo_domain::io_error::optional_io;
 use tokio::io::AsyncReadExt;
 
 use super::session_version_migration::Pair;
@@ -66,22 +67,20 @@ async fn regular_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
 async fn bounded_read(path: &Path) -> io::Result<Vec<u8>> {
     let metadata = regular_metadata(path).await?;
     let limit = cold_main::MAX_ARCHIVE_MAIN_BYTES as u64;
-    if metadata.len() > limit {
-        return Err(invalid(
-            "Session archive source exceeds the file size limit",
-        ));
-    }
+    crate::invalid_data_if(
+        metadata.len() > limit,
+        "Session archive source exceeds the file size limit",
+    )?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     fs::File::open(path)
         .await?
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() as u64 > limit {
-        return Err(invalid(
-            "Session archive source grew beyond the file size limit",
-        ));
-    }
+    crate::invalid_data_if(
+        bytes.len() as u64 > limit,
+        "Session archive source grew beyond the file size limit",
+    )?;
     Ok(bytes)
 }
 
@@ -132,11 +131,10 @@ impl SessionStoreV2 {
         let encoded = tokio::task::spawn_blocking(move || {
             let encoded = cold_main::encode(source.pair.main.as_bytes())?;
             // Verify the exact reader before considering the archive for publication.
-            if cold_main::decode(encoded.clone())? != source.pair.main.as_bytes() {
-                return Err(invalid(
-                    "Session archive round trip differs from its source",
-                ));
-            }
+            crate::invalid_data_if(
+                cold_main::decode(encoded.clone())? != source.pair.main.as_bytes(),
+                "Session archive round trip differs from its source",
+            )?;
             Ok::<_, io::Error>(encoded)
         })
         .await??;
@@ -190,10 +188,8 @@ impl SessionStoreV2 {
             }
         }
         let path = directory.join("session.json");
-        let metadata = match regular_metadata(&path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(metadata) = optional_io(regular_metadata(&path).await)? else {
+            return Ok(None);
         };
         let archived = cold_main::file_is_archived(&mut fs::File::open(&path).await?).await?;
         use SessionArchiveOperation::{Archive, AutomaticArchive, Preview, Restore};

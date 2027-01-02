@@ -1,5 +1,6 @@
 //! Read usage sidecars for the server without linking the offline DuckDB adapter.
 use super::{threshold_sweep, ThresholdSweepOptions, ThresholdSweepReport, ThresholdSweepRow};
+use bamboo_domain::io_error::optional_io;
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::Deserialize;
 use std::fs::{self, File};
@@ -110,10 +111,8 @@ pub fn scan_session_logs(
     let mut rows = Vec::new();
     let mut dirs = vec![(sessions_dir.to_owned(), false)];
     while let Some((dir, in_session)) = dirs.pop() {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
+        let Some(entries) = optional_io(fs::read_dir(dir))? else {
+            continue;
         };
         for entry in entries {
             let entry = entry?;

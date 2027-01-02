@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{web, HttpResponse, Result};
 
 use super::shared::{editable_session, save_and_cache_session};
@@ -23,25 +24,21 @@ pub async fn truncate_messages(
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
 
-    let mut session = match editable_session(&state, &session_id).await? {
-        Ok(session) => session,
-        Err(response) => return Ok(*response),
-    };
+    let mut session = or_respond!(editable_session(&state, &session_id).await?);
 
-    if matches!(&*req, TruncateRequest::ErrorRetry)
-        && session.kind == bamboo_domain::SessionKind::Root
-        && session.authority_identity.is_ordinary()
-    {
+    if matches!(&*req, TruncateRequest::ErrorRetry) && session.has_ordinary_root_authority() {
         return retry::prepare(&state, session).await;
     }
 
     let (removed, should_persist) = match req.into_inner() {
         TruncateRequest::AfterLastUser => {
             let Some(removed) = truncate_after_last_user(&mut session) else {
-                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                    "error": crate::error::error_value("No user message found to truncate after"),
-                    "session_id": session_id
-                })));
+                return Ok(
+                    HttpResponse::BadRequest().json(crate::error::session_error_body(
+                        "No user message found to truncate after",
+                        &session_id,
+                    )),
+                );
             };
 
             let cleared_pending_flag = session.metadata.remove(RETRY_RESUME_PENDING_KEY).is_some();
@@ -58,9 +55,8 @@ pub async fn truncate_messages(
         TruncateRequest::ErrorRetry => match prepare_error_retry(&mut session) {
             Ok(prepared) => prepared,
             Err(message) => {
-                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                    "error": crate::error::error_value(message), "session_id": session_id,
-                })))
+                return Ok(HttpResponse::BadRequest()
+                    .json(crate::error::session_error_body(message, &session_id)))
             }
         },
     };
@@ -87,13 +83,8 @@ fn prepare_error_retry(
     let (removed, should_persist) = {
         let unresolved_before = unresolved_tool_call_ids(&session.messages);
         if unresolved_before.is_empty() {
-            session
-                .metadata
-                .insert(RETRY_RESUME_PENDING_KEY.to_string(), "true".to_string());
-            session.metadata.insert(
-                RETRY_RESUME_REASON_KEY.to_string(),
-                "error_retry".to_string(),
-            );
+            session.set_raw_metadata(RETRY_RESUME_PENDING_KEY, "true");
+            session.set_raw_metadata(RETRY_RESUME_REASON_KEY, "error_retry");
             mark_startup_handoff(session);
             (0, true)
         } else {
@@ -106,13 +97,8 @@ fn prepare_error_retry(
                     unresolved_before.len(),
                     removed_via_sanitization
                 );
-                session
-                    .metadata
-                    .insert(RETRY_RESUME_PENDING_KEY.to_string(), "true".to_string());
-                session.metadata.insert(
-                    RETRY_RESUME_REASON_KEY.to_string(),
-                    "error_retry".to_string(),
-                );
+                session.set_raw_metadata(RETRY_RESUME_PENDING_KEY, "true");
+                session.set_raw_metadata(RETRY_RESUME_REASON_KEY, "error_retry");
                 mark_startup_handoff(session);
                 (removed_via_sanitization, true)
             } else {

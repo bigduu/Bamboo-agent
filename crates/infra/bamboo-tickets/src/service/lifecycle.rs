@@ -8,12 +8,12 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(work_id)
-            .ok_or_else(|| Error::invalid("work missing"))?;
+            .or_invalid("work missing")?;
         work.state = WorkState::Cancelled;
         work.paused = false;
         work.blocked = None;
         work.accepted_submission = None;
-        touch(work, seq);
+        work.touch(seq);
         if let Some(id) = &work.active_assignment {
             let a = snapshot.assignments.get_mut(id).expect("assignment");
             a.request_cancellation(seq);
@@ -27,17 +27,15 @@ impl Batch<'_> {
         let seq = snapshot.seq;
         self.authority.supervisor()?;
         let old = ticket(snapshot, work_id)?;
-        if old.kind != TicketKind::Work
-            || reason.trim().is_empty()
-            || !matches!(
-                old.state,
-                WorkState::Draft | WorkState::Ready | WorkState::Active | WorkState::Blocked
-            )
-        {
-            return Err(Error::invalid(
-                "pause requires unfinished Work and a reason",
-            ));
-        }
+        Error::invalid_if(
+            old.kind != TicketKind::Work
+                || reason.trim().is_empty()
+                || !matches!(
+                    old.state,
+                    WorkState::Draft | WorkState::Ready | WorkState::Active | WorkState::Blocked
+                ),
+            "pause requires unfinished Work and a reason",
+        )?;
         if let Some(id) = old.active_assignment.clone() {
             let a = snapshot.assignments.get_mut(&id).expect("assignment");
             if !a.process_stopped {
@@ -46,12 +44,8 @@ impl Batch<'_> {
         }
         let work = snapshot.tickets.get_mut(work_id).expect("work");
         work.paused = true;
-        work.state = WorkState::Blocked;
-        work.blocked = Some(BlockReason {
-            reason: reason.to_owned(),
-            resume_state: WorkState::Ready,
-        });
-        touch(work, seq);
+        work.block(reason, WorkState::Ready);
+        work.touch(seq);
         invalidate_requests(snapshot, work_id);
         Ok(())
     }
@@ -65,30 +59,24 @@ impl Batch<'_> {
         let seq = snapshot.seq;
         self.authority.runtime()?;
         let a = assignment(snapshot, assignment_id)?;
-        if !effects_reconciled || has_unresolved_effects(&a.effects) {
+        if !effects_reconciled || a.has_unresolved_effects() {
             return Err(Error::blocked("effects not reconciled"));
         }
-        if !matches!(
-            a.state,
-            AssignmentState::Cancelling
-                | AssignmentState::OutcomeUnknown
-                | AssignmentState::Failed
-                | AssignmentState::Submitted
-        ) {
-            return Err(Error::invalid(
-                "stop confirmation requires terminal/cancelling/unknown attempt",
-            ));
-        }
-        let a = snapshot
-            .assignments
-            .get_mut(assignment_id)
-            .expect("assignment");
+        Error::invalid_if(
+            !matches!(
+                a.state,
+                AssignmentState::Cancelling
+                    | AssignmentState::OutcomeUnknown
+                    | AssignmentState::Failed
+                    | AssignmentState::Submitted
+            ),
+            "stop confirmation requires terminal/cancelling/unknown attempt",
+        )?;
+        let (a, work) = snapshot.revise_attempt(assignment_id)?;
         a.process_stopped = true;
         if a.state != AssignmentState::Submitted {
             a.state = AssignmentState::Cancelled;
         }
-        a.touch(seq);
-        let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
         if work.active_assignment.as_deref() == Some(assignment_id) {
             work.active_assignment = None;
             if work.state == WorkState::Blocked
@@ -101,7 +89,7 @@ impl Batch<'_> {
                 work.state = WorkState::Ready;
                 work.blocked = None;
             }
-            touch(work, seq);
+            work.touch(seq);
         }
         Ok(())
     }
@@ -119,16 +107,13 @@ impl Batch<'_> {
         if a.runtime.as_ref() != Some(receipt) {
             return Err(Error::denied("stop proof differs from Runtime receipt"));
         }
-        let effects_unknown = has_unresolved_effects(&a.effects);
+        let effects_unknown = a.has_unresolved_effects();
         let cancelled = ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled;
         let waiting = a.awaiting_request.is_some();
         let unanswered = has_open_request(snapshot, &a.work_id);
-        let updated = snapshot
-            .assignments
-            .get_mut(assignment_id)
-            .expect("assignment");
+        let (updated, work) = snapshot.revise_attempt(assignment_id)?;
         updated.process_stopped = true;
-        updated.touch(seq);
+
         if effects_unknown {
             updated.state = AssignmentState::OutcomeUnknown;
         } else if cancelled {
@@ -138,17 +123,11 @@ impl Batch<'_> {
         } else if !completed && updated.state != AssignmentState::Submitted {
             updated.state = AssignmentState::Failed;
         }
-        let work = snapshot.tickets.get_mut(&updated.work_id).expect("work");
         // A late stopped run affects its own attempt only.
         if work.active_assignment.as_deref() != Some(assignment_id) {
             return Ok(());
         }
-        if waiting
-            && !effects_unknown
-            && !cancelled
-            && updated.generation == work.generation
-            && updated.contract_revision == work.contract_revision
-        {
+        if waiting && !effects_unknown && !cancelled && updated.matches_work_revision(work) {
             work.active_assignment = None;
             if !unanswered && !work.paused {
                 work.state = WorkState::Ready;
@@ -172,7 +151,7 @@ impl Batch<'_> {
         } else {
             return Ok(());
         }
-        touch(work, seq);
+        work.touch(seq);
         Ok(())
     }
 
@@ -188,9 +167,8 @@ impl Batch<'_> {
         let work = ticket(snapshot, &a.work_id)?;
         if !a.process_stopped
             || a.runtime.as_ref() != Some(receipt)
-            || has_unresolved_effects(&a.effects)
-            || work.generation != a.generation
-            || work.contract_revision != a.contract_revision
+            || a.has_unresolved_effects()
+            || !a.matches_work_revision(work)
             || work.active_assignment.as_deref() != Some(assignment_id)
             || work.state == WorkState::Cancelled
             || dependencies(snapshot, work)? != a.dependency_inputs
@@ -203,17 +181,13 @@ impl Batch<'_> {
                 "canonical completed attempt cannot be reconciled",
             ));
         }
-        let a = snapshot
-            .assignments
-            .get_mut(assignment_id)
-            .expect("assignment");
-        a.authority_epoch = snapshot.authority_epoch;
+        let epoch = snapshot.authority_epoch;
+        let (a, work) = snapshot.revise_attempt(assignment_id)?;
+        a.authority_epoch = epoch;
         a.state = AssignmentState::Running;
-        a.touch(seq);
-        let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
         work.state = WorkState::Active;
         work.blocked = None;
-        touch(work, seq);
+        work.touch(seq);
         Ok(())
     }
 
@@ -221,20 +195,11 @@ impl Batch<'_> {
         let snapshot = &mut *self.snapshot;
         let seq = snapshot.seq;
         self.authority.runtime()?;
-        let a = snapshot
-            .assignments
-            .get_mut(assignment_id)
-            .ok_or_else(|| Error::invalid("assignment missing"))?;
+        let (a, work) = snapshot.revise_attempt(assignment_id)?;
         a.state = AssignmentState::OutcomeUnknown;
-        a.touch(seq);
-        let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
         if work.state != WorkState::Cancelled {
-            work.blocked = Some(BlockReason {
-                reason: reason.to_owned(),
-                resume_state: work.state,
-            });
-            work.state = WorkState::Blocked;
-            touch(work, seq);
+            work.block(reason, work.state);
+            work.touch(seq);
         }
         Ok(())
     }
@@ -245,23 +210,22 @@ impl Batch<'_> {
         let old = ticket(snapshot, work_id)?;
         if let Some(id) = &old.active_assignment {
             let a = assignment(snapshot, id)?;
-            if !a.process_stopped || holds_resources(a) {
-                return Err(Error::blocked(
-                    "old execution or unreconciled effects still own resources",
-                ));
-            }
+            Error::block_if(
+                !a.process_stopped || holds_resources(a),
+                "old execution or unreconciled effects still own resources",
+            )?;
         }
         let work = snapshot
             .tickets
             .get_mut(work_id)
-            .ok_or_else(|| Error::invalid("work missing"))?;
+            .or_invalid("work missing")?;
         work.active_assignment = None;
         work.paused = false;
         work.state = WorkState::Ready;
         work.blocked = None;
         work.accepted_submission = None;
         work.current_submission = None;
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         invalidate_work(snapshot, work_id);
         Ok(())
     }
@@ -272,9 +236,9 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(ticket_id)
-            .ok_or_else(|| Error::invalid("ticket missing"))?;
+            .or_invalid("ticket missing")?;
         work.archived = archived;
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 }

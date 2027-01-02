@@ -357,7 +357,7 @@ async fn a_lost_scheduled_workflow_handoff_remains_unconfirmed_for_update() {
         } else {
             drop(worker);
         }
-        assert!(closed.enqueue_run_now(claim.into()).await.is_err());
+        assert!(closed.enqueue_run_now(claim).await.is_err());
         assert_eq!(
             closed
                 .try_hold_for_planned_update()
@@ -547,8 +547,7 @@ async fn restart_releases_an_interrupted_shared_turn_but_preserves_native_waits(
             .create_run_now_if_config(&entry.id, &config)
             .await
             .unwrap()
-            .unwrap()
-            .into();
+            .unwrap();
         store
             .mark_run_started(&entry.id, &job.run_id)
             .await

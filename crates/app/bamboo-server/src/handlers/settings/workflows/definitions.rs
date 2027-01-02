@@ -10,15 +10,18 @@ use bamboo_skills::{WorkflowKind, WorkflowStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{app_state::AppState, error::AppError};
+use crate::{
+    app_state::AppState,
+    error::{or_respond, AppError, ResponseResult},
+};
 
 use super::{
     definition_publication::{
-        self, DefinitionPublicationError, DefinitionSnapshot, MAX_DEFINITION_BYTES,
+        self, is_safe_definition_id, DefinitionPublicationError, DefinitionSnapshot,
+        MAX_DEFINITION_BYTES,
     },
     handlers::{clone_target_scope, combined_catalog_snapshot, unique_winner, CloneTargetScope},
     types::CloneWorkflowTarget,
-    validation::is_safe_workflow_name,
 };
 
 const AUTHORING_BODY: &str = "Run this versioned orchestration only after explicit user selection. Saving or editing this definition does not authorize execution.\n";
@@ -84,6 +87,13 @@ pub(super) fn error(status: StatusCode, message: &str) -> Box<HttpResponse> {
     Box::new(crate::error::json_error(status, message))
 }
 
+fn bad_request(message: &str) -> Box<HttpResponse> {
+    error(StatusCode::BAD_REQUEST, message)
+}
+fn conflict(message: &str) -> Box<HttpResponse> {
+    error(StatusCode::CONFLICT, message)
+}
+
 fn input_fields_preserved(input: &Value, normalized: &Value) -> bool {
     match (input, normalized) {
         (Value::Object(input), Value::Object(normalized)) => input.iter().all(|(key, value)| {
@@ -102,11 +112,13 @@ fn input_fields_preserved(input: &Value, normalized: &Value) -> bool {
     }
 }
 
-pub(super) fn validate_definition(
-    value: &Value,
-) -> Result<WorkflowRunDefinition, Box<HttpResponse>> {
-    let encoded = serde_json::to_vec(value)
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid workflow definition"))?;
+pub(super) fn validate_definition(value: &Value) -> ResponseResult<WorkflowRunDefinition> {
+    validated_bytes(value).map(|(definition, _)| definition)
+}
+
+fn validated_bytes(value: &Value) -> ResponseResult<(WorkflowRunDefinition, Vec<u8>)> {
+    let encoded =
+        serde_json::to_vec(value).map_err(|_| bad_request("Invalid workflow definition"))?;
     if encoded.len() > MAX_DEFINITION_BYTES {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -131,15 +143,12 @@ pub(super) fn validate_definition(
         .as_object()
         .is_none_or(|object| object.keys().any(|key| !FIELDS.contains(&key.as_str())))
     {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Unknown workflow definition field",
-        ));
+        return Err(bad_request("Unknown workflow definition field"));
     }
     let definition: WorkflowRunDefinition = serde_json::from_value(value.clone())
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid workflow definition shape"))?;
+        .map_err(|_| bad_request("Invalid workflow definition shape"))?;
     let mut normalized = serde_json::to_value(&definition)
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid workflow definition"))?;
+        .map_err(|_| bad_request("Invalid workflow definition"))?;
     // Optional typed nulls are intentionally omitted by the domain serializer.
     // Restore only the known fields before checking that nothing was discarded.
     normalized
@@ -165,52 +174,34 @@ pub(super) fn validate_definition(
     budgets.entry("max_tokens").or_insert(Value::Null);
     budgets.entry("max_cost_micros").or_insert(Value::Null);
     if !input_fields_preserved(value, &normalized) {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Unknown workflow field or unsupported value",
-        ));
+        return Err(bad_request("Unknown workflow field or unsupported value"));
     }
-    if serde_json::to_vec_pretty(&definition)
-        .map_err(|_| error(StatusCode::BAD_REQUEST, "Invalid workflow definition"))?
-        .len()
-        > MAX_DEFINITION_BYTES
-    {
+    let bytes = serde_json::to_vec_pretty(&definition)
+        .map_err(|_| bad_request("Invalid workflow definition"))?;
+    if bytes.len() > MAX_DEFINITION_BYTES {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Normalized workflow definition is too large",
         ));
     }
-    if definition.id == bamboo_skills::SKILL_CURATOR_ID
-        || !is_safe_workflow_name(&definition.id)
-        || definition.id.starts_with('.')
-        || definition.id.ends_with('.')
-    {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Invalid workflow definition id",
-        ));
+    if definition.id == bamboo_skills::SKILL_CURATOR_ID || !is_safe_definition_id(&definition.id) {
+        return Err(bad_request("Invalid workflow definition id"));
     }
     skill_bytes(&definition.id, "Definition validation")?;
     CompiledWorkflow::compile(definition.clone()).map_err(|problem| {
         let detail: String = problem.to_string().chars().take(1024).collect();
-        error(
-            StatusCode::BAD_REQUEST,
-            &format!("Workflow validation failed: {detail}"),
-        )
+        bad_request(&format!("Workflow validation failed: {detail}"))
     })?;
-    Ok(definition)
+    Ok((definition, bytes))
 }
 
-pub(super) fn skill_bytes(id: &str, description: &str) -> Result<Vec<u8>, Box<HttpResponse>> {
+pub(super) fn skill_bytes(id: &str, description: &str) -> ResponseResult<Vec<u8>> {
     let description = description.trim();
     if description.is_empty()
         || description.len() > MAX_DESCRIPTION_BYTES
         || description.contains('\0')
     {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Workflow description must be 1..=1024 bytes",
-        ));
+        return Err(bad_request("Workflow description must be 1..=1024 bytes"));
     }
     let header = AuthoringSkillHeader {
         name: id.to_string(),
@@ -231,43 +222,25 @@ pub(super) fn skill_bytes(id: &str, description: &str) -> Result<Vec<u8>, Box<Ht
         &markdown,
     )
     .map_err(|_| {
-        error(
-            StatusCode::BAD_REQUEST,
+        bad_request(
             "Workflow id must be a canonical Skill name (lowercase kebab-case, at most 64 bytes)",
         )
     })?;
     Ok(markdown.into_bytes())
 }
 
-pub(super) fn verify_authored_skill(id: &str, bytes: &[u8]) -> Result<String, Box<HttpResponse>> {
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        error(
-            StatusCode::CONFLICT,
-            "Workflow bundle is not managed by definition authoring",
-        )
-    })?;
-    let header = text
-        .strip_prefix("---\n")
+pub(super) fn verify_authored_skill(id: &str, bytes: &[u8]) -> ResponseResult<String> {
+    let header: AuthoringSkillHeader = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.strip_prefix("---\n"))
         .and_then(|text| text.split_once("\n---\n"))
-        .map(|(header, _)| header)
-        .ok_or_else(|| {
-            error(
-                StatusCode::CONFLICT,
-                "Workflow bundle is not managed by definition authoring",
-            )
-        })?;
-    let header: AuthoringSkillHeader = serde_yaml::from_str(header).map_err(|_| {
-        error(
-            StatusCode::CONFLICT,
-            "Workflow bundle is not managed by definition authoring",
-        )
-    })?;
+        .and_then(|(header, _)| serde_yaml::from_str(header).ok())
+        .ok_or_else(|| conflict("Workflow bundle is not managed by definition authoring"))?;
     if header.name != id
         || header.metadata.workflow_definition_authoring != 1
         || skill_bytes(id, &header.description)? != bytes
     {
-        return Err(error(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "Workflow metadata was edited externally; preserve and reconcile it before updating",
         ));
     }
@@ -276,25 +249,19 @@ pub(super) fn verify_authored_skill(id: &str, bytes: &[u8]) -> Result<String, Bo
 
 pub(super) fn stored_definition(
     snapshot: &DefinitionSnapshot,
-) -> Result<WorkflowRunDefinition, Box<HttpResponse>> {
+) -> ResponseResult<WorkflowRunDefinition> {
     let value: Value = serde_yaml::from_slice(&snapshot.bytes).map_err(|_| {
-        error(
-            StatusCode::CONFLICT,
-            "Stored definition was edited externally; reconcile it before updating",
-        )
+        conflict("Stored definition was edited externally; reconcile it before updating")
     })?;
     validate_definition(&value).map_err(|_| {
-        error(
-            StatusCode::CONFLICT,
-            "Stored definition contains unsupported edits; reconcile it before updating",
-        )
+        conflict("Stored definition contains unsupported edits; reconcile it before updating")
     })
 }
 
 async fn validate_nested_definitions(
     scope: &CloneTargetScope,
     definition: &WorkflowRunDefinition,
-) -> Result<(), Box<HttpResponse>> {
+) -> ResponseResult<()> {
     for step in &definition.steps {
         if let bamboo_domain::WorkflowStepKind::Workflow {
             workflow_id,
@@ -307,18 +274,14 @@ async fn validate_nested_definitions(
                 .pin_workflow_definition_bundle(workflow_id, *revision)
                 .await
                 .map_err(|_| {
-                    error(
-                        StatusCode::BAD_REQUEST,
-                        "Nested workflow revision is unavailable in the selected catalog",
-                    )
+                    bad_request("Nested workflow revision is unavailable in the selected catalog")
                 })?;
             if bundle
                 .definitions
                 .values()
                 .any(|nested| nested.id == bamboo_skills::SKILL_CURATOR_ID)
             {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
+                return Err(bad_request(
                     "Skill Curator is unavailable as a nested Workflow",
                 ));
             }
@@ -327,8 +290,7 @@ async fn validate_nested_definitions(
                 .values()
                 .any(|nested| nested.id == definition.id)
             {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
+                return Err(bad_request(
                     "Nested workflow would depend on the definition being replaced",
                 ));
             }
@@ -339,8 +301,8 @@ async fn validate_nested_definitions(
 
 pub(super) fn publication_error(problem: DefinitionPublicationError) -> Box<HttpResponse> {
     match problem {
-        DefinitionPublicationError::Invalid(message) => error(StatusCode::BAD_REQUEST, message),
-        DefinitionPublicationError::Conflict(message) => error(StatusCode::CONFLICT, message),
+        DefinitionPublicationError::Invalid(message) => bad_request(message),
+        DefinitionPublicationError::Conflict(message) => conflict(message),
         DefinitionPublicationError::Unsupported(message) => {
             error(StatusCode::NOT_IMPLEMENTED, message)
         }
@@ -370,19 +332,7 @@ pub(super) fn publication_error(problem: DefinitionPublicationError) -> Box<Http
     }
 }
 
-pub(super) async fn scope_for(
-    state: &AppState,
-    target: CloneWorkflowTarget,
-    session_id: Option<&str>,
-) -> Result<CloneTargetScope, Box<HttpResponse>> {
-    clone_target_scope(state, target, session_id).await
-}
-
-pub(super) async fn require_winner(
-    scope: &CloneTargetScope,
-    id: &str,
-    creating: bool,
-) -> Result<(), Box<HttpResponse>> {
+async fn require_winner(scope: &CloneTargetScope, id: &str, creating: bool) -> ResponseResult<()> {
     scope.store.reload().await.map_err(|problem| {
         tracing::error!(%problem, "workflow authoring catalog refresh failed");
         error(
@@ -391,14 +341,11 @@ pub(super) async fn require_winner(
         )
     })?;
     let catalog = combined_catalog_snapshot(&scope.store).await;
-    let winner = unique_winner(&catalog, id)
-        .map_err(|_| error(StatusCode::CONFLICT, "Workflow identity is ambiguous"))?;
+    let winner =
+        unique_winner(&catalog, id).map_err(|_| conflict("Workflow identity is ambiguous"))?;
     match (creating, winner) {
         (true, None) => Ok(()),
-        (true, Some(_)) => Err(error(
-            StatusCode::CONFLICT,
-            "Workflow id already exists; choose a new id",
-        )),
+        (true, Some(_)) => Err(conflict("Workflow id already exists; choose a new id")),
         (false, Some(entry))
             if entry.source == scope.published_source
                 && entry.kind == WorkflowKind::Orchestration
@@ -408,27 +355,18 @@ pub(super) async fn require_winner(
                 .store
                 .get_workflow_root(id)
                 .await
-                .map_err(|_| error(StatusCode::CONFLICT, "Workflow source is unavailable"))?;
+                .map_err(|_| conflict("Workflow source is unavailable"))?;
             let expected_root = tokio::fs::canonicalize(&scope.trusted_root)
                 .await
-                .map_err(|_| {
-                    error(
-                        StatusCode::CONFLICT,
-                        "Workflow authoring root is unavailable",
-                    )
-                })?
+                .map_err(|_| conflict("Workflow authoring root is unavailable"))?
                 .join("skills")
                 .join(id);
             if root != expected_root {
-                return Err(error(
-                    StatusCode::CONFLICT,
-                    "Workflow is owned by a different discovery root",
-                ));
+                return Err(conflict("Workflow is owned by a different discovery root"));
             }
             Ok(())
         }
-        (false, Some(_)) => Err(error(
-            StatusCode::CONFLICT,
+        (false, Some(_)) => Err(conflict(
             "Only the selected User or Project authored definition can be edited",
         )),
         (false, None) => Err(error(
@@ -441,12 +379,9 @@ pub(super) async fn require_winner(
 pub(super) async fn read_authoring_snapshot(
     scope: &CloneTargetScope,
     id: &str,
-) -> Result<DefinitionSnapshot, Box<HttpResponse>> {
-    if !is_safe_workflow_name(id) || id.starts_with('.') || id.ends_with('.') {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            "Invalid workflow definition id",
-        ));
+) -> ResponseResult<DefinitionSnapshot> {
+    if !is_safe_definition_id(id) {
+        return Err(bad_request("Invalid workflow definition id"));
     }
     require_winner(scope, id, false).await?;
     let root = scope.trusted_root.clone();
@@ -465,17 +400,17 @@ pub(super) async fn read_authoring_snapshot(
     }
 }
 
-fn check_expected_project(
-    scope: &CloneTargetScope,
+async fn write_scope(
+    state: &AppState,
+    target: CloneWorkflowTarget,
+    session_id: Option<&str>,
     expected: Option<&bamboo_domain::ProjectId>,
-) -> Result<(), Box<HttpResponse>> {
+) -> ResponseResult<CloneTargetScope> {
+    let scope = clone_target_scope(state, target, session_id).await?;
     if expected.is_some() && expected != scope.project_id.as_ref() {
-        return Err(error(
-            StatusCode::CONFLICT,
-            "Workflow authoring project changed",
-        ));
+        return Err(conflict("Workflow authoring project changed"));
     }
-    Ok(())
+    Ok(scope)
 }
 
 async fn response_for(
@@ -484,14 +419,8 @@ async fn response_for(
     status: StatusCode,
     saved: bool,
 ) -> HttpResponse {
-    let definition = match stored_definition(&snapshot) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
-    let description = match verify_authored_skill(&definition.id, &snapshot.skill_bytes) {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let definition = crate::error::or_respond!(direct: stored_definition(&snapshot));
+    let description = crate::error::or_respond!(direct: verify_authored_skill(&definition.id, &snapshot.skill_bytes));
     // The filesystem commit already happened. A later catalog refresh problem
     // must not masquerade as an unsaved edit or encourage a blind write retry.
     let refreshed = scope.store.reload().await.is_ok();
@@ -540,9 +469,9 @@ pub async fn validate_workflow_definition(
     body: web::Json<ValidateDefinitionRequest>,
 ) -> HttpResponse {
     match validate_definition(&body.definition) {
-        Ok(definition) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({"valid":true,"definition":definition,"execution_authorized":false})),
+        Ok(definition) => crate::handlers::no_store_json(
+            json!({"valid":true,"definition":definition,"execution_authorized":false}),
+        ),
         Err(response) => *response,
     }
 }
@@ -551,52 +480,55 @@ pub async fn create_workflow_definition(
     state: web::Data<AppState>,
     body: web::Json<CreateDefinitionRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let definition = match validate_definition(&body.definition) {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
+    let (definition, bytes) = or_respond!(validated_bytes(&body.definition));
     if definition.revision != 1 {
-        return Ok(*error(
-            StatusCode::BAD_REQUEST,
+        return Ok(*bad_request(
             "New workflow definitions must start at revision 1",
         ));
     }
-    let skill = match skill_bytes(&definition.id, &body.description) {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
-    let mut scope = match scope_for(&state, body.target, body.session_id.as_deref()).await {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
-    if let Err(response) = check_expected_project(&scope, body.expected_project_id.as_ref()) {
-        return Ok(*response);
-    }
-    if let Err(response) = require_winner(&scope, &definition.id, true).await {
-        return Ok(*response);
-    }
-    if let Err(response) = validate_nested_definitions(&scope, &definition).await {
-        return Ok(*response);
-    }
-    let bytes = serde_json::to_vec_pretty(&definition)
-        .map_err(|problem| AppError::InternalError(problem.into()))?;
+    let skill = or_respond!(skill_bytes(&definition.id, &body.description));
+    let scope = or_respond!(
+        write_scope(
+            &state,
+            body.target,
+            body.session_id.as_deref(),
+            body.expected_project_id.as_ref()
+        )
+        .await
+    );
+    or_respond!(require_winner(&scope, &definition.id, true).await);
+    publish(scope, definition, StatusCode::CREATED, move |root, id| {
+        definition_publication::create_definition(root, id, &skill, &bytes)
+    })
+    .await
+}
+
+// Pass the project session guard through the blocking operation, then keep
+// it until the catalog response is assembled. Dropping the HTTP future must
+// not unlock a publication still executing on a blocking thread.
+async fn publish(
+    mut scope: CloneTargetScope,
+    definition: WorkflowRunDefinition,
+    status: StatusCode,
+    write: impl FnOnce(&std::path::Path, &str) -> Result<DefinitionSnapshot, DefinitionPublicationError>
+        + Send
+        + 'static,
+) -> Result<HttpResponse, AppError> {
+    or_respond!(validate_nested_definitions(&scope, &definition).await);
     let root = scope.trusted_root.clone();
     let id = definition.id;
-    let session_guard = scope.session_guard.take();
-    let publication = tokio::task::spawn_blocking(move || {
-        (
-            definition_publication::create_definition(&root, &id, &skill, &bytes),
-            session_guard,
-        )
-    })
-    .await;
-    match publication {
-        Ok((Ok(snapshot), _session_guard)) => {
-            Ok(response_for(&scope, snapshot, StatusCode::CREATED, true).await)
+    let guard = scope.session_guard.take();
+    match tokio::task::spawn_blocking(move || (write(&root, &id), guard)).await {
+        Ok((result, _session_guard)) => {
+            let snapshot = or_respond!(result.map_err(publication_error));
+            Ok(response_for(&scope, snapshot, status, true).await)
         }
-        Ok((Err(problem), _session_guard)) => Ok(*publication_error(problem)),
         Err(problem) => {
-            tracing::error!(%problem, "workflow definition task failed");
+            if status == StatusCode::CREATED {
+                tracing::error!(%problem, "workflow definition task failed");
+            } else {
+                tracing::error!(%problem, "workflow definition update task failed");
+            }
             Ok(*error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Workflow publication could not be confirmed; read before retrying",
@@ -611,14 +543,10 @@ pub async fn get_workflow_definition(
     query: web::Query<DefinitionQuery>,
 ) -> Result<HttpResponse, AppError> {
     let id = id.into_inner();
-    let scope = match scope_for(&state, query.target, query.session_id.as_deref()).await {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
-    match read_authoring_snapshot(&scope, &id).await {
-        Ok(snapshot) => Ok(response_for(&scope, snapshot, StatusCode::OK, false).await),
-        Err(response) => Ok(*response),
-    }
+    let scope =
+        or_respond!(clone_target_scope(&state, query.target, query.session_id.as_deref()).await);
+    let snapshot = or_respond!(read_authoring_snapshot(&scope, &id).await);
+    Ok(response_for(&scope, snapshot, StatusCode::OK, false).await)
 }
 
 pub async fn update_workflow_definition(
@@ -627,13 +555,9 @@ pub async fn update_workflow_definition(
     body: web::Json<UpdateDefinitionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let id = id.into_inner();
-    let definition = match validate_definition(&body.definition) {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
+    let (definition, bytes) = or_respond!(validated_bytes(&body.definition));
     if definition.id != id || body.expected_revision.checked_add(1) != Some(definition.revision) {
-        return Ok(*error(
-            StatusCode::BAD_REQUEST,
+        return Ok(*bad_request(
             "Update must keep the workflow id and increment its expected revision exactly once",
         ));
     }
@@ -642,95 +566,45 @@ pub async fn update_workflow_definition(
     if let Err(problem) = definition_publication::require_update_support() {
         return Ok(*publication_error(problem));
     }
-    let mut scope = match scope_for(&state, body.target, body.session_id.as_deref()).await {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
-    if let Err(response) = check_expected_project(&scope, body.expected_project_id.as_ref()) {
-        return Ok(*response);
-    }
-    if let Err(response) = require_winner(&scope, &id, false).await {
-        return Ok(*response);
-    }
-    let root = scope.trusted_root.clone();
-    let current_id = id.clone();
-    let current = match tokio::task::spawn_blocking(move || {
-        definition_publication::read_definition(&root, &current_id)
-    })
-    .await
-    {
-        Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(problem)) => return Ok(*publication_error(problem)),
-        Err(problem) => {
-            tracing::error!(%problem, "workflow definition read failed");
-            return Ok(*error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow definition is unavailable",
-            ));
-        }
-    };
+    let scope = or_respond!(
+        write_scope(
+            &state,
+            body.target,
+            body.session_id.as_deref(),
+            body.expected_project_id.as_ref()
+        )
+        .await
+    );
+    let current = or_respond!(read_authoring_snapshot(&scope, &id).await);
     if body.expected_revision != current.revision
         || body.expected_digest != current.digest
         || body.expected_skill_digest != current.skill_digest
     {
-        return Ok(*error(
-            StatusCode::CONFLICT,
+        return Ok(*conflict(
             "Workflow definition changed; reload before updating",
         ));
     }
-    if let Err(response) = verify_authored_skill(&id, &current.skill_bytes) {
-        return Ok(*response);
-    }
-    let revised_skill = match body
+    or_respond!(verify_authored_skill(&id, &current.skill_bytes));
+    let revised_skill = or_respond!(body
         .description
         .as_deref()
         .map(|value| skill_bytes(&id, value))
-        .transpose()
-    {
-        Ok(skill) => skill,
-        Err(response) => return Ok(*response),
-    };
-    if let Err(response) = stored_definition(&current) {
-        return Ok(*response);
-    }
-    if let Err(response) = validate_nested_definitions(&scope, &definition).await {
-        return Ok(*response);
-    }
-    let bytes = serde_json::to_vec_pretty(&definition)
-        .map_err(|problem| AppError::InternalError(problem.into()))?;
-    let root = scope.trusted_root.clone();
-    let expected_digest = current.digest;
-    let expected_skill_digest = current.skill_digest;
-    let revision = current.revision;
-    let session_guard = scope.session_guard.take();
-    match tokio::task::spawn_blocking(move || {
-        let result = definition_publication::update_definition(
-            &root,
-            &id,
-            &expected_digest,
-            revision,
-            &expected_skill_digest,
+        .transpose());
+    or_respond!(stored_definition(&current));
+    publish(scope, definition, StatusCode::OK, move |root, id| {
+        definition_publication::update_definition(
+            root,
+            id,
+            &current.digest,
+            current.revision,
+            &current.skill_digest,
             definition_publication::DefinitionReplacement {
                 definition: &bytes,
                 skill: revised_skill.as_deref(),
             },
-        );
-        (result, session_guard)
+        )
     })
     .await
-    {
-        Ok((Ok(snapshot), _session_guard)) => {
-            Ok(response_for(&scope, snapshot, StatusCode::OK, true).await)
-        }
-        Ok((Err(problem), _session_guard)) => Ok(*publication_error(problem)),
-        Err(problem) => {
-            tracing::error!(%problem, "workflow definition update task failed");
-            Ok(*error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow publication could not be confirmed; read before retrying",
-            ))
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::text::styled_line;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -174,10 +175,7 @@ fn render_markdown_preview(
             let line = if content.contains('`') || content.contains('*') {
                 Line::from(parse_inline(content)).style(heading_style(level))
             } else {
-                Line::from(Span::styled(
-                    render_heading_images(content),
-                    heading_style(level),
-                ))
+                styled_line(render_heading_images(content), heading_style(level))
             };
             lines.push(line);
             container = block_container;

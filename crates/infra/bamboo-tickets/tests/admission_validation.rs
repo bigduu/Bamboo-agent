@@ -46,6 +46,18 @@ fn execute(
 }
 
 #[test]
+fn commit_and_binding_follow_the_same_publication_as_the_full_board() {
+    let (_dir, service, authority) = fixture();
+    let initial = service.published_commit().unwrap();
+    assert_eq!(initial, service.published().unwrap().0);
+    execute(&service, &authority, "publish", create(contract())).unwrap();
+    let (head, board) = service.published().unwrap();
+    assert_ne!(head, initial);
+    assert_eq!(head, service.published_commit().unwrap());
+    assert_eq!(board.binding, service.published_binding().unwrap());
+}
+
+#[test]
 fn contract_rejects_unusable_tool_ceilings_and_oversize_before_publication() {
     let (_dir, service, authority) = fixture();
     for tools in [

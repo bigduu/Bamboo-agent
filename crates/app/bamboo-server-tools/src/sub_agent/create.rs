@@ -1,8 +1,6 @@
 use super::*;
-use bamboo_domain::{ProjectId, Session};
-use bamboo_engine::project_context::{
-    ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
-};
+use bamboo_domain::{ProjectId, ResultContext, Session};
+use bamboo_engine::project_context::{ProjectContextResolver, WorkspaceSource};
 
 struct ChildScope {
     project: Option<ProjectId>,
@@ -105,15 +103,12 @@ impl SubAgentTool {
         recovered_assignment: Option<&Session>,
         compact: bool,
     ) -> Result<ChildScope, ToolError> {
-        let parent_project_id = match ProjectContextResolver::session_project_identity(parent) {
-            SessionProjectIdentity::Assigned(project_id) => Some(project_id),
-            SessionProjectIdentity::Unassigned => None,
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ToolError::InvalidArguments(format!(
+        let parent_project_id =
+            ProjectContextResolver::checked_project_id(parent, |raw, message| {
+                ToolError::InvalidArguments(format!(
                     "parent session carries an invalid Project identity '{raw}': {message}"
-                )));
-            }
-        };
+                ))
+            })?;
         let (workspace, workspace_source) = if let Some(recovered) = recovered_assignment {
             (
                 recovered.workspace.clone().unwrap_or_default(),
@@ -125,14 +120,10 @@ impl SubAgentTool {
                 .map_err(tool_error_from_child_session)?
         } else {
             // workspace is optional: default to the parent's workspace.
-            let explicit_workspace = workspace
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
+            let explicit_workspace = bamboo_domain::trim_optional_string(workspace);
             let workspace_was_explicit = explicit_workspace.is_some();
             let parent_workspace_is_project_default = parent
-                .metadata
-                .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                .map(String::as_str)
+                .raw_metadata(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
                 == Some(WorkspaceSource::ProjectDefault.as_str());
             let requested_workspace = explicit_workspace
                 .or_else(|| {
@@ -270,11 +261,16 @@ impl SubAgentTool {
         let fresh_role = (call.compact && input.lifecycle.is_none() && draft_call.is_none())
             .then(|| input.subagent_type.clone());
         let result = if call.compact {
-            Box::pin(child_session::create_shared_child_action(
-                self.sessions.as_ref(),
-                input,
-            ))
-            .await
+            let sessions = self.sessions.as_ref();
+            match call.launch_gate.and_then(|gate| gate.1.as_deref()).cloned() {
+                Some(source) => {
+                    Box::pin(child_session::create_briefed_child_action(
+                        sessions, input, source,
+                    ))
+                    .await
+                }
+                None => Box::pin(child_session::create_shared_child_action(sessions, input)).await,
+            }
             .map_err(|error| match error {
                 ChildSessionError::ModelNotAdmitted(_) => {
                     ToolError::InvalidArguments(facade::MODEL_NOT_ADMITTED_ERROR.into())
@@ -294,9 +290,7 @@ impl SubAgentTool {
                 .await
             })
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("SubAgent idle draft owner failed: {error}"))
-            })?
+            .map_err_context("SubAgent idle draft owner failed", ToolError::Execution)?
             .map_err(tool_error_from_child_session)
         } else {
             Box::pin(child_session::create_child_action(
@@ -364,22 +358,19 @@ impl SubAgentTool {
             write_paths,
             max_total_secs,
         } = request;
-        if write_paths.is_some() && !compact {
-            return Err(ToolError::invalid_arguments(
-                "Use a new compact chat for write_paths",
-            ));
-        }
+        ToolError::invalid_if(
+            write_paths.is_some() && !compact,
+            "Use a new compact chat for write_paths",
+        )?;
         if let Some(packet) = &context_packet {
             packet.validate().map_err(ToolError::invalid_arguments)?;
-            if lifecycle.as_deref().is_some_and(|value| value != "oneshot")
-                || name.is_some()
-                || context.is_some()
-                || fork_last_messages.unwrap_or_default() > 0
-            {
-                return Err(ToolError::invalid_arguments(
-                    "required_child_context_unsupported: fresh one-shot only",
-                ));
-            }
+            ToolError::invalid_if(
+                lifecycle.as_deref().is_some_and(|value| value != "oneshot")
+                    || name.is_some()
+                    || context.is_some()
+                    || fork_last_messages.unwrap_or_default() > 0,
+                "required_child_context_unsupported: fresh one-shot only",
+            )?;
         }
         // Resident reuse bypasses the creator, so it shares the same
         // Host policy and canonical parent validation here.
@@ -389,37 +380,32 @@ impl SubAgentTool {
         let draft_call = draft_request
             .as_ref()
             .map(|(message_id, request, admission)| {
-                if ctx
-                    .executing_caller_for(&parent.id)
-                    .is_some_and(|caller| !caller.matches_session(&parent))
-                {
-                    return Err(ToolError::execution("idle Child draft parent changed"));
-                }
-                let call = bamboo_domain::IdleChildDraftCall::new(
+                ToolError::fail_if(
+                    ctx.executing_caller_for(&parent.id)
+                        .is_some_and(|caller| !caller.matches_session(&parent)),
+                    "idle Child draft parent changed",
+                )?;
+                bamboo_domain::IdleChildDraftCall::new(
                     &parent,
                     message_id,
                     &ctx.tool_call_id,
                     request,
                 )
-                .map_err(ToolError::invalid_arguments)?;
-                Ok((call, *admission))
+                .map(|call| (call, *admission))
+                .map_err(ToolError::invalid_arguments)
             })
             .transpose()?;
         let title = normalize_title(title, description)?;
         let responsibility = normalize_required_text(responsibility, "responsibility")?;
         let prompt = if compact {
-            if prompt.trim().is_empty() {
-                return Err(ToolError::invalid_arguments("message must be non-empty"));
-            }
+            ToolError::invalid_if(prompt.trim().is_empty(), "message must be non-empty")?;
             prompt
         } else {
             normalize_required_text(Some(prompt), "prompt")?
         };
         // Known catalog names are applied by the canonical creator.
         // Unknown names retain the old routing/display label.
-        let subagent_type = subagent_type
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+        let subagent_type = bamboo_domain::trim_optional_string(subagent_type)
             .unwrap_or_else(|| facade::DEFAULT_ROLE.to_string());
         let is_resident = lifecycle.as_deref().map(str::trim) == Some("resident");
         let resident_name = is_resident.then(|| {

@@ -35,7 +35,9 @@ async fn children_in_different_projects_can_exchange_threaded_messages_directly(
     for session in [&root, &child] {
         f.store.save_session(session).await.unwrap();
     }
-    let args = address(&f, &f.sender, &child).await;
+    let mut args = address(&f, &f.sender, &child).await;
+    args["message"] = json!("build-42");
+    args["message_fields"] = json!(1);
     let sender = || Fixture::ctx(&f.sender);
     // The new address book does not silently widen default tree sends.
     assert!(tool
@@ -67,8 +69,14 @@ async fn children_in_different_projects_can_exchange_threaded_messages_directly(
         bamboo_domain::SessionMessageKind::PeerMessage
     );
     assert_eq!(received.id.to_string(), first["message_id"]);
+    assert_eq!(
+        received.body,
+        bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+            "build-42"
+        ))
+    );
     let reply = json!({"action":"reply","scope":"current_user","target_session_id":f.sender.id,"reply_to": first["message_id"],
-        "operation_id":"peer-answer", "message":"reviewed", "delivery_intent":"trigger_turn"});
+        "operation_id":"peer-answer", "message":"reviewed QA_1", "message_fields":2, "delivery_intent":"trigger_turn"});
     assert!(tool
         .invoke(reply.clone(), Fixture::ctx(&child))
         .await
@@ -76,6 +84,11 @@ async fn children_in_different_projects_can_exchange_threaded_messages_directly(
     child.add_message(received.to_provider_message().unwrap());
     f.store.save_session(&child).await.unwrap();
     f.inbox.ack(&child.id, &claims[0]).await.unwrap();
+    let mut framed = reply.clone();
+    framed["message"] = json!("Status: reviewed QA_1");
+    assert!(tool.invoke(framed, Fixture::ctx(&child)).await.is_err());
+    assert_eq!(f.inbox.inspect(&f.sender.id).await.unwrap().generation, 0);
+    assert!(f.activation.requests.lock().await.is_empty());
     let mut forged = reply.clone();
     forged["target_session_id"] = json!(f.recipient.id);
     assert!(tool.invoke(forged, Fixture::ctx(&child)).await.is_err());
@@ -125,9 +138,239 @@ async fn children_in_different_projects_can_exchange_threaded_messages_directly(
     );
     assert_eq!(answer.in_reply_to.as_ref(), Some(&received.id));
     assert_eq!(answer.thread_id, received.thread_id);
+    assert_eq!(
+        answer.body,
+        bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+            "reviewed QA_1"
+        ))
+    );
     for parent in [&root, &f.root] {
         assert_eq!(f.inbox.inspect(&parent.id).await.unwrap().generation, 0);
     }
+}
+
+#[tokio::test]
+async fn cross_project_peer_review_replay_after_ack_does_not_wake_either_member_again() {
+    async fn exchange(
+        f: &Fixture,
+        from: &Session,
+        to: &mut Session,
+        args: Value,
+    ) -> bamboo_domain::SessionMessageEnvelope {
+        let tool = f.tool();
+        let receipt = result(tool.invoke(args.clone(), Fixture::ctx(from)).await.unwrap());
+        assert_eq!(receipt["activation"], "active_notified");
+        let claims = f.inbox.claim(&to.id, 2).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        let incoming = &claims[0].envelope;
+        assert_eq!(receipt["message_id"], incoming.id.to_string());
+        assert_eq!(
+            incoming.source,
+            SessionMessageSource::Session {
+                session_id: from.id.clone()
+            }
+        );
+        assert_eq!(
+            incoming.body,
+            bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+                args["message"].as_str().unwrap()
+            ))
+        );
+        to.add_message(incoming.to_provider_message().unwrap());
+        f.store.save_session(to).await.unwrap();
+        f.inbox.ack(&to.id, &claims[0]).await.unwrap();
+        let replay = result(tool.invoke(args, Fixture::ctx(from)).await.unwrap());
+        assert_eq!(replay["message_id"], receipt["message_id"]);
+        assert_eq!(replay["inbox_generation"], receipt["inbox_generation"]);
+        assert!(f.inbox.claim(&to.id, 2).await.unwrap().is_empty());
+        incoming.clone()
+    }
+
+    let f = Fixture::new().await;
+    let mut requester = f.sender.clone();
+    let mut owner = Session::new("review-owner", "model");
+    owner.set_project_id_meta("project-b");
+    let mut reviewer = Session::new_child_of("reviewer", &owner, "model", "review");
+    reviewer.set_project_id_meta("project-b");
+    for session in [&owner, &reviewer] {
+        f.store.save_session(session).await.unwrap();
+    }
+    let mut ask = address(&f, &requester, &reviewer).await;
+    ask["message"] = json!("Can you verify the documented retry behavior?");
+    ask["delivery_intent"] = json!("trigger_turn");
+    let mut plan = Fixture::ctx(&requester);
+    plan.plan_read_only = true;
+    assert!(f.tool().invoke(ask.clone(), plan).await.is_err());
+    let mut stale = ask.clone();
+    stale["peer_ref"] = json!("wrong-address");
+    assert!(f
+        .tool()
+        .invoke(stale, Fixture::ctx(&requester))
+        .await
+        .is_err());
+    assert_eq!(f.inbox.inspect(&reviewer.id).await.unwrap().generation, 0);
+    assert!(f.activation.requests.lock().await.is_empty());
+
+    let question = exchange(&f, &requester, &mut reviewer, ask).await;
+    let reply = json!({
+        "scope":"current_user", "action":"reply", "target_session_id":requester.id,
+        "operation_id":"review-result", "reply_to":question.id,
+        "message":"The guide calls for an identical retry.", "delivery_intent":"trigger_turn"
+    });
+    let answer = exchange(&f, &reviewer, &mut requester, reply).await;
+    assert_eq!(answer.in_reply_to.as_ref(), Some(&question.id));
+    assert_eq!(answer.thread_id, question.thread_id);
+    assert_eq!(
+        *f.activation.requests.lock().await,
+        [(reviewer.id.clone(), 1), (requester.id.clone(), 1)]
+    );
+    for parent in [&owner, &f.root] {
+        assert_eq!(f.inbox.inspect(&parent.id).await.unwrap().generation, 0);
+    }
+}
+
+#[tokio::test]
+async fn current_user_message_fields_reject_before_delivery_and_allow_correction() {
+    let f = Fixture::new().await;
+    let tool = f.tool();
+    let sender = || Fixture::ctx(&f.sender);
+    let mut args = address(&f, &f.sender, &f.recipient).await;
+    args["delivery_intent"] = json!("trigger_turn");
+    args["message"] = json!("Build_42");
+    let schema = tool.parameters_schema();
+    let field = &schema["properties"]["message_fields"];
+    assert_eq!(field["type"], "integer");
+    assert_eq!(field["minimum"], 1);
+    assert_eq!(field["maximum"], 16);
+    for count in [
+        json!(null),
+        json!(true),
+        json!("1"),
+        json!(1.5),
+        json!(-1),
+        json!(0),
+        json!(17),
+    ] {
+        args["message_fields"] = count;
+        assert!(tool.invoke(args.clone(), sender()).await.is_err());
+    }
+    args["message_fields"] = json!(1);
+    for text in [
+        "",
+        "Build_42 ",
+        " Build_42",
+        "ask Build_42",
+        "[Build_42]",
+        "编号Build_42",
+        "Build_42\n",
+        "Build_42\0",
+    ] {
+        let mut invalid = args.clone();
+        invalid["message"] = json!(text);
+        let err = tool
+            .invoke(invalid, sender())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("message_fields=1") && !err.contains("Build_42"));
+    }
+    let mut stale = args.clone();
+    stale["peer_ref"] = json!("stale");
+    assert!(tool.invoke(stale, sender()).await.is_err());
+    let mut plan = sender();
+    plan.plan_read_only = true;
+    assert!(tool.invoke(args.clone(), plan).await.is_err());
+    let mut legacy = send(&f.recipient.id, "legacy", Some("queue_only"));
+    legacy["message_fields"] = json!(3);
+    assert!(tool.invoke(legacy, sender()).await.is_err());
+    let mut lookup = list();
+    lookup["message_fields"] = json!(1);
+    assert!(tool.invoke(lookup, sender()).await.is_err());
+    assert_eq!(
+        f.inbox.inspect(&f.recipient.id).await.unwrap().generation,
+        0
+    );
+    assert!(f.activation.requests.lock().await.is_empty());
+
+    let first = result(tool.invoke(args.clone(), sender()).await.unwrap());
+    assert_eq!(first["admitted"], true);
+    let mut uncounted = args.clone();
+    uncounted.as_object_mut().unwrap().remove("message_fields");
+    let replay = result(tool.invoke(uncounted, sender()).await.unwrap());
+    assert_eq!(replay["message_id"], first["message_id"]);
+    assert_eq!(replay["inbox_generation"], first["inbox_generation"]);
+    args["message"] = json!("Build_43");
+    assert!(tool.invoke(args, sender()).await.is_err());
+    assert_eq!(
+        f.inbox.inspect(&f.recipient.id).await.unwrap().generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn current_user_recovery_keeps_the_reply_route_and_does_not_echo_contents() {
+    let f = Fixture::new().await;
+    let tool = f.tool();
+    for action in ["send", "reply"] {
+        for intent in [None, Some(json!("wrong")), Some(Value::Null)] {
+            let mut args = address(&f, &f.sender, &f.recipient).await;
+            args["message"] = json!("sensitive-payload");
+            args.as_object_mut().unwrap().remove("delivery_intent");
+            if action == "reply" {
+                args["action"] = json!("reply");
+                args["reply_to"] = json!("received-id");
+                args.as_object_mut().unwrap().remove("peer_ref");
+            }
+            if let Some(value) = intent {
+                args["delivery_intent"] = value;
+            }
+            let err = tool
+                .invoke(args, Fixture::ctx(&f.sender))
+                .await
+                .unwrap_err()
+                .to_string();
+            for required in [
+                "scope=current_user",
+                "delivery_intent",
+                "trigger_turn",
+                "queue_only",
+                "no idle wake",
+            ] {
+                assert!(err.contains(required), "{required}");
+            }
+            assert_eq!(err.contains("reply_to=message_id"), action == "reply");
+            assert!(!err.contains("sensitive-payload") && !err.contains("received-id"));
+        }
+    }
+    assert_eq!(
+        f.inbox.inspect(&f.recipient.id).await.unwrap().generation,
+        0
+    );
+    assert!(f.activation.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn current_user_unstructured_message_keeps_the_requested_separators() {
+    let f = Fixture::new().await;
+    let mut args = address(&f, &f.sender, &f.recipient).await;
+    args["delivery_intent"] = json!("queue_only");
+    args["message"] = json!("v1.2, #42");
+    let first = result(
+        f.tool()
+            .invoke(args, Fixture::ctx(&f.sender))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first["admitted"], true);
+    let claims = f.inbox.claim(&f.recipient.id, 4).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(
+        claims[0].envelope.body,
+        bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent::text(
+            "v1.2, #42"
+        ))
+    );
 }
 
 #[tokio::test]
@@ -138,6 +381,9 @@ async fn current_user_namespace_requires_canonical_host_original_caller_and_expl
     let target = f.new_root("second-root").await;
     let args = address(&f, &f.root, &target).await;
     let bare = SessionMessageTool::new(f.messenger.clone());
+    assert!(bare.parameters_schema()["properties"]
+        .get("message_fields")
+        .is_none());
     assert!(bare.parameters_schema()["properties"]
         .get("scope")
         .is_none());

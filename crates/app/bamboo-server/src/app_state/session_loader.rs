@@ -72,29 +72,22 @@ impl SessionAccess for AppState {
 // unchanged; new code can take a `&SessionRepository` directly.
 impl AppState {
     /// Load a session from memory cache, falling back to persistent storage.
-    pub async fn load_session(&self, session_id: &str) -> Option<bamboo_agent_core::Session> {
+    pub async fn load_session(&self, session_id: &str) -> Option<Session> {
         self.session_repo.load(session_id).await
     }
 
     /// Load a session, creating a new one if it doesn't exist.
-    pub async fn load_or_create_session(
-        &self,
-        session_id: &str,
-        model: &str,
-    ) -> bamboo_agent_core::Session {
+    pub async fn load_or_create_session(&self, session_id: &str, model: &str) -> Session {
         self.session_repo.load_or_create(session_id, model).await
     }
 
     /// Load a session, merging memory and storage using a preference heuristic.
-    pub async fn load_session_merged(
-        &self,
-        session_id: &str,
-    ) -> Option<bamboo_agent_core::Session> {
+    pub async fn load_session_merged(&self, session_id: &str) -> Option<Session> {
         self.session_repo.load_merged(session_id).await
     }
 
     /// Persist session to storage and update the in-memory cache.
-    pub async fn save_and_cache_session(&self, session: &mut bamboo_agent_core::Session) {
+    pub async fn save_and_cache_session(&self, session: &mut Session) {
         self.session_repo.save_and_cache(session).await
     }
 }

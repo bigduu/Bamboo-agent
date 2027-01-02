@@ -27,15 +27,12 @@ use chrono::{DateTime, Duration, Utc};
 use portfolio::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn digest(data: impl Serialize) -> String {
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&data).expect("JSON-safe goal keys"),
-    ))
+    bamboo_domain::sha256_hex(&serde_json::to_vec(&data).expect("JSON-safe goal keys"))
 }
 
 fn scope(project: &ProjectManifest) -> String {

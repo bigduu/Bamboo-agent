@@ -56,6 +56,19 @@ the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
 support for the conversation tool. Current session policy and permissions
 still apply. Older hosts can continue to open the same conversation.
 
+### Ticket ingress from chat
+
+When `GET /api/v1/bootstrap` advertises `tickets.default_supervisor_ingress.v1`,
+only `bamboo-default-supervisor` can create a new Ticket ingress record from
+chat. Clients may skip `GET /api/v1/tickets/scope` for ordinary chat in other
+sessions. Keep scope negotiation for the default Supervisor, explicit Work
+views, and pending Work replies or retries. Preserve existing message IDs and
+references. On older servers without this capability, retain scope negotiation.
+
+The capability describes routing. It grants no permissions and does not imply
+that a Ticket scope exists or allows writes. The Host still checks owner
+access, the published binding and the canonical Supervisor identity.
+
 ### Personal follow-ups
 
 Require `supervisor.personal_followups.v1` and an existing default Supervisor.
@@ -577,6 +590,12 @@ subscription can be read from session history. [HTTP quickstart](./GETTING_START
 
 Use a team when each part can be checked independently. For example, two members can review separate regions while the main session checks the accounting rule and adds the totals. A single short file, steps that depend on one another, or edits to the same lines usually work better in one session.
 
+##### Start a member or send a follow-up
+
+The model can call `SubAgent` with just `{"message":"Read server/routes.rs and report the authentication rule with line numbers."}`. Bamboo saves the first message with the new assignment before starting work. To ask for a clarification, check the receipt and send `{"target":"<actor_id>","message":"Does that rule include the health route?"}`. Omit role and model when continuing. A receipt confirms admission. Check the member's result for the answer.
+
+Use `session_message` to contact a separate Session with its own permissions. A peer address cannot be used as an owned Child target.
+
 ##### Assign the first batch
 
 Name the owners, say when to reuse them, specify the evidence you need, and explain when to check the original files. You can use the message directly in an ordinary Root session. HTTP clients send these examples to `POST /api/v1/chat`. They assume a configured default model and readable input files in the active workspace.
@@ -592,13 +611,23 @@ The flag enables delegation guidance. Dispatch still depends on the model, avail
 
 Give the default Worker its own responsibility and authorize specific subtasks within budget. For example, tell the Worker to coordinate two independent `explorer` checks and combine their reports. It should send each explorer its own check and keep the coordination work. Passing the entire brief to another Worker can repeat the same assignment down the tree.
 
-On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. A named local profile such as `explorer` remains a leaf.
+On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. Built-in roles such as `explorer` remain leaves. A [project or global coordinator](../config-reference.md#bounded-delegation-for-a-named-member) can opt into a single built-in inspection role with `delegate_to_builtin`. Start a fresh local assignment after configuring it.
+
+New local chat Workers and built-in members can answer in plain language. Ask a direct question, such as “What caused the pricing test to fail?” Only specify a reply format when the task needs one. A peer message grants no extra permissions.
 
 When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
 
-List each path explicitly when assigning a check to a built-in `explorer`. For a short answer after one batch of one to four successful full Read calls, the Host can show the count to the assigning Worker. Each path must match the current assignment, including on reuse. The count carries no file contents, grants no authority and leaves the conclusion unverified.
+To get a count of completed reads, list each path explicitly when assigning a check to a built-in `explorer`. For a short answer after one batch of one to four successful full Read calls, the Host can show the count to the assigning Worker. Each path must match the current assignment, including on reuse. The count carries no file contents, grants no authority and leaves the conclusion unverified.
 
 ##### Continue in the same session
+
+With Agent Team guidance enabled for an ordinary Root, describe the goal and limits in plain language. Include known paths. For example, ask one member to trace pricing from its failing test while you trace billing. The built-in `explorer` chooses its own read-only checks within the assignment and its authorized workspace. Compare the findings against the acceptance criteria and reopen only missing, changed or conflicting evidence and required checks.
+
+When a request lists separate file entries, the coordinator considers the work behind each entry. It can ask members to investigate independent questions while handling another part itself. Simple lookups can stay local. Explicit assignments and limits take priority. A suggestion grants no authority.
+
+For a specific split suggestion, the preceding completed turn must have the same number of entries. A truncated or interrupted answer disqualifies the preceding turn even if it contains visible text. The coordinator must have read the entries locally, then completed at least two more rounds of Read calls. A batch counts as one round, and every call needs its own successful receipt. Bamboo checks the path spelling and the recorded text result. It cannot establish file identity or distinguish every directory from a file. Earlier delegation, retries, partial reads, incomplete receipts or archived history leave the cost uncertain. The model can still choose to delegate within its permissions and budget. By default, ask for a short answer with the key evidence or a specific blocker. Specify a reply format only if the member needs to follow it. A format for the final answer can stay with the coordinator. Explicit report templates still apply.
+
+Complete short Read reports may omit repeated parent identifiers in model input. Inspection and durable history retain the original.
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
 
@@ -648,6 +677,12 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 
 在普通主会话开启委派提示后，如果两项调查各自需要多次读取不同材料，主会话可以派一名合适的成员检查回归测试，自己同时追踪服务端请求。规划中的并行步骤提供了一次权衡分工成本的机会，不会自动启动成员或改变已有分工。
 
+##### 新建成员和追问
+
+模型可以直接调用 `SubAgent`，传入 `{"message":"阅读 server/routes.rs，给出认证规则和行号。"}`。Bamboo 先把首条消息和新任务一起保存，再启动成员。核对回执中的成员身份后，用 `{"target":"<actor_id>","message":"健康检查也适用这条规则吗？"}` 追问，省略角色和模型。收到回执表示派工已被接受，实际答案要看成员的工作结果。
+
+联系独立会话时使用 `session_message`。对方按自身权限处理，不能把其他会话的地址当作直属成员的 `target`。
+
 ##### 首批约定分工
 
 在普通主会话中写清每个成员的范围、后续如何复用、报告要带哪些证据，以及何时需要核对原件。用户可以直接使用下面的消息。接入方可把 JSON 发给 `POST /api/v1/chat`。示例假定已配置默认模型，当前工作区内有对应账单且允许读取。
@@ -663,11 +698,15 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 
 给默认 Worker 明确自己的职责、可转派的子任务和预算。例如，授权它协调两名 `explorer` 分别核查两个模块并汇总。它应自己负责协调，只给每位成员发送各自的核查任务。把整份任务原样交给另一名 Worker，可能造成逐层重复转派。
 
-如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。`explorer` 等本地命名角色不能继续派工。
+如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。内置的 `explorer` 等角色仍不能继续派工。如需让[项目或全局配置的协调员](../config-reference.md#bounded-delegation-for-a-named-member)分派只读核查，可用 `delegate_to_builtin` 指定一种内置核查角色，配置后新建本地任务。
 
 向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 
 ##### 继续同一会话
+
+普通 Root 开启 Agent Team 提示后，可以为每项检查给出入口、目标和返回证据。例如，成员从计价失败用例追查依赖，主会话同时核对账单。主会话按验收条件合并结论，遇到证据缺失、变更、冲突或必须复核的内容再查原件。
+
+首轮决策可参考上一道同类任务中实际成功的读取批次。一批能看完的工作适合本地处理，多批追查额外输入的任务才值得考虑分工。归档过的历史不参与估算。只要上一轮完整答复与新请求仍然可见，协调人仍可依据新任务本身判断是否分工。提示不会授予权限。已核对来源的简短读取回执在模型输入中省去重复的父会话标识，原始回执和历史保持完整。
 
 等本批完成，使用返回的 `session_id` 替换占位符。后续消息省略委派选项就会沿用原选择。下例只要求规划和交付，模型仍能自行决定是否派工。
 

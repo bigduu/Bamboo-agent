@@ -224,8 +224,8 @@ impl Attempt<'_> {
         label: Option<String>,
     ) {
         let display = label.as_ref().unwrap_or(&self.decision.pool);
-        session.metadata.insert(
-            "placement".into(),
+        session.set_raw_metadata(
+            "placement",
             serde_json::json!({"kind":"remote","host":display}).to_string(),
         );
         self.decision.dispatched = true;
@@ -256,15 +256,13 @@ impl Drop for Attempt<'_> {
 pub(crate) fn requested(session: &mut bamboo_domain::Session, pool: &str) {
     // An absent placement would project as local. A pending/failed selection
     // has no confirmed execution host, even after a successful earlier Run.
-    session.metadata.insert(
-        "placement".into(),
+    session.set_raw_metadata(
+        "placement",
         serde_json::json!({"kind":"unassigned","host":""}).to_string(),
     );
     session.metadata.remove("requested_pool");
     if super::runtime::valid_placement_identifier(pool) {
-        session
-            .metadata
-            .insert("requested_pool".into(), pool.to_owned());
+        session.set_raw_metadata("requested_pool", pool.to_owned());
     }
 }
 

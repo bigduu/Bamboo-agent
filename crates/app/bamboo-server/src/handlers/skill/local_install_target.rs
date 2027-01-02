@@ -1,4 +1,4 @@
-use actix_web::{http::header, web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Serialize;
 
 use crate::{app_state::AppState, error::AppError};
@@ -39,11 +39,9 @@ pub(crate) async fn get_local_install_target(
     let skills_dir = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Skill install directory is not valid UTF-8"))?;
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(LocalInstallTarget {
-            schema_version: 1,
-            skills_dir,
-            linked_bundles,
-        }))
+    Ok(crate::handlers::no_store_json(LocalInstallTarget {
+        schema_version: 1,
+        skills_dir,
+        linked_bundles,
+    }))
 }

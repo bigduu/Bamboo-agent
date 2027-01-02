@@ -2,6 +2,7 @@
 //! It owns no caller grant, writer, or alternate activation protocol.
 
 use crate::error::{json_error, ResponseResult};
+use bamboo_skills::SessionSkillScope;
 
 use super::{project_context_error_response, publish_committed_chat};
 use crate::app_state::AppState;
@@ -82,104 +83,59 @@ pub(super) async fn pin_explicit_workflow_candidate(
         .map_err(project_context_error_response)?;
     #[cfg(test)]
     finish_resolve();
-    let (store, activation) = if let Some(context) = resolved_project {
-        #[cfg(test)]
-        let finish_store = begin(barrier, Phase::ProjectStore);
-        let store = state
-            .skill_manager
-            .store_for_project_workspace(
-                &context.project.id,
-                &context.project.home,
-                context.workspace.as_deref(),
-            )
-            .await
-            .map_err(|error| workflow_catalog_unavailable_response(&error))?;
-        #[cfg(test)]
-        finish_store();
-        #[cfg(test)]
-        let finish_pin = begin(barrier, Phase::Pin);
-        let activation = state
-            .skill_manager
-            .resolve_and_pin_activation_in_project_workspace_with_mode_and_budget(
-                &context.project.id,
-                &context.project.home,
-                context.workspace.as_deref(),
-                &staging_activation_id,
-                disabled_skill_ids,
-                Some(&selected_ids),
-                None,
-                None,
-                bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
-            )
-            .await;
-        #[cfg(test)]
-        finish_pin();
-        (store, activation)
-    } else if let Some(workspace) = workspace.as_deref() {
-        // A session-scoped fallback is previewed without filesystem mutation.
-        // Materialize it before opening the workspace catalog, but do not
-        // publish it into runtime state until the base session checkpoint is
-        // durable below. The resolver refuses to recreate missing paths
-        // outside its authoritative root.
-        state
-            .workspace_resolver
-            .materialize_resolved_workspace(workspace)
-            .map_err(|error| {
-                workflow_catalog_unavailable_response(&bamboo_skills::SkillError::Io(error))
-            })?;
-        #[cfg(test)]
-        let finish_store = begin(barrier, Phase::WorkspaceStore);
-        let store = state
-            .skill_manager
-            .store_for_workspace(Some(workspace))
-            .await
-            .map_err(|error| workflow_catalog_unavailable_response(&error))?;
-        #[cfg(test)]
-        finish_store();
-        #[cfg(test)]
-        let finish_pin = begin(barrier, Phase::Pin);
-        let activation = state
-            .skill_manager
-            .resolve_and_pin_activation_in_workspace_with_mode_and_budget(
-                workspace,
-                &staging_activation_id,
-                disabled_skill_ids,
-                Some(&selected_ids),
-                None,
-                None,
-                bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
-            )
-            .await;
-        #[cfg(test)]
-        finish_pin();
-        (store, activation)
+    let scope: SessionSkillScope = if let Some(context) = resolved_project {
+        context.into()
     } else {
-        #[cfg(test)]
-        let finish_store = begin(barrier, Phase::DefaultStore);
-        let store = state
-            .skill_manager
-            .store_for_workspace(None)
-            .await
-            .map_err(|error| workflow_catalog_unavailable_response(&error))?;
-        #[cfg(test)]
-        finish_store();
-        #[cfg(test)]
-        let finish_pin = begin(barrier, Phase::Pin);
-        let activation = state
-            .skill_manager
-            .resolve_and_pin_activation_for_request_with_mode_and_budget(
-                &staging_activation_id,
-                disabled_skill_ids,
-                Some(&selected_ids),
-                None,
-                None,
-                bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
-            )
-            .await;
-        #[cfg(test)]
-        finish_pin();
-        (store, activation)
+        if let Some(workspace) = workspace.as_deref() {
+            // A session-scoped fallback is previewed without filesystem mutation.
+            // Materialize it before opening the workspace catalog, but do not
+            // publish it into runtime state until the base session checkpoint is
+            // durable below. The resolver refuses to recreate missing paths
+            // outside its authoritative root.
+            state
+                .workspace_resolver
+                .materialize_resolved_workspace(workspace)
+                .map_err(|error| {
+                    workflow_catalog_unavailable_response(&bamboo_skills::SkillError::Io(error))
+                })?;
+        }
+        SessionSkillScope {
+            workspace: workspace.clone(),
+            project: None,
+        }
     };
+    #[cfg(test)]
+    let finish_store = begin(
+        barrier,
+        if scope.project.is_some() {
+            Phase::ProjectStore
+        } else if scope.workspace.is_some() {
+            Phase::WorkspaceStore
+        } else {
+            Phase::DefaultStore
+        },
+    );
+    let store = scope
+        .store(&state.skill_manager)
+        .await
+        .map_err(|error| workflow_catalog_unavailable_response(&error))?;
+    #[cfg(test)]
+    finish_store();
+    #[cfg(test)]
+    let finish_pin = begin(barrier, Phase::Pin);
+    let activation = scope
+        .resolve_and_pin_activation(
+            &state.skill_manager,
+            &staging_activation_id,
+            disabled_skill_ids,
+            Some(&selected_ids),
+            None,
+            None,
+            bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
+        )
+        .await;
+    #[cfg(test)]
+    finish_pin();
     let activation = match activation {
         Ok(activation) => activation,
         Err(error) => {
@@ -307,14 +263,11 @@ pub(super) fn workflow_runner_is_active(runner: Option<&crate::app_state::AgentR
 }
 
 pub(super) fn workflow_activation_running_conflict_response(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "workflow_activation_running_conflict",
-            "message": "A running or starting session cannot replace its active Workflow"
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "workflow_activation_running_conflict",
+        "A running or starting session cannot replace its active Workflow",
         "session_id": session_id,
-    }))
+    ))
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
 use super::*;
 use bamboo_domain::{
     SessionChildOutcome, SessionMessageContent, SessionMessageId, SessionMessageKind,
-    SessionProviderMessage, ToolCall,
+    SessionMessageSource, SessionProviderMessage, ToolCall,
 };
+use sha2::{Digest, Sha256};
 
 fn tool_receipt(call: &str, result: Value) -> Message {
     let mut msg = Message::tool_result(call, result.to_string());
@@ -527,9 +528,19 @@ async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
         "responsibility".into(),
         super::super::CHAT_RESPONSIBILITY.into(),
     );
-    compact.messages[0].content =
-        format!("Delegated child assignment\n\n<task-brief>\n{task}\n</task-brief>");
+    compact.messages[0].content = task.into();
     let read = first_read(&root, &compact).await.expect("same scoped read");
+    let mut prior = compact.clone();
+    prior
+        .metadata
+        .insert("child.chat_opening".into(), "v2".into());
+    assert!(first_read(&root, &prior).await.is_none());
+    prior.messages[0].content =
+        format!("Delegated child assignment\n\n<task-brief>\n{task}\n</task-brief>");
+    let old = first_read(&root, &prior)
+        .await
+        .expect("v2 still reconstructs");
+    assert_eq!(old.function.arguments, call.function.arguments);
     assert_eq!(read.function.arguments, call.function.arguments);
     compact.messages[0].content.push_str(" Edit.");
     assert!(first_read(&root, &compact).await.is_none());

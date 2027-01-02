@@ -123,6 +123,19 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
             start = SUMMARY_START,
             end = SUMMARY_END,
         );
+        if super::goal::active(session) {
+            if session.task_list.is_none() {
+                body.push_str(concat!(
+                    "\n\nFor a self-contained read-only computation, if Task.dispatch is available, use it now. Send just ONE Task call with ",
+                    r#"{"dispatch":{"mode":"ready","rework":[{"id":"step_id","message":"specific correction"}]},"tasks":[...]}."#,
+                    " Give every Worker one pending step with id, self-contained content (input, rule, exact reply format), and dependsOn IDs. ",
+                    "The Host launches a distinct SubAgent per step, waits, sends each specified correction to its original Worker after the first receipt, then attaches the latest direct prerequisite results automatically. ",
+                    "Omit rework when unnecessary. Do not put corrections in initial instructions or create extra steps for them. Do not launch separately. ",
+                    "Only use this when provisional results may flow downstream before your review. For writes or prior approval use manual delegation."
+                ));
+            }
+            body.push_str("\n\nReview actual receipts before accepting any steps. For Host dispatch, inspect all results, correct mistakes on the original Workers, then mark verified steps together in one Task update and report. If execution stops early, resume manually from existing receipts. Never repeat an admitted launch. For manual dispatch send ready assignments together. The Host waits for this batch automatically.");
+        }
         if report_git {
             body.push_str("\n\n");
             body.push_str(git_guidance);
@@ -195,9 +208,29 @@ impl WorkerSummary {
 }
 
 pub struct CompletedDeliveryUpdate {
+    pub source_id: String,
     pub target_session_id: String,
     pub run_id: String,
     pub report: String,
+    pub available: bool,
+    pub(crate) birth: Option<serde_json::Value>,
+    pub(crate) sequence: Option<u64>,
+    pub(crate) final_message: Option<serde_json::Value>,
+}
+
+impl CompletedDeliveryUpdate {
+    pub fn same_completion(&self, other: &Self) -> bool {
+        self.target_session_id == other.target_session_id
+            && self.birth == other.birth
+            && self.run_id == other.run_id
+            && self.sequence == other.sequence
+    }
+
+    pub fn same_evidence(&self, other: &Self) -> bool {
+        self.same_completion(other)
+            && self.final_message == other.final_message
+            && self.report == other.report
+    }
 }
 
 /// Render only the Worker report attached to a newly admitted completion.
@@ -241,6 +274,7 @@ pub fn completed_delivery_update(
         });
     let target_session_id = body["data"]["target_session_id"].as_str()?;
     let run_id = body["data"]["run_id"].as_str()?;
+    let available = report.is_some();
     let report = report.unwrap_or_else(|| {
         let mut text = format!(
             "Worker run completed. Its report is unavailable.\n\nSession {} · Run {}",
@@ -253,9 +287,14 @@ pub fn completed_delivery_update(
         text
     });
     Some(CompletedDeliveryUpdate {
+        source_id: message.id.clone(),
         target_session_id: target_session_id.to_owned(),
         run_id: run_id.to_owned(),
         report,
+        available,
+        birth: body["data"].get("target_created_at").cloned(),
+        sequence: body["data"]["sequence"].as_u64(),
+        final_message: body["data"].get("final_message").cloned(),
     })
 }
 
@@ -450,6 +489,7 @@ mod tests {
             inputs: Vec::new(),
             questions: Vec::new(),
             result: Some(SupervisedRootOutcomeResult::Completed),
+            child_wait: None,
             final_message: Some(reference),
         };
         let supervisor = SupervisorReference {

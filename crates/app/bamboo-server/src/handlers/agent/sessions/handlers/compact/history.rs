@@ -6,7 +6,7 @@ use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_config::ContextManagementStrategy as Strategy;
 use bamboo_domain::{
     storage::SummarySegmentScope, CompressionEvent, CompressionEventKind as Kind, Message, Role,
-    Session, SessionKind, SummaryOrigin, SummaryRevision, SummaryVersion,
+    Session, SummaryOrigin, SummaryRevision, SummaryVersion,
 };
 use bamboo_engine::runtime::runner::{summary_pin_id, summary_pins, SUMMARY_PINS};
 use serde::Deserialize;
@@ -287,9 +287,7 @@ pub(super) fn apply(
             if pins.len() > MAX_PINS {
                 return Err("Too many pinned instructions");
             }
-            session
-                .metadata
-                .insert(SUMMARY_PINS.into(), json!(pins).to_string());
+            session.set_raw_metadata(SUMMARY_PINS, json!(pins).to_string());
         }
         Action::Reopen => {
             session.clear_derived_context_state();
@@ -479,7 +477,7 @@ pub async fn get_compaction_history(
     else {
         return Ok(not_found());
     };
-    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+    if !session.has_ordinary_root_authority() {
         return Ok(conflict("History requires an ordinary chat"));
     }
     let revision = revision(&session)?;
@@ -500,20 +498,16 @@ pub async fn get_compaction_history(
         next_cursor,
     } = select_window(&session, &query, &revision, ready)?;
     if let Some(event) = &query.event {
-        return Ok(HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({
-                "session_id":id, "revision":revision, "event":event,
-                "sources":sources, "next_cursor":next_cursor,
-            })));
+        return Ok(crate::handlers::no_store_json(json!({
+            "session_id":id, "revision":revision, "event":event,
+            "sources":sources, "next_cursor":next_cursor,
+        })));
     }
     let events = event_receipts(&session, events, ready);
     if query.cursor.is_some() {
-        return Ok(HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({
-                "session_id":id, "revision":revision, "events":events, "next_cursor":next_cursor,
-            })));
+        return Ok(crate::handlers::no_store_json(json!({
+            "session_id":id, "revision":revision, "events":events, "next_cursor":next_cursor,
+        })));
     }
     let strategy = state.config.read().await.context_management.strategy;
     let editable = ready
@@ -555,9 +549,7 @@ pub async fn get_compaction_history(
     if query.limit.is_some() {
         snapshot["next_cursor"] = json!(next_cursor);
     }
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(snapshot))
+    Ok(crate::handlers::no_store_json(snapshot))
 }
 
 /// Apply an explicit revision-bound action through the same idle-session writer.

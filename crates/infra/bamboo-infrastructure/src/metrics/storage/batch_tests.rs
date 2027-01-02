@@ -110,6 +110,63 @@ async fn compare(
 }
 
 #[tokio::test]
+async fn session_detail_uses_one_snapshot_across_round_completion() {
+    let (_dir, storage, probe) = store().await;
+    for item in [start("s"), round("r", "s", 1), tool("r", "s")] {
+        item.apply(&storage).await.unwrap();
+    }
+
+    // Hold the reader between the exhausted decisions query and the round query.
+    let (entered, release) = probe.pause_after_decision_read();
+    let reader = storage.clone();
+    let reading = tokio::spawn(async move { reader.session_detail("s").await.unwrap().unwrap() });
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    // Publish the refusal, sibling result and successful round in one WAL commit.
+    storage
+        .with_connection(|writer| {
+            writer.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO tool_decision_metrics (round_id, tool_call_id, decision)
+                     VALUES ('r', 'refused', 'refused_before_dispatch');
+                 UPDATE tool_call_metrics SET success = 1 WHERE tool_call_id = 'tool';
+                 UPDATE round_metrics SET status = 'success', total_tokens = 42 WHERE round_id = 'r';
+                 UPDATE session_metrics SET total_tokens = 42 WHERE session_id = 's';
+                 COMMIT;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+
+    let before = reading.await.unwrap();
+    let after = storage.session_detail("s").await.unwrap().unwrap();
+    let state = |detail: &SessionDetail| {
+        let [round] = detail.rounds.as_slice() else {
+            panic!("expected one round")
+        };
+        let [call] = round.tool_calls.as_slice() else {
+            panic!("expected one dispatched tool")
+        };
+        (
+            round.status,
+            round
+                .tool_decisions
+                .as_ref()
+                .unwrap()
+                .refused_before_dispatch,
+            call.success,
+            detail.session.total_token_usage.total_tokens,
+        )
+    };
+    assert_eq!(state(&before), (RoundStatus::Running, 0, None, 0));
+    assert_eq!(state(&after), (RoundStatus::Success, 1, Some(true), 42));
+}
+
+#[tokio::test]
 async fn serial_oracle_preserves_replay_ownership_aggregate_positions_and_raw_sqlite_conversions() {
     let (_sd, serial, sp) = store().await;
     let (_bd, batch, bp) = store().await;

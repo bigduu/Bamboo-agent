@@ -20,6 +20,7 @@ pub(super) enum Stage {
     Connection,
     Initialize,
     SessionNew,
+    SessionResume,
     ModelSelection,
     PromptAdmission,
     PromptExecution,
@@ -136,6 +137,12 @@ mod tests {
         let artifacts = root.path().join("diagnostics");
         let args = AcpArgs {
             data_dir: None,
+            isolated: false,
+            allow_system_prompt: false,
+            ask_client: false,
+            project_id: None,
+            read_root: Vec::new(),
+            session_dir: None,
             model: None,
             provider: None,
             permission_mode: Some("private-token".into()),
@@ -209,17 +216,15 @@ mod tests {
 
     #[test]
     fn rejected_requests_can_only_reference_an_issued_session() {
-        use super::super::{Session, Sessions};
-        let mut sessions = Sessions::default();
-        let issued = SessionId::new(Uuid::new_v4().to_string());
-        sessions.items.insert(
-            issued.clone(),
-            Session {
-                workspace: Default::default(),
-                bamboo_session: None,
-                usage: None,
-            },
-        );
+        let mut sessions = super::super::Sessions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let issued = sessions
+            .create(
+                crate::headless::acp::workspace::Workspace::new(dir.path().to_owned(), vec![], &[])
+                    .unwrap(),
+                None,
+            )
+            .unwrap();
         assert_eq!(sessions.known_id(&issued), Some(issued));
         assert!(sessions
             .known_id(&SessionId::new(Uuid::new_v4().to_string()))

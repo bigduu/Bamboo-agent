@@ -105,9 +105,7 @@ impl App {
     /// `AppEvent::AnswerSubmitted` carrying an older epoch is discarded in
     /// `handle_event` instead of applied to a question it doesn't belong to.
     pub(super) fn supersede_pending_answer(&mut self) {
-        if let Some(task) = self.answer_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.answer_task);
         self.answer_epoch = self.answer_epoch.wrapping_add(1);
         self.pending_answer_run_started = false;
     }
@@ -296,18 +294,14 @@ impl App {
         self.supersede_pending_answer();
         let epoch = self.answer_epoch;
         let session_id = identity.session_id.clone();
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .get_pending_question(&session_id)
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::PendingQuestionRefreshed {
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.get_pending_question(&session_id).await);
+            AppEvent::PendingQuestionRefreshed {
                 session_id,
                 epoch,
                 identity,
                 result,
-            });
+            }
         });
     }
 }

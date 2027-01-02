@@ -16,9 +16,9 @@ use crate::app_state::{
     AppState,
 };
 use crate::error::{json_error, ResponseResult};
+use crate::handlers::owner_access::require_supervisor_owner;
 
 use super::chat::ChatRequest;
-use super::tickets::{require_supervisor_owner, TicketHttpError};
 
 const CHAT_USAGE: &str = "Use /loop <task> for automatic intervals, /loop 5m <task> for fixed intervals, or /loop status, /loop stop, and /loop resume to manage a loop";
 static LEADING_INTERVAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -75,7 +75,7 @@ pub(crate) async fn status(
 ) -> HttpResponse {
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
     apply(&state, &session_id, PacedLoopCommand::Status).await
 }
@@ -88,14 +88,11 @@ pub(crate) async fn mutate(
 ) -> HttpResponse {
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
 
     let target = format!("POST /api/v1/sessions/{session_id}/loop");
-    let prepared = match mutation_idempotency::prepare(&request, "session-loop", &target, &*body) {
-        Ok(prepared) => prepared,
-        Err(response) => return *response,
-    };
+    let prepared = crate::error::or_respond!(direct: mutation_idempotency::prepare(&request, "session-loop", &target, &*body));
     let operation = || apply(&state, &session_id, body.into_inner().into());
     match prepared {
         Some(prepared) => {
@@ -110,9 +107,7 @@ pub(crate) async fn mutate(
 
 async fn apply(state: &AppState, session_id: &str, command: PacedLoopCommand) -> HttpResponse {
     match state.apply_paced_loop(session_id, command).await {
-        Ok(record) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(LoopResponse { session_id, record }),
+        Ok(record) => crate::handlers::no_store_json(LoopResponse { session_id, record }),
         Err(error) => error_response(error),
     }
 }
@@ -234,18 +229,16 @@ pub(crate) async fn handle_chat_command(
     };
 
     match state.apply_paced_loop(session_id, command).await {
-        Ok(record) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({
-                "session_id": session_id,
-                "stream_url": format!("/api/v1/events/{session_id}"),
-                "status": "accepted",
-                "loop_command": {
-                    "action": action,
-                    "should_execute": false,
-                    "loop": record,
-                },
-            })),
+        Ok(record) => crate::handlers::no_store_json(json!({
+            "session_id": session_id,
+            "stream_url": format!("/api/v1/events/{session_id}"),
+            "status": "accepted",
+            "loop_command": {
+                "action": action,
+                "should_execute": false,
+                "loop": record,
+            },
+        })),
         Err(error) => error_response(error),
     }
 }

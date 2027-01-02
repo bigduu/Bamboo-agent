@@ -58,8 +58,7 @@ pub(super) async fn observe(
     .await
     {
         Ok(Ok(Some(current)))
-            if current.id == session.id
-                && current.created_at == session.created_at
+            if current.same_birth(session)
                 && session.check_conversation_generation(&current).is_ok() =>
         {
             check_task_list(&current)

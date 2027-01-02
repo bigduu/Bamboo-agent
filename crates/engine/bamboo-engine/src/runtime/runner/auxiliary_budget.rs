@@ -25,12 +25,6 @@ struct AuxiliaryBudgetEntry {
 static AUXILIARY_BUDGETS: OnceLock<Mutex<HashMap<AuxiliaryBudgetKey, AuxiliaryBudgetEntry>>> =
     OnceLock::new();
 
-fn provider_identity(provider: &Arc<dyn LLMProvider>) -> usize {
-    provider
-        .resource_allocation_identity()
-        .unwrap_or(Arc::as_ptr(provider) as *const () as usize)
-}
-
 fn semaphore(
     provider: &Arc<dyn LLMProvider>,
     model_name: &str,
@@ -41,13 +35,11 @@ fn semaphore(
         crate::runtime::config::MAX_AUXILIARY_EVALUATION_MAX_CONCURRENCY,
     );
     let key = AuxiliaryBudgetKey {
-        provider_identity: provider_identity(provider),
+        provider_identity: bamboo_llm::provider::allocation_identity_for(provider),
         model_name: model_name.to_string(),
     };
     let registry = AUXILIARY_BUDGETS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut registry = registry
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut registry = bamboo_domain::poison::recover_silently(registry.lock());
     registry.retain(|_, entry| entry.semaphore.strong_count() > 0);
 
     if let Some(entry) = registry.get(&key) {
@@ -92,6 +84,7 @@ pub(crate) async fn acquire(
 #[cfg(test)]
 mod tests {
     use super::acquire;
+    use crate::runtime::runner::task_lifecycle::TaskEvaluationMetrics;
     use bamboo_agent_core::{
         GoldCheckpoint, GoldConfidence, GoldDecision, Message, PendingQuestion,
         PendingQuestionSource, Session, ToolCall, ToolSchema,
@@ -99,7 +92,6 @@ mod tests {
     use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream};
     use futures::stream;
-    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -338,7 +330,7 @@ mod tests {
                 execute_async_task_evaluation(
                     AsyncTaskEvaluationRequest {
                         evaluation_id: "task-eval".to_string(),
-                        metrics_round_id: "task-metrics".to_string(),
+                        metrics: TaskEvaluationMetrics::new("task-metrics".to_string()),
                         session_id: task_session.id.clone(),
                         round_number: 1,
                         based_on_task_context_version: task_context.version,
@@ -346,20 +338,16 @@ mod tests {
                             .task_list
                             .clone()
                             .expect("task session list"),
-                        task_list_title: Some("Tasks".to_string()),
                         model_name: "shared-fast-model".to_string(),
                         timeout_context:
                             crate::runtime::stream::handler::StreamTimeoutContext::default(),
                         reasoning_effort: None,
                         task_context_snapshot: task_context,
-                        session_snapshot: task_session,
                     },
                     provider,
                     event_tx,
                     2,
                     None,
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicBool::new(false)),
                 )
                 .await
             })
@@ -379,9 +367,12 @@ mod tests {
                             crate::runtime::stream::handler::StreamTimeoutContext::default(),
                         reasoning_effort: None,
                         checkpoint: GoldCheckpoint::PostRound,
-                        session_snapshot: Session::new("gold-session", "shared-fast-model"),
-                        task_context_snapshot: None,
-                        gold_config,
+                        prompt: crate::runtime::gold_evaluation::gold_prompt(
+                            &Session::new("gold-session", "shared-fast-model"),
+                            None,
+                            &gold_config,
+                            GoldCheckpoint::PostRound,
+                        ),
                     },
                     provider,
                     event_tx,
@@ -501,16 +492,16 @@ mod tests {
             )
         };
         let (task_session, task_context) = task_session_and_context();
-        let task_dispatched = Arc::new(AtomicBool::new(false));
+        let task_metrics = TaskEvaluationMetrics::new("queued-task-metrics".to_owned());
         let task_handle = {
             let provider = provider.clone();
             let event_tx = event_tx.clone();
-            let metrics_started = task_dispatched.clone();
+            let metrics = task_metrics.clone();
             tokio::spawn(async move {
                 execute_async_task_evaluation(
                     AsyncTaskEvaluationRequest {
                         evaluation_id: "queued-task".to_string(),
-                        metrics_round_id: "queued-task-metrics".to_string(),
+                        metrics,
                         session_id: task_session.id.clone(),
                         round_number: 1,
                         based_on_task_context_version: task_context.version,
@@ -518,19 +509,15 @@ mod tests {
                             .task_list
                             .clone()
                             .expect("task session list"),
-                        task_list_title: Some("Tasks".to_string()),
                         model_name: model.to_string(),
                         timeout_context: timeout_context(),
                         reasoning_effort: None,
                         task_context_snapshot: task_context,
-                        session_snapshot: task_session,
                     },
                     provider,
                     event_tx,
                     1,
                     None,
-                    metrics_started,
-                    Arc::new(AtomicBool::new(false)),
                 )
                 .await
             })
@@ -550,9 +537,12 @@ mod tests {
                         timeout_context: timeout_context(),
                         reasoning_effort: None,
                         checkpoint: GoldCheckpoint::PostRound,
-                        session_snapshot: Session::new("queued-gold", model),
-                        task_context_snapshot: None,
-                        gold_config,
+                        prompt: crate::runtime::gold_evaluation::gold_prompt(
+                            &Session::new("queued-gold", model),
+                            None,
+                            &gold_config,
+                            GoldCheckpoint::PostRound,
+                        ),
                     },
                     provider,
                     event_tx,
@@ -608,7 +598,7 @@ mod tests {
             "no provider request may dispatch while the permit is held"
         );
         assert!(
-            !task_dispatched.load(Ordering::Acquire),
+            !task_metrics.started.load(Ordering::Acquire),
             "Task dispatch metrics must start at the same post-permit boundary"
         );
 

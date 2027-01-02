@@ -3,6 +3,25 @@
 //! These handlers provide the core agent functionality including
 //! chat, execution, event streaming, session management, and MCP.
 
+// Name each public field once, keeping the response independent of private
+// snapshot fields (for example a schedule's terminal marker and log monitor).
+macro_rules! snapshot_view {
+    ($source:ty => $(#[$attr:meta])* pub struct $view:ident {
+        $($(#[$field_attr:meta])* pub $field:ident: $ty:ty,)+
+    }) => {
+        $(#[$attr])*
+        pub struct $view {
+            $($(#[$field_attr])* pub $field: $ty,)+
+        }
+
+        impl From<$source> for $view {
+            fn from(source: $source) -> Self {
+                Self { $($field: source.$field,)+ }
+            }
+        }
+    };
+}
+
 pub mod actor_snapshot;
 pub(crate) mod background_command;
 pub mod bootstrap;

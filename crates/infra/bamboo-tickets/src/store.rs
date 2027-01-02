@@ -1,3 +1,4 @@
+use bamboo_domain::io_error::{already_exists, would_block};
 use bamboo_domain::is_lowercase_hex_64 as valid_hash;
 use std::{
     collections::BTreeMap,
@@ -128,11 +129,10 @@ impl FileStore {
     }
 
     pub(crate) fn store_artifact(&self, bytes: &[u8]) -> Result<Artifact> {
-        if self.health != Health::Writable {
-            return Err(Error::unavailable(
-                "Artifact write requires writable authority",
-            ));
-        }
+        Error::unavailable_if(
+            self.health != Health::Writable,
+            "Artifact write requires writable authority",
+        )?;
         if bytes.is_empty() || bytes.len() > MAX_ARTIFACT_BYTES {
             return Err(Error::ContextBudgetExceeded);
         }
@@ -191,8 +191,7 @@ impl FileStore {
                     )));
                 }
                 Ok(_) if fs::read_dir(root)?.next().transpose()?.is_some() => {
-                    return Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
+                    return Err(Error::Io(already_exists(
                         "existing scope requires explicit recovery",
                     )));
                 }
@@ -218,10 +217,7 @@ impl FileStore {
             .open(lock_path)?;
         writer_lock.try_lock_exclusive().map_err(|_| {
             if empty_only {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "another local writer holds the process lock",
-                ))
+                Error::Io(would_block("another local writer holds the process lock"))
             } else {
                 Error::unavailable("another local writer holds the process lock")
             }
@@ -229,8 +225,7 @@ impl FileStore {
         if empty_only {
             for entry in fs::read_dir(&root)? {
                 if entry?.file_name() != "writer.lock" {
-                    return Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
+                    return Err(Error::Io(already_exists(
                         "scope changed before initialization",
                     )));
                 }
@@ -313,6 +308,11 @@ impl FileStore {
         self.operation_fault = Some((prefix, fault));
     }
 
+    #[cfg(not(feature = "test-utils"))]
+    pub(crate) fn publish_operation(&mut self, snapshot: Snapshot, _id: &str) -> Result<String> {
+        self.publish(snapshot)
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn publish_operation(&mut self, snapshot: Snapshot, id: &str) -> Result<String> {
         let selected = self
@@ -380,18 +380,14 @@ impl FileStore {
     }
 
     fn read_object(&self, category: &str, hash: &str) -> Result<Vec<u8>> {
-        if !valid_hash(hash) {
-            return Err(Error::unavailable("invalid object hash"));
-        }
+        Error::unavailable_if(!valid_hash(hash), "invalid object hash")?;
         let dir = self.root.join(category);
         if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
             return Err(Error::unavailable("authority directory is a symlink"));
         }
         let mut bytes = Vec::new();
         checked_file(&dir.join(hash))?.read_to_end(&mut bytes)?;
-        if content_hash(&bytes) != hash {
-            return Err(Error::unavailable("object hash mismatch"));
-        }
+        Error::unavailable_if(content_hash(&bytes) != hash, "object hash mismatch")?;
         Ok(bytes)
     }
 
@@ -407,6 +403,7 @@ impl FileStore {
     /// compare the complete remaining snapshot so a future caller cannot hide
     /// a Work, authority, Project or Runtime change as token accounting.
     pub(crate) fn publish_accounting(&mut self, mut snapshot: Snapshot) -> Result<String> {
+        crate::service::validate_snapshot(&snapshot)?;
         let current = &self
             .require_published("accounting needs a published Ticket snapshot")?
             .1;
@@ -521,15 +518,13 @@ impl FileStore {
         let mut seen = std::collections::BTreeSet::new();
         let mut upper_seq = None;
         while let Some(commit_hash) = next {
-            if !seen.insert(commit_hash.clone()) {
-                return Err(Error::unavailable("commit ancestry cycle"));
-            }
+            Error::unavailable_if(!seen.insert(commit_hash.clone()), "commit ancestry cycle")?;
             let ancestor = self.load_snapshot(&commit_hash)?;
-            if ancestor.binding != snapshot.binding
-                || upper_seq.is_some_and(|seq| ancestor.seq >= seq)
-            {
-                return Err(Error::unavailable("invalid commit ancestry"));
-            }
+            Error::unavailable_if(
+                ancestor.binding != snapshot.binding
+                    || upper_seq.is_some_and(|seq| ancestor.seq >= seq),
+                "invalid commit ancestry",
+            )?;
             upper_seq = Some(ancestor.seq);
             let commit: Commit =
                 serde_json::from_slice(&self.read_object("commits", &commit_hash)?)?;
@@ -542,11 +537,11 @@ impl FileStore {
         let commit: Commit = serde_json::from_slice(&self.read_object("commits", hash)?)?;
         let manifest: Manifest =
             serde_json::from_slice(&self.read_object("manifests", &commit.manifest)?)?;
-        if !(1..=crate::submission_verification::OUTPUT_SCHEMA).contains(&commit.schema)
-            || manifest.schema != commit.schema
-        {
-            return Err(Error::unavailable("unsupported schema"));
-        }
+        Error::unavailable_if(
+            !(1..=crate::submission_verification::OUTPUT_SCHEMA).contains(&commit.schema)
+                || manifest.schema != commit.schema,
+            "unsupported schema",
+        )?;
         let header = manifest
             .objects
             .get("header")
@@ -572,9 +567,7 @@ impl FileStore {
                 .split_once(':')
                 .ok_or_else(|| Error::unavailable("malformed manifest key"))?;
             if category == "blob" {
-                if id != hash {
-                    return Err(Error::unavailable("blob manifest hash mismatch"));
-                }
+                Error::unavailable_if(id != hash, "blob manifest hash mismatch")?;
                 self.read_artifact(
                     &Artifact {
                         uri: format!("{MANAGED_ARTIFACT_PREFIX}{hash}"),
@@ -600,16 +593,14 @@ impl FileStore {
         crate::migration::validate_migration(&snapshot)?;
         for artifact in snapshot_artifacts(&snapshot) {
             if let Some(hash) = managed_artifact_hash(artifact)? {
-                if manifest
-                    .objects
-                    .get(&format!("blob:{hash}"))
-                    .map(String::as_str)
-                    != Some(hash)
-                {
-                    return Err(Error::unavailable(
-                        "full manifest omits referenced Artifact",
-                    ));
-                }
+                Error::unavailable_if(
+                    manifest
+                        .objects
+                        .get(&format!("blob:{hash}"))
+                        .map(String::as_str)
+                        != Some(hash),
+                    "full manifest omits referenced Artifact",
+                )?;
             }
         }
         Ok(snapshot)
@@ -642,11 +633,10 @@ impl FileStore {
     ) -> Result<String> {
         let new_destination = !destination.exists();
         if !new_destination {
-            if !resume || fs::symlink_metadata(destination)?.file_type().is_symlink() {
-                return Err(Error::invalid(
-                    "export destination exists or is not this migration",
-                ));
-            }
+            Error::invalid_if(
+                !resume || fs::symlink_metadata(destination)?.file_type().is_symlink(),
+                "export destination exists or is not this migration",
+            )?;
         } else {
             fs::create_dir(destination)?;
         }
@@ -661,16 +651,14 @@ impl FileStore {
             // existing objects/HEAD or mismatching marker may be repaired.
             for entry in fs::read_dir(destination)? {
                 let entry = entry?;
-                if !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".backup-staging-")
-                    || !entry.file_type()?.is_file()
-                {
-                    return Err(Error::unavailable(
-                        "unmarked export destination is not empty staging",
-                    ));
-                }
+                Error::unavailable_if(
+                    !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".backup-staging-")
+                        || !entry.file_type()?.is_file(),
+                    "unmarked export destination is not empty staging",
+                )?;
             }
             let staging = destination.join(format!(".backup-staging-{}", uuid::Uuid::new_v4()));
             self.write_synced(&staging, marker)?;

@@ -1,5 +1,6 @@
 //! Advisory startup diagnostics for completed native Ticket results.
 //! Publication always rechecks the current ledger and Child.
+use bamboo_domain::io_error::optional_io;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
@@ -59,7 +60,7 @@ pub(super) fn identity_conflict(
 ) -> Result<Option<BlockedIdentity>> {
     let mut diff = Differences::default();
     let supervisor = expected.binding.supervisor_session_id.as_str();
-    let field = |key: &str| child.metadata.get(key).map(String::as_str);
+    let field = |key: &str| child.raw_metadata(key);
     diff.compare("session.kind", &SessionKind::Child, &child.kind)?;
     diff.compare("session.id", child_id, child.id.as_str())?;
     diff.compare(
@@ -163,11 +164,7 @@ fn record(
     blocked: &Blocked,
     unconfirmed: &BTreeSet<String>,
 ) -> io::Result<Vec<String>> {
-    let previous_bytes = match std::fs::read(path) {
-        Ok(raw) => Some(raw),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
+    let previous_bytes = optional_io(std::fs::read(path))?;
     let (previous, rebuild) = match previous_bytes.as_deref() {
         None => (Blocked::new(), false),
         Some(raw) => match serde_json::from_slice::<Blocked>(raw) {

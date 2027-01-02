@@ -6,6 +6,7 @@ use super::{
 };
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
     WORKSPACE_SOURCE_METADATA_KEY,
@@ -30,14 +31,13 @@ pub(super) async fn apply(
         || state.workflow_runs.scope_change_is_blocked(session_id)
         || crate::handlers::agent::events::execute_startup_is_in_flight(state.as_ref(), session_id)
     {
-        return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "session_project_running_conflict",
-                "message": "A running or starting session cannot change Project or Workspace"
-            },
-            "session_id": session_id,
-        }))));
+        return Ok(Some(HttpResponse::Conflict().json(
+            crate::error::api_error_body!(
+                "session_project_running_conflict",
+                "A running or starting session cannot change Project or Workspace",
+                "session_id": session_id,
+            ),
+        )));
     }
     let Some(mut session) = load_for_patch(state, session_id, "Project/Workspace").await? else {
         return Ok(Some(session_not_found(session_id)));
@@ -94,14 +94,13 @@ pub(super) async fn apply(
                 }
             };
             if project.status != bamboo_domain::ProjectStatus::Active {
-                return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "project_archived",
-                        "message": "Sessions can only be assigned to an active Project"
-                    },
-                    "project_id": project_id,
-                }))));
+                return Ok(Some(HttpResponse::Conflict().json(
+                    crate::error::api_error_body!(
+                        "project_archived",
+                        "Sessions can only be assigned to an active Project",
+                        "project_id": project_id,
+                    ),
+                )));
             }
             Some(project_id)
         }
@@ -115,15 +114,14 @@ pub(super) async fn apply(
     if let Some(current_project) = current_project.as_ref().filter(|_| membership_changed) {
         match state.project_store.get(current_project) {
             Ok(project) if manager_matches(&project, &session) => {
-                return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "project_manager_membership_fixed",
-                        "message": "A Project Manager must stay in its Project"
-                    },
-                    "session_id": session_id,
-                    "project_id": current_project,
-                }))));
+                return Ok(Some(HttpResponse::Conflict().json(
+                    crate::error::api_error_body!(
+                        "project_manager_membership_fixed",
+                        "A Project Manager must stay in its Project",
+                        "session_id": session_id,
+                        "project_id": current_project,
+                    ),
+                )));
             }
             Ok(_) | Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {}
             Err(error) => {
@@ -135,12 +133,8 @@ pub(super) async fn apply(
     }
 
     let current_workspace = session.workspace_path_meta();
-    let current_source = WorkspaceSource::from_metadata(
-        session
-            .metadata
-            .get(WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str),
-    );
+    let current_source =
+        WorkspaceSource::from_metadata(session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY));
     let (final_workspace, source) = if let Some(requested_workspace) = req.workspace_path.as_deref()
     {
         match crate::project_context::validate_explicit_session_workspace_with_resolver(
@@ -176,11 +170,10 @@ pub(super) async fn apply(
             Err(error) => {
                 return crate::project_context::project_workspace_error_response(error)
                     .map(Some)
-                    .map_err(|error| {
-                        crate::error::json_internal_server_error(format!(
-                            "Failed to validate workspace Project ownership: {error}"
-                        ))
-                    })
+                    .map_err_context(
+                        "Failed to validate workspace Project ownership",
+                        crate::error::json_internal_server_error,
+                    )
             }
         }
     };
@@ -205,9 +198,7 @@ pub(super) async fn apply(
     if let Some(workspace) = final_workspace_display {
         session.set_workspace_path_meta(workspace);
         if let Some(source) = source {
-            session
-                .metadata
-                .insert(WORKSPACE_SOURCE_METADATA_KEY.into(), source.as_str().into());
+            session.set_raw_metadata(WORKSPACE_SOURCE_METADATA_KEY, source.as_str());
         }
     }
     session.metadata_version = next_version;
@@ -245,14 +236,13 @@ pub(super) async fn apply(
     *expected_version = match commit.await {
         Ok(Ok(version)) => version,
         Ok(Err(error)) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) => {
-            return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "session_authority_conflict",
-                    "message": "Session context changed; reload before updating Project or Workspace"
-                },
-                "session_id": session_id,
-            }))));
+            return Ok(Some(HttpResponse::Conflict().json(
+                crate::error::api_error_body!(
+                    "session_authority_conflict",
+                    "Session context changed; reload before updating Project or Workspace",
+                    "session_id": session_id,
+                ),
+            )));
         }
         Ok(Err(error)) => {
             return Err(crate::error::json_internal_server_error(format!(

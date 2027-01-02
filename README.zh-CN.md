@@ -129,6 +129,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 ### 让任务持续推进
 
 - **继续对话，随时补充要求。** 用 `bamboo -s SESSION_ID -p "再查一下失败的测试。"` 接续已保存的会话。运行中可[追加指令](./docs/session-guidance.md)，在下一次模型调用前或本次运行结束后处理。长对话中，默认上下文策略允许智能体从[本地历史](./docs/architecture.zh-CN.md#会话保存与恢复)查回早先的原文。
+- **追踪模型重试。** 设置 `RUST_LOG=bamboo_llm::request=info`，按 `logical_request_id` 汇总日志。HTTP 重试时，同一 `provider_call_id` 下的 `attempt` 递增。恢复调用沿用逻辑请求编号，并记录阶段和原因。`reasoning_effort` 表示请求的推理档位，`service_tier` 来自上游回复。字段缺失或值为未知时，无法据此判断是否降级。
 - **管理待办和重复任务。** 在 [Ledger](./docs/guides/API.md#ledger-todos) 确认建议的待办、修改到期时间、推迟提醒或标记完成。用[定时任务](./docs/config-reference.md#schedules-schedulesjson)安排周期性工作，用[工作流](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md)复用操作步骤。
 - **记住项目决定。** 让[简牍](#本地记忆)保存项目约定，以后换个会话也能检索。项目记忆需要绑定项目，自动召回可按需开启。
 
@@ -153,6 +154,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 | --- | --- |
 | 通过 HTTP 发起对话并接收事件 | 运行 `bamboo serve`，参考 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)和 [API 与 SSE 事件流](./docs/guides/API.md)。带前端的构建还可在 [localhost:9562](http://127.0.0.1:9562) 打开网页对话。 |
 | 接入支持 ACP 的编辑器或评测工具 | 用 `bamboo acp` 通过标准输入输出提供 [ACP v1](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)。 |
+| 让调度任务与个人会话分开 | 临时会话用 [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job)，重启后要续接会话就用 [`bamboo acp --session-dir "$job_dir"`](./docs/guides/GETTING_STARTED.md#resume-a-private-acp-session-after-restart)。两种方式都沿用已有模型配置。 |
 | 在 Rust 进程中嵌入运行时 | 从 [Rust SDK 示例](./examples/sdk_quickstart.rs)开始。 |
 | 连接已有服务 | 使用 [Python、JavaScript、TypeScript、Go 或 Java 客户端](./sdk/)。可通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
 | 接收消息和追踪请求 | 用 [Magpie](./docs/guides/CONNECT.md) 连接 Telegram 或飞书，用 [OpenTelemetry](./docs/guides/OPENTELEMETRY.md) 追踪请求。 |

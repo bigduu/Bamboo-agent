@@ -66,6 +66,7 @@ mod lifecycle;
 #[cfg(test)]
 mod tests;
 
+use bamboo_domain::poison::recover_silently;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -79,6 +80,14 @@ use tokio_util::sync::CancellationToken;
 
 use bamboo_domain::mcp_config::ReconnectConfig;
 use bamboo_plugin::manifest::{GracefulShutdown, HealthCheckSpec, ServiceInputProtocol};
+
+pub(crate) fn saturating_increment(counter: &AtomicU64) {
+    // Diagnostics must remain monotonic even at the integer boundary rather
+    // than wrapping to zero and misrepresenting a heavily degraded service.
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(1))
+    });
+}
 
 pub use input::{
     ServiceInputHealth, ServiceInputSendError, ServiceInputSender, ServiceInputStatusSnapshot,
@@ -261,10 +270,7 @@ impl ServiceManager {
                 // stored. This prevents stop from removing a published runtime,
                 // seeing `None`, and returning while a detached child starts.
                 let handle = tokio::spawn(lifecycle::run_supervisor(runtime.clone()));
-                *runtime
-                    .supervisor
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+                *recover_silently(runtime.supervisor.lock()) = Some(handle);
                 vacant.insert(runtime.clone());
             }
         }
@@ -310,11 +316,7 @@ impl ServiceManager {
             input.stop_active().await;
         }
         runtime.stop_token.cancel();
-        let handle = runtime
-            .supervisor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let handle = recover_silently(runtime.supervisor.lock()).take();
         if let Some(handle) = handle {
             let _ = handle.await;
         }

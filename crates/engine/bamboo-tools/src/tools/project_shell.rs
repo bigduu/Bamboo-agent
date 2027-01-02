@@ -1,5 +1,6 @@
 //! Host-selected confinement for the framework exec tool. Policy compilation and
 //! a fixed preflight run before model-provided command text reaches a process.
+use bamboo_domain::ResultContext;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -117,9 +118,9 @@ impl ProjectShell {
         let root = bound.map(PathBuf::from).ok_or_else(|| {
             ToolError::execution("Project shell requires a Host-bound session workspace")
         })?;
-        let canonical = root.canonicalize().map_err(|e| {
-            ToolError::Execution(format!("Invalid Host-bound shell workspace: {e}"))
-        })?;
+        let canonical = root
+            .canonicalize()
+            .map_err_context("Invalid Host-bound shell workspace", ToolError::Execution)?;
         // Accept the two standard macOS system aliases, never a project-supplied
         // symlink or a relative path that could change the Host grant.
         let system_alias = cfg!(target_os = "macos")
@@ -131,43 +132,36 @@ impl ProjectShell {
                         == canonical
                 })
             });
-        if !canonical.is_dir()
-            || canonical.parent().is_none()
-            || (canonical != root && !system_alias)
-        {
-            return Err(ToolError::execution(
-                "Project shell requires a canonical, non-root project directory",
-            ));
-        }
+        ToolError::fail_if(
+            !canonical.is_dir()
+                || canonical.parent().is_none()
+                || (canonical != root && !system_alias),
+            "Project shell requires a canonical, non-root project directory",
+        )?;
         // The Workspace tool can persist a new session directory between turns.
         // Only an operator can change this separate, exact grant for this Host.
         let grant = std::env::var_os("BAMBOO_SHELL_PROJECT_ROOT").map(PathBuf::from);
-        if grant.as_deref() != Some(canonical.as_path()) {
-            return Err(ToolError::execution(
-                "Session workspace is outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant",
-            ));
-        }
+        ToolError::fail_if(
+            grant.as_deref() != Some(canonical.as_path()),
+            "Session workspace is outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant",
+        )?;
         let helper = match std::env::var_os("BAMBOO_SHELL_POLICY_HELPER") {
             Some(path) => PathBuf::from(path),
             None => std::env::current_exe()
-                .map_err(|e| {
-                    ToolError::Execution(format!("Cannot locate shell policy helper: {e}"))
-                })?
+                .map_err_context("Cannot locate shell policy helper", ToolError::Execution)?
                 .with_file_name("bamboo-shell-policy"),
         };
-        if !helper.is_absolute() || helper.starts_with(&root) {
-            return Err(ToolError::execution(
-                "Shell policy helper must be an absolute Host path outside the project",
-            ));
-        }
+        ToolError::fail_if(
+            !helper.is_absolute() || helper.starts_with(&root),
+            "Shell policy helper must be an absolute Host path outside the project",
+        )?;
         let helper = helper
             .canonicalize()
-            .map_err(|e| ToolError::Execution(format!("Shell policy helper unavailable: {e}")))?;
-        if helper.starts_with(&canonical) || !helper.is_file() {
-            return Err(ToolError::execution(
-                "Shell policy helper must be a Host file outside the project",
-            ));
-        }
+            .map_err_context("Shell policy helper unavailable", ToolError::Execution)?;
+        ToolError::fail_if(
+            helper.starts_with(&canonical) || !helper.is_file(),
+            "Shell policy helper must be a Host file outside the project",
+        )?;
         Ok(Some(Self {
             root: canonical,
             helper,
@@ -198,7 +192,7 @@ impl ProjectShell {
         }
         let task = builder
             .tempdir_in(temp_base)
-            .map_err(|e| format!("Cannot allocate private shell directory: {e}"))?;
+            .error_context("Cannot allocate private shell directory")?;
         let scratch = task.path().join("work");
         // Bubblewrap can create sandbox-local ancestors for the scratch mount.
         // Put the denied canary inside its own unmapped sibling directory.
@@ -209,7 +203,7 @@ impl ProjectShell {
             .and_then(|_| std::fs::create_dir(&private))
             .and_then(|_| std::fs::write(&readable, b"check"))
             .and_then(|_| std::fs::write(&denied, b"check"))
-            .map_err(|e| format!("Cannot prepare shell sandbox preflight: {e}"))?;
+            .error_context("Cannot prepare shell sandbox preflight")?;
 
         let policy = self.compile_policy(&scratch).await?;
         let mut probe = policy.command(self, cwd, &scratch);
@@ -225,12 +219,11 @@ impl ProjectShell {
         let status = tokio::time::timeout(START_TIMEOUT, probe.status())
             .await
             .map_err(|_| "Shell sandbox preflight timed out".to_string())?
-            .map_err(|e| format!("Cannot start project shell sandbox: {e}"))?;
+            .error_context("Cannot start project shell sandbox")?;
         if !status.success() {
             return Err("Project shell sandbox failed its isolation preflight".into());
         }
-        std::fs::remove_file(readable)
-            .map_err(|e| format!("Cannot finalize private shell directory: {e}"))?;
+        std::fs::remove_file(readable).error_context("Cannot finalize private shell directory")?;
         let mut command = policy.command(self, cwd, &scratch);
         command.arg("-c").arg(text);
         Ok((command, task))
@@ -250,7 +243,7 @@ impl ProjectShell {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("Shell policy compiler failed: {e}"))?;
+            .error_context("Shell policy compiler failed")?;
         let mut pipe = child
             .stdout
             .take()
@@ -266,9 +259,9 @@ impl ProjectShell {
         })
         .await
         .map_err(|_| "Shell policy compiler timed out".to_string())?
-        .map_err(|e| format!("Shell policy compiler failed: {e}"))?;
+        .error_context("Shell policy compiler failed")?;
         let policy: Policy = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Invalid shell policy compiler response: {e}"))?;
+            .error_context("Invalid shell policy compiler response")?;
         if policy.codex_commit != CODEX_COMMIT || !policy.valid_launch() {
             return Err("Incompatible shell policy compiler response".into());
         }

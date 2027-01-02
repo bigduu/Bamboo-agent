@@ -1,6 +1,7 @@
 //! Offline replay of one append-ordered usage journal. Changes in a logical
 //! frame and provider-reported read drops are independent observations.
 
+use bamboo_domain::io_error::invalid_input;
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 
@@ -162,10 +163,7 @@ fn validate_rates(rates: Rates) -> io::Result<()> {
             .creation
             .is_some_and(|rate| !rate.is_finite() || rate < 1.0)
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid cache rate multipliers",
-        ));
+        return Err(invalid_input("invalid cache rate multipliers"));
     }
     Ok(())
 }

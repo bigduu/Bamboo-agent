@@ -1,5 +1,7 @@
 //! The assignment receipt and transcript share one gated Main replacement.
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{already_exists, would_block};
 use bamboo_domain::{AdmissionCommit, AdmissionGate, IdleChildDraftCall, PermissionAuditSeed};
 
 use super::*;
@@ -33,15 +35,14 @@ impl ResidentIdleReceipt {
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         {
-            return Err(other_io_error("invalid idle resident assignment receipt"));
+            return Err(Error::other("invalid idle resident assignment receipt"));
         }
         Ok(())
     }
 
     fn require_exact(&self, call: &IdleChildDraftCall) -> io::Result<()> {
         if self.operation_id != call.child_id() || self.request_sha256 != call.request_sha256() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+            return Err(already_exists(
                 "idle resident assignment conflicts with different input",
             ));
         }
@@ -63,16 +64,16 @@ struct ResidentIdleRoute {
 
 impl ResidentIdleRoute {
     async fn read(directory: &Path, operation_id: &str) -> io::Result<Option<Self>> {
-        let raw = match fs::read_to_string(directory.join(format!("{operation_id}.json"))).await {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(raw) =
+            optional_io(fs::read_to_string(directory.join(format!("{operation_id}.json"))).await)?
+        else {
+            return Ok(None);
         };
         let route: Self = serde_json::from_str(&raw)?;
         route.receipt.validate()?;
         validate_session_id(&route.resident_id)?;
         if route.receipt.operation_id != operation_id {
-            return Err(other_io_error("idle resident assignment route changed"));
+            return Err(Error::other("idle resident assignment route changed"));
         }
         Ok(Some(route))
     }
@@ -124,8 +125,7 @@ pub(super) fn reject_regressing_assignment(
     if (!owns_new_assignment && source != Some(receipt))
         || current.child_launch_generation() > proposed.child_launch_generation()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
+        return Err(would_block(
             "resident assignment changed; reload the current Child before saving",
         ));
     }
@@ -175,15 +175,14 @@ impl SessionStoreV2 {
         validate_session_id(resident_id)?;
         validate_session_id(root_id)?;
         if !parent.is_ordinary_root() || resident_id == root_id || resident_name.is_empty() {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "idle resident assignment requires its ordinary Root",
             ));
         }
         if admission.is_cancelled() {
             return Err(cancelled());
         }
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
         let parent_writer = self.acquire_session_maintenance_lock(root_id).await?;
         let writer = self.acquire_session_maintenance_lock(resident_id).await?;
         let mut guards = DefaultWriterGuards::shared_with_root_origin(
@@ -197,12 +196,11 @@ impl SessionStoreV2 {
             .load_authoritative_root_session(root_id)
             .await?
             .filter(|root| call.matches_parent(root))
-            .ok_or_else(|| other_io_error("idle resident assignment Root changed"))?;
+            .ok_or_else(|| Error::other("idle resident assignment Root changed"))?;
         let root_directory = self.sessions_dir.join(root_id);
         let first_draft = self.abs_path_from_rel(&Self::child_rel_path(root_id, call.child_id()));
         match fs::symlink_metadata(first_draft).await {
-            Ok(_) => return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            Ok(_) => return Err(would_block(
                 "the original call already addresses a first Child draft; retry the original call",
             )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -213,8 +211,7 @@ impl SessionStoreV2 {
         if let Some(recorded) = route.as_ref() {
             recorded.receipt.require_exact(call)?;
             if recorded.resident_id != resident_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
+                return Err(would_block(
                     "idle resident assignment target changed; retry the original call",
                 ));
             }
@@ -231,18 +228,15 @@ impl SessionStoreV2 {
                         .is_none_or(|birth| birth == root.created_at)
                     && child.project_id_meta() == root.project_id_meta()
                     && child.authority_identity.is_ordinary()
-                    && child.metadata.get("resident_name").map(String::as_str)
-                        == Some(resident_name)
+                    && child.raw_metadata("resident_name") == Some(resident_name)
                     && route
                         .as_ref()
                         .is_none_or(|recorded| recorded.matches_resident(child))
             })
-            .ok_or_else(|| other_io_error("idle resident assignment Child changed"))?;
+            .ok_or_else(|| Error::other("idle resident assignment Child changed"))?;
 
         let previous_receipt = current
-            .metadata
-            .get(RECEIPT)
-            .map(String::as_str)
+            .raw_metadata(RECEIPT)
             .map(ResidentIdleReceipt::parse)
             .transpose()?;
         let exact_main = previous_receipt
@@ -252,7 +246,7 @@ impl SessionStoreV2 {
             receipt.require_exact(call)?;
             let recorded = route
                 .as_mut()
-                .ok_or_else(|| other_io_error("idle resident assignment route is missing"))?;
+                .ok_or_else(|| Error::other("idle resident assignment route is missing"))?;
             self.record_committed_resident_assignment(&receipts, &directory, recorded, &guards)
                 .await?;
         }
@@ -285,8 +279,7 @@ impl SessionStoreV2 {
                 Some("running" | "suspended")
             )
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "resident generation is active; retry after it becomes idle",
             ));
         }
@@ -298,7 +291,7 @@ impl SessionStoreV2 {
                 .filter(|recorded| {
                     recorded.matches_resident(&current) && recorded.receipt == receipt
                 })
-                .ok_or_else(|| other_io_error("previous idle resident assignment route changed"))?;
+                .ok_or_else(|| Error::other("previous idle resident assignment route changed"))?;
             self.record_committed_resident_assignment(
                 &receipts,
                 &directory,
@@ -330,9 +323,7 @@ impl SessionStoreV2 {
             }
         };
         current.metadata.remove(BASE);
-        current
-            .metadata
-            .insert(RECEIPT.into(), serde_json::to_string(&route.receipt)?);
+        current.set_raw_metadata(RECEIPT, serde_json::to_string(&route.receipt)?);
         Arc::get_mut(&mut guards)
             .expect("resident assignment writer is not borrowed")
             .resident_idle_assignment = Some(admission.clone());
@@ -343,7 +334,7 @@ impl SessionStoreV2 {
         self.load_session_from_dir_strict(&directory, resident_id, SessionKind::Child, root_id)
             .await?
             .map(Some)
-            .ok_or_else(|| other_io_error("committed idle resident assignment is missing"))
+            .ok_or_else(|| Error::other("committed idle resident assignment is missing"))
     }
 
     async fn record_committed_resident_assignment(
@@ -392,7 +383,7 @@ impl SessionStoreV2 {
                 AdmissionCommit::Committed(()) => Ok(()),
                 AdmissionCommit::Cancelled => Err(cancelled()),
                 AdmissionCommit::AlreadyCommitted => {
-                    Err(other_io_error("resident assignment Main already published"))
+                    Err(Error::other("resident assignment Main already published"))
                 }
             }
         })

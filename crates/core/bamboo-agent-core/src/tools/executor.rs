@@ -31,6 +31,24 @@ pub enum ToolError {
 }
 
 impl ToolError {
+    /// Reject a tool argument before dispatch.
+    pub fn invalid_if(condition: bool, message: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::invalid_arguments(message))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Report an execution failure separately from invalid arguments.
+    pub fn fail_if(condition: bool, message: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::execution(message))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Keep the display text of errors raised while running a tool.
     pub fn execution(message: impl std::fmt::Display) -> Self {
         Self::Execution(message.to_string())

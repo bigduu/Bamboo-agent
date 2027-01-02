@@ -115,8 +115,8 @@ impl HookRunner {
     /// shared loop consumes this once, so server and embedded runs cannot fire
     /// portable UserPromptSubmit twice for the same admitted prompt.
     pub fn mark_user_prompt_prechecked(session: &mut Session, prompt: &str) {
-        session.metadata.insert(
-            "runtime.plugin_prompt_prechecked".into(),
+        session.set_raw_metadata(
+            "runtime.plugin_prompt_prechecked",
             prompt_fingerprint(prompt),
         );
     }
@@ -364,8 +364,7 @@ fn ordinary_root_resources() -> Option<bamboo_tools::LocalTaskResources> {
 }
 
 fn prompt_fingerprint(prompt: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(prompt.as_bytes()))
+    bamboo_domain::sha256_hex(prompt.as_bytes())
 }
 
 async fn record_dispatch_report(
@@ -484,10 +483,7 @@ pub(crate) fn apply_hook_outcome(
                 resumable: true,
                 hook_point: Some(hook_point.clone()),
             });
-            session.metadata.insert(
-                "runtime.suspend_reason".to_string(),
-                "hook_suspended".to_string(),
-            );
+            session.set_raw_metadata("runtime.suspend_reason", "hook_suspended");
             Err(AgentError::HookSuspended(format!("{hook_point}: {reason}")))
         }
         HookResult::Abort { reason } => Err(AgentError::Tool(format!(
@@ -522,11 +518,7 @@ pub(crate) fn inject_plugin_contexts(
         return;
     }
     let key = "runtime.plugin_hook_contexts";
-    let mut chunks: Vec<String> = session
-        .metadata
-        .get(key)
-        .and_then(|value| serde_json::from_str(value).ok())
-        .unwrap_or_default();
+    let mut chunks: Vec<String> = session.metadata_json(key).unwrap_or_default();
     chunks.extend(contexts.into_iter().map(|context| context.rendered_text()));
     while chunks.iter().map(String::len).sum::<usize>() + chunks.len().saturating_sub(1) * 2
         > bamboo_hooks::portable::PORTABLE_CONTEXT_BYTES
@@ -536,8 +528,8 @@ pub(crate) fn inject_plugin_contexts(
         }
         chunks.remove(0);
     }
-    session.metadata.insert(
-        key.into(),
+    session.set_raw_metadata(
+        key,
         serde_json::to_string(&chunks).expect("string serialization"),
     );
 }

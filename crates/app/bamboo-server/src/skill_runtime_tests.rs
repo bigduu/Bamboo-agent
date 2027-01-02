@@ -1791,7 +1791,7 @@ async fn patch_reader_fixture_permission(
 ) {
     let canonical = state.storage.expect_session(id).await;
     assert_eq!(
-        permission_mode(&canonical),
+        canonical.runtime_permission_mode(),
         expected,
         "actual initial permission posture"
     );
@@ -1808,7 +1808,7 @@ async fn patch_reader_fixture_permission(
     assert_eq!(status, StatusCode::OK, "{body}");
     let saved = state.storage.expect_session(id).await;
     assert_eq!(
-        permission_mode(&saved),
+        saved.runtime_permission_mode(),
         mode,
         "canonical PATCH receipt: {body}"
     );
@@ -1998,7 +1998,10 @@ async fn native_http_permission_tightening_revokes_warm_reader_without_revival()
             .count(),
         1
     );
-    assert_eq!(permission_mode(&canonical), SessionPermissionMode::Bypass);
+    assert_eq!(
+        canonical.runtime_permission_mode(),
+        SessionPermissionMode::Bypass
+    );
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
     assert!(state
         .session_inbox

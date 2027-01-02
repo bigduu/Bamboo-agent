@@ -31,16 +31,12 @@ impl App {
                 };
                 self.deleting_schedule_id = Some(id.clone());
                 self.status_message = "Deleting schedule...".to_string();
-                let client = self.client.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .delete_schedule(&id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = tx.send(AppEvent::ScheduleDeleted {
+                self.spawn_request(tx, async move |client| {
+                    let result = loaded(client.delete_schedule(&id).await);
+                    AppEvent::ScheduleDeleted {
                         schedule_id: id,
                         result,
-                    });
+                    }
                 });
             }
             ActionId::Reject => {
@@ -116,17 +112,16 @@ impl App {
                     self.event_tx.clone(),
                 ) {
                     let id = schedule.id.clone();
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
+                    self.spawn_request(tx, async move |client| {
                         let outcome = match client.run_schedule_now(&id).await {
                             Ok(()) => Ok("Schedule triggered".to_string()),
                             Err(error) => Err(error.to_string()),
                         };
-                        let _ = tx.send(AppEvent::ActionDone {
+                        AppEvent::ActionDone {
                             outcome,
                             reload_tab: false,
                             session_picker_epoch: None,
-                        });
+                        }
                     });
                 }
             }
@@ -180,31 +175,14 @@ impl App {
                 rename.error = None;
             }
             Some(ActionId::Activate) => {
-                let name = rename.draft.trim().to_owned();
-                if name.is_empty() {
+                let value = rename.draft.trim().to_owned();
+                if value.is_empty() {
                     rename.error = Some("Enter a schedule name".into());
                     return;
                 }
-                let Some(tx) = self.event_tx.clone() else {
-                    rename.error = Some("Host connection is unavailable".into());
-                    return;
-                };
-                let schedule_id = rename.schedule_id.clone();
-                let generation = self.rename_update.start(&schedule_id, name.clone());
                 rename.error = None;
-
-                let client = self.client.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .rename_schedule(&schedule_id, &name)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = tx.send(AppEvent::ScheduleRenameFinished {
-                        generation,
-                        schedule_id,
-                        result,
-                    });
-                });
+                let id = rename.schedule_id.clone();
+                self.save_schedule_text(ScheduleTextField::Name, id, value);
             }
             None => {
                 if let Some(character) = text_character(key) {
@@ -213,43 +191,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn finish_schedule_rename(
-        &mut self,
-        generation: u64,
-        schedule_id: String,
-        result: Result<String, String>,
-    ) {
-        let Some(result) = self.rename_update.finish_text(
-            generation,
-            &schedule_id,
-            result,
-            "Invalid schedule rename response",
-        ) else {
-            return;
-        };
-        match result {
-            Ok(name) => {
-                if let Some(row) = self
-                    .schedules
-                    .schedules
-                    .iter_mut()
-                    .find(|row| row.id == schedule_id)
-                {
-                    row.name = Some(name);
-                }
-                if self.schedule_rename.take().is_some() {
-                    self.status_message = "Schedule renamed".into();
-                }
-                self.refresh_schedule_catalog_after_change();
-            }
-            Err(error) => {
-                if let Some(rename) = self.schedule_rename.as_mut() {
-                    rename.error = Some(error);
-                }
-            }
         }
     }
 
@@ -377,8 +318,7 @@ impl App {
                 let generation = self.cadence_update.start(&schedule_id, value.clone());
                 edit.error = None;
 
-                let client = self.client.clone();
-                tokio::spawn(async move {
+                self.spawn_request(tx, async move |client| {
                     let result = match value {
                         ScheduleCadenceValue::Interval(seconds) => {
                             client.update_schedule_interval(&schedule_id, seconds).await
@@ -397,11 +337,11 @@ impl App {
                                 .await
                         }
                     };
-                    let _ = tx.send(AppEvent::ScheduleCadenceFinished {
+                    AppEvent::ScheduleCadenceFinished {
                         generation,
                         schedule_id,
-                        result: result.map_err(|error| error.to_string()),
-                    });
+                        result: loaded(result),
+                    }
                 });
             }
             None => {
@@ -489,31 +429,14 @@ impl App {
         match action {
             Some(ActionId::Cancel) => self.schedule_prompt = None,
             Some(ActionId::SaveSchedulePrompt) => {
-                let task_message = edit.textarea.lines().join("\n");
-                if task_message.trim().is_empty() {
+                let value = edit.textarea.lines().join("\n");
+                if value.trim().is_empty() {
                     edit.error = Some("Enter a task prompt".into());
                     return;
                 }
-                let Some(tx) = self.event_tx.clone() else {
-                    edit.error = Some("Host connection is unavailable".into());
-                    return;
-                };
-                let schedule_id = edit.schedule_id.clone();
-                let generation = self.prompt_update.start(&schedule_id, task_message.clone());
                 edit.error = None;
-
-                let client = self.client.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .set_schedule_prompt(&schedule_id, &task_message)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = tx.send(AppEvent::SchedulePromptFinished {
-                        generation,
-                        schedule_id,
-                        result,
-                    });
-                });
+                let id = edit.schedule_id.clone();
+                self.save_schedule_text(ScheduleTextField::Prompt, id, value);
             }
             None if text_widget_input_allowed(key) => {
                 edit.textarea.input(key);
@@ -523,29 +446,85 @@ impl App {
         }
     }
 
-    pub(super) fn finish_schedule_prompt(
+    fn schedule_text_error(&mut self, field: ScheduleTextField, id: &str, error: String) {
+        let target = match field {
+            ScheduleTextField::Name => self.schedule_rename.as_mut().map(|edit| &mut edit.error),
+            ScheduleTextField::Prompt => self
+                .schedule_prompt
+                .as_mut()
+                .filter(|edit| edit.schedule_id == id)
+                .map(|edit| &mut edit.error),
+        };
+        if let Some(slot) = target {
+            *slot = Some(error);
+        }
+    }
+
+    fn save_schedule_text(&mut self, field: ScheduleTextField, schedule_id: String, value: String) {
+        let Some(tx) = self.event_tx.clone() else {
+            self.schedule_text_error(field, &schedule_id, "Host connection is unavailable".into());
+            return;
+        };
+        let update = match field {
+            ScheduleTextField::Name => &mut self.rename_update,
+            ScheduleTextField::Prompt => &mut self.prompt_update,
+        };
+        let generation = update.start(&schedule_id, value.clone());
+        self.spawn_request(tx, async move |client| {
+            let result = match field {
+                ScheduleTextField::Name => client.rename_schedule(&schedule_id, &value).await,
+                ScheduleTextField::Prompt => client.set_schedule_prompt(&schedule_id, &value).await,
+            };
+            AppEvent::ScheduleTextFinished {
+                field,
+                generation,
+                schedule_id,
+                result: loaded(result),
+            }
+        });
+    }
+
+    pub(super) fn finish_schedule_text(
         &mut self,
+        field: ScheduleTextField,
         generation: u64,
         schedule_id: String,
         result: Result<String, String>,
     ) {
-        let Some(result) = self.prompt_update.finish_text(
-            generation,
-            &schedule_id,
-            result,
-            "Invalid schedule prompt response",
-        ) else {
+        use ScheduleTextField::*;
+        let (update, invalid) = match field {
+            Name => (&mut self.rename_update, "Invalid schedule rename response"),
+            Prompt => (&mut self.prompt_update, "Invalid schedule prompt response"),
+        };
+        // A reply for another row or generation must not consume the current save.
+        let Some(expected) = update.finish(generation, &schedule_id) else {
             return;
         };
         match result {
-            Ok(task_message) => {
-                if let Some(row) = self
-                    .schedules
-                    .schedules
-                    .iter_mut()
-                    .find(|row| row.id == schedule_id && row.prompt.is_some())
-                {
-                    row.prompt = Some(task_message);
+            Err(error) => return self.schedule_text_error(field, &schedule_id, error),
+            Ok(value) if value != expected => {
+                return self.schedule_text_error(field, &schedule_id, invalid.into())
+            }
+            Ok(_) => {}
+        }
+
+        let mut rows = self
+            .schedules
+            .schedules
+            .iter_mut()
+            .filter(|row| row.id == schedule_id);
+        match field {
+            Name => {
+                if let Some(row) = rows.next() {
+                    row.name = Some(expected);
+                }
+                if self.schedule_rename.take().is_some() {
+                    self.status_message = "Schedule renamed".into();
+                }
+            }
+            Prompt => {
+                if let Some(row) = rows.find(|r| r.prompt.is_some()) {
+                    row.prompt = Some(expected);
                 }
                 if self
                     .schedule_prompt
@@ -554,18 +533,9 @@ impl App {
                 {
                     self.status_message = "Task prompt saved".into();
                 }
-                self.refresh_schedule_catalog_after_change();
-            }
-            Err(error) => {
-                if let Some(edit) = self
-                    .schedule_prompt
-                    .as_mut()
-                    .filter(|edit| edit.schedule_id == schedule_id)
-                {
-                    edit.error = Some(error);
-                }
             }
         }
+        self.refresh_schedule_catalog_after_change();
     }
 
     fn refresh_schedule_catalog_after_change(&mut self) {
@@ -601,17 +571,13 @@ impl App {
         }
         let generation = self.schedules.toggle.start(&schedule_id, enabled);
 
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .set_schedule_enabled(&schedule_id, enabled)
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::ScheduleToggleFinished {
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.set_schedule_enabled(&schedule_id, enabled).await);
+            AppEvent::ScheduleToggleFinished {
                 generation,
                 schedule_id,
                 result,
-            });
+            }
         });
     }
 
@@ -694,17 +660,16 @@ impl App {
                 };
                 self.schedule_form = None;
                 if let Some(tx) = self.event_tx.clone() {
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
+                    self.spawn_request(tx, async move |client| {
                         let outcome = match client.create_schedule(req).await {
                             Ok(()) => Ok("Schedule created".to_string()),
                             Err(error) => Err(error.to_string()),
                         };
-                        let _ = tx.send(AppEvent::ActionDone {
+                        AppEvent::ActionDone {
                             outcome,
                             reload_tab: true,
                             session_picker_epoch: None,
-                        });
+                        }
                     });
                 }
             }

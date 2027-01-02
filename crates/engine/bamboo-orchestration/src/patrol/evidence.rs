@@ -1,6 +1,7 @@
 //! Pure bounded, unmetered Ticket evidence. No native store, provider or I/O.
 //! Generic payloads are adapter-owned data; a plan never grants read authority.
 use super::Scope;
+use bamboo_domain::json_size;
 use bamboo_domain::{ProjectManifest, ProjectStatus, WorkspaceBinding};
 use bamboo_tickets::{
     Assignment, AssignmentState, Contract, DispatchSpec, EffectState, Error,
@@ -52,10 +53,10 @@ fn reserved_bytes<R: Serialize, S: Serialize>(
         required: usize::MAX,
         limit: MAX_WORK_PATROL_EVIDENCE_BYTES,
     };
-    let floor = serde_json::to_vec(&marker)?.len();
-    let mut bytes = serde_json::to_vec(evidence)?.len();
+    let floor = json_size::measure(&marker)?;
+    let mut bytes = json_size::measure(evidence)?;
     for source in &evidence.sources {
-        let current = serde_json::to_vec(&source.outcome)?.len();
+        let current = json_size::measure(&source.outcome)?;
         bytes = bytes
             .checked_add(floor.saturating_sub(current))
             .ok_or(Error::ContextBudgetExceeded)?;
@@ -363,7 +364,7 @@ impl<R: Serialize, S: Serialize> EvidencePlan<R, S> {
                     WorkPatrolSourceOutcome::VersionMatched { .. }
                 )
             });
-        if serde_json::to_vec(&evidence)?.len() > MAX_WORK_PATROL_EVIDENCE_BYTES {
+        if json_size::measure(&evidence)? > MAX_WORK_PATROL_EVIDENCE_BYTES {
             return Err(Error::ContextBudgetExceeded);
         }
         Ok(evidence)
@@ -374,11 +375,11 @@ impl<R: Serialize, S: Serialize> EvidencePlan<R, S> {
 pub fn bound_source<R: Serialize, S: Serialize>(
     outcome: WorkPatrolSourceOutcome<R, S>,
 ) -> WorkPatrolSourceOutcome<R, S> {
-    match serde_json::to_vec(&outcome) {
-        Ok(bytes) if bytes.len() <= MAX_SOURCE_BYTES => outcome,
+    match json_size::measure(&outcome) {
+        Ok(bytes) if bytes <= MAX_SOURCE_BYTES => outcome,
         Ok(bytes) => WorkPatrolSourceOutcome::Oversized {
             kind: WorkPatrolEvidenceLimit::SourceBytes,
-            required: bytes.len(),
+            required: bytes,
             limit: MAX_SOURCE_BYTES,
         },
         Err(_) => WorkPatrolSourceOutcome::Unavailable,

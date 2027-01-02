@@ -298,31 +298,22 @@ pub struct WorkflowStepTopology {
 }
 
 impl WorkflowPlan {
-    /// Locate exactly one leaf, refusing unknown or repeated step references
-    /// and impossible Map depths instead of guessing from runtime IDs.
-    pub fn step_topology(
-        &self,
-        step_id: &str,
-        map_index_path: Vec<usize>,
-    ) -> Option<WorkflowStepTopology> {
-        fn locate(
-            plan: &WorkflowPlan,
-            step_id: &str,
+    /// Visit static leaves in plan order, including both Choice branches.
+    /// The path contains child ordinals and the depth counts enclosing Maps.
+    pub fn visit_step_paths<'a>(&'a self, mut visit: impl FnMut(&'a str, &[usize], usize)) {
+        fn walk<'a>(
+            plan: &'a WorkflowPlan,
             path: &mut Vec<usize>,
             map_depth: usize,
-            found: &mut Vec<(Vec<usize>, usize)>,
+            visit: &mut impl FnMut(&'a str, &[usize], usize),
         ) {
-            let mut child = |node: &WorkflowPlan, index, depth| {
+            let mut child = |node: &'a WorkflowPlan, index, depth| {
                 path.push(index);
-                locate(node, step_id, path, depth, found);
+                walk(node, path, depth, visit);
                 path.pop();
             };
             match plan {
-                WorkflowPlan::Step { step } => {
-                    if step == step_id {
-                        found.push((path.clone(), map_depth));
-                    }
-                }
+                WorkflowPlan::Step { step } => visit(step, path, map_depth),
                 WorkflowPlan::Sequence { nodes } | WorkflowPlan::Parallel { nodes } => {
                     for (index, node) in nodes.iter().enumerate() {
                         child(node, index, map_depth);
@@ -340,8 +331,22 @@ impl WorkflowPlan {
                 WorkflowPlan::Retry { node, .. } => child(node, 0, map_depth),
             }
         }
+        walk(self, &mut Vec::new(), 0, &mut visit);
+    }
+
+    /// Locate exactly one leaf, refusing unknown or repeated step references
+    /// and impossible Map depths instead of guessing from runtime IDs.
+    pub fn step_topology(
+        &self,
+        step_id: &str,
+        map_index_path: Vec<usize>,
+    ) -> Option<WorkflowStepTopology> {
         let mut found = Vec::new();
-        locate(self, step_id, &mut Vec::new(), 0, &mut found);
+        self.visit_step_paths(|id, path, depth| {
+            if id == step_id {
+                found.push((path.to_vec(), depth));
+            }
+        });
         if found.len() != 1 {
             return None;
         }

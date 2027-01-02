@@ -113,6 +113,8 @@ enum Phase {
 }
 
 pub(super) struct SplitRecovery {
+    pub logical_request_id: uuid::Uuid,
+    pub repeated_reasoning: bool,
     pub retry: OutputLimitRecovery,
     pub prompt_floor: u64,
     phase: Phase,
@@ -133,13 +135,29 @@ pub(super) fn has_plan_budget(
 }
 
 impl SplitRecovery {
-    pub fn new(retry: OutputLimitRecovery, prompt_floor: u64) -> Self {
+    pub fn new(
+        retry: OutputLimitRecovery,
+        prompt_floor: u64,
+        logical_request_id: uuid::Uuid,
+        repeated_reasoning: bool,
+    ) -> Self {
         Self {
+            logical_request_id,
+            repeated_reasoning,
             retry,
             prompt_floor,
             phase: Phase::Plan { correction: None },
             requests: 0,
         }
+    }
+
+    pub fn correcting_plan(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Plan {
+                correction: Some(_)
+            }
+        )
     }
 
     // The current plan request is already charged. Reserve the final report

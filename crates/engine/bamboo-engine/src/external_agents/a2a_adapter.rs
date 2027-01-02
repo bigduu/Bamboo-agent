@@ -9,7 +9,7 @@ use bamboo_a2a::types::{
 use bamboo_a2a::{
     validate_agent_card_for_jsonrpc_mvp, A2AAuth, A2AClient, A2AClientConfig, A2AJsonRpcClient,
 };
-use bamboo_agent_core::{AgentError, AgentEvent, Role};
+use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -59,10 +59,7 @@ impl A2AExternalChildRunner {
     }
 
     /// Build a `SendMessageRequest` from the current child session state.
-    fn build_send_message_request(
-        &self,
-        session: &bamboo_agent_core::Session,
-    ) -> SendMessageRequest {
+    fn build_send_message_request(&self, session: &Session) -> SendMessageRequest {
         let mut message = build_a2a_message(session);
 
         // Carry over context_id if we have one from a previous task in this session.
@@ -70,9 +67,7 @@ impl A2AExternalChildRunner {
 
         // Build reference_task_ids from previous attempts.
         message.reference_task_ids = session
-            .metadata
-            .get("a2a.reference_task_ids")
-            .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+            .metadata_json::<Vec<String>>("a2a.reference_task_ids")
             .unwrap_or_default();
 
         let configuration = Some(SendMessageConfiguration {
@@ -102,7 +97,7 @@ impl A2AExternalChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for A2AExternalChildRunner {
-    async fn should_handle(&self, session: &bamboo_agent_core::Session) -> bool {
+    async fn should_handle(&self, session: &Session) -> bool {
         let kind = session.metadata.get("runtime.kind");
         let protocol = session.metadata.get("external.protocol");
         let agent_id = session.metadata.get("external.agent_id");
@@ -114,7 +109,7 @@ impl ExternalChildRunner for A2AExternalChildRunner {
 
     async fn execute_external_child(
         &self,
-        session: &mut bamboo_agent_core::Session,
+        session: &mut Session,
         _job: &SpawnJob,
         event_tx: mpsc::Sender<AgentEvent>,
         cancel_token: CancellationToken,
@@ -126,9 +121,7 @@ impl ExternalChildRunner for A2AExternalChildRunner {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
             + 1;
-        session
-            .metadata
-            .insert("a2a.attempt".to_string(), attempt.to_string());
+        session.set_raw_metadata("a2a.attempt", attempt.to_string());
 
         // Validate agent card before sending. If non-streaming fallback is allowed,
         // do not require streaming capability; use the card to select the execution path.
@@ -231,7 +224,7 @@ async fn handle_streaming(
     mut stream: bamboo_a2a::A2AStream,
     event_tx: mpsc::Sender<AgentEvent>,
     cancel_token: CancellationToken,
-    session: &mut bamboo_agent_core::Session,
+    session: &mut Session,
     tenant: Option<String>,
 ) -> crate::runtime::runner::Result<()> {
     let mut mapper = A2AEventMapper::new();
@@ -330,7 +323,7 @@ async fn recover_task_state(
 /// Send mapped events through the event channel and apply metadata updates.
 async fn apply_mapped_events(
     event_tx: &mpsc::Sender<AgentEvent>,
-    session: &mut bamboo_agent_core::Session,
+    session: &mut Session,
     mapped: A2AMappedEvents,
 ) -> crate::runtime::runner::Result<()> {
     for (k, v) in mapped.metadata_updates {
@@ -351,17 +344,15 @@ async fn apply_mapped_events(
 }
 
 /// Append latest task_id to reference_task_ids for future retries.
-fn append_reference_task_id(session: &mut bamboo_agent_core::Session, mapper: &A2AEventMapper) {
+fn append_reference_task_id(session: &mut Session, mapper: &A2AEventMapper) {
     if let Some(task_id) = mapper.latest_task_id() {
         let mut refs: Vec<String> = session
-            .metadata
-            .get("a2a.reference_task_ids")
-            .and_then(|v| serde_json::from_str(v).ok())
+            .metadata_json("a2a.reference_task_ids")
             .unwrap_or_default();
         if !refs.contains(&task_id.to_string()) {
             refs.push(task_id.to_string());
-            session.metadata.insert(
-                "a2a.reference_task_ids".to_string(),
+            session.set_raw_metadata(
+                "a2a.reference_task_ids",
                 serde_json::to_string(&refs).unwrap_or_default(),
             );
         }
@@ -369,7 +360,7 @@ fn append_reference_task_id(session: &mut bamboo_agent_core::Session, mapper: &A
 }
 
 /// Append an assistant message with the final accumulated text.
-fn add_final_assistant_message(session: &mut bamboo_agent_core::Session, mapper: &A2AEventMapper) {
+fn add_final_assistant_message(session: &mut Session, mapper: &A2AEventMapper) {
     let text = mapper.final_text();
     if text.is_empty() {
         return;
@@ -386,12 +377,9 @@ fn add_final_assistant_message(session: &mut bamboo_agent_core::Session, mapper:
 ///
 /// For MVP we send the latest user message as the primary message.  If the
 /// session has no user message we synthesise one from the session title.
-fn build_a2a_message(session: &bamboo_agent_core::Session) -> Message {
+fn build_a2a_message(session: &Session) -> Message {
     let content = session
-        .messages
-        .iter()
-        .rev()
-        .find(|m| matches!(m.role, Role::User))
+        .last_user_message()
         .map(|m| m.content.clone())
         .unwrap_or_else(|| {
             session

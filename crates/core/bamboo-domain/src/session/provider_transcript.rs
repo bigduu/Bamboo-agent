@@ -7,8 +7,10 @@
 //! data cannot become an unrestricted request-injection channel.
 
 use crate::is_lowercase_hex_64 as is_sha256_hex;
+use crate::JsonFields;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use ProviderTranscriptError::InvalidItem;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -547,27 +549,18 @@ pub struct ProviderTranscriptState {
     last_reset_reason: Option<ProviderTranscriptResetReason>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct ProviderTranscriptStateWire {
-    #[serde(default)]
     schema_version: Option<u32>,
-    #[serde(default)]
     state_revision: u64,
-    #[serde(default)]
     epoch: u64,
-    #[serde(default)]
     next_sequence: u64,
-    #[serde(default)]
     minimum_retained_epoch: u64,
-    #[serde(default)]
     active_family: Option<ProviderFamily>,
-    #[serde(default)]
     active_protocol: Option<ProviderProtocol>,
-    #[serde(default)]
     active_provider_boundary_sha256: Option<String>,
-    #[serde(default)]
     groups: Vec<ProviderTranscriptGroup>,
-    #[serde(default)]
     last_reset_reason: Option<ProviderTranscriptResetReason>,
 }
 
@@ -1142,6 +1135,15 @@ impl Session {
     }
 
     pub fn merge_provider_transcript_from_durable(&mut self, durable: &Session) -> usize {
+        // Only anchored groups need message IDs. Still reconcile the route,
+        // epoch and revision when both transcripts have no groups.
+        if self.provider_transcript.groups.is_empty()
+            && durable.provider_transcript.groups.is_empty()
+        {
+            return self
+                .provider_transcript
+                .merge_durable_prefix(&durable.provider_transcript, &[]);
+        }
         let ordered_message_ids = self
             .messages
             .iter()
@@ -1162,16 +1164,15 @@ fn infer_and_validate_item(
         .as_object()
         .ok_or(ProviderTranscriptError::PayloadNotObject)?;
     let item_type = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or(ProviderTranscriptError::InvalidItem("missing item type"))?;
+        .str_field("type")
+        .ok_or(InvalidItem("missing item type"))?;
 
     match protocol {
         ProviderProtocol::OpenAiResponsesV1 => {
-            validate_openai_item(item_type, origin, author, payload)
+            validate_openai_item(item_type, origin, author, object)
         }
         ProviderProtocol::AnthropicMessages2023_06_01 => {
-            validate_anthropic_item(item_type, origin, author, payload)
+            validate_anthropic_item(item_type, origin, author, object)
         }
         ProviderProtocol::GeminiGenerateContentV1Beta => {
             gemini::validate_model_content(item_type, origin, author, object)
@@ -1184,13 +1185,19 @@ fn reject_unknown_fields(
     allowed: &[&str],
     label: &'static str,
 ) -> Result<(), ProviderTranscriptError> {
-    if object
-        .keys()
-        .any(|field| !allowed.contains(&field.as_str()))
-    {
-        return Err(ProviderTranscriptError::InvalidItem(label));
+    validate_field_names(object, label, |key| allowed.contains(&key))
+}
+
+fn validate_field_names(
+    object: &serde_json::Map<String, Value>,
+    label: &'static str,
+    allowed: impl Fn(&str) -> bool,
+) -> Result<(), ProviderTranscriptError> {
+    if object.keys().all(|field| allowed(field)) {
+        Ok(())
+    } else {
+        Err(InvalidItem(label))
     }
-    Ok(())
 }
 
 fn validate_allowed_callers(value: Option<&Value>) -> bool {
@@ -1238,41 +1245,22 @@ fn validate_openai_function_definition(
         ],
         "function definition fields",
     )?;
-    let parameters_valid = match mode {
-        OpenAiFunctionDefinitionMode::HostInput => object
-            .get("parameters")
-            .is_some_and(|parameters| parameters.is_null() || parameters.is_object()),
-        OpenAiFunctionDefinitionMode::ProviderOutput
-        | OpenAiFunctionDefinitionMode::NamespaceMember => object
-            .get("parameters")
-            .is_none_or(|parameters| parameters.is_null() || parameters.is_object()),
+    // Host inputs require the two keys even when their values are null.
+    let host_input = mode == OpenAiFunctionDefinitionMode::HostInput;
+    let nullable = |key: &str, required: bool, valid: fn(&Value) -> bool| match object.get(key) {
+        Some(value) => value.is_null() || valid(value),
+        None => !required,
     };
-    let nullable_optional = |value: Option<&Value>, predicate: fn(&Value) -> bool| {
-        value.is_none_or(|value| value.is_null() || predicate(value))
-    };
-    if object.get("type").and_then(Value::as_str) != Some("function")
-        || !object
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| !name.trim().is_empty())
-        || !parameters_valid
-        || match mode {
-            OpenAiFunctionDefinitionMode::HostInput => !object
-                .get("strict")
-                .is_some_and(|strict| strict.is_null() || strict.is_boolean()),
-            OpenAiFunctionDefinitionMode::ProviderOutput
-            | OpenAiFunctionDefinitionMode::NamespaceMember => {
-                !nullable_optional(object.get("strict"), Value::is_boolean)
-            }
-        }
-        || !nullable_optional(object.get("defer_loading"), Value::is_boolean)
-        || !nullable_optional(object.get("description"), Value::is_string)
-        || !nullable_optional(object.get("output_schema"), Value::is_object)
+    if object.str_field("type") != Some("function")
+        || !is_nonempty_string(object.get("name"))
+        || !nullable("parameters", host_input, Value::is_object)
+        || !nullable("strict", host_input, Value::is_boolean)
+        || !nullable("defer_loading", false, Value::is_boolean)
+        || !nullable("description", false, Value::is_string)
+        || !nullable("output_schema", false, Value::is_object)
         || !validate_allowed_callers(object.get("allowed_callers"))
     {
-        return Err(ProviderTranscriptError::InvalidItem(
-            "function definition shape",
-        ));
+        return Err(InvalidItem("function definition shape"));
     }
     Ok(())
 }
@@ -1281,10 +1269,8 @@ fn validate_openai_tool_definition(
     value: &Value,
     mode: OpenAiFunctionDefinitionMode,
 ) -> Result<(), ProviderTranscriptError> {
-    let object = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("tool definition"))?;
-    match object.get("type").and_then(Value::as_str) {
+    let object = value.as_object().ok_or(InvalidItem("tool definition"))?;
+    match object.str_field("type") {
         Some("function") => validate_openai_function_definition(object, mode),
         Some("namespace") => {
             reject_unknown_fields(
@@ -1293,28 +1279,17 @@ fn validate_openai_tool_definition(
                 "namespace definition fields",
             )?;
             let tools = object
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or(ProviderTranscriptError::InvalidItem("namespace tools"))?;
-            if !object
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| !name.trim().is_empty())
-                || !object
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .is_some_and(|description| !description.trim().is_empty())
+                .array_field("tools")
+                .ok_or(InvalidItem("namespace tools"))?;
+            if !is_nonempty_string(object.get("name"))
+                || !is_nonempty_string(object.get("description"))
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "namespace definition shape",
-                ));
+                return Err(InvalidItem("namespace definition shape"));
             }
             for tool in tools {
                 let nested = tool
                     .as_object()
-                    .ok_or(ProviderTranscriptError::InvalidItem(
-                        "namespace tool definition",
-                    ))?;
+                    .ok_or(InvalidItem("namespace tool definition"))?;
                 // Bamboo currently lowers canonical callable capabilities as
                 // functions. Other provider tool variants must be explicitly
                 // implemented before they can enter durable replay state.
@@ -1325,9 +1300,7 @@ fn validate_openai_tool_definition(
             }
             Ok(())
         }
-        _ => Err(ProviderTranscriptError::InvalidItem(
-            "unsupported loaded tool definition",
-        )),
+        _ => Err(InvalidItem("unsupported loaded tool definition")),
     }
 }
 
@@ -1337,11 +1310,21 @@ fn validate_openai_tool_definitions(
 ) -> Result<(), ProviderTranscriptError> {
     let tools = value
         .and_then(Value::as_array)
-        .ok_or(ProviderTranscriptError::InvalidItem("loaded tools"))?;
+        .ok_or(InvalidItem("loaded tools"))?;
     for tool in tools {
         validate_openai_tool_definition(tool, mode)?;
     }
     Ok(())
+}
+
+fn require_nonempty_string<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Result<&'a str, ProviderTranscriptError> {
+    object
+        .str_field(field)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or(InvalidItem(field))
 }
 
 fn is_nonempty_string(value: Option<&Value>) -> bool {
@@ -1351,9 +1334,7 @@ fn is_nonempty_string(value: Option<&Value>) -> bool {
 }
 
 fn is_optional_nullable_nonempty_string(value: Option<&Value>) -> bool {
-    value.is_none_or(|value| {
-        value.is_null() || value.as_str().is_some_and(|value| !value.trim().is_empty())
-    })
+    value.is_none_or(|value| value.is_null() || is_nonempty_string(Some(value)))
 }
 
 fn is_optional_nullable_item_status(value: Option<&Value>) -> bool {
@@ -1368,90 +1349,57 @@ fn is_openai_item_status(value: Option<&Value>) -> bool {
 }
 
 fn validate_openai_agent(value: Option<&Value>) -> Result<(), ProviderTranscriptError> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(());
     };
-    if value.is_null() {
-        return Ok(());
-    }
-    let agent = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("agent shape"))?;
+    let agent = value.as_object().ok_or(InvalidItem("agent shape"))?;
     reject_unknown_fields(agent, &["agent_name"], "agent fields")?;
     if !is_nonempty_string(agent.get("agent_name")) {
-        return Err(ProviderTranscriptError::InvalidItem("agent name"));
+        return Err(InvalidItem("agent name"));
     }
     Ok(())
 }
 
+fn is_string(value: Option<&Value>) -> bool {
+    value.is_some_and(Value::is_string)
+}
+
+fn is_index(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_u64).is_some()
+}
+
+// Each citation has a closed set of required keys. Derive both checks from
+// the same list. An unexpected key takes precedence over an invalid value.
+macro_rules! citation {
+    ($object:ident, $name:literal, $($field:literal: $check:ident),+ $(,)?) => {{
+        reject_unknown_fields($object, &["type", $($field),+], concat!($name, " fields"))?;
+        if $($check($object.get($field)))&&+ {
+            Ok(())
+        } else {
+            Err(ProviderTranscriptError::InvalidItem(concat!($name, " shape")))
+        }
+    }};
+}
+
 fn validate_openai_annotation(value: &Value) -> Result<(), ProviderTranscriptError> {
-    let annotation = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("output annotation"))?;
-    let string = |field| annotation.get(field).is_some_and(Value::is_string);
-    let index = |field| annotation.get(field).and_then(Value::as_u64).is_some();
-    match annotation.get("type").and_then(Value::as_str) {
-        Some("file_citation") => {
-            reject_unknown_fields(
-                annotation,
-                &["type", "file_id", "filename", "index"],
-                "file citation fields",
-            )?;
-            if !string("file_id") || !string("filename") || !index("index") {
-                return Err(ProviderTranscriptError::InvalidItem("file citation shape"));
-            }
-        }
-        Some("url_citation") => {
-            reject_unknown_fields(
-                annotation,
-                &["type", "start_index", "end_index", "title", "url"],
-                "url citation fields",
-            )?;
-            if !index("start_index") || !index("end_index") || !string("title") || !string("url") {
-                return Err(ProviderTranscriptError::InvalidItem("url citation shape"));
-            }
-        }
-        Some("container_file_citation") => {
-            reject_unknown_fields(
-                annotation,
-                &[
-                    "type",
-                    "container_id",
-                    "start_index",
-                    "end_index",
-                    "file_id",
-                    "filename",
-                ],
-                "container citation fields",
-            )?;
-            if !string("container_id")
-                || !index("start_index")
-                || !index("end_index")
-                || !string("file_id")
-                || !string("filename")
-            {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "container citation shape",
-                ));
-            }
-        }
-        Some("file_path") => {
-            reject_unknown_fields(
-                annotation,
-                &["type", "file_id", "index"],
-                "file path fields",
-            )?;
-            if !string("file_id") || !index("index") {
-                return Err(ProviderTranscriptError::InvalidItem("file path shape"));
-            }
-        }
-        _ => {
-            return Err(ProviderTranscriptError::InvalidItem(
-                "unsupported output annotation",
-            ))
-        }
+    let annotation = value.as_object().ok_or(InvalidItem("output annotation"))?;
+    match annotation.str_field("type") {
+        Some("file_citation") => citation!(annotation, "file citation",
+            "file_id": is_string, "filename": is_string, "index": is_index,
+        ),
+        Some("url_citation") => citation!(annotation, "url citation",
+            "start_index": is_index, "end_index": is_index,
+            "title": is_string, "url": is_string,
+        ),
+        Some("container_file_citation") => citation!(annotation, "container citation",
+            "container_id": is_string, "start_index": is_index, "end_index": is_index,
+            "file_id": is_string, "filename": is_string,
+        ),
+        Some("file_path") => citation!(annotation, "file path",
+            "file_id": is_string, "index": is_index,
+        ),
+        _ => Err(InvalidItem("unsupported output annotation")),
     }
-    Ok(())
 }
 
 fn validate_openai_logprob_bytes(value: Option<&Value>) -> bool {
@@ -1462,45 +1410,35 @@ fn validate_openai_logprob_bytes(value: Option<&Value>) -> bool {
     })
 }
 
+fn valid_logprob(item: &serde_json::Map<String, Value>) -> bool {
+    is_string(item.get("token"))
+        && validate_openai_logprob_bytes(item.get("bytes"))
+        && item.get("logprob").is_some_and(Value::is_number)
+}
+
 fn validate_openai_logprobs(value: Option<&Value>) -> Result<(), ProviderTranscriptError> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(());
     };
-    if value.is_null() {
-        return Ok(());
-    }
-    let logprobs = value
-        .as_array()
-        .ok_or(ProviderTranscriptError::InvalidItem("output logprobs"))?;
+    let logprobs = value.as_array().ok_or(InvalidItem("output logprobs"))?;
     for logprob in logprobs {
-        let logprob = logprob
-            .as_object()
-            .ok_or(ProviderTranscriptError::InvalidItem("output logprob"))?;
+        let logprob = logprob.as_object().ok_or(InvalidItem("output logprob"))?;
         reject_unknown_fields(
             logprob,
             &["token", "bytes", "logprob", "top_logprobs"],
             "output logprob fields",
         )?;
         let top_logprobs = logprob
-            .get("top_logprobs")
-            .and_then(Value::as_array)
-            .ok_or(ProviderTranscriptError::InvalidItem("top logprobs"))?;
-        if !logprob.get("token").is_some_and(Value::is_string)
-            || !validate_openai_logprob_bytes(logprob.get("bytes"))
-            || !logprob.get("logprob").is_some_and(Value::is_number)
-        {
-            return Err(ProviderTranscriptError::InvalidItem("output logprob shape"));
+            .array_field("top_logprobs")
+            .ok_or(InvalidItem("top logprobs"))?;
+        if !valid_logprob(logprob) {
+            return Err(InvalidItem("output logprob shape"));
         }
         for top in top_logprobs {
-            let top = top
-                .as_object()
-                .ok_or(ProviderTranscriptError::InvalidItem("top logprob"))?;
+            let top = top.as_object().ok_or(InvalidItem("top logprob"))?;
             reject_unknown_fields(top, &["token", "bytes", "logprob"], "top logprob fields")?;
-            if !top.get("token").is_some_and(Value::is_string)
-                || !validate_openai_logprob_bytes(top.get("bytes"))
-                || !top.get("logprob").is_some_and(Value::is_number)
-            {
-                return Err(ProviderTranscriptError::InvalidItem("top logprob shape"));
+            if !valid_logprob(top) {
+                return Err(InvalidItem("top logprob shape"));
             }
         }
     }
@@ -1508,14 +1446,12 @@ fn validate_openai_logprobs(value: Option<&Value>) -> Result<(), ProviderTranscr
 }
 
 fn validate_openai_message_content(value: &Value) -> Result<(), ProviderTranscriptError> {
-    let content = value
-        .as_array()
-        .ok_or(ProviderTranscriptError::InvalidItem("message content"))?;
+    let content = value.as_array().ok_or(InvalidItem("message content"))?;
     for part in content {
         let part = part
             .as_object()
-            .ok_or(ProviderTranscriptError::InvalidItem("message content part"))?;
-        match part.get("type").and_then(Value::as_str) {
+            .ok_or(InvalidItem("message content part"))?;
+        match part.str_field("type") {
             Some("output_text") => {
                 reject_unknown_fields(
                     part,
@@ -1523,11 +1459,10 @@ fn validate_openai_message_content(value: &Value) -> Result<(), ProviderTranscri
                     "output text fields",
                 )?;
                 let annotations = part
-                    .get("annotations")
-                    .and_then(Value::as_array)
-                    .ok_or(ProviderTranscriptError::InvalidItem("output annotations"))?;
+                    .array_field("annotations")
+                    .ok_or(InvalidItem("output annotations"))?;
                 if !part.get("text").is_some_and(Value::is_string) {
-                    return Err(ProviderTranscriptError::InvalidItem("output text content"));
+                    return Err(InvalidItem("output text content"));
                 }
                 for annotation in annotations {
                     validate_openai_annotation(annotation)?;
@@ -1537,14 +1472,10 @@ fn validate_openai_message_content(value: &Value) -> Result<(), ProviderTranscri
             Some("refusal") => {
                 reject_unknown_fields(part, &["type", "refusal"], "refusal fields")?;
                 if !part.get("refusal").is_some_and(Value::is_string) {
-                    return Err(ProviderTranscriptError::InvalidItem("refusal content"));
+                    return Err(InvalidItem("refusal content"));
                 }
             }
-            _ => {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "unsupported message content",
-                ))
-            }
+            _ => return Err(InvalidItem("unsupported message content")),
         }
     }
     Ok(())
@@ -1557,7 +1488,7 @@ fn validate_openai_reasoning_parts(
 ) -> Result<(), ProviderTranscriptError> {
     let Some(value) = value else {
         return if required {
-            Err(ProviderTranscriptError::InvalidItem("reasoning parts"))
+            Err(InvalidItem("reasoning parts"))
         } else {
             Ok(())
         };
@@ -1565,45 +1496,32 @@ fn validate_openai_reasoning_parts(
     if value.is_null() && !required {
         return Ok(());
     }
-    let parts = value
-        .as_array()
-        .ok_or(ProviderTranscriptError::InvalidItem("reasoning parts"))?;
+    let parts = value.as_array().ok_or(InvalidItem("reasoning parts"))?;
     for part in parts {
-        let part = part
-            .as_object()
-            .ok_or(ProviderTranscriptError::InvalidItem("reasoning part"))?;
+        let part = part.as_object().ok_or(InvalidItem("reasoning part"))?;
         reject_unknown_fields(part, &["type", "text"], "reasoning part fields")?;
-        if part.get("type").and_then(Value::as_str) != Some(kind)
-            || !part.get("text").is_some_and(Value::is_string)
-        {
-            return Err(ProviderTranscriptError::InvalidItem("reasoning part shape"));
+        if part.str_field("type") != Some(kind) || !part.get("text").is_some_and(Value::is_string) {
+            return Err(InvalidItem("reasoning part shape"));
         }
     }
     Ok(())
 }
 
 fn validate_openai_caller(value: Option<&Value>) -> Result<(), ProviderTranscriptError> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(());
     };
-    if value.is_null() {
-        return Ok(());
-    }
-    let caller = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("function caller"))?;
-    match caller.get("type").and_then(Value::as_str) {
+    let caller = value.as_object().ok_or(InvalidItem("function caller"))?;
+    match caller.str_field("type") {
         Some("direct") => reject_unknown_fields(caller, &["type"], "direct caller fields"),
         Some("program") => {
             reject_unknown_fields(caller, &["type", "caller_id"], "program caller fields")?;
             if !is_nonempty_string(caller.get("caller_id")) {
-                return Err(ProviderTranscriptError::InvalidItem("program caller id"));
+                return Err(InvalidItem("program caller id"));
             }
             Ok(())
         }
-        _ => Err(ProviderTranscriptError::InvalidItem(
-            "unsupported function caller",
-        )),
+        _ => Err(InvalidItem("unsupported function caller")),
     }
 }
 
@@ -1611,62 +1529,47 @@ fn validate_openai_item(
     item_type: &str,
     origin: ProviderTranscriptOrigin,
     author: ProviderTranscriptAuthor,
-    payload: &Value,
+    object: &serde_json::Map<String, Value>,
 ) -> Result<ProviderTranscriptItemKind, ProviderTranscriptError> {
-    let object = payload.as_object().expect("validated object");
-    let require_nonempty_string = |field: &'static str| {
-        object
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(ProviderTranscriptError::InvalidItem(field))
+    // These metadata keys belong only to provider output. Host input has its
+    // own smaller allowlist, even for a tool search with the same item type.
+    let provider_fields = |extra: &[&str], label| {
+        validate_field_names(object, label, |key| {
+            matches!(key, "type" | "id" | "agent" | "status") || extra.contains(&key)
+        })
     };
     let execution = || {
         object
-            .get("execution")
-            .and_then(Value::as_str)
+            .str_field("execution")
             .filter(|value| matches!(*value, "server" | "client"))
-            .ok_or(ProviderTranscriptError::InvalidItem("execution"))
+            .ok_or(InvalidItem("execution"))
     };
 
     match item_type {
         "message" if origin == ProviderTranscriptOrigin::Provider => {
-            reject_unknown_fields(
-                object,
-                &["type", "id", "content", "role", "status", "agent", "phase"],
-                "provider message fields",
-            )?;
+            provider_fields(&["content", "role", "phase"], "provider message fields")?;
             if author != ProviderTranscriptAuthor::Model
                 || !is_nonempty_string(object.get("id"))
-                || object.get("role").and_then(Value::as_str) != Some("assistant")
+                || object.str_field("role") != Some("assistant")
                 || !is_openai_item_status(object.get("status"))
                 || object.get("phase").is_some_and(|phase| {
                     !phase.is_null()
                         && !matches!(phase.as_str(), Some("commentary" | "final_answer"))
                 })
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "provider message shape",
-                ));
+                return Err(InvalidItem("provider message shape"));
             }
             validate_openai_agent(object.get("agent"))?;
-            validate_openai_message_content(object.get("content").ok_or(
-                ProviderTranscriptError::InvalidItem("provider message content"),
-            )?)?;
+            validate_openai_message_content(
+                object
+                    .get("content")
+                    .ok_or(InvalidItem("provider message content"))?,
+            )?;
             Ok(ProviderTranscriptItemKind::OpenAiMessage)
         }
         "reasoning" if origin == ProviderTranscriptOrigin::Provider => {
-            reject_unknown_fields(
-                object,
-                &[
-                    "type",
-                    "id",
-                    "summary",
-                    "agent",
-                    "content",
-                    "encrypted_content",
-                    "status",
-                ],
+            provider_fields(
+                &["summary", "content", "encrypted_content"],
                 "reasoning fields",
             )?;
             if author != ProviderTranscriptAuthor::Model
@@ -1676,7 +1579,7 @@ fn validate_openai_item(
                     .is_none_or(|content| content.is_null() || content.is_string())
                 || !is_optional_nullable_item_status(object.get("status"))
             {
-                return Err(ProviderTranscriptError::InvalidItem("reasoning shape"));
+                return Err(InvalidItem("reasoning shape"));
             }
             validate_openai_agent(object.get("agent"))?;
             validate_openai_reasoning_parts(object.get("summary"), "summary_text", true)?;
@@ -1684,74 +1587,56 @@ fn validate_openai_item(
             Ok(ProviderTranscriptItemKind::OpenAiReasoning)
         }
         "function_call" if origin == ProviderTranscriptOrigin::Provider => {
-            reject_unknown_fields(
-                object,
+            provider_fields(
                 &[
-                    "type",
-                    "id",
                     "arguments",
                     "call_id",
                     "name",
-                    "agent",
                     "caller",
                     "namespace",
-                    "status",
                     "created_by",
                 ],
                 "function call fields",
             )?;
-            require_nonempty_string("name")?;
-            require_nonempty_string("call_id")?;
-            let arguments = object.get("arguments").and_then(Value::as_str);
+            require_nonempty_string(object, "name")?;
+            require_nonempty_string(object, "call_id")?;
+            let arguments = object.str_field("arguments");
             if author != ProviderTranscriptAuthor::Model
                 || !is_optional_nullable_nonempty_string(object.get("id"))
                 || !is_optional_nullable_nonempty_string(object.get("namespace"))
                 || !is_optional_nullable_item_status(object.get("status"))
                 || !is_optional_nullable_nonempty_string(object.get("created_by"))
-                || arguments.is_none()
                 || !arguments.is_some_and(|arguments| {
                     serde_json::from_str::<Value>(arguments)
                         .ok()
                         .is_some_and(|value| value.is_object())
                 })
             {
-                return Err(ProviderTranscriptError::InvalidItem("function call shape"));
+                return Err(InvalidItem("function call shape"));
             }
             validate_openai_agent(object.get("agent"))?;
             validate_openai_caller(object.get("caller"))?;
             Ok(ProviderTranscriptItemKind::OpenAiFunctionCall)
         }
         "tool_search_call" if origin == ProviderTranscriptOrigin::Provider => {
-            reject_unknown_fields(
-                object,
-                &[
-                    "type",
-                    "id",
-                    "arguments",
-                    "call_id",
-                    "execution",
-                    "status",
-                    "agent",
-                    "created_by",
-                ],
+            provider_fields(
+                &["arguments", "call_id", "execution", "created_by"],
                 "tool search call fields",
             )?;
             let execution = execution()?;
-            require_nonempty_string("id")?;
+            require_nonempty_string(object, "id")?;
             let call_id_valid = if execution == "client" {
                 is_nonempty_string(object.get("call_id"))
             } else {
                 is_optional_nullable_nonempty_string(object.get("call_id"))
             };
             if author != ProviderTranscriptAuthor::Model
-                || object.get("status").and_then(Value::as_str) != Some("completed")
+                || object.str_field("status") != Some("completed")
                 || !object.get("arguments").is_some_and(Value::is_object)
                 || !call_id_valid
                 || !is_optional_nullable_nonempty_string(object.get("created_by"))
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "tool search call shape",
-                ));
+                return Err(InvalidItem("tool search call shape"));
             }
             validate_openai_agent(object.get("agent"))?;
             Ok(ProviderTranscriptItemKind::OpenAiToolSearchCall)
@@ -1759,35 +1644,21 @@ fn validate_openai_item(
         "tool_search_output" => {
             let execution = execution()?;
             if author != ProviderTranscriptAuthor::ToolResult
-                || object.get("status").and_then(Value::as_str) != Some("completed")
+                || object.str_field("status") != Some("completed")
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "tool search output shape",
-                ));
+                return Err(InvalidItem("tool search output shape"));
             }
             match (execution, origin) {
                 ("server", ProviderTranscriptOrigin::Provider) => {
-                    reject_unknown_fields(
-                        object,
-                        &[
-                            "type",
-                            "id",
-                            "call_id",
-                            "execution",
-                            "status",
-                            "tools",
-                            "agent",
-                            "created_by",
-                        ],
+                    provider_fields(
+                        &["call_id", "execution", "tools", "created_by"],
                         "server tool search output fields",
                     )?;
-                    require_nonempty_string("id")?;
+                    require_nonempty_string(object, "id")?;
                     if !is_optional_nullable_nonempty_string(object.get("call_id"))
                         || !is_optional_nullable_nonempty_string(object.get("created_by"))
                     {
-                        return Err(ProviderTranscriptError::InvalidItem(
-                            "tool search output metadata",
-                        ));
+                        return Err(InvalidItem("tool search output metadata"));
                     }
                     validate_openai_agent(object.get("agent"))?;
                     validate_openai_tool_definitions(
@@ -1801,17 +1672,13 @@ fn validate_openai_item(
                         &["type", "call_id", "execution", "status", "tools"],
                         "client tool search output fields",
                     )?;
-                    require_nonempty_string("call_id")?;
+                    require_nonempty_string(object, "call_id")?;
                     validate_openai_tool_definitions(
                         object.get("tools"),
                         OpenAiFunctionDefinitionMode::HostInput,
                     )?;
                 }
-                _ => {
-                    return Err(ProviderTranscriptError::InvalidItem(
-                        "tool search output origin",
-                    ))
-                }
+                _ => return Err(InvalidItem("tool search output origin")),
             }
             Ok(ProviderTranscriptItemKind::OpenAiToolSearchOutput)
         }
@@ -1822,11 +1689,9 @@ fn validate_openai_item(
                 "additional tools fields",
             )?;
             if author != ProviderTranscriptAuthor::Host
-                || object.get("role").and_then(Value::as_str) != Some("developer")
+                || object.str_field("role") != Some("developer")
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "additional tools shape",
-                ));
+                return Err(InvalidItem("additional tools shape"));
             }
             validate_openai_tool_definitions(
                 object.get("tools"),
@@ -1842,23 +1707,17 @@ fn validate_anthropic_caller(value: Option<&Value>) -> Result<(), ProviderTransc
     let Some(value) = value else {
         return Ok(());
     };
-    let caller = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("Anthropic caller"))?;
-    match caller.get("type").and_then(Value::as_str) {
+    let caller = value.as_object().ok_or(InvalidItem("Anthropic caller"))?;
+    match caller.str_field("type") {
         Some("direct") => reject_unknown_fields(caller, &["type"], "direct caller fields"),
         Some("code_execution_20250825" | "code_execution_20260120" | "code_execution_20260521") => {
             reject_unknown_fields(caller, &["type", "tool_id"], "server caller fields")?;
             if !is_nonempty_string(caller.get("tool_id")) {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "server caller tool id",
-                ));
+                return Err(InvalidItem("server caller tool id"));
             }
             Ok(())
         }
-        _ => Err(ProviderTranscriptError::InvalidItem(
-            "unsupported Anthropic caller",
-        )),
+        _ => Err(InvalidItem("unsupported Anthropic caller")),
     }
 }
 
@@ -1867,145 +1726,37 @@ fn is_string_or_null(value: Option<&Value>) -> bool {
 }
 
 fn validate_anthropic_text_citation(value: &Value) -> Result<(), ProviderTranscriptError> {
-    let citation = value
-        .as_object()
-        .ok_or(ProviderTranscriptError::InvalidItem("text citation"))?;
-    let string = |field| citation.get(field).is_some_and(Value::is_string);
-    let index = |field| citation.get(field).and_then(Value::as_u64).is_some();
-    match citation.get("type").and_then(Value::as_str) {
-        Some("char_location") => {
-            reject_unknown_fields(
-                citation,
-                &[
-                    "type",
-                    "cited_text",
-                    "document_index",
-                    "document_title",
-                    "start_char_index",
-                    "end_char_index",
-                    "file_id",
-                ],
-                "char citation fields",
-            )?;
-            if !string("cited_text")
-                || !index("document_index")
-                || !is_string_or_null(citation.get("document_title"))
-                || !index("start_char_index")
-                || !index("end_char_index")
-                || !is_string_or_null(citation.get("file_id"))
-            {
-                return Err(ProviderTranscriptError::InvalidItem("char citation shape"));
-            }
-        }
-        Some("page_location") => {
-            reject_unknown_fields(
-                citation,
-                &[
-                    "type",
-                    "cited_text",
-                    "document_index",
-                    "document_title",
-                    "start_page_number",
-                    "end_page_number",
-                    "file_id",
-                ],
-                "page citation fields",
-            )?;
-            if !string("cited_text")
-                || !index("document_index")
-                || !is_string_or_null(citation.get("document_title"))
-                || !index("start_page_number")
-                || !index("end_page_number")
-                || !is_string_or_null(citation.get("file_id"))
-            {
-                return Err(ProviderTranscriptError::InvalidItem("page citation shape"));
-            }
-        }
-        Some("content_block_location") => {
-            reject_unknown_fields(
-                citation,
-                &[
-                    "type",
-                    "cited_text",
-                    "document_index",
-                    "document_title",
-                    "start_block_index",
-                    "end_block_index",
-                    "file_id",
-                ],
-                "content citation fields",
-            )?;
-            if !string("cited_text")
-                || !index("document_index")
-                || !is_string_or_null(citation.get("document_title"))
-                || !index("start_block_index")
-                || !index("end_block_index")
-                || !is_string_or_null(citation.get("file_id"))
-            {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "content citation shape",
-                ));
-            }
-        }
-        Some("web_search_result_location") => {
-            reject_unknown_fields(
-                citation,
-                &["type", "cited_text", "encrypted_index", "title", "url"],
-                "web citation fields",
-            )?;
-            if !string("cited_text")
-                || !string("encrypted_index")
-                || !is_string_or_null(citation.get("title"))
-                || !string("url")
-            {
-                return Err(ProviderTranscriptError::InvalidItem("web citation shape"));
-            }
-        }
-        Some("search_result_location") => {
-            reject_unknown_fields(
-                citation,
-                &[
-                    "type",
-                    "cited_text",
-                    "start_block_index",
-                    "end_block_index",
-                    "search_result_index",
-                    "source",
-                    "title",
-                ],
-                "search citation fields",
-            )?;
-            if !string("cited_text")
-                || !index("start_block_index")
-                || !index("end_block_index")
-                || !index("search_result_index")
-                || !string("source")
-                || !is_string_or_null(citation.get("title"))
-            {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "search citation shape",
-                ));
-            }
-        }
-        _ => {
-            return Err(ProviderTranscriptError::InvalidItem(
-                "unsupported text citation",
-            ))
-        }
+    let citation = value.as_object().ok_or(InvalidItem("text citation"))?;
+    match citation.str_field("type") {
+        Some("char_location") => citation!(citation, "char citation",
+            "cited_text": is_string, "document_index": is_index, "document_title": is_string_or_null,
+            "start_char_index": is_index, "end_char_index": is_index, "file_id": is_string_or_null,
+        ),
+        Some("page_location") => citation!(citation, "page citation",
+            "cited_text": is_string, "document_index": is_index, "document_title": is_string_or_null,
+            "start_page_number": is_index, "end_page_number": is_index, "file_id": is_string_or_null,
+        ),
+        Some("content_block_location") => citation!(citation, "content citation",
+            "cited_text": is_string, "document_index": is_index, "document_title": is_string_or_null,
+            "start_block_index": is_index, "end_block_index": is_index, "file_id": is_string_or_null,
+        ),
+        Some("web_search_result_location") => citation!(citation, "web citation",
+            "cited_text": is_string, "encrypted_index": is_string,
+            "title": is_string_or_null, "url": is_string,
+        ),
+        Some("search_result_location") => citation!(citation, "search citation",
+            "cited_text": is_string, "start_block_index": is_index, "end_block_index": is_index,
+            "search_result_index": is_index, "source": is_string, "title": is_string_or_null,
+        ),
+        _ => Err(InvalidItem("unsupported text citation")),
     }
-    Ok(())
 }
 
 fn validate_anthropic_text_citations(value: Option<&Value>) -> Result<(), ProviderTranscriptError> {
-    let Some(value) = value else {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(());
     };
-    if value.is_null() {
-        return Ok(());
-    }
-    let citations = value
-        .as_array()
-        .ok_or(ProviderTranscriptError::InvalidItem("text citations"))?;
+    let citations = value.as_array().ok_or(InvalidItem("text citations"))?;
     for citation in citations {
         validate_anthropic_text_citation(citation)?;
     }
@@ -2018,39 +1769,29 @@ fn validate_anthropic_tool_search_input(
 ) -> Result<(), ProviderTranscriptError> {
     let input = value
         .and_then(Value::as_object)
-        .ok_or(ProviderTranscriptError::InvalidItem(
-            "tool-search server input",
-        ))?;
+        .ok_or(InvalidItem("tool-search server input"))?;
     let (query_field, maximum_chars) = match name {
         "tool_search_tool_regex" => ("pattern", 200usize),
         "tool_search_tool_bm25" => ("query", 500usize),
-        _ => {
-            return Err(ProviderTranscriptError::InvalidItem(
-                "tool-search server name",
-            ))
-        }
+        _ => return Err(InvalidItem("tool-search server name")),
     };
     reject_unknown_fields(
         input,
         &[query_field, "limit"],
         "tool-search server input fields",
     )?;
-    let query = input.get(query_field).and_then(Value::as_str).ok_or(
-        ProviderTranscriptError::InvalidItem("tool-search server query"),
-    )?;
+    let query = input
+        .str_field(query_field)
+        .ok_or(InvalidItem("tool-search server query"))?;
     if query.chars().count() > maximum_chars {
-        return Err(ProviderTranscriptError::InvalidItem(
-            "tool-search server query length",
-        ));
+        return Err(InvalidItem("tool-search server query length"));
     }
     if input.get("limit").is_some_and(|limit| {
         !limit
             .as_u64()
             .is_some_and(|limit| (1..=10_000).contains(&limit))
     }) {
-        return Err(ProviderTranscriptError::InvalidItem(
-            "tool-search server result limit",
-        ));
+        return Err(InvalidItem("tool-search server result limit"));
     }
     Ok(())
 }
@@ -2059,23 +1800,13 @@ fn validate_anthropic_item(
     item_type: &str,
     origin: ProviderTranscriptOrigin,
     author: ProviderTranscriptAuthor,
-    payload: &Value,
+    object: &serde_json::Map<String, Value>,
 ) -> Result<ProviderTranscriptItemKind, ProviderTranscriptError> {
-    let object = payload.as_object().expect("validated object");
-    let nonempty = |field: &'static str| {
-        object
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(ProviderTranscriptError::InvalidItem(field))
-    };
     match item_type {
         "text" if origin == ProviderTranscriptOrigin::Provider => {
             reject_unknown_fields(object, &["type", "text", "citations"], "text block fields")?;
-            if author != ProviderTranscriptAuthor::Model
-                || !object.get("text").is_some_and(Value::is_string)
-            {
-                return Err(ProviderTranscriptError::InvalidItem("text block"));
+            if author != ProviderTranscriptAuthor::Model || !is_string(object.get("text")) {
+                return Err(InvalidItem("text block"));
             }
             validate_anthropic_text_citations(object.get("citations"))?;
             Ok(ProviderTranscriptItemKind::AnthropicText)
@@ -2087,24 +1818,17 @@ fn validate_anthropic_item(
                 "thinking block fields",
             )?;
             if author != ProviderTranscriptAuthor::Model
-                || !object.get("thinking").is_some_and(Value::is_string)
-                || !object
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .is_some_and(|signature| !signature.trim().is_empty())
+                || !is_string(object.get("thinking"))
+                || !is_nonempty_string(object.get("signature"))
             {
-                return Err(ProviderTranscriptError::InvalidItem("thinking block"));
+                return Err(InvalidItem("thinking block"));
             }
             Ok(ProviderTranscriptItemKind::AnthropicThinking)
         }
         "redacted_thinking" if origin == ProviderTranscriptOrigin::Provider => {
             reject_unknown_fields(object, &["type", "data"], "redacted thinking fields")?;
-            if author != ProviderTranscriptAuthor::Model
-                || !object.get("data").is_some_and(Value::is_string)
-            {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "redacted thinking block",
-                ));
+            if author != ProviderTranscriptAuthor::Model || !is_string(object.get("data")) {
+                return Err(InvalidItem("redacted thinking block"));
             }
             Ok(ProviderTranscriptItemKind::AnthropicRedactedThinking)
         }
@@ -2114,14 +1838,12 @@ fn validate_anthropic_item(
                 &["type", "id", "name", "input", "caller"],
                 "server tool use fields",
             )?;
-            nonempty("id")?;
-            let name = nonempty("name")?;
+            require_nonempty_string(object, "id")?;
+            let name = require_nonempty_string(object, "name")?;
             if author != ProviderTranscriptAuthor::Model
                 || !matches!(name, "tool_search_tool_regex" | "tool_search_tool_bm25")
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "tool-search server_tool_use block",
-                ));
+                return Err(InvalidItem("tool-search server_tool_use block"));
             }
             validate_anthropic_tool_search_input(name, object.get("input"))?;
             validate_anthropic_caller(object.get("caller"))?;
@@ -2133,11 +1855,9 @@ fn validate_anthropic_item(
                 &["type", "tool_use_id", "content"],
                 "tool search result fields",
             )?;
-            nonempty("tool_use_id")?;
+            require_nonempty_string(object, "tool_use_id")?;
             if author != ProviderTranscriptAuthor::ToolResult {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "tool search result author",
-                ));
+                return Err(InvalidItem("tool search result author"));
             }
             validate_anthropic_search_result_content(object.get("content"))?;
             Ok(ProviderTranscriptItemKind::AnthropicToolSearchToolResult)
@@ -2148,16 +1868,13 @@ fn validate_anthropic_item(
                 &["type", "id", "name", "input", "caller", "toolset_name"],
                 "tool use fields",
             )?;
-            nonempty("id")?;
-            nonempty("name")?;
+            require_nonempty_string(object, "id")?;
+            require_nonempty_string(object, "name")?;
             if author != ProviderTranscriptAuthor::Model
                 || !object.get("input").is_some_and(Value::is_object)
-                || object.get("toolset_name").is_some_and(|toolset| {
-                    !(toolset.is_null()
-                        || toolset.as_str().is_some_and(|name| !name.trim().is_empty()))
-                })
+                || !is_optional_nullable_nonempty_string(object.get("toolset_name"))
             {
-                return Err(ProviderTranscriptError::InvalidItem("tool_use block"));
+                return Err(InvalidItem("tool_use block"));
             }
             validate_anthropic_caller(object.get("caller"))?;
             Ok(ProviderTranscriptItemKind::AnthropicToolUse)
@@ -2168,31 +1885,17 @@ fn validate_anthropic_item(
                 &["type", "tool_use_id", "content", "is_error"],
                 "custom tool result fields",
             )?;
-            nonempty("tool_use_id")?;
-            let Some(content) = object.get("content").and_then(Value::as_array) else {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "custom tool search result content",
-                ));
+            require_nonempty_string(object, "tool_use_id")?;
+            let Some(content) = object.array_field("content") else {
+                return Err(InvalidItem("custom tool search result content"));
             };
             if author != ProviderTranscriptAuthor::ToolResult
                 || object
                     .get("is_error")
                     .is_some_and(|is_error| is_error.as_bool().is_none_or(|is_error| is_error))
-                || content.iter().any(|reference| {
-                    let Some(reference) = reference.as_object() else {
-                        return true;
-                    };
-                    reference.len() != 2
-                        || reference.get("type").and_then(Value::as_str) != Some("tool_reference")
-                        || !reference
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| !name.trim().is_empty())
-                })
+                || !content.iter().all(is_anthropic_tool_reference)
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "custom tool references",
-                ));
+                return Err(InvalidItem("custom tool references"));
             }
             Ok(ProviderTranscriptItemKind::AnthropicToolResult)
         }
@@ -2200,36 +1903,32 @@ fn validate_anthropic_item(
     }
 }
 
+fn is_anthropic_tool_reference(value: &Value) -> bool {
+    value.as_object().is_some_and(|item| {
+        item.len() == 2
+            && item.str_field("type") == Some("tool_reference")
+            && is_nonempty_string(item.get("tool_name"))
+    })
+}
+
 fn validate_anthropic_search_result_content(
     content: Option<&Value>,
 ) -> Result<(), ProviderTranscriptError> {
     let Some(content) = content.and_then(Value::as_object) else {
-        return Err(ProviderTranscriptError::InvalidItem(
-            "tool search result content",
-        ));
+        return Err(InvalidItem("tool search result content"));
     };
-    match content.get("type").and_then(Value::as_str) {
+    match content.str_field("type") {
         Some("tool_search_tool_search_result") => {
             reject_unknown_fields(
                 content,
                 &["type", "tool_references"],
                 "tool reference result fields",
             )?;
-            let Some(references) = content.get("tool_references").and_then(Value::as_array) else {
-                return Err(ProviderTranscriptError::InvalidItem("tool references"));
+            let Some(references) = content.array_field("tool_references") else {
+                return Err(InvalidItem("tool references"));
             };
-            if references.iter().any(|reference| {
-                let Some(reference) = reference.as_object() else {
-                    return true;
-                };
-                reference.len() != 2
-                    || reference.get("type").and_then(Value::as_str) != Some("tool_reference")
-                    || !reference
-                        .get("tool_name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| !name.trim().is_empty())
-            }) {
-                return Err(ProviderTranscriptError::InvalidItem("tool reference"));
+            if !references.iter().all(is_anthropic_tool_reference) {
+                return Err(InvalidItem("tool reference"));
             }
             Ok(())
         }
@@ -2240,7 +1939,7 @@ fn validate_anthropic_search_result_content(
                 "tool search error fields",
             )?;
             if !matches!(
-                content.get("error_code").and_then(Value::as_str),
+                content.str_field("error_code"),
                 Some(
                     "invalid_tool_input"
                         | "unavailable"
@@ -2249,15 +1948,11 @@ fn validate_anthropic_search_result_content(
                 )
             ) || !is_string_or_null(content.get("error_message"))
             {
-                return Err(ProviderTranscriptError::InvalidItem(
-                    "tool search error shape",
-                ));
+                return Err(InvalidItem("tool search error shape"));
             }
             Ok(())
         }
-        _ => Err(ProviderTranscriptError::InvalidItem(
-            "tool search result content type",
-        )),
+        _ => Err(InvalidItem("tool search result content type")),
     }
 }
 
@@ -2306,23 +2001,15 @@ fn validate_group_order(
             let mut loaded_at = HashMap::<String, usize>::new();
             let mut function_calls = Vec::<(usize, &str)>::new();
             for (index, item) in items.iter().enumerate() {
-                if let Some(id) = item.payload.get("id").and_then(Value::as_str) {
+                if let Some(id) = item.payload.str_field("id") {
                     if !seen_item_ids.insert(id) {
                         return Err(ProviderTranscriptError::InvalidGroupOrder);
                     }
                 }
                 match item.kind {
                     ProviderTranscriptItemKind::OpenAiToolSearchCall => {
-                        let execution = item
-                            .payload
-                            .get("execution")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let call_id = item
-                            .payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let execution = item.payload.str_field("execution").unwrap_or_default();
+                        let call_id = item.payload.str_field("call_id").unwrap_or_default();
                         if call_id.is_empty() {
                             if execution == "server" {
                                 pending_unkeyed_provider_calls =
@@ -2343,16 +2030,8 @@ fn validate_group_order(
                         has_client_search_call |= execution == "client";
                     }
                     ProviderTranscriptItemKind::OpenAiToolSearchOutput => {
-                        let execution = item
-                            .payload
-                            .get("execution")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let call_id = item
-                            .payload
-                            .get("call_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let execution = item.payload.str_field("execution").unwrap_or_default();
+                        let call_id = item.payload.str_field("call_id").unwrap_or_default();
                         if !call_id.is_empty() && !seen_search_outputs.insert((execution, call_id))
                         {
                             return Err(ProviderTranscriptError::InvalidGroupOrder);
@@ -2389,11 +2068,7 @@ fn validate_group_order(
                         }
                     }
                     ProviderTranscriptItemKind::OpenAiFunctionCall => {
-                        let name = item
-                            .payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let name = item.payload.str_field("name").unwrap_or_default();
                         function_calls.push((index, name));
                     }
                     _ => {}
@@ -2440,7 +2115,7 @@ fn validate_group_order(
                         }
                     }
                     ProviderTranscriptItemKind::AnthropicServerToolUse => {
-                        if let Some(id) = item.payload.get("id").and_then(Value::as_str) {
+                        if let Some(id) = item.payload.str_field("id") {
                             if !server_ids.insert(id.to_string())
                                 || !all_tool_use_ids.insert(id.to_string())
                             {
@@ -2449,11 +2124,7 @@ fn validate_group_order(
                         }
                     }
                     ProviderTranscriptItemKind::AnthropicToolSearchToolResult => {
-                        let tool_use_id = item
-                            .payload
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let tool_use_id = item.payload.str_field("tool_use_id").unwrap_or_default();
                         if !server_ids.contains(tool_use_id)
                             || !completed_server_ids.insert(tool_use_id.to_string())
                         {
@@ -2466,28 +2137,18 @@ fn validate_group_order(
                             .and_then(Value::as_array)
                         {
                             for reference in references {
-                                if let Some(name) =
-                                    reference.get("tool_name").and_then(Value::as_str)
-                                {
+                                if let Some(name) = reference.str_field("tool_name") {
                                     referenced_at.entry(name.to_string()).or_insert(index);
                                 }
                             }
                         }
                     }
                     ProviderTranscriptItemKind::AnthropicToolUse => {
-                        let id = item
-                            .payload
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let id = item.payload.str_field("id").unwrap_or_default();
                         if !all_tool_use_ids.insert(id.to_string()) {
                             return Err(ProviderTranscriptError::InvalidGroupOrder);
                         }
-                        let name = item
-                            .payload
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let name = item.payload.str_field("name").unwrap_or_default();
                         tool_uses.push((index, name));
                     }
                     _ => {}
@@ -2514,22 +2175,22 @@ fn validate_group_order(
 }
 
 fn openai_loaded_tool_names(payload: &Value) -> Vec<String> {
-    let Some(tools) = payload.get("tools").and_then(Value::as_array) else {
+    let Some(tools) = payload.array_field("tools") else {
         return Vec::new();
     };
     let mut names = Vec::new();
     for tool in tools {
-        match tool.get("type").and_then(Value::as_str) {
+        match tool.str_field("type") {
             Some("function") => {
-                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                if let Some(name) = tool.str_field("name") {
                     names.push(name.to_string());
                 }
             }
             Some("namespace") => {
-                let namespace = tool.get("name").and_then(Value::as_str).unwrap_or_default();
-                if let Some(functions) = tool.get("tools").and_then(Value::as_array) {
+                let namespace = tool.str_field("name").unwrap_or_default();
+                if let Some(functions) = tool.array_field("tools") {
                     for function in functions {
-                        if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        if let Some(name) = function.str_field("name") {
                             names.push(name.to_string());
                             names.push(format!("{namespace}.{name}"));
                         }
@@ -4189,6 +3850,21 @@ mod tests {
         session
             .append_provider_transcript_group(label, None, items)
             .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_keeps_a_group_present_on_only_one_side() {
+        let mut empty = Session::new("root", "model");
+        activate_openai(&mut empty);
+        let mut grouped = empty.clone();
+        add_retention_group(&mut grouped, "reply", openai_output_items());
+
+        for (mut live, durable) in [(empty.clone(), grouped.clone()), (grouped, empty)] {
+            crate::session::append_missing_runtime_messages(&mut live, &durable);
+            let groups = replayable_openai(&live);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].anchor_message_id(), "reply");
+        }
     }
 
     #[test]

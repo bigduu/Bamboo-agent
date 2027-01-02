@@ -65,9 +65,7 @@ impl SessionStoreV2 {
             owner.created_at,
             &owner.fence,
         )?;
-        session
-            .metadata
-            .insert(NATIVE_CHILD_PLACEMENT_KEY.into(), binding);
+        session.set_raw_metadata(NATIVE_CHILD_PLACEMENT_KEY, binding);
         Ok(())
     }
 
@@ -86,29 +84,12 @@ impl SessionStoreV2 {
         {
             supported::selector(root_id)?;
             supported::selector(subtree_id)?;
-            // Same lock order as writers. The exclusive Task gate excludes
-            // Session/actor commits; lifecycle read excludes deletion/rebirth.
-            // These acquisition methods do not load or recover any journal.
-            let lifecycle = self
-                .lock_session_lifecycle_shared()
-                .await
-                .map_err(|_| Error::StorageUnavailable)?;
-            let transactions = self
-                .lock_runtime_task_transaction_exclusive()
-                .await
-                .map_err(|_| Error::StorageUnavailable)?;
-            let home = self.bamboo_home_dir.clone();
-            let root = root_id.to_owned();
             let subtree = subtree_id.to_owned();
-            let native_runtime = v2.then_some(self.native_child_placement_runtime);
-            tokio::task::spawn_blocking(move || {
-                // A cancelled HTTP future cannot release these guards while
-                // spawn_blocking is still reading durable authority.
-                let _guards = (lifecycle, transactions);
-                supported::read_snapshot(&home, &principal, &root, &subtree, limits, native_runtime)
+            let runtime = v2.then_some(self.native_child_placement_runtime);
+            supported::read_tree(self, root_id, limits, move |home, root, dir, budget| {
+                supported::read_snapshot(home, root, dir, budget, &principal, &subtree, runtime)
             })
             .await
-            .map_err(|_| Error::StorageUnavailable)?
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -125,7 +106,7 @@ fn native_child_placement_binding(
 ) -> serde_json::Result<String> {
     // Keep the runtime identity and private Actor fence out of Session metadata.
     let encoded = serde_json::to_vec(&(runtime, child_birth, fence))?;
-    Ok(format!("{:x}", Sha256::digest(encoded)))
+    Ok(bamboo_domain::sha256_hex(&encoded))
 }
 
 impl SessionStoreV2 {
@@ -136,22 +117,8 @@ impl SessionStoreV2 {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             supported::selector(root_id)?;
-            let lifecycle = self
-                .lock_session_lifecycle_shared()
-                .await
-                .map_err(|_| Error::StorageUnavailable)?;
-            let transactions = self
-                .lock_runtime_task_transaction_exclusive()
-                .await
-                .map_err(|_| Error::StorageUnavailable)?;
-            let home = self.bamboo_home_dir.clone();
-            let root = root_id.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let _guards = (lifecycle, transactions);
-                supported::read_cursor(&home, &root)
-            })
-            .await
-            .map_err(|_| Error::StorageUnavailable)?
+            let limits = ActorSnapshotLimits::default();
+            supported::read_tree(self, root_id, limits, supported::read_cursor).await
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -164,6 +131,7 @@ impl SessionStoreV2 {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod supported {
     use super::super::{
+        actor_directory::InitializedMarker,
         actor_snapshot_reader::{Directory, ReadBudget, SourceRead},
         root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE,
         session_version_migration::{is_published_migration_journal, MIGRATION_DIR},
@@ -180,8 +148,7 @@ mod supported {
         PublicActorSnapshotNode, PublicActorSnapshotNodeV2, PublicLocalTaskObservation,
         PublicLocalTaskReason, PublicLocalTaskState, RootModeOperationReceipt,
         SessionAuthorityIdentity, SessionKind, SupervisorManagementState,
-        ACTOR_DIRECTORY_SCHEMA_VERSION, ACTOR_SNAPSHOT_SCHEMA_VERSION,
-        ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
+        ACTOR_SNAPSHOT_SCHEMA_VERSION, ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
     };
     use serde::{de::DeserializeOwned, Deserialize};
     use std::collections::{BTreeMap, HashSet};
@@ -223,40 +190,83 @@ mod supported {
             }))
     }
 
-    pub(super) fn read_cursor(home: &Path, root: &str) -> Result<Option<(String, u64)>, Error> {
-        let home = Directory::open_absolute(home)?;
-        let mut budget = ReadBudget::new(ActorSnapshotLimits::default());
-        for name in [
-            RUNTIME_TASK_TRANSACTION_DIR,
-            SESSION_COPY_TRANSACTION_DIR,
-            MIGRATION_DIR,
-        ] {
-            if let Some(dir) = home.child(OsStr::new(name))? {
-                if dir.entries(&mut budget)?.iter().any(|entry| {
-                    name != MIGRATION_DIR || is_published_migration_journal(Path::new(entry))
-                }) {
-                    return Err(Error::PendingTransaction);
+    pub(super) async fn read_tree<T: Send + 'static>(
+        store: &SessionStoreV2,
+        root_id: &str,
+        limits: ActorSnapshotLimits,
+        read: impl FnOnce(&Directory, &str, Directory, ReadBudget) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        // Same lock order as writers. The exclusive Task gate excludes
+        // Session/actor commits; lifecycle read excludes deletion/rebirth.
+        // These acquisition methods do not load or recover any journal.
+        let lifecycle = store
+            .lock_session_lifecycle_shared()
+            .await
+            .map_err(|_| Error::StorageUnavailable)?;
+        let transactions = store
+            .lock_runtime_task_transaction_exclusive()
+            .await
+            .map_err(|_| Error::StorageUnavailable)?;
+        let home = store.bamboo_home_dir.clone();
+        let root = root_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Cancellation of the caller cannot release either guard during the read.
+            let _guards = (lifecycle, transactions);
+            let home = Directory::open_absolute(&home)?;
+            let mut budget = ReadBudget::new(limits);
+            for name in [
+                RUNTIME_TASK_TRANSACTION_DIR,
+                SESSION_COPY_TRANSACTION_DIR,
+                MIGRATION_DIR,
+            ] {
+                if let Some(dir) = home.child(OsStr::new(name))? {
+                    if dir.entries(&mut budget)?.iter().any(|entry| {
+                        name != MIGRATION_DIR || is_published_migration_journal(Path::new(entry))
+                    }) {
+                        return Err(Error::PendingTransaction);
+                    }
+                }
+            }
+            let sessions = home.child(OsStr::new("sessions"))?.ok_or(Error::NotFound)?;
+            let root_dir = sessions.child(OsStr::new(&root))?.ok_or(Error::NotFound)?;
+            read(&home, &root, root_dir, budget)
+        })
+        .await
+        .map_err(|_| Error::StorageUnavailable)?
+    }
+
+    fn check_revocation(
+        home: &Directory,
+        root: &str,
+        session: &Session,
+        budget: &mut ReadBudget,
+    ) -> Result<(), Error> {
+        if let Some(revocations) = home.child(OsStr::new(".root-revocations"))? {
+            if let Some(bytes) = revocations.read(&format!("{root}.json"), 4096, budget)? {
+                let evidence = decode::<Revocation>(&bytes)?;
+                if evidence.version != 1 || evidence.session_id != root {
+                    return Err(Error::InconsistentAuthority);
+                }
+                if session.created_at <= evidence.revoked_through {
+                    return Err(Error::NotFound);
                 }
             }
         }
-        let sessions = home.child(OsStr::new("sessions"))?.ok_or(Error::NotFound)?;
-        let root_dir = sessions.child(OsStr::new(root))?.ok_or(Error::NotFound)?;
+        Ok(())
+    }
+
+    pub(super) fn read_cursor(
+        home: &Directory,
+        root: &str,
+        root_dir: Directory,
+        mut budget: ReadBudget,
+    ) -> Result<Option<(String, u64)>, Error> {
         // This poll is Host-authorized after a diagnostic snapshot. A Root
         // runtime file limit cannot confer an execution capability or cursor
         // continuity: the independent Main/proof/revocation checks still apply.
         let source =
             read_source_with_runtime_policy(&root_dir, root, root, true, &mut budget, false, true)?;
-        if let Some(revocations) = home.child(OsStr::new(".root-revocations"))? {
-            if let Some(bytes) = revocations.read(&format!("{root}.json"), 4096, &mut budget)? {
-                let evidence = decode::<Revocation>(&bytes)?;
-                if evidence.version != 1 || evidence.session_id != root {
-                    return Err(Error::InconsistentAuthority);
-                }
-                if source.session.created_at <= evidence.revoked_through {
-                    return Err(Error::NotFound);
-                }
-            }
-        }
+        check_revocation(home, root, &source.session, &mut budget)?;
         cursor_for_root(&root_dir, &source.session, &mut budget)
     }
 
@@ -507,14 +517,6 @@ mod supported {
         })
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Marker {
-        schema_version: u32,
-        actor_id: String,
-        session_created_at: DateTime<Utc>,
-    }
-
     fn read_source(
         directory: &Directory,
         id: &str,
@@ -588,15 +590,8 @@ mod supported {
             return Err(Error::InconsistentAuthority);
         }
         if let Some(side) = &side {
-            if side.id != main.id
-                || side.created_at != main.created_at
-                || side.kind != main.kind
-                || side.parent_session_id != main.parent_session_id
-                || side.parent_created_at != main.parent_created_at
-                || side.root_session_id != main.root_session_id
-                || side.spawn_depth != main.spawn_depth
+            if !super::super::same_runtime_identity(&main, side)
                 || side.metadata_version < main.metadata_version
-                || side.authority_identity != main.authority_identity
                 || side.project_id_meta() != main.project_id_meta()
             {
                 return Err(Error::StaleAuthority);
@@ -612,7 +607,7 @@ mod supported {
             // independently, and explicitly makes NO runtime pair claim.
             let authority = match side.as_ref() {
                 Some(side) => {
-                    SessionStoreV2::validate_snapshot_root_pair(&main, side)
+                    SessionStoreV2::validate_root_tool_authority_pair(&main, side)
                         .map_err(|_| Error::StaleAuthority)?;
                     side
                 }
@@ -671,11 +666,9 @@ mod supported {
             (None, None) => None, // Historical/cold absence stays unknown: never ensure/create.
             (Some(row), Some(marker)) => {
                 let row = decode::<ActorDirectoryEntry>(&row)?;
-                let marker = decode::<Marker>(&marker)?;
+                let marker = decode::<InitializedMarker>(&marker)?;
                 row.validate().map_err(|_| Error::InconsistentAuthority)?;
-                if marker.schema_version != ACTOR_DIRECTORY_SCHEMA_VERSION
-                    || marker.actor_id != id
-                    || marker.session_created_at != session.created_at
+                if !marker.matches(id, session.created_at)
                     || !row.actor.matches_session(&session)
                     || row.actor.project_id != session.project_id_meta()
                     || row.actor.observed_metadata_version > session.metadata_version
@@ -771,34 +764,17 @@ mod supported {
     }
 
     pub(super) fn read_snapshot(
-        home: &Path,
-        principal: &ActorSnapshotPrincipal,
+        home: &Directory,
         root: &str,
+        root_dir: Directory,
+        mut budget: ReadBudget,
+        principal: &ActorSnapshotPrincipal,
         subtree: &str,
-        limits: ActorSnapshotLimits,
         native_runtime: Option<Uuid>,
     ) -> Result<Snapshot, Error> {
         let v2 = native_runtime.is_some();
         let host_owner = matches!(principal.authority(), ActorSnapshotAuthority::HostOwner);
-        let home = Directory::open_absolute(home)?;
-        let mut budget = ReadBudget::new(limits);
-        // Any pending journal makes a coherent view unavailable. Stop at first
-        // bounded enumeration; never call auto-recovery or mutate the journal.
-        for name in [
-            RUNTIME_TASK_TRANSACTION_DIR,
-            SESSION_COPY_TRANSACTION_DIR,
-            MIGRATION_DIR,
-        ] {
-            if let Some(dir) = home.child(OsStr::new(name))? {
-                if dir.entries(&mut budget)?.iter().any(|entry| {
-                    name != MIGRATION_DIR || is_published_migration_journal(Path::new(entry))
-                }) {
-                    return Err(Error::PendingTransaction);
-                }
-            }
-        }
-        let sessions = home.child(OsStr::new("sessions"))?.ok_or(Error::NotFound)?;
-        let root_dir = sessions.child(OsStr::new(root))?.ok_or(Error::NotFound)?;
+        let limits = budget.limits;
         let children = root_dir.child(OsStr::new("children"))?;
         let mut sources = BTreeMap::new();
         // Prove the requester before enumerating any other children or reading
@@ -840,17 +816,7 @@ mod supported {
                 )?,
             );
         }
-        if let Some(revocations) = home.child(OsStr::new(".root-revocations"))? {
-            if let Some(bytes) = revocations.read(&format!("{root}.json"), 4096, &mut budget)? {
-                let evidence = decode::<Revocation>(&bytes)?;
-                if evidence.version != 1 || evidence.session_id != root {
-                    return Err(Error::InconsistentAuthority);
-                }
-                if sources[root].session.created_at <= evidence.revoked_through {
-                    return Err(Error::NotFound);
-                }
-            }
-        }
+        check_revocation(home, root, &sources[root].session, &mut budget)?;
         if let Some(children) = children {
             for name in children.entries(&mut budget)? {
                 let id = name.to_str().ok_or(Error::InconsistentAuthority)?;

@@ -81,7 +81,8 @@
 //! The collector may reuse one idle writer between bounded segments. Commands
 //! retain individual transaction boundaries and run on the blocking pool.
 
-use std::collections::{BTreeSet, HashMap};
+use bamboo_domain::trim_optional_string;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -95,7 +96,8 @@ use crate::metrics::types::{
     ModelCallPrefixCacheUsage, ModelMetrics, ModelMetricsDateFilter, PromptMemoryExposureItem,
     PromptMemoryExposureObservation, PromptMemoryRecallOutcome, RoundMetrics, RoundStatus,
     SessionCommandPollUsage, SessionDetail, SessionMetrics, SessionMetricsFilter,
-    SessionPrefixCacheUsage, SessionStatus, TokenUsage, ToolCallMetrics,
+    SessionPrefixCacheUsage, SessionStatus, TokenUsage, ToolCallMetrics, ToolDecision,
+    ToolDecisionCounts, ToolDecisionSummary,
 };
 
 pub use super::mutations::{MetricsMutation, MetricsWrite, MAX_METRICS_BATCH_SIZE};
@@ -377,6 +379,18 @@ pub trait MetricsStorage: Send + Sync {
         ))
     }
 
+    /// Records a handled decision outside the executor's start/completion stream.
+    async fn record_tool_decision(
+        &self,
+        _round_id: &str,
+        _tool_call_id: &str,
+        _decision: ToolDecision,
+    ) -> MetricsResult<()> {
+        Err(MetricsError::InvalidData(
+            "tool decisions are not supported by this metrics storage".to_string(),
+        ))
+    }
+
     /// Records a complete provider prefix-cache report for one model call.
     async fn record_model_call_prefix_cache(
         &self,
@@ -626,7 +640,7 @@ pub trait MetricsStorage: Send + Sync {
         end_date: Option<NaiveDate>,
         model: Option<String>,
     ) -> MetricsResult<Vec<DailyMetrics>> {
-        if normalize_filter_value(model).is_none() {
+        if trim_optional_string(model).is_none() {
             self.forward_daily_metrics(days, end_date).await
         } else {
             Err(MetricsError::InvalidData(
@@ -645,7 +659,7 @@ pub trait MetricsStorage: Send + Sync {
         endpoint: Option<String>,
         model: Option<String>,
     ) -> MetricsResult<Vec<DailyMetrics>> {
-        if normalize_filter_value(endpoint).is_some() {
+        if trim_optional_string(endpoint).is_some() {
             return Err(MetricsError::InvalidData(
                 "endpoint-filtered forward daily metrics are not supported by this storage"
                     .to_string(),
@@ -696,7 +710,7 @@ pub trait MetricsStorage: Send + Sync {
             end_date,
             model,
         } = filter;
-        if normalize_filter_value(model).is_none() {
+        if trim_optional_string(model).is_none() {
             self.summary(MetricsDateFilter {
                 start_date,
                 end_date,
@@ -748,7 +762,7 @@ pub trait MetricsStorage: Send + Sync {
             end_date,
             model,
         } = filter;
-        if normalize_filter_value(model).is_none() {
+        if trim_optional_string(model).is_none() {
             self.by_model(MetricsDateFilter {
                 start_date,
                 end_date,
@@ -872,7 +886,7 @@ pub trait MetricsStorage: Send + Sync {
         end_date: Option<NaiveDate>,
         model: Option<String>,
     ) -> MetricsResult<Vec<DailyMetrics>> {
-        if normalize_filter_value(model).is_none() {
+        if trim_optional_string(model).is_none() {
             self.daily_metrics(days, end_date).await
         } else {
             Err(MetricsError::InvalidData(
@@ -1147,6 +1161,16 @@ impl MetricsStorage for SqliteMetricsStorage {
                     FOREIGN KEY(session_id) REFERENCES session_metrics(session_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS tool_decision_rounds (
+                    round_id TEXT PRIMARY KEY NOT NULL REFERENCES round_metrics(round_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS tool_decision_metrics (
+                    round_id TEXT NOT NULL REFERENCES tool_decision_rounds(round_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    PRIMARY KEY(round_id, tool_call_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS model_call_prefix_cache (
                     call_id TEXT PRIMARY KEY NOT NULL,
                     session_id TEXT NOT NULL,
@@ -1248,39 +1272,18 @@ impl MetricsStorage for SqliteMetricsStorage {
                 "#,
             )?;
             ensure_tool_call_round_identity(connection)?;
-            ensure_integer_column(
-                connection,
-                "session_metrics",
-                "prompt_cached_tool_outputs",
-                0,
-            )?;
-            ensure_integer_column(connection, "session_metrics", "prompt_cached_tool_tokens_saved", 0)?;
-            ensure_integer_column(connection, "session_metrics", "total_compression_events", 0)?;
-            ensure_integer_column(connection, "session_metrics", "total_tokens_saved", 0)?;
-            ensure_integer_column(connection, "round_metrics", "prompt_cached_tool_outputs", 0)?;
-            ensure_integer_column(connection, "round_metrics", "prompt_cached_tool_tokens_saved", 0)?;
-            ensure_integer_column(connection, "round_metrics", "compression_count", 0)?;
-            ensure_integer_column(connection, "round_metrics", "tokens_saved", 0)?;
-            ensure_nullable_integer_column(
-                connection,
-                "forward_request_metrics",
-                "cache_creation_input_tokens",
-            )?;
-            ensure_nullable_integer_column(
-                connection,
-                "forward_request_metrics",
-                "cache_read_input_tokens",
-            )?;
-            ensure_nullable_integer_column(
-                connection,
-                "forward_request_metrics",
-                "cache_write_input_tokens",
-            )?;
-            ensure_nullable_integer_column(
-                connection,
-                "forward_request_metrics",
-                "reasoning_output_tokens",
-            )?;
+            ensure_integer_columns(connection, "session_metrics", &[
+                "prompt_cached_tool_outputs", "prompt_cached_tool_tokens_saved",
+                "total_compression_events", "total_tokens_saved",
+            ], Some(0))?;
+            ensure_integer_columns(connection, "round_metrics", &[
+                "prompt_cached_tool_outputs", "prompt_cached_tool_tokens_saved",
+                "compression_count", "tokens_saved",
+            ], Some(0))?;
+            ensure_integer_columns(connection, "forward_request_metrics", &[
+                "cache_creation_input_tokens", "cache_read_input_tokens",
+                "cache_write_input_tokens", "reasoning_output_tokens",
+            ], None)?;
             connection.execute(
                 "UPDATE forward_request_metrics SET status = 'pending' WHERE status IS NULL OR trim(status) = ''",
                 [],
@@ -1514,6 +1517,20 @@ impl MetricsStorage for SqliteMetricsStorage {
         .await
     }
 
+    async fn record_tool_decision(
+        &self,
+        round_id: &str,
+        tool_call_id: &str,
+        decision: ToolDecision,
+    ) -> MetricsResult<()> {
+        self.write_one(MetricsMutation::ToolDecision {
+            round_id: round_id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            decision,
+        })
+        .await
+    }
+
     async fn insert_tool_start(
         &self,
         tool_call_id: &str,
@@ -1589,13 +1606,14 @@ impl MetricsStorage for SqliteMetricsStorage {
         filter: ForwardMetricsFilter,
     ) -> MetricsResult<ForwardMetricsSummary> {
         self.with_connection(move |connection| {
-            let mut params_vec = Vec::new();
-            let where_clause = build_forward_where_clause(
+            let (where_clause, params_vec) = started_at_filter(
+                "started_at",
                 filter.start_date,
                 filter.end_date,
-                filter.endpoint.as_deref(),
-                filter.model.as_deref(),
-                &mut params_vec,
+                &[
+                    ("endpoint", filter.endpoint.as_deref()),
+                    ("model", filter.model.as_deref()),
+                ],
             );
 
             let sql = format!(
@@ -1627,13 +1645,11 @@ impl MetricsStorage for SqliteMetricsStorage {
         filter: ForwardMetricsFilter,
     ) -> MetricsResult<Vec<ForwardEndpointMetrics>> {
         self.with_connection(move |connection| {
-            let mut params_vec = Vec::new();
-            let where_clause = build_forward_where_clause(
+            let (where_clause, params_vec) = started_at_filter(
+                "started_at",
                 filter.start_date,
                 filter.end_date,
-                None,
-                filter.model.as_deref(),
-                &mut params_vec,
+                &[("model", filter.model.as_deref())],
             );
 
             let sql = format!(
@@ -1670,13 +1686,14 @@ impl MetricsStorage for SqliteMetricsStorage {
         filter: ForwardMetricsFilter,
     ) -> MetricsResult<Vec<ForwardRequestMetrics>> {
         self.with_connection(move |connection| {
-            let mut params_vec = Vec::new();
-            let where_clause = build_forward_where_clause(
+            let (where_clause, params_vec) = started_at_filter(
+                "started_at",
                 filter.start_date,
                 filter.end_date,
-                filter.endpoint.as_deref(),
-                filter.model.as_deref(),
-                &mut params_vec,
+                &[
+                    ("endpoint", filter.endpoint.as_deref()),
+                    ("model", filter.model.as_deref()),
+                ],
             );
 
             let limit = i64::from(filter.limit.unwrap_or(100).min(1_000));
@@ -1759,20 +1776,19 @@ impl MetricsStorage for SqliteMetricsStorage {
         endpoint: Option<String>,
         model: Option<String>,
     ) -> MetricsResult<Vec<DailyMetrics>> {
-        let end_date = end_date.unwrap_or_else(|| Utc::now().date_naive());
-        let span = days.max(1) - 1;
-        let start_date = end_date - chrono::Duration::days(i64::from(span));
-        let endpoint = normalize_filter_value(endpoint);
-        let model = normalize_filter_value(model);
+        let (start_date, end_date) = daily_range(days, end_date);
+        let endpoint = trim_optional_string(endpoint);
+        let model = trim_optional_string(model);
 
         self.with_connection(move |connection| {
-            let mut params_vec = Vec::new();
-            let where_clause = build_forward_where_clause(
+            let (where_clause, params_vec) = started_at_filter(
+                "started_at",
                 Some(start_date),
                 Some(end_date),
-                endpoint.as_deref(),
-                model.as_deref(),
-                &mut params_vec,
+                &[
+                    ("endpoint", endpoint.as_deref()),
+                    ("model", model.as_deref()),
+                ],
             );
             let sql = format!(
                 r#"
@@ -1789,26 +1805,15 @@ impl MetricsStorage for SqliteMetricsStorage {
                 "#,
                 where_clause
             );
-            let mut stmt = connection.prepare(&sql)?;
-
-            let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
             let mut result = Vec::new();
-
-            while let Some(row) = rows.next()? {
-                let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-
+            visit_daily_rows(connection, &sql, &params_vec, |date, row| {
                 result.push(DailyMetrics {
-                    date,
                     total_sessions: row.get::<_, i64>(1)? as u32,
-                    total_rounds: 0,
                     total_token_usage: token_usage_from_row(row, 2)?,
-                    total_tool_calls: 0,
-                    prompt_cached_tool_outputs: 0,
-                    model_breakdown: HashMap::new(),
-                    tool_breakdown: HashMap::new(),
+                    ..DailyMetrics::empty(date)
                 });
-            }
-
+                Ok(())
+            })?;
             Ok(result)
         })
         .await
@@ -1827,26 +1832,24 @@ impl MetricsStorage for SqliteMetricsStorage {
             end_date,
             model,
         } = filter;
-        let model = normalize_filter_value(model);
+        let model = trim_optional_string(model);
         self.with_connection(move |connection| {
             // Lifecycle dimensions belong to the session start date. Do not
             // infer status/counts from rounds: a session may have no rounds, or
             // may continue producing rounds on later days.
-            let mut session_params = Vec::new();
-            let session_clause = build_session_model_where_clause(
+            let (clause, params) = started_at_filter(
+                "started_at",
                 start_date,
                 end_date,
-                None,
-                model.as_deref(),
-                &mut session_params,
+                &[("model", model.as_deref())],
             );
             let session_sql = format!(
                 "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'awaiting_response' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) FROM session_metrics {}",
-                session_clause
+                clause
             );
             let session_stats = connection.query_row(
                 &session_sql,
-                params_from_iter(session_params.iter()),
+                params_from_iter(params.iter()),
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1863,22 +1866,13 @@ impl MetricsStorage for SqliteMetricsStorage {
             // is non-null for both running and completed rows and records when
             // the billed model turn began; nullable `completed_at` is therefore
             // intentionally not used as the attribution key.
-            let mut round_params = Vec::new();
-            let round_clause = build_started_at_model_where_clause(
-                "started_at",
-                "model",
-                start_date,
-                end_date,
-                model.as_deref(),
-                &mut round_params,
-            );
             let round_sql = format!(
                 "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_cached_tool_outputs), 0), COALESCE(SUM(prompt_cached_tool_tokens_saved), 0), COALESCE(SUM(compression_count), 0), COALESCE(SUM(tokens_saved), 0) FROM round_metrics {}",
-                round_clause
+                clause
             );
             let round_stats = connection.query_row(
                 &round_sql,
-                params_from_iter(round_params.iter()),
+                params_from_iter(params.iter()),
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1892,12 +1886,12 @@ impl MetricsStorage for SqliteMetricsStorage {
                 },
             )?;
 
+            let tool_decisions = load_tool_decision_summary(connection, &clause, &params)?;
+
             let (tool_source, tool_clause, tool_params) = if model.is_some() {
                 model_tool_query_parts(connection, start_date, end_date, model.as_deref(), false)?
             } else {
-                let mut params = Vec::new();
-                let filter = build_started_at_where_clause("started_at", start_date, end_date, &mut params);
-                ("tool_call_metrics", filter, params)
+                ("tool_call_metrics", clause, params)
             };
             let tool_sql = format!("SELECT COUNT(*) FROM {tool_source} {tool_clause}");
             let total_tool_calls = connection.query_row(
@@ -1907,6 +1901,7 @@ impl MetricsStorage for SqliteMetricsStorage {
             )?;
 
             let mut summary = MetricsSummary {
+                tool_decisions,
                 total_sessions: session_stats.0 as u64,
                 total_tokens: TokenUsage {
                     prompt_tokens: round_stats.0 as u64,
@@ -1937,7 +1932,6 @@ impl MetricsStorage for SqliteMetricsStorage {
                 let mismatch_clause = build_execute_sync_mismatch_where_clause(
                     start_date,
                     end_date,
-                    None,
                     &mut mismatch_params,
                 );
                 let mismatch_sql = format!(
@@ -1971,26 +1965,24 @@ impl MetricsStorage for SqliteMetricsStorage {
             end_date,
             model,
         } = filter;
-        let model = normalize_filter_value(model);
+        let model = trim_optional_string(model);
         self.with_connection(move |connection| {
             let mut models: HashMap<String, ModelMetrics> = HashMap::new();
 
             // Session counts retain the session row's model/start semantics.
-            let mut session_params = Vec::new();
-            let session_clause = build_session_model_where_clause(
+            let (clause, params) = started_at_filter(
+                "started_at",
                 start_date,
                 end_date,
-                None,
-                model.as_deref(),
-                &mut session_params,
+                &[("model", model.as_deref())],
             );
             let session_sql = format!(
                 "SELECT model, COUNT(*) FROM session_metrics {} GROUP BY model",
-                session_clause
+                clause
             );
             {
                 let mut stmt = connection.prepare(&session_sql)?;
-                let mut rows = stmt.query(params_from_iter(session_params.iter()))?;
+                let mut rows = stmt.query(params_from_iter(params.iter()))?;
                 while let Some(row) = rows.next()? {
                     let model = row.get::<_, String>(0)?;
                     models
@@ -2002,22 +1994,13 @@ impl MetricsStorage for SqliteMetricsStorage {
 
             // Round count, token usage and cache values follow each round's own
             // model and occurrence date, not the session's current model.
-            let mut round_params = Vec::new();
-            let round_clause = build_started_at_model_where_clause(
-                "started_at",
-                "model",
-                start_date,
-                end_date,
-                model.as_deref(),
-                &mut round_params,
-            );
             let round_sql = format!(
                 "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0), COALESCE(SUM(prompt_cached_tool_outputs), 0) FROM round_metrics {} GROUP BY model",
-                round_clause
+                clause
             );
             {
                 let mut stmt = connection.prepare(&round_sql)?;
-                let mut rows = stmt.query(params_from_iter(round_params.iter()))?;
+                let mut rows = stmt.query(params_from_iter(params.iter()))?;
                 while let Some(row) = rows.next()? {
                     let model = row.get::<_, String>(0)?;
                     let entry = models
@@ -2063,67 +2046,23 @@ impl MetricsStorage for SqliteMetricsStorage {
 
     async fn sessions(&self, filter: SessionMetricsFilter) -> MetricsResult<Vec<SessionMetrics>> {
         self.with_connection(move |connection| {
-            let model = normalize_filter_value(filter.model);
-            let mut params_vec = Vec::new();
-            let where_clause = build_session_where_clause(
+            let model = trim_optional_string(filter.model);
+            let (where_sql, params_vec) = started_at_filter(
+                "started_at",
                 filter.start_date,
                 filter.end_date,
-                None,
-                &mut params_vec,
+                &[("model", model.as_deref())],
             );
-            let mut conditions = if where_clause.is_empty() {
-                Vec::new()
-            } else {
-                vec![where_clause.replacen("WHERE ", "", 1)]
-            };
-            if let Some(model) = model {
-                conditions.push("model = ?".to_string());
-                params_vec.push(model);
-            }
-
-            let where_sql = if conditions.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", conditions.join(" AND "))
-            };
-
             let limit = i64::from(filter.limit.unwrap_or(100).min(1_000));
-            let sql = format!(
-                "SELECT session_id, model, started_at, completed_at, total_rounds, prompt_tokens, completion_tokens, total_tokens, tool_call_count, prompt_cached_tool_outputs, prompt_cached_tool_tokens_saved, total_compression_events, total_tokens_saved, status, message_count FROM session_metrics {} ORDER BY started_at DESC LIMIT {}",
-                where_sql, limit
-            );
+            let sql =
+                format!("{SESSION_SELECT} {where_sql} ORDER BY started_at DESC LIMIT {limit}");
 
             let mut stmt = connection.prepare(&sql)?;
             let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
             let mut sessions = Vec::new();
 
             while let Some(row) = rows.next()? {
-                let session_id: String = row.get(0)?;
-                let started_at = parse_timestamp(row.get::<_, String>(2)?)?;
-                let completed_at = parse_optional_timestamp(row.get::<_, Option<String>>(3)?)?;
-                let status_raw: String = row.get(13)?;
-                let status = SessionStatus::from_db(&status_raw).ok_or_else(|| {
-                    MetricsError::InvalidData(format!("unknown session status: {}", status_raw))
-                })?;
-                let tool_breakdown = load_tool_breakdown(connection, &session_id)?;
-
-                sessions.push(SessionMetrics {
-                    session_id,
-                    model: row.get(1)?,
-                    started_at,
-                    completed_at,
-                    total_rounds: row.get::<_, i64>(4)? as u32,
-                    total_token_usage: token_usage_from_row(row, 5)?,
-                    tool_call_count: row.get::<_, i64>(8)? as u32,
-                    prompt_cached_tool_outputs: row.get::<_, i64>(9)? as u64,
-                    prompt_cached_tool_tokens_saved: row.get::<_, i64>(10)? as u64,
-                    total_compression_events: row.get::<_, i64>(11)? as u64,
-                    total_tokens_saved: row.get::<_, i64>(12)? as u64,
-                    tool_breakdown,
-                    status,
-                    message_count: row.get::<_, i64>(14)? as u32,
-                    duration_ms: compute_duration_ms(started_at, completed_at),
-                });
+                sessions.push(session_from_row(row, Some(connection))?);
             }
 
             Ok(sessions)
@@ -2133,89 +2072,8 @@ impl MetricsStorage for SqliteMetricsStorage {
 
     async fn session_detail(&self, session_id: &str) -> MetricsResult<Option<SessionDetail>> {
         let session_id = session_id.to_string();
-        self.with_connection(move |connection| {
-            let session_sql = "SELECT session_id, model, started_at, completed_at, total_rounds, prompt_tokens, completion_tokens, total_tokens, tool_call_count, prompt_cached_tool_outputs, prompt_cached_tool_tokens_saved, total_compression_events, total_tokens_saved, status, message_count FROM session_metrics WHERE session_id = ?1";
-            let session_row = connection
-                .query_row(session_sql, params![session_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, i64>(11)?,
-                        row.get::<_, i64>(12)?,
-                        row.get::<_, String>(13)?,
-                        row.get::<_, i64>(14)?,
-                    ))
-                })
-                .optional()?;
-
-            let Some((
-                session_id,
-                model,
-                started_at_raw,
-                completed_at_raw,
-                total_rounds,
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                tool_call_count,
-                prompt_cached_tool_outputs,
-                prompt_cached_tool_tokens_saved,
-                total_compression_events,
-                total_tokens_saved,
-                status_raw,
-                message_count,
-            )) = session_row
-            else {
-                return Ok(None);
-            };
-
-            let started_at = parse_timestamp(started_at_raw)?;
-            let completed_at = parse_optional_timestamp(completed_at_raw)?;
-            let status = SessionStatus::from_db(&status_raw).ok_or_else(|| {
-                MetricsError::InvalidData(format!("unknown session status: {}", status_raw))
-            })?;
-            let tool_breakdown = load_tool_breakdown(connection, &session_id)?;
-
-            let session = SessionMetrics {
-                session_id: session_id.clone(),
-                model,
-                started_at,
-                completed_at,
-                total_rounds: total_rounds as u32,
-                total_token_usage: TokenUsage {
-                    prompt_tokens: prompt_tokens as u64,
-                    completion_tokens: completion_tokens as u64,
-                    total_tokens: total_tokens as u64,
-                },
-                tool_call_count: tool_call_count as u32,
-                prompt_cached_tool_outputs: prompt_cached_tool_outputs as u64,
-                prompt_cached_tool_tokens_saved: prompt_cached_tool_tokens_saved as u64,
-                total_compression_events: total_compression_events as u64,
-                total_tokens_saved: total_tokens_saved as u64,
-                tool_breakdown,
-                status,
-                message_count: message_count as u32,
-                duration_ms: compute_duration_ms(started_at, completed_at),
-            };
-
-            let rounds = load_rounds(connection, &session_id)?;
-            Ok(Some(SessionDetail {
-                session,
-                rounds,
-                prefix_cache_usage: load_session_prefix_cache(connection, &session_id)?,
-                command_poll_usage: load_session_command_polls(connection, &session_id)?,
-            }))
-        })
-        .await
+        self.with_connection(move |connection| load_session_detail(connection, &session_id))
+            .await
     }
 
     async fn increment_execute_sync_mismatch(
@@ -2244,63 +2102,11 @@ impl MetricsStorage for SqliteMetricsStorage {
         end_date: Option<NaiveDate>,
         model: Option<String>,
     ) -> MetricsResult<Vec<DailyMetrics>> {
-        let end_date = end_date.unwrap_or_else(|| Utc::now().date_naive());
-        let span = days.max(1) - 1;
-        let start_date = end_date - chrono::Duration::days(i64::from(span));
-        let model = normalize_filter_value(model);
+        let (start_date, end_date) = daily_range(days, end_date);
+        let model = trim_optional_string(model);
 
         self.with_connection(move |connection| {
-            let start_bound = start_date.to_string();
-            let end_bound = next_day_bound(end_date);
-
-            let mut sessions_by_day =
-                load_session_counts_by_day(connection, &start_bound, &end_bound, model.as_deref())?;
-            let mut rounds_by_day = load_round_aggregates_by_day(
-                connection,
-                &start_bound,
-                &end_bound,
-                model.as_deref(),
-            )?;
-            let mut model_by_day = load_model_breakdown_by_day(
-                connection,
-                &start_bound,
-                &end_bound,
-                model.as_deref(),
-            )?;
-            let mut tool_by_day =
-                load_tool_breakdown_by_day(connection, start_date, end_date, model.as_deref())?;
-
-            // A continuation day may have rounds or tools but no new session.
-            // Build the output keyset from all three occurrence dimensions so
-            // those later-day rows are never dropped by a session-only driver.
-            let mut dates = BTreeSet::new();
-            dates.extend(sessions_by_day.keys().copied());
-            dates.extend(rounds_by_day.keys().copied());
-            dates.extend(tool_by_day.keys().copied());
-
-            let mut result = Vec::with_capacity(dates.len());
-            for date in dates {
-                let round = rounds_by_day.remove(&date).unwrap_or_default();
-                let model_breakdown = model_by_day.remove(&date).unwrap_or_default();
-                let tool_breakdown = tool_by_day.remove(&date).unwrap_or_default();
-                let total_tool_calls = tool_breakdown
-                    .values()
-                    .copied()
-                    .fold(0u32, u32::saturating_add);
-
-                result.push(DailyMetrics {
-                    date,
-                    total_sessions: sessions_by_day.remove(&date).unwrap_or(0),
-                    total_rounds: round.total_rounds,
-                    total_token_usage: round.token_usage,
-                    total_tool_calls,
-                    prompt_cached_tool_outputs: round.prompt_cached_tool_outputs,
-                    model_breakdown,
-                    tool_breakdown,
-                });
-            }
-
-            Ok(result)
+            load_daily_metrics(connection, start_date, end_date, model.as_deref())
         })
         .await
     }
@@ -2825,62 +2631,41 @@ fn next_day_bound(end: NaiveDate) -> String {
     end.succ_opt().unwrap_or(end).to_string()
 }
 
-fn normalize_filter_value(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 /// Builds a half-open UTC date range over an internal `started_at` column.
 ///
 /// Round attribution deliberately uses `round_metrics.started_at`: it is the
 /// non-null occurrence timestamp shared by completed and running rows. Tool
 /// attribution likewise uses the tool row's own `started_at`. The column name
-/// is always a static, code-owned SQL identifier, never user input.
-fn build_started_at_where_clause(
-    started_at_column: &'static str,
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    params_vec: &mut Vec<String>,
-) -> String {
-    let mut conditions = Vec::new();
-
-    if let Some(start) = start_date {
-        conditions.push(format!("{started_at_column} >= ?"));
-        params_vec.push(start.to_string());
+/// and equality keys are static SQL identifiers. Bind values in date and
+/// then field order so every query can reuse both the clause and its parameters.
+fn started_at_filter(
+    column: &'static str,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    equals: &[(&'static str, Option<&str>)],
+) -> (String, Vec<String>) {
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+    if let Some(date) = start {
+        clauses.push(format!("{column} >= ?"));
+        params.push(date.to_string());
     }
-
-    if let Some(end) = end_date {
-        conditions.push(format!("{started_at_column} < ?"));
-        params_vec.push(next_day_bound(end));
+    if let Some(date) = end {
+        clauses.push(format!("{column} < ?"));
+        params.push(next_day_bound(date));
     }
-
-    if conditions.is_empty() {
+    for (name, value) in equals {
+        if let Some(value) = value {
+            clauses.push(format!("{name} = ?"));
+            params.push(value.to_string());
+        }
+    }
+    let sql = if clauses.is_empty() {
         String::new()
     } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    }
-}
-
-fn build_started_at_model_where_clause(
-    started_at_column: &'static str,
-    model_column: &'static str,
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    model: Option<&str>,
-    params_vec: &mut Vec<String>,
-) -> String {
-    let mut where_clause =
-        build_started_at_where_clause(started_at_column, start_date, end_date, params_vec);
-    if let Some(model) = model {
-        if where_clause.is_empty() {
-            where_clause = format!("WHERE {model_column} = ?");
-        } else {
-            where_clause.push_str(&format!(" AND {model_column} = ?"));
-        }
-        params_vec.push(model.to_string());
-    }
-    where_clause
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    (sql, params)
 }
 
 const TOOL_ROUND_JOIN: &str =
@@ -2896,13 +2681,8 @@ fn model_tool_query_parts(
     model: Option<&str>,
     grouped_by_model: bool,
 ) -> MetricsResult<(&'static str, String, Vec<String>)> {
-    let mut params = Vec::new();
-    let mut filter = build_started_at_where_clause(
-        "tool_call_metrics.started_at",
-        start_date,
-        end_date,
-        &mut params,
-    );
+    let (mut filter, mut params) =
+        started_at_filter("tool_call_metrics.started_at", start_date, end_date, &[]);
     let Some(model) = model else {
         return Ok((TOOL_ROUND_JOIN, filter, params));
     };
@@ -2967,59 +2747,6 @@ fn model_tool_query_parts(
     Ok((source, filter, params))
 }
 
-fn build_session_where_clause(
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    required_status: Option<&str>,
-    params_vec: &mut Vec<String>,
-) -> String {
-    let mut conditions = Vec::new();
-
-    if let Some(start) = start_date {
-        // Sargable: bare comparison on the RFC3339-lexicographic, indexed column
-        // seeks idx_session_started_at; a `date()` wrap would force a full scan.
-        conditions.push("started_at >= ?".to_string());
-        params_vec.push(start.to_string());
-    }
-
-    if let Some(end) = end_date {
-        // Inclusive of the whole end date → half-open upper bound at the next day.
-        conditions.push("started_at < ?".to_string());
-        params_vec.push(next_day_bound(end));
-    }
-
-    if let Some(status) = required_status {
-        conditions.push("status = ?".to_string());
-        params_vec.push(status.to_string());
-    }
-
-    if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    }
-}
-
-fn build_session_model_where_clause(
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    required_status: Option<&str>,
-    model: Option<&str>,
-    params_vec: &mut Vec<String>,
-) -> String {
-    let mut where_clause =
-        build_session_where_clause(start_date, end_date, required_status, params_vec);
-    if let Some(model) = model {
-        if where_clause.is_empty() {
-            where_clause = "WHERE model = ?".to_string();
-        } else {
-            where_clause.push_str(" AND model = ?");
-        }
-        params_vec.push(model.to_string());
-    }
-    where_clause
-}
-
 fn empty_model_metrics(model: String) -> ModelMetrics {
     ModelMetrics {
         model,
@@ -3047,6 +2774,83 @@ const FORWARD_AGGREGATES: &str = "COUNT(*), \
 
 // These reporting projections share a column layout. Durable accounting uses
 // checked conversions and must continue to reject invalid stored amounts.
+const SESSION_SELECT: &str = "SELECT session_id, model, started_at, completed_at, total_rounds, \
+    prompt_tokens, completion_tokens, total_tokens, tool_call_count, prompt_cached_tool_outputs, \
+    prompt_cached_tool_tokens_saved, total_compression_events, total_tokens_saved, status, \
+    message_count FROM session_metrics";
+
+/// Lists read the tool breakdown on the current row. Detail queries release
+/// the statement before reading tools. Keep the original error precedence
+/// when a row has both invalid column types and malformed values.
+fn session_from_row(
+    row: &rusqlite::Row<'_>,
+    list_connection: Option<&Connection>,
+) -> MetricsResult<SessionMetrics> {
+    let session_id: String = row.get(0)?;
+    let status_from_db = |raw: String| {
+        SessionStatus::from_db(&raw)
+            .ok_or_else(|| MetricsError::InvalidData(format!("unknown session status: {raw}")))
+    };
+    let counts = || -> rusqlite::Result<_> {
+        Ok((
+            row.get::<_, i64>(4)? as u32,
+            token_usage_from_row(row, 5)?,
+            row.get::<_, i64>(8)? as u32,
+            row.get::<_, i64>(9)? as u64,
+            row.get::<_, i64>(10)? as u64,
+            row.get::<_, i64>(11)? as u64,
+            row.get::<_, i64>(12)? as u64,
+        ))
+    };
+    let (model, started_at, completed_at, status, tool_breakdown, counters, message_count);
+    if let Some(connection) = list_connection {
+        started_at = parse_timestamp(row.get(2)?)?;
+        completed_at = parse_optional_timestamp(row.get(3)?)?;
+        status = status_from_db(row.get(13)?)?;
+        tool_breakdown = load_tool_breakdown(connection, &session_id)?;
+        model = row.get(1)?;
+        counters = counts()?;
+        message_count = row.get::<_, i64>(14)? as u32;
+    } else {
+        model = row.get(1)?;
+        let start = row.get(2)?;
+        let end = row.get(3)?;
+        counters = counts()?;
+        let raw_status = row.get(13)?;
+        message_count = row.get::<_, i64>(14)? as u32;
+        started_at = parse_timestamp(start)?;
+        completed_at = parse_optional_timestamp(end)?;
+        status = status_from_db(raw_status)?;
+        tool_breakdown = HashMap::new();
+    }
+    let (
+        total_rounds,
+        total_token_usage,
+        tool_call_count,
+        prompt_cached_tool_outputs,
+        prompt_cached_tool_tokens_saved,
+        total_compression_events,
+        total_tokens_saved,
+    ) = counters;
+    Ok(SessionMetrics {
+        session_id,
+        model,
+        started_at,
+        completed_at,
+        total_rounds,
+        total_token_usage,
+        tool_call_count,
+        prompt_cached_tool_outputs,
+        prompt_cached_tool_tokens_saved,
+        total_compression_events,
+        total_tokens_saved,
+        tool_breakdown,
+        status,
+        message_count,
+        duration_ms: compute_duration_ms(started_at, completed_at),
+    })
+}
+
 fn token_usage_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<TokenUsage> {
     Ok(TokenUsage {
         prompt_tokens: row.get::<_, i64>(first)? as u64,
@@ -3071,64 +2875,10 @@ fn forward_token_details(
     })
 }
 
-/// Builds a SQL WHERE clause for forward request metrics queries.
-///
-/// Constructs a WHERE clause based on the provided filter criteria,
-/// appending parameters to the params vector in the correct order.
-///
-/// # Arguments
-///
-/// * `start_date` - Optional start date filter (inclusive)
-/// * `end_date` - Optional end date filter (inclusive)
-/// * `endpoint` - Optional endpoint filter
-/// * `model` - Optional model filter
-/// * `params_vec` - Vector to append SQL parameters to
-///
-/// # Returns
-///
-/// Returns an empty string if no filters are applied, otherwise returns
-/// a WHERE clause starting with "WHERE ".
-fn build_forward_where_clause(
-    start_date: Option<NaiveDate>,
-    end_date: Option<NaiveDate>,
-    endpoint: Option<&str>,
-    model: Option<&str>,
-    params_vec: &mut Vec<String>,
-) -> String {
-    let mut conditions = Vec::new();
-
-    if let Some(start) = start_date {
-        // Sargable range on the indexed RFC3339 column (see build_session_where_clause).
-        conditions.push("started_at >= ?".to_string());
-        params_vec.push(start.to_string());
-    }
-
-    if let Some(end) = end_date {
-        conditions.push("started_at < ?".to_string());
-        params_vec.push(next_day_bound(end));
-    }
-
-    if let Some(ep) = endpoint {
-        conditions.push("endpoint = ?".to_string());
-        params_vec.push(ep.to_string());
-    }
-
-    if let Some(m) = model {
-        conditions.push("model = ?".to_string());
-        params_vec.push(m.to_string());
-    }
-
-    if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    }
-}
-
+/// Mismatches have calendar dates, not timestamps. Both bounds are inclusive.
 fn build_execute_sync_mismatch_where_clause(
     start_date: Option<NaiveDate>,
     end_date: Option<NaiveDate>,
-    reason: Option<&str>,
     params_vec: &mut Vec<String>,
 ) -> String {
     let mut conditions = Vec::new();
@@ -3141,11 +2891,6 @@ fn build_execute_sync_mismatch_where_clause(
     if let Some(end) = end_date {
         conditions.push("date(mismatch_date) <= date(?)".to_string());
         params_vec.push(end.to_string());
-    }
-
-    if let Some(reason) = reason {
-        conditions.push("reason = ?".to_string());
-        params_vec.push(reason.to_string());
     }
 
     if conditions.is_empty() {
@@ -3202,7 +2947,12 @@ fn ensure_tool_call_round_identity(connection: &Connection) -> MetricsResult<()>
                 connection.execute_batch(&statement)?;
             }
         }
-        ensure_nullable_integer_column(connection, "tool_call_metrics", "empty_running_poll")?;
+        ensure_integer_columns(
+            connection,
+            "tool_call_metrics",
+            &["empty_running_poll"],
+            None,
+        )?;
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_tool_session ON tool_call_metrics(session_id); \
              CREATE INDEX IF NOT EXISTS idx_tool_round_started_at ON tool_call_metrics(round_id, started_at); \
@@ -3214,45 +2964,25 @@ fn ensure_tool_call_round_identity(connection: &Connection) -> MetricsResult<()>
     })
 }
 
-fn ensure_integer_column(
+fn ensure_integer_columns(
     connection: &Connection,
     table: &str,
-    column: &str,
-    default_value: i64,
+    columns: &[&str],
+    default: Option<i64>,
 ) -> MetricsResult<()> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let mut stmt = connection.prepare(&pragma)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(());
+    let existing = connection
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let constraints = default
+        .map(|v| format!(" NOT NULL DEFAULT {v}"))
+        .unwrap_or_default();
+    for &column in columns {
+        if !existing.contains(column) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER{constraints}");
+            connection.execute(&alter, [])?;
         }
     }
-
-    let alter =
-        format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT {default_value}");
-    connection.execute(&alter, [])?;
-    Ok(())
-}
-
-fn ensure_nullable_integer_column(
-    connection: &Connection,
-    table: &str,
-    column: &str,
-) -> MetricsResult<()> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let mut stmt = connection.prepare(&pragma)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let name: String = row.get(1)?;
-        if name == column {
-            return Ok(());
-        }
-    }
-
-    let alter = format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER");
-    connection.execute(&alter, [])?;
     Ok(())
 }
 
@@ -3501,6 +3231,36 @@ fn load_session_token_aggregate(
     Ok(aggregate)
 }
 
+/// Read the session, rounds and related metrics at one point in time.
+fn load_session_detail(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<Option<SessionDetail>> {
+    // The first SELECT pins a WAL snapshot. A deferred transaction lets
+    // writers finish while we read decisions, tool outcomes and totals.
+    let snapshot = connection.unchecked_transaction()?;
+    let mut session = {
+        let mut stmt = snapshot.prepare(&format!("{SESSION_SELECT} WHERE session_id = ?1"))?;
+        let mut rows = stmt.query(params![session_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        session_from_row(row, None)?
+    };
+    let session_id = &session.session_id;
+    session.tool_breakdown = load_tool_breakdown(&snapshot, session_id)?;
+    let rounds = load_rounds(&snapshot, session_id)?;
+    let prefix_cache_usage = load_session_prefix_cache(&snapshot, session_id)?;
+    let command_poll_usage = load_session_command_polls(&snapshot, session_id)?;
+    snapshot.commit()?;
+    Ok(Some(SessionDetail {
+        session,
+        rounds,
+        prefix_cache_usage,
+        command_poll_usage,
+    }))
+}
+
 /// Loads tool call breakdown (tool_name -> count) for a session.
 ///
 /// Retrieves the count of tool invocations grouped by tool name
@@ -3623,8 +3383,83 @@ fn load_session_command_polls(
     }))
 }
 
+const TOOL_DECISION_COUNTS_SQL: &str = "
+    COUNT(CASE WHEN decision = 'discovery_succeeded' THEN 1 END),
+    COUNT(CASE WHEN decision = 'discovery_failed' THEN 1 END),
+    COUNT(CASE WHEN decision = 'refused_before_dispatch' THEN 1 END),
+    COUNT(CASE WHEN decision = 'skipped' THEN 1 END)";
+
+fn tool_decision_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolDecisionCounts> {
+    Ok(ToolDecisionCounts {
+        successful_discoveries: row.get::<_, i64>(0)? as u64,
+        failed_discoveries: row.get::<_, i64>(1)? as u64,
+        refused_before_dispatch: row.get::<_, i64>(2)? as u64,
+        skipped: row.get::<_, i64>(3)? as u64,
+    })
+}
+
+// Read-only clients can open a database before the first writer migrates it.
+fn has_tool_decisions(connection: &Connection) -> MetricsResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tool_decision_metrics')",
+        [], |row| row.get(0),
+    )?)
+}
+
+fn load_tool_decision_summary(
+    connection: &Connection,
+    round_clause: &str,
+    params: &[String],
+) -> MetricsResult<Option<ToolDecisionSummary>> {
+    if !has_tool_decisions(connection)? {
+        return Ok(None);
+    }
+    // Keep the one-to-many join out of the round and token aggregates.
+    let (measured_rounds, unmeasured_rounds) = connection.query_row(
+        &format!("SELECT COUNT(measured.round_id), COUNT(*) - COUNT(measured.round_id)
+            FROM round_metrics LEFT JOIN tool_decision_rounds AS measured USING(round_id) {round_clause}"),
+        params_from_iter(params.iter()),
+        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+    )?;
+    let counts = connection.query_row(
+        &format!(
+            "SELECT {TOOL_DECISION_COUNTS_SQL}
+            FROM tool_decision_metrics JOIN round_metrics USING(round_id) {round_clause}"
+        ),
+        params_from_iter(params.iter()),
+        tool_decision_counts,
+    )?;
+    Ok(Some(ToolDecisionSummary {
+        counts,
+        measured_rounds,
+        unmeasured_rounds,
+    }))
+}
+
+fn session_tool_decisions(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<HashMap<String, ToolDecisionCounts>> {
+    if !has_tool_decisions(connection)? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = connection.prepare(&format!(
+        "SELECT {TOOL_DECISION_COUNTS_SQL}, round_id
+         FROM round_metrics JOIN tool_decision_rounds USING(round_id)
+         LEFT JOIN tool_decision_metrics USING(round_id)
+         WHERE session_id = ?1 GROUP BY round_id"
+    ))?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get(4)?, tool_decision_counts(row)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
     let mut stmt = connection.prepare(LOAD_ROUNDS_SQL)?;
+    let mut decisions = session_tool_decisions(connection, session_id)?;
+    #[cfg(test)]
+    batch_probe::after_decision_read(connection);
     let mut rows = stmt.query(params![session_id])?;
     let mut rounds = Vec::new();
 
@@ -3645,6 +3480,7 @@ fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<R
             completed_at,
             token_usage: token_usage_from_row(row, 6)?,
             tool_calls: load_tool_calls(connection, &round_id)?,
+            tool_decisions: decisions.remove(&round_id),
             status,
             prompt_cached_tool_outputs: row.get::<_, i64>(9)? as u32,
             prompt_cached_tool_tokens_saved: row.get::<_, i64>(10)? as u32,
@@ -3695,190 +3531,115 @@ fn load_tool_calls(connection: &Connection, round_id: &str) -> MetricsResult<Vec
     Ok(tools)
 }
 
-#[derive(Debug, Default)]
-struct DailyRoundAggregate {
-    total_rounds: u32,
-    token_usage: TokenUsage,
-    prompt_cached_tool_outputs: u64,
+fn daily_range(days: u32, end: Option<NaiveDate>) -> (NaiveDate, NaiveDate) {
+    let end = end.unwrap_or_else(|| Utc::now().date_naive());
+    let span = chrono::Duration::days(i64::from(days.saturating_sub(1)));
+    (end - span, end)
 }
 
-/// Loads new-session counts keyed by the session row's UTC start date.
-fn load_session_counts_by_day(
+fn visit_daily_rows(
     connection: &Connection,
-    start_bound: &str,
-    end_bound: &str,
-    model: Option<&str>,
-) -> MetricsResult<HashMap<NaiveDate, u32>> {
-    let model_clause = if model.is_some() {
-        " AND model = ?3"
-    } else {
-        ""
-    };
-    let sql = format!(
-        r#"
-        SELECT date(started_at) AS date_key, COUNT(*)
-        FROM session_metrics
-        WHERE started_at >= ?1 AND started_at < ?2{}
-        GROUP BY date_key
-        "#,
-        model_clause
-    );
-    let mut params_vec = vec![start_bound.to_string(), end_bound.to_string()];
-    if let Some(model) = model {
-        params_vec.push(model.to_string());
-    }
-    let mut stmt = connection.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    let mut by_day = HashMap::new();
-
+    sql: &str,
+    params: &[String],
+    mut visit: impl FnMut(NaiveDate, &rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> MetricsResult<()> {
+    let mut stmt = connection.prepare(sql)?;
+    let mut rows = stmt.query(params_from_iter(params))?;
     while let Some(row) = rows.next()? {
         let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-        by_day.insert(date, row.get::<_, i64>(1)? as u32);
+        visit(date, row)?;
     }
-
-    Ok(by_day)
+    Ok(())
 }
 
-/// Loads round usage keyed by the round row's UTC start date.
-///
-/// `started_at` is present for both completed and running rows. A running row
-/// therefore contributes one round (and its currently persisted, usually-zero
-/// usage) without requiring a nullable completion timestamp.
-fn load_round_aggregates_by_day(
+/// A continuation can have rounds or tools without starting a new session.
+/// Each grouped query uses its own occurrence time, including running rounds.
+fn load_daily_metrics(
     connection: &Connection,
-    start_bound: &str,
-    end_bound: &str,
+    start: NaiveDate,
+    end: NaiveDate,
     model: Option<&str>,
-) -> MetricsResult<HashMap<NaiveDate, DailyRoundAggregate>> {
-    let model_clause = if model.is_some() {
-        " AND model = ?3"
-    } else {
-        ""
-    };
+) -> MetricsResult<Vec<DailyMetrics>> {
+    let mut days = BTreeMap::new();
+    let (filter, params) =
+        started_at_filter("started_at", Some(start), Some(end), &[("model", model)]);
     let sql = format!(
-        r#"
-        SELECT date(started_at) AS date_key,
-               COUNT(*),
-               COALESCE(SUM(prompt_tokens), 0),
-               COALESCE(SUM(completion_tokens), 0),
-               COALESCE(SUM(total_tokens), 0),
-               COALESCE(SUM(prompt_cached_tool_outputs), 0)
-        FROM round_metrics
-        WHERE started_at >= ?1 AND started_at < ?2{}
-        GROUP BY date_key
-        "#,
-        model_clause
+        "SELECT date(started_at) AS date_key, COUNT(*)
+         FROM session_metrics {filter} GROUP BY date_key"
     );
-    let mut params_vec = vec![start_bound.to_string(), end_bound.to_string()];
-    if let Some(model) = model {
-        params_vec.push(model.to_string());
-    }
-    let mut stmt = connection.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    let mut by_day = HashMap::new();
-
-    while let Some(row) = rows.next()? {
-        let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-        by_day.insert(
+    visit_daily_rows(connection, &sql, &params, |date, row| {
+        days.insert(
             date,
-            DailyRoundAggregate {
-                total_rounds: row.get::<_, i64>(1)? as u32,
-                token_usage: token_usage_from_row(row, 2)?,
-                prompt_cached_tool_outputs: row.get::<_, i64>(5)? as u64,
+            DailyMetrics {
+                total_sessions: row.get::<_, i64>(1)? as u32,
+                ..DailyMetrics::empty(date)
             },
         );
-    }
+        Ok(())
+    })?;
 
-    Ok(by_day)
-}
-
-/// Loads per-model token-usage breakdown for a whole date range in ONE grouped
-/// query (`GROUP BY date_key, model`), returning it keyed by day so callers can
-/// look up each day without a per-day query (avoids the daily-metrics N+1).
-///
-/// # Arguments
-///
-/// * `connection` - Database connection to use
-/// * `start_bound` / `end_bound` - Half-open `started_at` range (`>= start_bound
-///   AND < end_bound`), the same sargable bounds used by the caller.
-///
-/// # Returns
-///
-/// `date -> (model -> total token usage)` for every day with rounds in range.
-fn load_model_breakdown_by_day(
-    connection: &Connection,
-    start_bound: &str,
-    end_bound: &str,
-    model: Option<&str>,
-) -> MetricsResult<HashMap<NaiveDate, HashMap<String, TokenUsage>>> {
-    let model_clause = if model.is_some() {
-        " AND model = ?3"
-    } else {
-        ""
-    };
     let sql = format!(
-        r#"
-        SELECT date(started_at) AS date_key,
-               model,
-               COALESCE(SUM(prompt_tokens), 0),
-               COALESCE(SUM(completion_tokens), 0),
-               COALESCE(SUM(total_tokens), 0)
-        FROM round_metrics
-        WHERE started_at >= ?1 AND started_at < ?2{}
-        GROUP BY date_key, model
-        "#,
-        model_clause
+        "SELECT date(started_at) AS date_key, COUNT(*),
+                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM(prompt_cached_tool_outputs), 0)
+         FROM round_metrics {filter} GROUP BY date_key"
     );
+    visit_daily_rows(connection, &sql, &params, |date, row| {
+        let day = days
+            .entry(date)
+            .or_insert_with(|| DailyMetrics::empty(date));
+        day.total_rounds = row.get::<_, i64>(1)? as u32;
+        day.total_token_usage = token_usage_from_row(row, 2)?;
+        day.prompt_cached_tool_outputs = row.get::<_, i64>(5)? as u64;
+        Ok(())
+    })?;
 
-    let mut params_vec = vec![start_bound.to_string(), end_bound.to_string()];
-    if let Some(model) = model {
-        params_vec.push(model.to_string());
-    }
-    let mut stmt = connection.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    let mut by_day: HashMap<NaiveDate, HashMap<String, TokenUsage>> = HashMap::new();
-
-    while let Some(row) = rows.next()? {
-        let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-        by_day
+    // Breakdowns enrich existing days, but do not create new ones if data
+    // changes between queries. A later tool row may still establish the date.
+    let mut models: HashMap<_, HashMap<String, TokenUsage>> = HashMap::new();
+    let sql = format!(
+        "SELECT date(started_at) AS date_key, model,
+                COALESCE(SUM(prompt_tokens), 0),
+                COALESCE(SUM(completion_tokens), 0),
+                COALESCE(SUM(total_tokens), 0)
+         FROM round_metrics {filter} GROUP BY date_key, model"
+    );
+    visit_daily_rows(connection, &sql, &params, |date, row| {
+        models
             .entry(date)
             .or_default()
-            .insert(row.get::<_, String>(1)?, token_usage_from_row(row, 2)?);
-    }
+            .insert(row.get(1)?, token_usage_from_row(row, 2)?);
+        Ok(())
+    })?;
 
-    Ok(by_day)
-}
-
-/// Loads per-tool invocation counts grouped by day and tool name.
-fn load_tool_breakdown_by_day(
-    connection: &Connection,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-    model: Option<&str>,
-) -> MetricsResult<HashMap<NaiveDate, HashMap<String, u32>>> {
-    let (source, filter, params_vec) =
-        model_tool_query_parts(connection, Some(start_date), Some(end_date), model, false)?;
+    let (source, filter, params) =
+        model_tool_query_parts(connection, Some(start), Some(end), model, false)?;
     let sql = format!(
-        r#"
-        SELECT date(tool_call_metrics.started_at) AS date_key, tool_call_metrics.tool_name, COUNT(*)
-        FROM {source}
-        {filter}
-        GROUP BY date_key, tool_name
-        "#
+        "SELECT date(tool_call_metrics.started_at) AS date_key, tool_call_metrics.tool_name, COUNT(*)
+         FROM {source} {filter} GROUP BY date_key, tool_name"
     );
-    let mut stmt = connection.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    let mut by_day: HashMap<NaiveDate, HashMap<String, u32>> = HashMap::new();
-
-    while let Some(row) = rows.next()? {
-        let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-        by_day
+    visit_daily_rows(connection, &sql, &params, |date, row| {
+        let day = days
             .entry(date)
-            .or_default()
-            .insert(row.get::<_, String>(1)?, row.get::<_, i64>(2)? as u32);
-    }
+            .or_insert_with(|| DailyMetrics::empty(date));
+        day.tool_breakdown
+            .insert(row.get(1)?, row.get::<_, i64>(2)? as u32);
+        Ok(())
+    })?;
 
-    Ok(by_day)
+    for (date, day) in &mut days {
+        if let Some(breakdown) = models.remove(date) {
+            day.model_breakdown = breakdown;
+        }
+        day.total_tool_calls = day
+            .tool_breakdown
+            .values()
+            .copied()
+            .fold(0u32, u32::saturating_add);
+    }
+    Ok(days.into_values().collect())
 }
 
 fn load_execute_sync_mismatch_breakdown(
@@ -3888,7 +3649,7 @@ fn load_execute_sync_mismatch_breakdown(
 ) -> MetricsResult<HashMap<String, u64>> {
     let mut params_vec = Vec::new();
     let where_clause =
-        build_execute_sync_mismatch_where_clause(start_date, end_date, None, &mut params_vec);
+        build_execute_sync_mismatch_where_clause(start_date, end_date, &mut params_vec);
     let sql = format!(
         "SELECT reason, COALESCE(SUM(count), 0) FROM execute_sync_mismatch_metrics {} GROUP BY reason ORDER BY reason ASC",
         where_clause
@@ -3951,6 +3712,26 @@ mod tests {
         ModelCallPrefixCacheUsage, ModelMetricsDateFilter, RoundStatus, SessionMetricsFilter,
         SessionPrefixCacheUsage, SessionStatus, TokenUsage,
     };
+
+    #[test]
+    fn session_list_and_detail_preserve_first_error_on_a_corrupt_row() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut stmt = db.prepare(
+            "SELECT 'id', 'model', 'bad date', NULL, x'00', 0, 0, 0, 0, 0, 0, 0, 0, 'running', 0",
+        ).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        assert!(matches!(
+            super::session_from_row(row, Some(&db)),
+            Err(super::MetricsError::Chrono(_))
+        ));
+        assert!(matches!(
+            super::session_from_row(row, None),
+            Err(super::MetricsError::Sqlite(
+                rusqlite::Error::InvalidColumnType(4, ..)
+            ))
+        ));
+    }
 
     // The pre-#1075 layout is independent of init() so this exercises a real
     // populated database migration rather than deriving the old schema from it.

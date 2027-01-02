@@ -8,14 +8,18 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use SessionMessengerError::InvalidEnvelope;
 
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::{
-    ActorSession, Session, SessionActivationDisposition, SessionActivationError,
-    SessionActivationPolicy, SessionActivationPort, SessionCallerReference, SessionInboxError,
-    SessionInboxPort, SessionInboxReceipt, SessionMessageBody, SessionMessageContent,
-    SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SupervisorReference,
+    json_size, ActorSession, AdmissionGate, HostSessionScopeToken, ResultContext, Session,
+    SessionActivationDisposition, SessionActivationError, SessionActivationPolicy,
+    SessionActivationPort, SessionCallerReference, SessionInboxDeliveryReceipt, SessionInboxError,
+    SessionInboxPort, SessionInboxReceipt, SessionInboxSteerReceipt, SessionMessageBody,
+    SessionMessageContent, SessionMessageDeliveryIntent,
+    SessionMessageDeliveryIntent::{QueueOnly, TriggerTurn},
+    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+    SupervisorCurrentUserTarget, SupervisorReference,
 };
 
 #[path = "session_messaging/mcp_tasks.rs"]
@@ -318,6 +322,15 @@ pub struct SessionMessenger {
     mcp_tasks: mcp_tasks::McpTaskRegistry,
 }
 
+impl SessionMessengerError {
+    fn unauthorized(source: impl Into<String>, target: impl Into<String>) -> Self {
+        Self::Unauthorized {
+            source_session_id: source.into(),
+            target: target.into(),
+        }
+    }
+}
+
 impl SessionMessenger {
     pub fn new(
         sessions: Arc<dyn Storage>,
@@ -372,10 +385,10 @@ impl SessionMessenger {
     ) -> Result<SessionPeerTargets, SessionMessengerError> {
         let caller = self.peer_member(caller_session_id, true).await?;
         if crate::session_app::peer_messages_only(&caller) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller.id,
-                target: caller.root_session_id,
-            });
+            return Err(SessionMessengerError::unauthorized(
+                caller.id,
+                caller.root_session_id,
+            ));
         }
         self.list_tree_members(caller).await
     }
@@ -393,9 +406,7 @@ impl SessionMessenger {
         };
         // Account for JSON escaping, separators, and the complete wrapper,
         // rather than treating raw display-string lengths as an output bound.
-        let mut result_bytes = serde_json::to_vec(&result)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?
-            .len();
+        let mut result_bytes = json_size::measure(&result).map_err_text(InvalidEnvelope)?;
         while let Some((id, indexed_parent)) = pending.pop_front() {
             if !seen.insert(id.clone()) {
                 continue;
@@ -411,7 +422,7 @@ impl SessionMessenger {
                 Ok(_)
                 | Err(SessionMessengerError::TargetNotFound(_))
                 | Err(SessionMessengerError::Unauthorized { .. })
-                | Err(SessionMessengerError::InvalidEnvelope(_)) => continue,
+                | Err(InvalidEnvelope(_)) => continue,
                 Err(error) => return Err(error),
             };
             if id != caller_session_id {
@@ -428,9 +439,7 @@ impl SessionMessenger {
                         Self::bounded_peer_label(&status, MAX_PEER_TARGET_STATUS_BYTES)
                     }),
                 };
-                let target_bytes = serde_json::to_vec(&target)
-                    .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?
-                    .len()
+                let target_bytes = json_size::measure(&target).map_err_text(InvalidEnvelope)?
                     + usize::from(!result.targets.is_empty());
                 if result_bytes.saturating_add(target_bytes) > MAX_PEER_TARGET_RESULT_BYTES {
                     result.truncated = true;
@@ -443,7 +452,7 @@ impl SessionMessenger {
                 .sessions
                 .list_child_run_statuses(&id)
                 .await
-                .map_err(|error| SessionMessengerError::Storage(error.to_string()))?;
+                .map_err_text(SessionMessengerError::Storage)?;
             children.sort_by(|left, right| left.0.cmp(&right.0));
             let budget = MAX_PEER_TARGET_SCAN.saturating_sub(seen.len() + pending.len());
             result.truncated |= children.len() > budget;
@@ -466,10 +475,10 @@ impl SessionMessenger {
     ) -> Result<Session, SessionMessengerError> {
         let (current, target) = self.peer_pair(&caller.session_id, target_id).await?;
         if !caller.authority_identity.is_ordinary() || !caller.matches_session(&current) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller.session_id.clone(),
-                target: target_id.into(),
-            });
+            return Err(SessionMessengerError::unauthorized(
+                &caller.session_id,
+                target_id,
+            ));
         }
         Ok(target)
     }
@@ -546,7 +555,7 @@ impl SessionMessenger {
     /// retained authority boundary; these binding bytes are observations only.
     pub async fn send_host_scoped_peer(
         &self,
-        token: &bamboo_domain::HostSessionScopeToken,
+        token: &HostSessionScopeToken,
         caller: &SessionCallerReference,
         target_session_id: &str,
         operation_id: &str,
@@ -575,25 +584,18 @@ impl SessionMessenger {
         let delivery = self
             .inbox
             .deliver_host_scoped_peer_message(token, caller, &envelope, intent)
-            .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(envelope, delivery, started, Some(intent))
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, intent)
             .await
     }
 
     fn host_scoped_peer_birth(
-        token: &bamboo_domain::HostSessionScopeToken,
+        token: &HostSessionScopeToken,
         caller: &SessionCallerReference,
         target_session_id: &str,
     ) -> Result<chrono::DateTime<chrono::Utc>, SessionMessengerError> {
-        let unauthorized = || SessionMessengerError::Unauthorized {
-            source_session_id: caller.session_id.clone(),
-            target: target_session_id.into(),
-        };
+        let unauthorized =
+            || SessionMessengerError::unauthorized(&caller.session_id, target_session_id);
         if !token.binding().caller.identity.matches_caller(caller) {
             return Err(unauthorized());
         }
@@ -611,13 +613,13 @@ impl SessionMessenger {
     /// This is collaboration text and never starts a turn.
     pub async fn send_host_scoped_peer_for_run(
         &self,
-        token: &bamboo_domain::HostSessionScopeToken,
+        token: &HostSessionScopeToken,
         caller: &SessionCallerReference,
         target_session_id: &str,
         operation_id: &str,
         message: &str,
         expected_run_id: &str,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
         Self::validate_run_peer_input(operation_id, message, expected_run_id)?;
         Self::validate_peer_session_id(target_session_id)?;
         let target_birth = Self::host_scoped_peer_birth(token, caller, target_session_id)?;
@@ -651,16 +653,15 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
         expected_run_id: &str,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
         Self::validate_run_peer_input(operation_id, message, expected_run_id)?;
         Self::validate_peer_session_id(target_session_id)?;
         let target = self
             .sessions
             .load_same_project_root_peer(caller, target_session_id)
             .await
-            .map_err(|_| SessionMessengerError::Unauthorized {
-                source_session_id: caller.session_id.clone(),
-                target: target_session_id.into(),
+            .map_err(|_| {
+                SessionMessengerError::unauthorized(&caller.session_id, target_session_id)
             })?;
         let envelope = Self::running_peer_envelope(
             caller,
@@ -732,15 +733,10 @@ impl SessionMessenger {
                 }))
             }
             ProjectWorkerDelivery::Continuation(receipt) if expected_run_id.is_none() => self
-                .finish_peer_delivery(
-                    envelope,
-                    receipt,
-                    started,
-                    Some(SessionMessageDeliveryIntent::TriggerTurn),
-                )
+                .finish_peer_delivery(envelope, Ok(receipt), started, TriggerTurn)
                 .await
                 .map(ProjectWorkerReceipt::Peer),
-            ProjectWorkerDelivery::Continuation(_) => Err(SessionMessengerError::InvalidEnvelope(
+            ProjectWorkerDelivery::Continuation(_) => Err(InvalidEnvelope(
                 "run-bound Project Worker correction returned a continuation".into(),
             )),
         }
@@ -775,7 +771,7 @@ impl SessionMessenger {
     /// A known durable receipt survives a later activation failure unchanged.
     pub async fn send_host_root_first_input(
         &self,
-        token: &bamboo_domain::HostSessionScopeToken,
+        token: &HostSessionScopeToken,
         caller: &SessionCallerReference,
         operation_id: uuid::Uuid,
         reserved_root: &Session,
@@ -787,19 +783,9 @@ impl SessionMessenger {
         let delivery = self
             .inbox
             .deliver_host_root_first_input(token, caller, operation_id, reserved_root, &envelope)
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, TriggerTurn)
             .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(
-            envelope,
-            delivery,
-            started,
-            Some(SessionMessageDeliveryIntent::TriggerTurn),
-        )
-        .await
     }
 
     pub async fn send_project_manager_root_first_input(
@@ -822,19 +808,9 @@ impl SessionMessenger {
                 reserved_root,
                 &envelope,
             )
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, TriggerTurn)
             .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(
-            envelope,
-            delivery,
-            started,
-            Some(SessionMessageDeliveryIntent::TriggerTurn),
-        )
-        .await
     }
 
     /// Canonical generic-caller Supervisor creation keeps its old wire but
@@ -848,8 +824,39 @@ impl SessionMessenger {
         message: &str,
         notify_on_material_event: bool,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
-        let envelope =
+        self.supervisor_root_first_input_with_tasks(
+            caller,
+            supervisor,
+            operation_id,
+            reserved_root,
+            message,
+            notify_on_material_event,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn supervisor_root_first_input_with_tasks(
+        &self,
+        caller: &SessionCallerReference,
+        supervisor: &SupervisorReference,
+        operation_id: uuid::Uuid,
+        reserved_root: &Session,
+        message: &str,
+        notify_on_material_event: bool,
+        goal_tasks: Option<&bamboo_domain::GoalTaskSnapshot>,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        let mut envelope =
             Self::root_first_input_envelope(caller, operation_id, reserved_root, message)?;
+        if let Some(tasks) = goal_tasks {
+            let SessionMessageBody::Content(body) = &mut envelope.body else {
+                return Err(SessionMessengerError::InvalidEnvelope(
+                    "expected a first input".into(),
+                ));
+            };
+            body.goal_tasks = Some(Box::new(tasks.clone()));
+        }
         let started = Instant::now();
         let delivery = self
             .inbox
@@ -861,19 +868,9 @@ impl SessionMessenger {
                 &envelope,
                 notify_on_material_event,
             )
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, TriggerTurn)
             .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(
-            envelope,
-            delivery,
-            started,
-            Some(SessionMessageDeliveryIntent::TriggerTurn),
-        )
-        .await
     }
 
     fn root_first_input_envelope(
@@ -886,7 +883,7 @@ impl SessionMessenger {
         Self::validate_peer_input(&operation, message)?;
         let (id, thread) =
             bamboo_domain::host_root_first_input_identity(caller, operation_id, reserved_root)
-                .map_err(|error| SessionMessengerError::InvalidEnvelope(error.into()))?;
+                .map_err(|error| InvalidEnvelope(error.into()))?;
         Ok(Self::peer_envelope_for_ids(
             &caller.session_id,
             &reserved_root.id,
@@ -908,7 +905,7 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
         expected_run_id: &str,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
         self.steer_peer_delivery(
             caller_session_id,
             target_session_id,
@@ -928,7 +925,7 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
         expected_run_id: &str,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
         self.steer_peer_delivery(
             &caller.session_id,
             target_session_id,
@@ -948,29 +945,15 @@ impl SessionMessenger {
         message: &str,
         expected_run_id: &str,
         original_caller: Option<&SessionCallerReference>,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
         Self::validate_run_peer_input(operation_id, message, expected_run_id)?;
         let (caller, target) = self.peer_pair(caller_session_id, target_session_id).await?;
         if crate::session_app::peer_messages_only(&caller) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller.id,
-                target: target.id,
-            });
+            return Err(SessionMessengerError::unauthorized(caller.id, target.id));
         }
-        let id = Self::peer_message_id(&caller, &target, operation_id);
-        let envelope = Self::peer_envelope(
-            &caller,
-            &target,
-            operation_id,
-            message,
-            id.clone(),
-            id.to_string(),
-            None,
-        );
-        let source = ActorSession::from_session(&caller)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        let target = ActorSession::from_session(&target)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let envelope = Self::peer_envelope(&caller, &target, operation_id, message, None, None);
+        let source = ActorSession::from_session(&caller).map_err_text(InvalidEnvelope)?;
+        let target = ActorSession::from_session(&target).map_err_text(InvalidEnvelope)?;
         let started = Instant::now();
         let delivery = if let Some(original) = original_caller {
             self.inbox
@@ -1004,9 +987,7 @@ impl SessionMessenger {
     ) -> Result<(), SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
         if !bamboo_domain::valid_session_run_id(expected_run_id) {
-            return Err(SessionMessengerError::InvalidEnvelope(
-                "invalid expected run id".into(),
-            ));
+            return Err(InvalidEnvelope("invalid expected run id".into()));
         }
         Ok(())
     }
@@ -1014,14 +995,10 @@ impl SessionMessenger {
     fn record_run_peer_delivery(
         &self,
         envelope: SessionMessageEnvelope,
-        delivery: Result<bamboo_domain::SessionInboxSteerReceipt, SessionInboxError>,
+        delivery: Result<SessionInboxSteerReceipt, SessionInboxError>,
         started: Instant,
-    ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
-        let receipt = delivery.map_err(|error| {
-            let error = SessionMessengerError::Inbox(error);
-            self.record_rejection(&error);
-            error
-        })?;
+    ) -> Result<SessionInboxSteerReceipt, SessionMessengerError> {
+        let receipt = delivery.map_err(|error| self.reject_inbox_admission(error))?;
         self.record_admission(envelope, receipt.delivery.clone(), started);
         Ok(receipt)
     }
@@ -1058,10 +1035,10 @@ impl SessionMessenger {
         message: &str,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
         if caller.parent_session_id.as_deref() != Some(target_session_id) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller.session_id.clone(),
-                target: target_session_id.into(),
-            });
+            return Err(SessionMessengerError::unauthorized(
+                &caller.session_id,
+                target_session_id,
+            ));
         }
         let (envelope, source, parent) = self
             .prepare_peer_send(
@@ -1073,26 +1050,14 @@ impl SessionMessenger {
             )
             .await?;
         let started = Instant::now();
-        let source = ActorSession::from_session(&source)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        let parent = ActorSession::from_session(&parent)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let source = ActorSession::from_session(&source).map_err_text(InvalidEnvelope)?;
+        let parent = ActorSession::from_session(&parent).map_err_text(InvalidEnvelope)?;
         let delivery = self
             .inbox
             .deliver_remote_peer_to_parent(caller, &envelope, &source, &parent, fence, placement)
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, QueueOnly)
             .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(
-            envelope,
-            delivery,
-            started,
-            Some(SessionMessageDeliveryIntent::QueueOnly),
-        )
-        .await
     }
 
     async fn prepare_peer_send(
@@ -1106,21 +1071,12 @@ impl SessionMessenger {
         Self::validate_peer_input(operation_id, message)?;
         let (caller, target) = self.peer_pair(caller_session_id, target_session_id).await?;
         if original_caller.is_some_and(|original| !original.matches_session(&caller)) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller_session_id.into(),
-                target: target_session_id.into(),
-            });
+            return Err(SessionMessengerError::unauthorized(
+                caller_session_id,
+                target_session_id,
+            ));
         }
-        let id = Self::peer_message_id(&caller, &target, operation_id);
-        let envelope = Self::peer_envelope(
-            &caller,
-            &target,
-            operation_id,
-            message,
-            id.clone(),
-            id.to_string(),
-            None,
-        );
+        let envelope = Self::peer_envelope(&caller, &target, operation_id, message, None, None);
         Ok((envelope, caller, target))
     }
 
@@ -1185,8 +1141,7 @@ impl SessionMessenger {
             &target,
             operation_id,
             message,
-            Self::peer_message_id(&caller, &target, operation_id),
-            thread,
+            Some(thread),
             Some(original.id.clone()),
         );
         self.send_peer_envelope(envelope, &caller, &target, Some(&original), intent, None)
@@ -1199,8 +1154,8 @@ impl SessionMessenger {
         received_message_id: &str,
     ) -> Result<SessionMessageEnvelope, SessionMessengerError> {
         Self::validate_peer_session_id(caller_session_id)?;
-        let received_id = SessionMessageId::parse(received_message_id)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let received_id =
+            SessionMessageId::parse(received_message_id).map_err_text(InvalidEnvelope)?;
         let received = self
             .load_session(caller_session_id)
             .await?
@@ -1221,9 +1176,7 @@ impl SessionMessenger {
                 .then_some(envelope)
             })
             .ok_or_else(|| {
-                SessionMessengerError::InvalidEnvelope(
-                    "reply requires a canonical received peer message".into(),
-                )
+                InvalidEnvelope("reply requires a canonical received peer message".into())
             })?;
         Ok(original)
     }
@@ -1233,9 +1186,7 @@ impl SessionMessenger {
             session_id: target_id,
         } = &original.source
         else {
-            return Err(SessionMessengerError::InvalidEnvelope(
-                "reply has no logical sender".into(),
-            ));
+            return Err(InvalidEnvelope("reply has no logical sender".into()));
         };
         Ok(target_id)
     }
@@ -1245,14 +1196,14 @@ impl SessionMessenger {
         caller: &SessionCallerReference,
         target: &Session,
     ) -> Result<String, SessionMessengerError> {
-        let thread = original.thread_id.clone().ok_or_else(|| {
-            SessionMessengerError::InvalidEnvelope("reply requires a threaded peer message".into())
-        })?;
-        let original_operation = original.correlation_id.as_deref().ok_or_else(|| {
-            SessionMessengerError::InvalidEnvelope(
-                "reply requires a peer operation identity".into(),
-            )
-        })?;
+        let thread = original
+            .thread_id
+            .clone()
+            .ok_or_else(|| InvalidEnvelope("reply requires a threaded peer message".into()))?;
+        let original_operation = original
+            .correlation_id
+            .as_deref()
+            .ok_or_else(|| InvalidEnvelope("reply requires a peer operation identity".into()))?;
         if original.id
             != bamboo_domain::session_peer_message_id(
                 &target.id,
@@ -1262,12 +1213,11 @@ impl SessionMessenger {
                 original_operation,
             )
         {
-            return Err(SessionMessengerError::InvalidEnvelope(
+            return Err(InvalidEnvelope(
                 "received peer message belongs to a different session lifetime".into(),
             ));
         }
-        SessionMessageId::parse(&thread)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        SessionMessageId::parse(&thread).map_err_text(InvalidEnvelope)?;
         Ok(thread)
     }
 
@@ -1297,7 +1247,7 @@ impl SessionMessenger {
                 original = self.received_peer(&caller.session_id, message_id).await?;
                 let sender = Self::reply_target(&original)?;
                 if sender != expected_sender {
-                    return Err(SessionMessengerError::InvalidEnvelope(
+                    return Err(InvalidEnvelope(
                         "reply target must match the received peer sender".into(),
                     ));
                 }
@@ -1305,10 +1255,7 @@ impl SessionMessenger {
             }
         };
         Self::validate_peer_session_id(target_id)?;
-        let unavailable = || SessionMessengerError::Unauthorized {
-            source_session_id: caller.session_id.clone(),
-            target: target_id.to_owned(),
-        };
+        let unavailable = || SessionMessengerError::unauthorized(&caller.session_id, target_id);
         let target = self
             .sessions
             .load_runtime_control_plane(target_id)
@@ -1350,24 +1297,18 @@ impl SessionMessenger {
         let delivery = self
             .inbox
             .deliver_current_user_peer_message(&envelope, caller, &target, reply_to, intent)
-            .await
-            .map_err(|error| {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                error
-            })?;
-        self.finish_peer_delivery(envelope, delivery, started, Some(intent))
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, intent)
             .await
     }
 
     fn validate_peer_input(operation_id: &str, message: &str) -> Result<(), SessionMessengerError> {
-        SessionMessageId::parse(operation_id)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        SessionMessageId::parse(operation_id).map_err_text(InvalidEnvelope)?;
         if message.trim().is_empty()
             || message.len() > MAX_PEER_MESSAGE_BYTES
             || message.contains('\0')
         {
-            return Err(SessionMessengerError::InvalidEnvelope(format!(
+            return Err(InvalidEnvelope(format!(
                 "peer message must contain 1..={MAX_PEER_MESSAGE_BYTES} UTF-8 bytes without NUL"
             )));
         }
@@ -1376,10 +1317,10 @@ impl SessionMessenger {
 
     fn validate_peer_session_id(id: &str) -> Result<(), SessionMessengerError> {
         bamboo_domain::validate_supervisor_target_id(id)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.into()))?;
+            .map_err(|error| InvalidEnvelope(error.into()))?;
         SessionMessageId::parse(id)
             .map(|_| ())
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))
+            .map_err_text(InvalidEnvelope)
     }
 
     fn bounded_peer_label(value: &str, max_bytes: usize) -> String {
@@ -1396,7 +1337,7 @@ impl SessionMessenger {
             .sessions
             .load_runtime_control_plane(id)
             .await
-            .map_err(|error| SessionMessengerError::Storage(error.to_string()))?
+            .map_err_text(SessionMessengerError::Storage)?
             .ok_or_else(|| {
                 if source {
                     SessionMessengerError::SourceNotFound(id.into())
@@ -1404,10 +1345,7 @@ impl SessionMessenger {
                     SessionMessengerError::TargetNotFound(id.into())
                 }
             })?;
-        let unauthorized = || SessionMessengerError::Unauthorized {
-            source_session_id: id.into(),
-            target: session.root_session_id.clone(),
-        };
+        let unauthorized = || SessionMessengerError::unauthorized(id, &session.root_session_id);
         if session.id != id
             || session
                 .runtime_metadata
@@ -1442,10 +1380,7 @@ impl SessionMessenger {
             || caller.root_session_id != target.root_session_id
             || caller.project_id_meta() != target.project_id_meta()
         {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller_id.into(),
-                target: target_id.into(),
-            });
+            return Err(SessionMessengerError::unauthorized(caller_id, target_id));
         }
         Ok((caller, target))
     }
@@ -1460,16 +1395,16 @@ impl SessionMessenger {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn peer_envelope(
         caller: &Session,
         target: &Session,
         operation_id: &str,
         message: &str,
-        id: SessionMessageId,
-        thread_id: String,
+        thread_id: Option<String>,
         in_reply_to: Option<SessionMessageId>,
     ) -> SessionMessageEnvelope {
+        let id = Self::peer_message_id(caller, target, operation_id);
+        let thread_id = thread_id.unwrap_or_else(|| id.to_string());
         Self::peer_envelope_for_ids(
             &caller.id,
             &target.id,
@@ -1520,16 +1455,11 @@ impl SessionMessenger {
         // scope. A role that only gained peer messaging must use the bounded
         // current-user path. Remote parent delivery has a separate contract.
         if crate::session_app::peer_messages_only(caller) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: caller.id.clone(),
-                target: target.id.clone(),
-            });
+            return Err(SessionMessengerError::unauthorized(&caller.id, &target.id));
         }
         let started = Instant::now();
-        let source = ActorSession::from_session(caller)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        let target = ActorSession::from_session(target)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let source = ActorSession::from_session(caller).map_err_text(InvalidEnvelope)?;
+        let target = ActorSession::from_session(target).map_err_text(InvalidEnvelope)?;
         // These are the same births used for the stable message id. The inbox
         // must revalidate them under its retained lifecycle authority; a fresh
         // relationship read before generic delivery would still race rebirth.
@@ -1550,7 +1480,7 @@ impl SessionMessenger {
                     self.inbox
                         .deliver_peer_message(&envelope, &source, &target, reply_to)
                         .await
-                        .map(|delivery| bamboo_domain::SessionInboxDeliveryReceipt {
+                        .map(|delivery| SessionInboxDeliveryReceipt {
                             delivery,
                             // Preserve the historical peer activation contract.
                             pending: true,
@@ -1558,49 +1488,35 @@ impl SessionMessenger {
                 }
             }
         };
-        let delivery = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                let error = SessionMessengerError::Inbox(error);
-                self.record_rejection(&error);
-                return Err(error);
-            }
-        };
-        self.finish_peer_delivery(envelope, delivery, started, intent)
+        // Legacy publication has no explicit intent and still activates pending messages.
+        self.finish_peer_delivery(envelope, result, started, intent.unwrap_or(TriggerTurn))
             .await
     }
 
     async fn finish_peer_delivery(
         &self,
         envelope: SessionMessageEnvelope,
-        delivery: bamboo_domain::SessionInboxDeliveryReceipt,
+        delivery: Result<SessionInboxDeliveryReceipt, SessionInboxError>,
         started: Instant,
-        intent: Option<SessionMessageDeliveryIntent>,
+        intent: SessionMessageDeliveryIntent,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
-        let pending = delivery.pending;
+        let delivery = delivery.map_err(|error| self.reject_inbox_admission(error))?;
         let admission = self.record_admission(envelope, delivery.delivery, started);
-        // Exact explicit retries of ACKed/cancelled/dead deliveries cannot
-        // revive input or request work from a fresh router. The Inbox observed
-        // this state while retaining the original admission authority/locks.
-        if !pending {
-            return Ok(SessionPeerDeliveryReceipt {
-                delivery: admission.delivery,
-                activation: None,
-                active_delivery_notified: false,
-            });
+        // The Inbox checked pending under the original admission locks.
+        // Never wake a router for an ACKed, cancelled or dead delivery.
+        if delivery.pending && intent == TriggerTurn {
+            return self.activate_prepared(&admission).await.map(Into::into);
         }
-        if intent == Some(SessionMessageDeliveryIntent::QueueOnly) {
-            let active_delivery_notified = self
+        let active_delivery_notified = delivery.pending
+            && self
                 .activation
                 .notify_active_delivery(&admission.target_session_id, admission.delivery.generation)
                 .await;
-            return Ok(SessionPeerDeliveryReceipt {
-                delivery: admission.delivery,
-                activation: None,
-                active_delivery_notified,
-            });
-        }
-        self.activate_prepared(&admission).await.map(Into::into)
+        Ok(SessionPeerDeliveryReceipt {
+            delivery: admission.delivery,
+            activation: None,
+            active_delivery_notified,
+        })
     }
 
     /// Original executing Supervisor control over one separately host-granted
@@ -1615,7 +1531,7 @@ impl SessionMessenger {
         receipt_operation_id: Option<&str>,
     ) -> Result<serde_json::Value, SessionMessengerError> {
         use bamboo_domain::{LoopControlAction, LoopControlRequest, ScopedLoopControlInput};
-        let invalid = |message: String| SessionMessengerError::InvalidEnvelope(message);
+        let invalid = |message: String| InvalidEnvelope(message);
         bamboo_domain::validate_supervisor_target_id(target_session_id)
             .map_err(|error| invalid(error.into()))?;
         bamboo_domain::validate_scoped_loop_control_command(command).map_err(invalid)?;
@@ -1644,14 +1560,14 @@ impl SessionMessenger {
             .sessions
             .load_scoped_loop_session(&binding, self.activation.clone())
             .await
-            .map_err(|error| SessionMessengerError::Storage(error.to_string()))?
+            .map_err_text(SessionMessengerError::Storage)?
             .ok_or_else(|| SessionMessengerError::TargetNotFound(target_session_id.into()))?;
         if status {
             let mut snapshot = serde_json::to_value(
                 crate::runtime::loop_control::inspect_loop(&canonical)
-                    .map_err(|error| SessionMessengerError::Storage(error.to_string()))?,
+                    .map_err_text(SessionMessengerError::Storage)?,
             )
-            .map_err(|error| SessionMessengerError::Storage(error.to_string()))?;
+            .map_err_text(SessionMessengerError::Storage)?;
             // Bounded readback belongs to the initiating Supervisor's output
             // budget. The target's canonical objective bytes remain unchanged.
             for field in ["objective", "pending_objective"] {
@@ -1683,7 +1599,7 @@ impl SessionMessenger {
                         .is_some_and(|cursor| cursor.contains(&record.input_id))
             });
             let state = crate::runtime::counted_loop::read_loop_state(&canonical)
-                .map_err(|error| SessionMessengerError::Storage(error.to_string()))?;
+                .map_err_text(SessionMessengerError::Storage)?;
             let objective_applied_actual = record
                 .as_ref()
                 .filter(|record| record.configured)
@@ -1778,7 +1694,7 @@ impl SessionMessenger {
         &self,
         caller: &SessionCallerReference,
         supervisor: &SupervisorReference,
-        target: &bamboo_domain::SupervisorCurrentUserTarget,
+        target: &SupervisorCurrentUserTarget,
         operation_id: &str,
         message: &str,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
@@ -1797,7 +1713,7 @@ impl SessionMessenger {
         &self,
         caller: &SessionCallerReference,
         supervisor: &SupervisorReference,
-        target: &bamboo_domain::SupervisorCurrentUserTarget,
+        target: &SupervisorCurrentUserTarget,
         operation_id: &str,
         message: &str,
         notify_on_material_event: bool,
@@ -1819,26 +1735,21 @@ impl SessionMessenger {
         &self,
         caller: &SessionCallerReference,
         supervisor: &SupervisorReference,
-        target: &bamboo_domain::SupervisorCurrentUserTarget,
+        target: &SupervisorCurrentUserTarget,
         operation_id: &str,
         message: &str,
         input: bamboo_domain::session::inbox::SupervisorInput<'_>,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
-        let envelope = SessionMessageEnvelope {
-            id: bamboo_domain::supervisor_current_user_message_id(supervisor, target, operation_id),
-            source: SessionMessageSource::Session {
-                session_id: caller.session_id.clone(),
-            },
-            target_session_id: target.session_id.clone(),
-            kind: SessionMessageKind::PeerMessage,
-            body: SessionMessageBody::Content(SessionMessageContent::text(message)),
-            created_at: chrono::Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some(operation_id.to_string()),
-        };
+        let envelope = Self::peer_envelope_for_ids(
+            &caller.session_id,
+            &target.session_id,
+            operation_id,
+            message,
+            bamboo_domain::supervisor_current_user_message_id(supervisor, target, operation_id),
+            None,
+            None,
+        );
         let started = Instant::now();
         let delivery = self
             .inbox
@@ -1859,15 +1770,8 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
-        self.supervisor_followup_delivery(
-            supervisor,
-            &target.id,
-            target.created_at,
-            operation_id,
-            message,
-            None,
-        )
-        .await
+        self.supervisor_followup_delivery(supervisor, target, operation_id, message, None)
+            .await
     }
 
     /// Canonical sender fallback only. Its Inbox holds a real never-installed
@@ -1880,53 +1784,41 @@ impl SessionMessenger {
         operation_id: &str,
         message: &str,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
-        self.supervisor_followup_delivery(
-            supervisor,
-            &target.id,
-            target.created_at,
-            operation_id,
-            message,
-            Some(caller),
-        )
-        .await
+        self.supervisor_followup_delivery(supervisor, target, operation_id, message, Some(caller))
+            .await
     }
 
     async fn supervisor_followup_delivery(
         &self,
         supervisor: &SupervisorReference,
-        target_session_id: &str,
-        target_created_at: chrono::DateTime<chrono::Utc>,
+        target: &Session,
         operation_id: &str,
         message: &str,
         original_caller: Option<&SessionCallerReference>,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
+        let target_session_id = target.id.as_str();
+        let target_created_at = target.created_at;
         bamboo_domain::validate_supervisor_target_id(target_session_id)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        SessionMessageId::parse(operation_id)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+            .map_err_text(InvalidEnvelope)?;
+        SessionMessageId::parse(operation_id).map_err_text(InvalidEnvelope)?;
         if message.trim().is_empty() || message.len() > MAX_SUPERVISOR_FOLLOWUP_BYTES {
-            return Err(SessionMessengerError::InvalidEnvelope(format!(
+            return Err(InvalidEnvelope(format!(
                 "followup message must contain 1..={MAX_SUPERVISOR_FOLLOWUP_BYTES} UTF-8 bytes"
             )));
         }
-        let envelope = SessionMessageEnvelope {
-            id: bamboo_domain::supervisor_followup_message_id(
+        let envelope = Self::peer_envelope_for_ids(
+            &supervisor.session_id,
+            target_session_id,
+            operation_id,
+            message,
+            bamboo_domain::supervisor_followup_message_id(
                 supervisor,
                 target_session_id,
                 operation_id,
             ),
-            source: SessionMessageSource::Session {
-                session_id: supervisor.session_id.clone(),
-            },
-            target_session_id: target_session_id.to_string(),
-            kind: SessionMessageKind::PeerMessage,
-            body: SessionMessageBody::Content(SessionMessageContent::text(message)),
-            created_at: chrono::Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some(operation_id.to_string()),
-        };
+            None,
+            None,
+        );
         let started = Instant::now();
         let result = match original_caller {
             Some(caller) => {
@@ -1945,11 +1837,7 @@ impl SessionMessenger {
                     .await
             }
         };
-        let delivery = result.map_err(|error| {
-            let error = SessionMessengerError::Inbox(error);
-            self.record_rejection(&error);
-            error
-        })?;
+        let delivery = result.map_err(|error| self.reject_inbox_admission(error))?;
         let admission = self.record_admission(envelope, delivery, started);
         // Its specific-message RespectSpecificWait intent was published while
         // holding Supervisor authority. This grants no staged sibling prefix.
@@ -1960,7 +1848,7 @@ impl SessionMessenger {
         self.sessions
             .load_session(id)
             .await
-            .map_err(|error| SessionMessengerError::Storage(error.to_string()))
+            .map_err_text(SessionMessengerError::Storage)
     }
 
     fn logical_root(session: &Session) -> &str {
@@ -1975,9 +1863,7 @@ impl SessionMessenger {
         &self,
         envelope: &SessionMessageEnvelope,
     ) -> Result<(), SessionMessengerError> {
-        envelope
-            .validate()
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        envelope.validate().map_err_text(InvalidEnvelope)?;
         let target = self
             .load_session(&envelope.target_session_id)
             .await?
@@ -2003,10 +1889,7 @@ impl SessionMessenger {
             _ => true,
         };
         if !same_root || !project_compatible {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: source.id,
-                target: target.id,
-            });
+            return Err(SessionMessengerError::unauthorized(source.id, target.id));
         }
         Ok(())
     }
@@ -2014,7 +1897,7 @@ impl SessionMessenger {
     fn record_rejection(&self, error: &SessionMessengerError) {
         self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
         match error {
-            SessionMessengerError::InvalidEnvelope(_) => {
+            InvalidEnvelope(_) => {
                 self.metrics
                     .invalid_envelope
                     .fetch_add(1, Ordering::Relaxed);
@@ -2105,7 +1988,7 @@ impl SessionMessenger {
     pub async fn admit_with_gate(
         &self,
         envelope: SessionMessageEnvelope,
-        gate: Option<&bamboo_domain::AdmissionGate>,
+        gate: Option<&AdmissionGate>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
         self.admit_with_delivery_intent(envelope, gate, None, None)
             .await
@@ -2117,7 +2000,7 @@ impl SessionMessenger {
         &self,
         envelope: SessionMessageEnvelope,
         policy: SessionActivationPolicy,
-        gate: Option<&bamboo_domain::AdmissionGate>,
+        gate: Option<&AdmissionGate>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
         self.admit_with_delivery_intent(envelope, gate, Some(policy), None)
             .await
@@ -2153,7 +2036,7 @@ impl SessionMessenger {
     pub async fn admit_background_child_chat(
         &self,
         envelope: SessionMessageEnvelope,
-        gate: Option<&bamboo_domain::AdmissionGate>,
+        gate: Option<&AdmissionGate>,
     ) -> Result<(SessionMessengerAdmission, bool), SessionMessengerError> {
         let started = Instant::now();
         self.validate_admission(&envelope, false).await?;
@@ -2198,7 +2081,7 @@ impl SessionMessenger {
     async fn admit_with_delivery_intent(
         &self,
         envelope: SessionMessageEnvelope,
-        gate: Option<&bamboo_domain::AdmissionGate>,
+        gate: Option<&AdmissionGate>,
         policy: Option<SessionActivationPolicy>,
         mode: Option<&bamboo_domain::RootChatModePrecondition>,
     ) -> Result<SessionMessengerAdmission, SessionMessengerError> {
@@ -2413,7 +2296,7 @@ impl SessionMessenger {
     pub async fn send_with_gate(
         &self,
         envelope: SessionMessageEnvelope,
-        gate: Option<&bamboo_domain::AdmissionGate>,
+        gate: Option<&AdmissionGate>,
     ) -> Result<SessionMessengerReceipt, SessionMessengerError> {
         let admission = self
             .admit_with_activation_intent(
@@ -2447,15 +2330,10 @@ impl SessionMessenger {
         use bamboo_domain::ChildSteeringPhase;
 
         let ChildSteeringPhase::Stopped { message } = &record.phase else {
-            return Err(SessionMessengerError::InvalidEnvelope(
-                "Child steering stop is unconfirmed".into(),
-            ));
+            return Err(InvalidEnvelope("Child steering stop is unconfirmed".into()));
         };
         if !record.auto_run || !record.key.matches_sessions(parent, child) {
-            return Err(SessionMessengerError::Unauthorized {
-                source_session_id: parent.id.clone(),
-                target: child.id.clone(),
-            });
+            return Err(SessionMessengerError::unauthorized(&parent.id, &child.id));
         }
         let operation = record.key.operation_id();
         let envelope = Self::peer_envelope_for_ids(
@@ -2468,26 +2346,14 @@ impl SessionMessenger {
             None,
         );
         let started = Instant::now();
-        let source = ActorSession::from_session(parent)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        let target = ActorSession::from_session(child)
-            .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
+        let source = ActorSession::from_session(parent).map_err_text(InvalidEnvelope)?;
+        let target = ActorSession::from_session(child).map_err_text(InvalidEnvelope)?;
         let delivery = self
             .inbox
             .deliver_stopped_child_steering(&envelope, &source, &target, record)
+            .await;
+        self.finish_peer_delivery(envelope, delivery, started, TriggerTurn)
             .await
-            .map_err(|error| {
-                let failure = SessionMessengerError::Inbox(error);
-                self.record_rejection(&failure);
-                failure
-            })?;
-        self.finish_peer_delivery(
-            envelope,
-            delivery,
-            started,
-            Some(SessionMessageDeliveryIntent::TriggerTurn),
-        )
-        .await
     }
 }
 
@@ -3238,15 +3104,8 @@ mod tests {
                 Err(SessionMessengerError::Unauthorized { .. })
             ));
             let id = SessionMessenger::peer_message_id(target, caller, "request");
-            let request = SessionMessenger::peer_envelope(
-                target,
-                caller,
-                "request",
-                "check",
-                id.clone(),
-                id.to_string(),
-                None,
-            );
+            let request =
+                SessionMessenger::peer_envelope(target, caller, "request", "check", None, None);
             let mut received = caller.clone();
             received.add_message(request.to_provider_message().unwrap());
             store.save_session(&received).await.unwrap();
@@ -3772,8 +3631,7 @@ mod tests {
             &receiver,
             "forged",
             "original",
-            SessionMessenger::peer_message_id(&sender, &receiver, "forged"),
-            "thread".into(),
+            Some("thread".into()),
             None,
         )
         .to_provider_message()

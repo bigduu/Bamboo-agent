@@ -5,12 +5,10 @@ use super::{NamedAgentDiagnosticCode as Code, NamedAgentLimits, ScanBudget};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod supported {
-    use std::ffi::{CStr, CString};
+    use bamboo_domain::unix_path::{open_absolute_directory, open_relative, visit_names};
     use std::fs::File;
     use std::io::{self, Read};
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::path::Component;
+    use std::os::unix::ffi::OsStringExt;
 
     use super::*;
 
@@ -18,32 +16,8 @@ mod supported {
 
     impl AgentDirectory {
         pub(crate) fn open(data_root: &Path) -> Result<Option<Self>, Code> {
-            if !data_root.is_absolute()
-                || data_root
-                    .components()
-                    .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-            {
-                return Err(Code::PathEscape);
-            }
-            // Begin at the filesystem root and retain each opened directory
-            // capability. No checked path is ever reopened for a content read.
-            let fd = unsafe {
-                libc::open(
-                    c"/".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(Code::RootUnavailable);
-            }
-            // SAFETY: open returned a fresh owned descriptor.
-            let mut directory = unsafe { File::from_raw_fd(fd) };
-            for component in data_root.components() {
-                if let Component::Normal(name) = component {
-                    directory = open_relative(&directory, name, true)
-                        .map_err(|error| io_code(&error, Code::RootUnavailable))?;
-                }
-            }
+            let directory = open_absolute_directory(data_root)
+                .map_err(|error| io_code(&error, Code::RootUnavailable))?;
             match open_relative(&directory, OsStr::new("agents"), true) {
                 Ok(directory) => Ok(Some(Self(directory))),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -58,40 +32,8 @@ mod supported {
         ) -> Result<Vec<OsString>, Code> {
             // fdopendir takes ownership of its fd; enumerate a duplicate of the
             // retained directory, never the configured path or /proc fd paths.
-            let fd = self
-                .0
-                .try_clone()
-                .map_err(|_| Code::ReadFailed)?
-                .into_raw_fd();
-            let pointer = unsafe { libc::fdopendir(fd) };
-            if pointer.is_null() {
-                unsafe { libc::close(fd) };
-                return Err(Code::ReadFailed);
-            }
-            struct DirectoryStream(*mut libc::DIR);
-            impl Drop for DirectoryStream {
-                fn drop(&mut self) {
-                    unsafe { libc::closedir(self.0) };
-                }
-            }
-            let stream = DirectoryStream(pointer);
             let mut candidates = Vec::new();
-            loop {
-                // readdir's null result is either end-of-stream or an error.
-                // Clear errno for this thread immediately before the call.
-                unsafe { *errno_pointer() = 0 };
-                let entry = unsafe { libc::readdir(stream.0) };
-                if entry.is_null() {
-                    if unsafe { *errno_pointer() } != 0 {
-                        return Err(Code::ReadFailed);
-                    }
-                    break;
-                }
-                // SAFETY: d_name is a NUL-terminated name valid until readdir.
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-                if name == b"." || name == b".." {
-                    continue;
-                }
+            visit_names(&self.0, Code::ReadFailed, |name| {
                 budget.entries += 1;
                 if budget.entries > limits.max_scan_entries {
                     return Err(Code::ScanLimitExceeded);
@@ -103,7 +45,9 @@ mod supported {
                         return Err(Code::CandidateLimitExceeded);
                     }
                 }
-            }
+                Ok(())
+            })?;
+
             candidates.sort();
             Ok(candidates)
         }
@@ -140,43 +84,12 @@ mod supported {
         Ok(bytes)
     }
 
-    fn open_relative(directory: &File, name: &OsStr, is_directory: bool) -> io::Result<File> {
-        // Names from enumeration are still validated before crossing the fd API.
-        let bytes = name.as_bytes();
-        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        let name = CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-        let flags = if is_directory {
-            flags | libc::O_DIRECTORY
-        } else {
-            flags
-        };
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful openat returns a fresh owned descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
-
     fn io_code(error: &io::Error, fallback: Code) -> Code {
         match error.raw_os_error() {
             Some(libc::ELOOP | libc::ENOTDIR) => Code::UnsafePath,
             Some(libc::EINVAL) => Code::PathEscape,
             _ => fallback,
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    unsafe fn errno_pointer() -> *mut libc::c_int {
-        unsafe { libc::__errno_location() }
-    }
-
-    #[cfg(target_os = "macos")]
-    unsafe fn errno_pointer() -> *mut libc::c_int {
-        unsafe { libc::__error() }
     }
 }
 

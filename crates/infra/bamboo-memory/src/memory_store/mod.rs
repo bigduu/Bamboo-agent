@@ -1,5 +1,6 @@
 //! Bamboo's typed client for the installed Jiandu memory plugin.
 
+use bamboo_domain::ProjectId;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -144,11 +145,32 @@ impl Default for MemoryStore {
     }
 }
 
+// These Jiandu operations use the method name as their RPC name and the
+// parameters in declaration order as their wire tuple. Keep the trailing
+// comma even for one argument. Only normalize successful legacy documents.
+macro_rules! memory_operations {
+    ($(
+        $(#[$attr:meta])*
+        pub async fn $method:ident(&self, $($arg:ident: $ty:ty),+ $(,)?)
+            -> io::Result<$response:ty> $(=> $normalize:expr)?;
+    )+) => {
+        $(
+            $(#[$attr])*
+            pub async fn $method(&self, $($arg: $ty),+) -> io::Result<$response> {
+                self.store
+                    .call::<$response>(stringify!($method), ($($arg,)+))
+                    .await
+                    $(.map($normalize))?
+            }
+        )+
+    };
+}
+
 impl MemoryStore {
     /// Compact, read-only discovery in the Host-authorized Project only.
     pub async fn query_project_sources_read_only(
         &self,
-        project: &bamboo_domain::ProjectId,
+        project: &ProjectId,
         query: &str,
     ) -> io::Result<ProjectMemoryCandidates> {
         self.for_project(project)
@@ -160,7 +182,7 @@ impl MemoryStore {
     /// Read the native exact adopted version without a Global/Session fallback.
     pub async fn read_project_source_read_only(
         &self,
-        project: &bamboo_domain::ProjectId,
+        project: &ProjectId,
         memory_id: &str,
         content_version: &str,
     ) -> io::Result<ProjectMemoryRead> {
@@ -248,7 +270,7 @@ impl MemoryStore {
     }
 
     /// Bind Project memory to Bamboo's first-class Project identity.
-    pub fn for_project(&self, project_id: &bamboo_domain::ProjectId) -> Self {
+    pub fn for_project(&self, project_id: &ProjectId) -> Self {
         Self {
             store: self.store.bind(project_id, None),
             exposures: self.exposures.clone(),
@@ -257,11 +279,7 @@ impl MemoryStore {
     }
 
     /// Bind Section memory after the Host has resolved its Project assignment.
-    pub fn for_section(
-        &self,
-        project_id: &bamboo_domain::ProjectId,
-        section_id: &SectionId,
-    ) -> Self {
+    pub fn for_section(&self, project_id: &ProjectId, section_id: &SectionId) -> Self {
         Self {
             store: self.store.bind(project_id, Some(section_id)),
             exposures: self.exposures.clone(),
@@ -269,15 +287,13 @@ impl MemoryStore {
         }
     }
 
-    pub async fn reflect(
-        &self,
-        scope: MemoryScope,
-        session: &str,
-        experience: Experience,
-    ) -> io::Result<Reflection> {
-        self.store
-            .call::<Reflection>("reflect", (scope, session, experience))
-            .await
+    memory_operations! {
+        pub async fn reflect(
+            &self,
+            scope: MemoryScope,
+            session: &str,
+            experience: Experience,
+        ) -> io::Result<Reflection>;
     }
 
     pub async fn recall_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
@@ -296,91 +312,53 @@ impl MemoryStore {
         self.filter_pending(scope, lessons).await
     }
 
-    /// Host decisions only. Do not expose evidence authority in MemoryTool.
-    pub async fn record_feedback(
-        &self,
-        scope: MemoryScope,
-        id: &str,
-        event: &str,
-        outcome: Feedback,
-    ) -> io::Result<Reflection> {
-        self.store
-            .call::<Reflection>("record_feedback", (scope, id, event, outcome))
-            .await
-    }
+    memory_operations! {
+        /// Host decisions only. Do not expose evidence authority in MemoryTool.
+        pub async fn record_feedback(
+            &self,
+            scope: MemoryScope,
+            id: &str,
+            event: &str,
+            outcome: Feedback,
+        ) -> io::Result<Reflection>;
 
-    pub async fn maintain_learning(&self, scope: MemoryScope) -> io::Result<RetentionReport> {
-        self.store
-            .call::<RetentionReport>("maintain_learning", (scope,))
-            .await
-    }
+        pub async fn maintain_learning(&self, scope: MemoryScope) -> io::Result<RetentionReport>;
 
-    pub async fn read_session_topic(
-        &self,
-        session_id: &str,
-        topic: &str,
-    ) -> io::Result<Option<String>> {
-        self.store
-            .call::<Option<String>>("read_session_topic", (session_id, topic))
-            .await
-    }
+        pub async fn read_session_topic(
+            &self,
+            session_id: &str,
+            topic: &str,
+        ) -> io::Result<Option<String>>;
 
-    pub async fn write_session_topic(
-        &self,
-        session_id: &str,
-        topic: &str,
-        content: &str,
-    ) -> io::Result<PathBuf> {
-        self.store
-            .call::<PathBuf>("write_session_topic", (session_id, topic, content))
-            .await
-    }
+        pub async fn write_session_topic(
+            &self,
+            session_id: &str,
+            topic: &str,
+            content: &str,
+        ) -> io::Result<PathBuf>;
 
-    pub async fn delete_session_topic(&self, session_id: &str, topic: &str) -> io::Result<bool> {
-        self.store
-            .call::<bool>("delete_session_topic", (session_id, topic))
-            .await
-    }
+        pub async fn delete_session_topic(&self, session_id: &str, topic: &str) -> io::Result<bool>;
 
-    pub async fn list_session_topics(&self, session_id: &str) -> io::Result<Vec<String>> {
-        self.store
-            .call::<Vec<String>>("list_session_topics", (session_id,))
-            .await
-    }
+        pub async fn list_session_topics(&self, session_id: &str) -> io::Result<Vec<String>>;
 
-    pub async fn read_session_topics_with_content(
-        &self,
-        session_id: &str,
-    ) -> io::Result<Vec<(String, String)>> {
-        self.store
-            .call::<Vec<(String, String)>>("read_session_topics_with_content", (session_id,))
-            .await
-    }
+        pub async fn read_session_topics_with_content(
+            &self,
+            session_id: &str,
+        ) -> io::Result<Vec<(String, String)>>;
 
-    pub async fn read_session_state(&self, session_id: &str) -> io::Result<SessionState> {
-        self.store
-            .call::<SessionState>("read_session_state", (session_id,))
-            .await
-    }
+        pub async fn read_session_state(&self, session_id: &str) -> io::Result<SessionState>;
 
-    pub async fn mark_session_extracted(
-        &self,
-        session_id: &str,
-        extracted_at: &str,
-    ) -> io::Result<()> {
-        self.store
-            .call::<()>("mark_session_extracted", (session_id, extracted_at))
-            .await
-    }
+        pub async fn mark_session_extracted(
+            &self,
+            session_id: &str,
+            extracted_at: &str,
+        ) -> io::Result<()>;
 
-    pub async fn read_memory_view(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<Option<String>> {
-        self.store
-            .call::<Option<String>>("read_memory_view", (scope, project_key))
-            .await
+        pub async fn read_memory_view(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<Option<String>>;
     }
 
     /// Project orientation for model requests. Management views also list
@@ -427,31 +405,18 @@ impl MemoryStore {
         Ok(Some(content))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn query_scope(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        query: Option<&str>,
-        filter_types: Option<&HashSet<DurableMemoryType>>,
-        filter_statuses: Option<&HashSet<DurableMemoryStatus>>,
-        filter_granularity: Option<&HashSet<TemporalGranularity>>,
-        options: &MemoryQueryOptions,
-    ) -> io::Result<MemoryQueryResult> {
-        self.store
-            .call::<MemoryQueryResult>(
-                "query_scope",
-                (
-                    scope,
-                    project_key,
-                    query,
-                    filter_types,
-                    filter_statuses,
-                    filter_granularity,
-                    options,
-                ),
-            )
-            .await
+    memory_operations! {
+        #[allow(clippy::too_many_arguments)]
+        pub async fn query_scope(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            query: Option<&str>,
+            filter_types: Option<&HashSet<DurableMemoryType>>,
+            filter_statuses: Option<&HashSet<DurableMemoryStatus>>,
+            filter_granularity: Option<&HashSet<TemporalGranularity>>,
+            options: &MemoryQueryOptions,
+        ) -> io::Result<MemoryQueryResult>;
     }
 
     pub async fn inspect_scope(
@@ -490,482 +455,244 @@ impl MemoryStore {
         })
     }
 
-    pub async fn get_memory(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-    ) -> io::Result<Option<DurableMemoryDocument>> {
-        self.store
-            .call::<Option<DurableMemoryDocument>>("get_memory", (id, preferred_project_key))
-            .await
-            .map(|document| document.map(with_unknown_session_ranges))
-    }
+    memory_operations! {
+        pub async fn get_memory(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+        ) -> io::Result<Option<DurableMemoryDocument>> =>
+            |document| document.map(with_unknown_session_ranges);
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn write_memory(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        r#type: DurableMemoryType,
-        title: &str,
-        content: &str,
-        tags: &[String],
-        session_id: Option<&str>,
-        actor: &str,
-        allow_merge_if_similar: bool,
-        granularity: Option<TemporalGranularity>,
-    ) -> io::Result<DurableMemoryDocument> {
-        self.store
-            .call::<DurableMemoryDocument>(
-                "write_memory",
-                (
-                    scope,
-                    project_key,
-                    r#type,
-                    title,
-                    content,
-                    tags,
-                    session_id,
-                    actor,
-                    allow_merge_if_similar,
-                    granularity,
-                ),
-            )
-            .await
-            .map(with_unknown_session_ranges)
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn write_memory(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            r#type: DurableMemoryType,
+            title: &str,
+            content: &str,
+            tags: &[String],
+            session_id: Option<&str>,
+            actor: &str,
+            allow_merge_if_similar: bool,
+            granularity: Option<TemporalGranularity>,
+        ) -> io::Result<DurableMemoryDocument> =>
+            with_unknown_session_ranges;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn write_memory_with_retrieval(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        r#type: DurableMemoryType,
-        title: &str,
-        content: &str,
-        tags: &[String],
-        retrieval: &MemoryRetrievalInput,
-        session_id: Option<&str>,
-        actor: &str,
-        allow_merge_if_similar: bool,
-        granularity: Option<TemporalGranularity>,
-    ) -> io::Result<DurableMemoryDocument> {
-        self.store
-            .call::<DurableMemoryDocument>(
-                "write_memory_with_retrieval",
-                (
-                    scope,
-                    project_key,
-                    r#type,
-                    title,
-                    content,
-                    tags,
-                    retrieval,
-                    session_id,
-                    actor,
-                    allow_merge_if_similar,
-                    granularity,
-                ),
-            )
-            .await
-            .map(with_unknown_session_ranges)
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn write_memory_with_retrieval(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            r#type: DurableMemoryType,
+            title: &str,
+            content: &str,
+            tags: &[String],
+            retrieval: &MemoryRetrievalInput,
+            session_id: Option<&str>,
+            actor: &str,
+            allow_merge_if_similar: bool,
+            granularity: Option<TemporalGranularity>,
+        ) -> io::Result<DurableMemoryDocument> =>
+            with_unknown_session_ranges;
 
-    pub async fn archive_memory(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        mode: DurableMemoryStatus,
-        reason: Option<&str>,
-    ) -> io::Result<Option<DurableMemoryDocument>> {
-        self.store
-            .call::<Option<DurableMemoryDocument>>(
-                "archive_memory",
-                (id, preferred_project_key, mode, reason),
-            )
-            .await
-            .map(|document| document.map(with_unknown_session_ranges))
-    }
+        pub async fn archive_memory(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            mode: DurableMemoryStatus,
+            reason: Option<&str>,
+        ) -> io::Result<Option<DurableMemoryDocument>> =>
+            |document| document.map(with_unknown_session_ranges);
 
-    pub async fn archive_section_memory(
-        &self,
-        id: &str,
-        mode: DurableMemoryStatus,
-        reason: Option<&str>,
-    ) -> io::Result<Option<DurableMemoryDocument>> {
-        self.store
-            .call::<Option<DurableMemoryDocument>>("archive_section_memory", (id, mode, reason))
-            .await
-            .map(|document| document.map(with_unknown_session_ranges))
-    }
+        pub async fn archive_section_memory(
+            &self,
+            id: &str,
+            mode: DurableMemoryStatus,
+            reason: Option<&str>,
+        ) -> io::Result<Option<DurableMemoryDocument>> =>
+            |document| document.map(with_unknown_session_ranges);
 
-    pub async fn split_memory(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        pieces: &[MemorySplitPiece],
-        session_id: Option<&str>,
-        actor: &str,
-    ) -> io::Result<Option<MemorySplitResult>> {
-        self.store
-            .call::<Option<MemorySplitResult>>(
-                "split_memory",
-                (id, preferred_project_key, pieces, session_id, actor),
-            )
-            .await
-    }
+        pub async fn split_memory(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            pieces: &[MemorySplitPiece],
+            session_id: Option<&str>,
+            actor: &str,
+        ) -> io::Result<Option<MemorySplitResult>>;
 
-    pub async fn split_memory_with_retrieval(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        pieces: &[MemorySplitPiece],
-        retrieval: &[MemoryRetrievalInput],
-        session_id: Option<&str>,
-        actor: &str,
-    ) -> io::Result<Option<MemorySplitResult>> {
-        self.store
-            .call::<Option<MemorySplitResult>>(
-                "split_memory_with_retrieval",
-                (
-                    id,
-                    preferred_project_key,
-                    pieces,
-                    retrieval,
-                    session_id,
-                    actor,
-                ),
-            )
-            .await
-    }
+        pub async fn split_memory_with_retrieval(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            pieces: &[MemorySplitPiece],
+            retrieval: &[MemoryRetrievalInput],
+            session_id: Option<&str>,
+            actor: &str,
+        ) -> io::Result<Option<MemorySplitResult>>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn find_duplicate_candidates(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        r#type: Option<DurableMemoryType>,
-        title: &str,
-        content: &str,
-        tags: &[String],
-        limit: usize,
-    ) -> io::Result<Vec<MemoryDuplicateCandidate>> {
-        self.store
-            .call::<Vec<MemoryDuplicateCandidate>>(
-                "find_duplicate_candidates",
-                (scope, project_key, r#type, title, content, tags, limit),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn find_duplicate_candidates(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            r#type: Option<DurableMemoryType>,
+            title: &str,
+            content: &str,
+            tags: &[String],
+            limit: usize,
+        ) -> io::Result<Vec<MemoryDuplicateCandidate>>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn find_duplicate_candidates_with_retrieval(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        r#type: Option<DurableMemoryType>,
-        title: &str,
-        content: &str,
-        tags: &[String],
-        retrieval: &MemoryRetrievalInput,
-        limit: usize,
-    ) -> io::Result<Vec<MemoryDuplicateCandidate>> {
-        self.store
-            .call::<Vec<MemoryDuplicateCandidate>>(
-                "find_duplicate_candidates_with_retrieval",
-                (
-                    scope,
-                    project_key,
-                    r#type,
-                    title,
-                    content,
-                    tags,
-                    retrieval,
-                    limit,
-                ),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn find_duplicate_candidates_with_retrieval(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            r#type: Option<DurableMemoryType>,
+            title: &str,
+            content: &str,
+            tags: &[String],
+            retrieval: &MemoryRetrievalInput,
+            limit: usize,
+        ) -> io::Result<Vec<MemoryDuplicateCandidate>>;
 
-    pub async fn scan_blob_candidates(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        min_appended_sections: usize,
-        limit: usize,
-    ) -> io::Result<BlobScanReport> {
-        self.store
-            .call::<BlobScanReport>(
-                "scan_blob_candidates",
-                (scope, project_key, min_appended_sections, limit),
-            )
-            .await
-    }
+        pub async fn scan_blob_candidates(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            min_appended_sections: usize,
+            limit: usize,
+        ) -> io::Result<BlobScanReport>;
 
-    pub async fn scan_duplicate_clusters(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        min_score: f64,
-        max_members_per_cluster: usize,
-        limit: usize,
-    ) -> io::Result<DuplicateScanReport> {
-        self.store
-            .call::<DuplicateScanReport>(
-                "scan_duplicate_clusters",
-                (
-                    scope,
-                    project_key,
-                    min_score,
-                    max_members_per_cluster,
-                    limit,
-                ),
-            )
-            .await
-    }
+        pub async fn scan_duplicate_clusters(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            min_score: f64,
+            max_members_per_cluster: usize,
+            limit: usize,
+        ) -> io::Result<DuplicateScanReport>;
 
-    pub async fn consolidate_memories(
-        &self,
-        ids: &[String],
-        preferred_project_key: Option<&str>,
-        merged: &MemorySplitPiece,
-        session_id: Option<&str>,
-        actor: &str,
-    ) -> io::Result<Option<MemoryConsolidateResult>> {
-        self.store
-            .call::<Option<MemoryConsolidateResult>>(
-                "consolidate_memories",
-                (ids, preferred_project_key, merged, session_id, actor),
-            )
-            .await
-    }
+        pub async fn consolidate_memories(
+            &self,
+            ids: &[String],
+            preferred_project_key: Option<&str>,
+            merged: &MemorySplitPiece,
+            session_id: Option<&str>,
+            actor: &str,
+        ) -> io::Result<Option<MemoryConsolidateResult>>;
 
-    pub async fn consolidate_memories_with_retrieval(
-        &self,
-        ids: &[String],
-        preferred_project_key: Option<&str>,
-        merged: &MemorySplitPiece,
-        retrieval: &MemoryRetrievalInput,
-        session_id: Option<&str>,
-        actor: &str,
-    ) -> io::Result<Option<MemoryConsolidateResult>> {
-        self.store
-            .call::<Option<MemoryConsolidateResult>>(
-                "consolidate_memories_with_retrieval",
-                (
-                    ids,
-                    preferred_project_key,
-                    merged,
-                    retrieval,
-                    session_id,
-                    actor,
-                ),
-            )
-            .await
-    }
+        pub async fn consolidate_memories_with_retrieval(
+            &self,
+            ids: &[String],
+            preferred_project_key: Option<&str>,
+            merged: &MemorySplitPiece,
+            retrieval: &MemoryRetrievalInput,
+            session_id: Option<&str>,
+            actor: &str,
+        ) -> io::Result<Option<MemoryConsolidateResult>>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn purge_memories(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        filter_types: Option<&HashSet<DurableMemoryType>>,
-        filter_statuses: Option<&HashSet<DurableMemoryStatus>>,
-        filter_granularity: Option<&HashSet<TemporalGranularity>>,
-        mode: DurableMemoryStatus,
-        reason: Option<&str>,
-    ) -> io::Result<MemoryPurgeResult> {
-        self.store
-            .call::<MemoryPurgeResult>(
-                "purge_memories",
-                (
-                    scope,
-                    project_key,
-                    filter_types,
-                    filter_statuses,
-                    filter_granularity,
-                    mode,
-                    reason,
-                ),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn purge_memories(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            filter_types: Option<&HashSet<DurableMemoryType>>,
+            filter_statuses: Option<&HashSet<DurableMemoryStatus>>,
+            filter_granularity: Option<&HashSet<TemporalGranularity>>,
+            mode: DurableMemoryStatus,
+            reason: Option<&str>,
+        ) -> io::Result<MemoryPurgeResult>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn mark_memory_contradicted(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        contradicted_by_ids: &[String],
-        reason: Option<&str>,
-        session_id: Option<&str>,
-        actor: &str,
-    ) -> io::Result<Option<MemoryContradictionResult>> {
-        self.store
-            .call::<Option<MemoryContradictionResult>>(
-                "mark_memory_contradicted",
-                (
-                    id,
-                    preferred_project_key,
-                    contradicted_by_ids,
-                    reason,
-                    session_id,
-                    actor,
-                ),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn mark_memory_contradicted(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            contradicted_by_ids: &[String],
+            reason: Option<&str>,
+            session_id: Option<&str>,
+            actor: &str,
+        ) -> io::Result<Option<MemoryContradictionResult>>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn merge_memory(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        content: &str,
-        tags: &[String],
-        session_id: Option<&str>,
-        actor: &str,
-        source_memory_ids: &[String],
-    ) -> io::Result<Option<MemoryMergeResult>> {
-        self.store
-            .call::<Option<MemoryMergeResult>>(
-                "merge_memory",
-                (
-                    id,
-                    preferred_project_key,
-                    content,
-                    tags,
-                    session_id,
-                    actor,
-                    source_memory_ids,
-                ),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn merge_memory(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            content: &str,
+            tags: &[String],
+            session_id: Option<&str>,
+            actor: &str,
+            source_memory_ids: &[String],
+        ) -> io::Result<Option<MemoryMergeResult>>;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn merge_memory_with_retrieval(
-        &self,
-        id: &str,
-        preferred_project_key: Option<&str>,
-        content: &str,
-        tags: &[String],
-        retrieval: &MemoryRetrievalInput,
-        session_id: Option<&str>,
-        actor: &str,
-        source_memory_ids: &[String],
-    ) -> io::Result<Option<MemoryMergeResult>> {
-        self.store
-            .call::<Option<MemoryMergeResult>>(
-                "merge_memory_with_retrieval",
-                (
-                    id,
-                    preferred_project_key,
-                    content,
-                    tags,
-                    retrieval,
-                    session_id,
-                    actor,
-                    source_memory_ids,
-                ),
-            )
-            .await
-    }
+        #[allow(clippy::too_many_arguments)]
+        pub async fn merge_memory_with_retrieval(
+            &self,
+            id: &str,
+            preferred_project_key: Option<&str>,
+            content: &str,
+            tags: &[String],
+            retrieval: &MemoryRetrievalInput,
+            session_id: Option<&str>,
+            actor: &str,
+            source_memory_ids: &[String],
+        ) -> io::Result<Option<MemoryMergeResult>>;
 
-    pub async fn rebuild_scope(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<()> {
-        self.store
-            .call::<()>("rebuild_scope", (scope, project_key))
-            .await
-    }
+        pub async fn rebuild_scope(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<()>;
 
-    pub async fn current_scope_generation(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<String> {
-        self.store
-            .call::<String>("current_scope_generation", (scope, project_key))
-            .await
-    }
+        pub async fn current_scope_generation(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<String>;
 
-    pub async fn read_dream_snapshot(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<DreamReadResult> {
-        self.store
-            .call::<DreamReadResult>("read_dream_snapshot", (scope, project_key))
-            .await
-    }
+        pub async fn read_dream_snapshot(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<DreamReadResult>;
 
-    pub async fn publish_dream_snapshot(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        source_generation: &str,
-        content: &str,
-    ) -> io::Result<DreamSnapshot> {
-        self.store
-            .call::<DreamSnapshot>(
-                "publish_dream_snapshot",
-                (scope, project_key, source_generation, content),
-            )
-            .await
-    }
+        pub async fn publish_dream_snapshot(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            source_generation: &str,
+            content: &str,
+        ) -> io::Result<DreamSnapshot>;
 
-    pub async fn list_memory_documents(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<Vec<DurableMemoryDocument>> {
-        self.store
-            .call::<Vec<DurableMemoryDocument>>("list_memory_documents", (scope, project_key))
-            .await
-            .map(|documents| {
-                documents
-                    .into_iter()
-                    .map(with_unknown_session_ranges)
-                    .collect()
-            })
-    }
+        pub async fn list_memory_documents(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<Vec<DurableMemoryDocument>> =>
+            |documents| documents.into_iter().map(with_unknown_session_ranges).collect();
 
-    pub async fn count_scope_memories(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<usize> {
-        self.store
-            .call::<usize>("count_scope_memories", (scope, project_key))
-            .await
-    }
+        pub async fn count_scope_memories(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<usize>;
 
-    pub async fn enforce_scope_capacity(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-        capacity: usize,
-        max_archivals: usize,
-    ) -> io::Result<Vec<String>> {
-        self.store
-            .call::<Vec<String>>(
-                "enforce_scope_capacity",
-                (scope, project_key, capacity, max_archivals),
-            )
-            .await
-    }
+        pub async fn enforce_scope_capacity(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+            capacity: usize,
+            max_archivals: usize,
+        ) -> io::Result<Vec<String>>;
 
-    pub async fn expire_stale_granularity(
-        &self,
-        scope: MemoryScope,
-        project_key: Option<&str>,
-    ) -> io::Result<Vec<String>> {
-        self.store
-            .call::<Vec<String>>("expire_stale_granularity", (scope, project_key))
-            .await
+        pub async fn expire_stale_granularity(
+            &self,
+            scope: MemoryScope,
+            project_key: Option<&str>,
+        ) -> io::Result<Vec<String>>;
     }
 }
 

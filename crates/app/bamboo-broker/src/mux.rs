@@ -9,12 +9,16 @@
 //! the client's `messages` channel and fulfils the matching waiter per inbound
 //! correlated reply. #56.
 
+use crate::ask::{ask_body, parse_answer, timed_out};
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use bamboo_subagent::{AgentRef, AskBody, InboxKind, InboxMessage, MsgId, ReplyBody};
+use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, MsgId, ReplyBody};
+#[cfg(test)]
 use chrono::Utc;
 use futures_util::SinkExt;
 use serde_json::Value;
@@ -27,7 +31,7 @@ use crate::client::{send_close, ReaderLifecycle, WsSink, CLIENT_SHUTDOWN_TIMEOUT
 use crate::error::{BrokerError, BrokerResult};
 use crate::proto::ClientFrame;
 
-const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const CANCEL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 const ORPHAN_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct ReplyWaiter {
@@ -49,10 +53,7 @@ struct PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.id);
+        recover_silently(self.pending.lock()).remove(&self.id);
         if self.sent && !self.replied {
             let sink = Arc::clone(&self.sink);
             let target = self.target.clone();
@@ -122,7 +123,7 @@ impl MultiplexedClient {
             while let Some(msg) = messages.recv().await {
                 if let Some(cid) = msg.correlation_id.clone() {
                     let (waiter, active_invalid) = {
-                        let mut pending = routed.lock().unwrap_or_else(|error| error.into_inner());
+                        let mut pending = recover_silently(routed.lock());
                         match pending.get(&cid) {
                             Some(waiter)
                                 if waiter.kind == msg.kind
@@ -158,10 +159,7 @@ impl MultiplexedClient {
             // `messages` closed == the reader exited == the connection is dead.
             // Drop every pending sender so all in-flight waiters resolve to an
             // error instead of hanging forever.
-            routed
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clear();
+            recover_silently(routed.lock()).clear();
         });
 
         Self {
@@ -225,18 +223,15 @@ impl MultiplexedClient {
         self.request_validated(target, kind, body, reply_kind, timeout, |body| {
             match reply_kind {
                 InboxKind::McpReply => {
-                    serde_json::from_value::<crate::mcp::McpReply>(body.clone()).map_err(
-                        |error| BrokerError::Protocol(format!("bad MCP reply body: {error}")),
-                    )?;
+                    serde_json::from_value::<crate::mcp::McpReply>(body.clone())
+                        .map_err_context("bad MCP reply body", BrokerError::Protocol)?;
                 }
                 InboxKind::Reply => {
-                    serde_json::from_value::<ReplyBody>(body.clone()).map_err(|error| {
-                        BrokerError::Protocol(format!("bad reply body: {error}"))
-                    })?;
+                    parse_answer(body.clone())?;
                 }
                 _ => unreachable!("reply kind was checked above"),
             }
-            Ok(body.clone())
+            Ok(body)
         })
         .await
     }
@@ -250,22 +245,13 @@ impl MultiplexedClient {
         mode: bamboo_subagent::AskMode,
         timeout: Duration,
     ) -> BrokerResult<String> {
-        let body = serde_json::to_value(AskBody {
-            question: question.to_owned(),
-            mode,
-        })
-        .expect("AskBody serializes");
         self.request_validated(
             target,
             InboxKind::Ask,
-            body,
+            ask_body(question, mode),
             InboxKind::Reply,
             timeout,
-            |body| {
-                let reply: ReplyBody = serde_json::from_value(body.clone())
-                    .map_err(|error| BrokerError::Protocol(format!("bad reply body: {error}")))?;
-                Ok(reply.answer)
-            },
+            parse_answer,
         )
         .await
     }
@@ -277,39 +263,30 @@ impl MultiplexedClient {
         body: Value,
         reply_kind: InboxKind,
         timeout: Duration,
-        parse: impl FnOnce(&Value) -> BrokerResult<T>,
+        parse: impl FnOnce(Value) -> BrokerResult<T>,
     ) -> BrokerResult<T> {
         let prefix = if kind == InboxKind::Ask {
             "broker-ask-"
         } else {
             "broker-mcp-"
         };
-        let msg = InboxMessage {
-            // The namespace lets a later connection retire only replies to
-            // requests owned by this driver, preserving other mailbox traffic.
-            id: MsgId(format!("{prefix}{}", MsgId::new().as_str())),
-            from: self.me.clone(),
-            kind,
-            body,
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        // The namespace lets a later connection retire only replies to
+        // requests owned by this driver, preserving other mailbox traffic.
+        let id = MsgId(format!("{prefix}{}", MsgId::new().as_str()));
+        let msg = InboxMessage::new(id, self.me.clone(), kind, body);
         let qid = msg.id.clone();
         let (tx, rx) = oneshot::channel();
 
         // Register the waiter BEFORE sending, so a fast reply can't arrive before
         // the waiter exists (the router would otherwise drop it).
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                qid.clone(),
-                ReplyWaiter {
-                    target: target.to_owned(),
-                    kind: reply_kind,
-                    sender: tx,
-                },
-            );
+        recover_silently(self.pending.lock()).insert(
+            qid.clone(),
+            ReplyWaiter {
+                target: target.to_owned(),
+                kind: reply_kind,
+                sender: tx,
+            },
+        );
         // Register cleanup before the first await: caller cancellation can
         // happen while waiting for a receipt or a reply, not only at timeout.
         let mut pending_request = PendingRequest {
@@ -331,7 +308,7 @@ impl MultiplexedClient {
                 .await
                 .map_err(|_| BrokerError::Transport("connection closed before reply".into()))?;
             pending_request.replied = true;
-            let parsed = parse(&reply.body)?;
+            let parsed = parse(reply.body)?;
             self.ack_confirmed(reply.id).await?;
             Ok(parsed)
         })
@@ -353,9 +330,7 @@ impl MultiplexedClient {
                         tokio::time::timeout(CANCEL_SEND_TIMEOUT, self.cancel(target, &qid)).await;
                     pending_request.sent = false;
                 }
-                Err(BrokerError::Transport(format!(
-                    "request to '{target}' timed out after {timeout:?}"
-                )))
+                Err(timed_out("request", target, timeout))
             }
         }
     }
@@ -371,7 +346,7 @@ impl MultiplexedClient {
             let mut sink = self.sink.lock().await;
             sink.send(Message::text(frame.to_text()))
                 .await
-                .map_err(|e| BrokerError::Transport(format!("ws send: {e}")))?;
+                .map_err_context("ws send", BrokerError::Transport)?;
         }
         let mut delivered = self.delivered.lock().await;
         let mut errors = self.errors.lock().await;
@@ -404,7 +379,7 @@ impl MultiplexedClient {
             .await
             .send(Message::text(frame.to_text()))
             .await
-            .map_err(|error| BrokerError::Transport(format!("ws send: {error}")))?;
+            .map_err_context("ws send", BrokerError::Transport)?;
         let mut results = self.ack_results.lock().await;
         loop {
             match results.recv().await {
@@ -438,7 +413,7 @@ impl MultiplexedClient {
         let mut sink = self.sink.lock().await;
         sink.send(Message::text(frame.to_text()))
             .await
-            .map_err(|e| BrokerError::Transport(format!("ws send: {e}")))
+            .map_err_context("ws send", BrokerError::Transport)
     }
 }
 

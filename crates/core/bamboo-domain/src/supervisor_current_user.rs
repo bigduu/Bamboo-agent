@@ -4,7 +4,6 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{ProjectId, Session, SessionCallerReference, SessionKind, SupervisorReference};
 
@@ -65,13 +64,13 @@ impl SupervisorCurrentUserTarget {
             kind: session.kind,
             root_session_id: session.root_session_id.clone(),
             parent_session_id: session.parent_session_id.clone(),
-            authority_sha256: hex::encode(Sha256::digest(
-                serde_json::to_vec(&SessionCallerReference::from(session))
+            authority_sha256: crate::sha256_hex(
+                &serde_json::to_vec(&SessionCallerReference::from(session))
                     .map_err(|_| "invalid target authority encoding")?,
-            )),
-            ancestry_sha256: hex::encode(Sha256::digest(
-                serde_json::to_vec(ancestors).map_err(|_| "invalid target ancestry encoding")?,
-            )),
+            ),
+            ancestry_sha256: crate::sha256_hex(
+                &serde_json::to_vec(ancestors).map_err(|_| "invalid target ancestry encoding")?,
+            ),
             metadata_version: session.metadata_version,
             project_id: session
                 .project_id_meta()

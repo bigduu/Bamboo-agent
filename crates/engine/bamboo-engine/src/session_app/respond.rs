@@ -1,9 +1,10 @@
 //! Respond use case: submit a user response to a pending question.
 
+use bamboo_domain::JsonFields;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
-use bamboo_agent_core::{Message, PendingQuestion, Session};
+use bamboo_agent_core::{AgentEvent, Message, PendingQuestion, Session};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, PlanModeState, PlanModeStatus};
 use bamboo_domain::{
     latest_response_occurrence, ResponseOccurrence, SessionPermissionMode,
@@ -126,8 +127,7 @@ pub fn pending_response_waiter_count(session_id: &str) -> usize {
     pending_response_locks()
         .get(session_id)
         .and_then(|entry| entry.upgrade())
-        .map(|gate| gate.waiters.load(Ordering::SeqCst))
-        .unwrap_or(0)
+        .map_or(0, |gate| gate.waiters.load(Ordering::SeqCst))
 }
 
 /// Reload the exact snapshot a response CAS would mutate while holding the
@@ -174,6 +174,47 @@ pub enum PlanModeTransition {
     },
 }
 
+impl PlanModeTransition {
+    /// Materialize the same event for HTTP, Connect, and automatic replies.
+    pub fn into_event(self, session_id: &str) -> AgentEvent {
+        let session_id = session_id.to_owned();
+        match self {
+            Self::Entered {
+                reason,
+                pre_permission_mode,
+                entered_at,
+                status,
+                plan_file_path,
+            } => AgentEvent::PlanModeEntered {
+                session_id,
+                reason,
+                pre_permission_mode,
+                entered_at,
+                status,
+                plan_file_path,
+            },
+            Self::Exited {
+                approved,
+                restored_mode,
+                plan,
+            } => AgentEvent::PlanModeExited {
+                session_id,
+                approved,
+                restored_mode,
+                plan,
+            },
+        }
+    }
+}
+
+/// Persisted session, submitted answer, plan mode change and permission grants.
+pub type SubmittedResponse = (
+    Session,
+    String,
+    Option<PlanModeTransition>,
+    Vec<(PermissionType, String)>,
+);
+
 /// Submit a pending response: load session, validate, update messages,
 /// apply plan mode transitions, persist, and return the updated session.
 ///
@@ -181,15 +222,7 @@ pub enum PlanModeTransition {
 pub async fn submit_pending_response(
     repo: &dyn SessionAccess,
     input: RespondInput,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_checked(repo, input, None).await
 }
 
@@ -200,15 +233,7 @@ pub async fn submit_pending_response_checked(
     repo: &dyn SessionAccess,
     input: RespondInput,
     expected_tool_call_id: Option<String>,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked(
         repo,
         input,
@@ -225,15 +250,7 @@ pub async fn submit_pending_response_checked_guarded(
     input: RespondInput,
     expected_tool_call_id: Option<String>,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked_guarded(
         repo,
         input,
@@ -252,15 +269,7 @@ pub async fn submit_pending_permission_response_checked_guarded(
     expected_tool_call_id: Option<String>,
     permission_receipt: PermissionDecisionReceipt,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked_guarded_inner(
         repo,
         input,
@@ -280,15 +289,7 @@ pub async fn submit_resumable_permission_response_checked_guarded(
     expected_tool_call_id: Option<String>,
     permission_receipt: PermissionDecisionReceipt,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_resumable_decision(
         repo,
         input,
@@ -309,15 +310,7 @@ pub async fn submit_resumable_decision(
     permission_receipt: PermissionDecisionReceipt,
     source: ResponseSource,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked_guarded_inner(
         repo,
         input,
@@ -334,15 +327,7 @@ pub async fn submit_pending_response_with_source(
     repo: &dyn SessionAccess,
     input: RespondInput,
     response_source: ResponseSource,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked(repo, input, None, response_source).await
 }
 
@@ -351,15 +336,7 @@ pub async fn submit_pending_response_with_source_checked(
     input: RespondInput,
     expected_tool_call_id: Option<String>,
     response_source: ResponseSource,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     let guard = acquire_pending_response_guard(&input.session_id).await;
     submit_pending_response_with_source_checked_guarded(
         repo,
@@ -380,15 +357,7 @@ pub async fn submit_pending_response_with_source_checked_guarded(
     expected_tool_call_id: Option<String>,
     response_source: ResponseSource,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     submit_pending_response_with_source_checked_guarded_inner(
         repo,
         input,
@@ -409,15 +378,7 @@ async fn submit_pending_response_with_source_checked_guarded_inner(
     permission_receipt: Option<PermissionDecisionReceipt>,
     retain_once_handoff: bool,
     guard: &PendingResponseGuard,
-) -> Result<
-    (
-        Session,
-        String,
-        Option<PlanModeTransition>,
-        Vec<(PermissionType, String)>,
-    ),
-    RespondError,
-> {
+) -> Result<SubmittedResponse, RespondError> {
     guard.ensure_session(&input.session_id)?;
 
     let applied = Arc::new(StdMutex::new(None));
@@ -450,8 +411,8 @@ async fn submit_pending_response_with_source_checked_guarded_inner(
                             latest_response_occurrence(session, &receipt.decision.request_id)
                         })
                     {
-                        session.metadata.insert(
-                            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY.into(),
+                        session.set_raw_metadata(
+                            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
                             serde_json::to_string(&occurrence)
                                 .expect("response occurrence is serializable"),
                         );
@@ -617,9 +578,10 @@ fn apply_pending_response(
                 | PermissionDecisionKind::AllowGlobal
         )
     });
-    let permission_approved = permission_receipt
-        .map(|_| typed_permission_approved)
-        .unwrap_or_else(|| is_permission_approval(&input.user_response));
+    let permission_approved = permission_receipt.map_or_else(
+        || is_permission_approval(&input.user_response),
+        |_| typed_permission_approved,
+    );
     let permission_grants = if permission_approved {
         extract_permission_grants_from_tool_result_message(session, &tool_call_id)
     } else {
@@ -632,13 +594,10 @@ fn apply_pending_response(
         // Approved a permission prompt: mark the gated tool call for re-execution
         // on resume so the operation actually runs (real output) rather than the
         // model inferring it. Consumed by the server resume adapter.
-        session.metadata.insert(
-            PERMISSION_REEXECUTE_METADATA_KEY.to_string(),
-            tool_call_id.clone(),
-        );
+        session.set_raw_metadata(PERMISSION_REEXECUTE_METADATA_KEY, tool_call_id.clone());
         if let Some(receipt) = permission_receipt {
-            session.metadata.insert(
-                PERMISSION_REEXECUTE_GENERATION_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
                 receipt.decision.request_generation.clone(),
             );
         } else {
@@ -716,8 +675,8 @@ fn apply_pending_response(
     if let Some(occurrence) =
         permission_receipt.and_then(|_| latest_response_occurrence(session, &tool_call_id))
     {
-        session.metadata.insert(
-            PENDING_PERMISSION_CONTINUATION_KEY.into(),
+        session.set_raw_metadata(
+            PENDING_PERMISSION_CONTINUATION_KEY,
             serde_json::to_string(&occurrence).expect("response occurrence is serializable"),
         );
     }
@@ -729,14 +688,8 @@ fn apply_pending_response(
         super::no_progress::stop_after_response(session);
         return Ok((input.user_response.clone(), None, Vec::new()));
     }
-    session.metadata.insert(
-        CLARIFICATION_RESUME_PENDING_KEY.to_string(),
-        "true".to_string(),
-    );
-    session.metadata.insert(
-        CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY.to_string(),
-        "true".to_string(),
-    );
+    session.set_raw_metadata(CLARIFICATION_RESUME_PENDING_KEY, "true");
+    session.set_raw_metadata(CONCLUSION_WITH_OPTIONS_RESUME_PENDING_KEY, "true");
     mark_startup_handoff(session);
 
     // ---- Merge model/reasoning from request ----
@@ -763,9 +716,7 @@ fn apply_pending_response(
 
 fn record_consumed_clarification(session: &mut Session, tool_call_id: &str) {
     let mut legacy_consumed = session
-        .metadata
-        .get(CONSUMED_CLARIFICATION_IDS_KEY)
-        .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+        .metadata_json::<Vec<String>>(CONSUMED_CLARIFICATION_IDS_KEY)
         .unwrap_or_default();
     legacy_consumed.retain(|existing| existing != tool_call_id);
     legacy_consumed.push(tool_call_id.to_string());
@@ -773,18 +724,14 @@ fn record_consumed_clarification(session: &mut Session, tool_call_id: &str) {
         legacy_consumed.drain(..legacy_consumed.len() - 64);
     }
     if let Ok(serialized) = serde_json::to_string(&legacy_consumed) {
-        session
-            .metadata
-            .insert(CONSUMED_CLARIFICATION_IDS_KEY.to_string(), serialized);
+        session.set_raw_metadata(CONSUMED_CLARIFICATION_IDS_KEY, serialized);
     }
 
     let Some(occurrence) = latest_response_occurrence(session, tool_call_id) else {
         return;
     };
     let mut consumed = session
-        .metadata
-        .get(CONSUMED_RESPONSE_OCCURRENCES_KEY)
-        .and_then(|value| serde_json::from_str::<Vec<ResponseOccurrence>>(value).ok())
+        .metadata_json::<Vec<ResponseOccurrence>>(CONSUMED_RESPONSE_OCCURRENCES_KEY)
         .unwrap_or_default();
     consumed.retain(|existing| existing != &occurrence);
     consumed.push(occurrence);
@@ -792,9 +739,7 @@ fn record_consumed_clarification(session: &mut Session, tool_call_id: &str) {
         consumed.drain(..consumed.len() - 64);
     }
     if let Ok(serialized) = serde_json::to_string(&consumed) {
-        session
-            .metadata
-            .insert(CONSUMED_RESPONSE_OCCURRENCES_KEY.to_string(), serialized);
+        session.set_raw_metadata(CONSUMED_RESPONSE_OCCURRENCES_KEY, serialized);
     }
 }
 
@@ -807,11 +752,10 @@ fn apply_plan_mode_transition(
 ) -> Option<PlanModeTransition> {
     match pending.tool_name.as_str() {
         "EnterPlanMode" if user_response.to_lowercase().contains("enter plan mode") => {
-            let pre_mode = session
-                .agent_runtime_state
-                .as_ref()
-                .map(|state| state.effective_permission_mode().as_str().to_string())
-                .unwrap_or_else(|| SessionPermissionMode::Default.as_str().to_string());
+            let pre_mode = session.agent_runtime_state.as_ref().map_or_else(
+                || SessionPermissionMode::Default.as_str().to_string(),
+                |state| state.effective_permission_mode().as_str().to_string(),
+            );
 
             let entered_at = Utc::now();
             let status = PlanModeStatus::Exploring;
@@ -837,11 +781,10 @@ fn apply_plan_mode_transition(
             })
         }
         "ExitPlanMode" if is_exit_plan_mode_approved(user_response) => {
-            let restored_mode = session
-                .agent_runtime_state
-                .as_ref()
-                .map(|state| state.effective_permission_mode().as_str().to_string())
-                .unwrap_or_else(|| "default".to_string());
+            let restored_mode = session.agent_runtime_state.as_ref().map_or_else(
+                || "default".to_string(),
+                |state| state.effective_permission_mode().as_str().to_string(),
+            );
             if let Some(ref mut runtime_state) = session.agent_runtime_state {
                 // The typed requested mode remains live while Plan is active and
                 // may have been changed by a newer PATCH. Exiting Plan clears
@@ -907,9 +850,7 @@ pub fn update_or_append_tool_result_message(
             // decision receipt be reconstructed after a daemon restart without
             // trusting display strings or replaying an already-consumed run.
             if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&message.content) {
-                if payload.get("status").and_then(serde_json::Value::as_str)
-                    == Some("awaiting_permission_approval")
-                {
+                if payload.str_field("status") == Some("awaiting_permission_approval") {
                     if let Some(request) = payload.get("permission_request") {
                         insert_message_metadata(message, "permission_request", request.clone());
                     }
@@ -1021,8 +962,7 @@ fn extract_exit_plan_from_tool_result_message(
         .find(|message| message.tool_call_id.as_deref() == Some(tool_call_id))?;
     let payload = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
     payload
-        .get("plan")
-        .and_then(|value| value.as_str())
+        .str_field("plan")
         .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
@@ -1059,9 +999,7 @@ fn extract_permission_grants_from_tool_result_message(
         Ok(payload) => payload,
         Err(_) => return Vec::new(),
     };
-    if payload.get("status").and_then(|value| value.as_str())
-        != Some("awaiting_permission_approval")
-    {
+    if payload.str_field("status") != Some("awaiting_permission_approval") {
         return Vec::new();
     }
 
@@ -1078,10 +1016,7 @@ fn extract_permission_grants_from_tool_result_message(
         Some((perm_type, resource))
     };
 
-    if let Some(array) = payload
-        .get("permissions")
-        .and_then(|value| value.as_array())
-    {
+    if let Some(array) = payload.array_field("permissions") {
         array.iter().filter_map(parse_one).collect()
     } else {
         parse_one(&payload).into_iter().collect()

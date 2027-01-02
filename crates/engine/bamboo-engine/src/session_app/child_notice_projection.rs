@@ -146,6 +146,21 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     let host = result["host_observation"].as_object_mut()?;
     host.remove("terminal_source");
     host.insert("terminal_ref".into(), reference);
+    // These five fields were compared with the current parent above. For an
+    // ordinary coordinating Root the parent is already the reader. Keep the
+    // Child's identity, assignment, source counts and terminal reference.
+    // The admission proof and inspection still use the original notice.
+    if parent.root_orchestration_prompt_enabled() && !parent.root_orchestration_only_enabled() {
+        for key in [
+            "parent_session_id",
+            "parent_created_at",
+            "root_session_id",
+            "spawn_depth",
+            "current_project_id",
+        ] {
+            host.remove(key)?;
+        }
+    }
     Some(format!("{header}\n\nChild typed result:\n{result}{tail}"))
 }
 

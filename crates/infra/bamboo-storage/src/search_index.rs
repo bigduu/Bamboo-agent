@@ -1,14 +1,16 @@
+use bamboo_domain::io_error::invalid_input;
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use tokio::task;
 
-use bamboo_domain::{Session, SessionKind};
+use bamboo_domain::{ResultContext, Session, SessionKind};
 
 mod append;
 mod delta;
@@ -36,26 +38,21 @@ const SESSION_MATCH_CLASS_FUNCTION: &str = "bamboo_session_match_class";
 /// transaction while a concurrent indexer/pruner may also be writing. #357.
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
 
-fn to_io_error(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::other(message.into())
-}
-
 /// Apply the search index's busy timeout and NORMAL synchronization policy.
 ///
 /// Both settings are per connection, so all readers and writers must open via
 /// this helper. WAL remains a persistent database setting applied by init_db.
-fn open_db(db_path: &Path) -> std::io::Result<Connection> {
-    let conn =
-        Connection::open(db_path).map_err(|e| to_io_error(format!("sqlite open failed: {e}")))?;
+fn open_db(db_path: &Path) -> io::Result<Connection> {
+    let conn = Connection::open(db_path).map_err_context("sqlite open failed", io::Error::other)?;
     conn.busy_timeout(std::time::Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-        .map_err(|e| to_io_error(format!("sqlite busy_timeout failed: {e}")))?;
+        .map_err_context("sqlite busy_timeout failed", io::Error::other)?;
     conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(|e| to_io_error(format!("sqlite pragma synchronous failed: {e}")))?;
+        .map_err_context("sqlite pragma synchronous failed", io::Error::other)?;
     register_message_matcher(&conn)?;
     Ok(conn)
 }
 
-pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()> {
+pub(super) fn register_message_matcher(conn: &Connection) -> io::Result<()> {
     conn.create_scalar_function(
         SESSION_MATCH_CLASS_FUNCTION,
         2,
@@ -66,7 +63,7 @@ pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()>
             Ok(session_content_match_class(&content, &query))
         },
     )
-    .map_err(|e| to_io_error(format!("sqlite register search matcher failed: {e}")))
+    .map_err_context("sqlite register search matcher failed", io::Error::other)
 }
 
 #[derive(Debug, Clone)]
@@ -155,19 +152,27 @@ impl SessionSearchIndex {
         &self.db_path
     }
 
-    pub async fn init(&self) -> std::io::Result<()> {
-        let db_path = self.db_path.clone();
-        task::spawn_blocking(move || init_db(&db_path))
+    async fn blocking<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        job: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let path = self.db_path.clone();
+        task::spawn_blocking(move || job(&path))
             .await
-            .map_err(|error| to_io_error(format!("session search init join error: {error}")))?
+            .map_err(|err| io::Error::other(format!("{operation} join error: {err}")))?
     }
 
-    pub async fn upsert_session(&self, session: &Session) -> std::io::Result<()> {
-        let db_path = self.db_path.clone();
+    pub async fn init(&self) -> io::Result<()> {
+        self.blocking("session search init", init_db).await
+    }
+
+    pub async fn upsert_session(&self, session: &Session) -> io::Result<()> {
         let session = session.clone();
-        task::spawn_blocking(move || upsert_session_db(&db_path, &session, None).map(|_| ()))
-            .await
-            .map_err(|error| to_io_error(format!("session search upsert join error: {error}")))?
+        self.blocking("session search upsert", move |db_path| {
+            upsert_session_db(db_path, &session, None).map(|_| ())
+        })
+        .await
     }
 
     pub(crate) async fn upsert_session_if_current(
@@ -175,68 +180,58 @@ impl SessionSearchIndex {
         session: Arc<Session>,
         revision_path: &Path,
         expected_revision: &str,
-    ) -> std::io::Result<()> {
-        let db_path = self.db_path.clone();
+    ) -> io::Result<()> {
         let revision = SearchSourceRevision {
             path: revision_path.to_path_buf(),
             expected: expected_revision.to_string(),
         };
         let writer = self.writer.clone();
-        task::spawn_blocking(move || writer.upsert(&db_path, &session, &revision).map(|_| ()))
-            .await
-            .map_err(|error| {
-                to_io_error(format!("guarded session search upsert join error: {error}"))
-            })?
+        self.blocking("guarded session search upsert", move |db_path| {
+            writer.upsert(db_path, &session, &revision).map(|_| ())
+        })
+        .await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> std::io::Result<()> {
-        let db_path = self.db_path.clone();
+    pub async fn delete_session(&self, session_id: &str) -> io::Result<()> {
         let session_id = session_id.to_string();
-        task::spawn_blocking(move || delete_session_db(&db_path, &session_id, None))
-            .await
-            .map_err(|error| to_io_error(format!("session search delete join error: {error}")))?
+        self.blocking("session search delete", move |db_path| {
+            delete_session_db(db_path, &session_id, None)
+        })
+        .await
     }
 
     pub(crate) async fn delete_session_if_source_missing(
         &self,
         session_id: &str,
         revision_path: &Path,
-    ) -> std::io::Result<()> {
-        let db_path = self.db_path.clone();
+    ) -> io::Result<()> {
         let session_id = session_id.to_string();
         let revision_path = revision_path.to_path_buf();
-        task::spawn_blocking(move || delete_session_db(&db_path, &session_id, Some(&revision_path)))
-            .await
-            .map_err(|error| {
-                to_io_error(format!("guarded session search delete join error: {error}"))
-            })?
+        self.blocking("guarded session search delete", move |db_path| {
+            delete_session_db(db_path, &session_id, Some(&revision_path))
+        })
+        .await
     }
 
-    pub async fn prune_stale_sessions(&self) -> std::io::Result<usize> {
-        let db_path = self.db_path.clone();
-        task::spawn_blocking(move || prune_stale_sessions_db(&db_path))
+    pub async fn prune_stale_sessions(&self) -> io::Result<usize> {
+        self.blocking("session search prune", prune_stale_sessions_db)
             .await
-            .map_err(|error| to_io_error(format!("session search prune join error: {error}")))?
     }
 
-    pub async fn maybe_vacuum_if_needed(&self, purged_rows: usize) -> std::io::Result<bool> {
-        let db_path = self.db_path.clone();
-        task::spawn_blocking(move || maybe_vacuum_db(&db_path, purged_rows))
-            .await
-            .map_err(|error| to_io_error(format!("session search vacuum join error: {error}")))?
+    pub async fn maybe_vacuum_if_needed(&self, purged_rows: usize) -> io::Result<bool> {
+        self.blocking("session search vacuum", move |db_path| {
+            maybe_vacuum_db(db_path, purged_rows)
+        })
+        .await
     }
 
-    pub async fn search(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> std::io::Result<Vec<SessionSearchMatch>> {
-        let db_path = self.db_path.clone();
+    pub async fn search(&self, query: &str, limit: usize) -> io::Result<Vec<SessionSearchMatch>> {
         let query = query.to_string();
         let limit = limit.min(200);
-        task::spawn_blocking(move || search_db(&db_path, &query, limit))
-            .await
-            .map_err(|error| to_io_error(format!("session search query join error: {error}")))?
+        self.blocking("session search query", move |db_path| {
+            search_db(db_path, &query, limit)
+        })
+        .await
     }
 
     /// Select visible user and assistant message candidates within a
@@ -246,11 +241,11 @@ impl SessionSearchIndex {
         query: String,
         allowed_sessions: HashSet<String>,
         limit: usize,
-    ) -> std::io::Result<Vec<VisibleMessageSearchCandidate>> {
-        let db_path = self.db_path.clone();
-        task::spawn_blocking(move || visible::search(&db_path, &query, allowed_sessions, limit))
-            .await
-            .map_err(|error| to_io_error(format!("visible message search join error: {error}")))?
+    ) -> io::Result<Vec<VisibleMessageSearchCandidate>> {
+        self.blocking("visible message search", move |db_path| {
+            visible::search(db_path, &query, allowed_sessions, limit)
+        })
+        .await
     }
 
     /// Search message content in exactly one Session.
@@ -266,23 +261,19 @@ impl SessionSearchIndex {
         before_message_index: usize,
         excluded_message_ids: &[String],
         limit: usize,
-    ) -> std::io::Result<SessionMessageSearchPage> {
+    ) -> io::Result<SessionMessageSearchPage> {
         let session_id = session_id.trim();
         let query = query.trim();
         if session_id.is_empty() || query.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "session_id and query must be non-empty",
-            ));
+            return Err(invalid_input("session_id and query must be non-empty"));
         }
-        let db_path = self.db_path.clone();
         let session_id = session_id.to_string();
         let query = query.to_string();
         let excluded_message_ids = excluded_message_ids.to_vec();
         let limit = limit.min(50);
-        task::spawn_blocking(move || {
+        self.blocking("session-scoped message search query", move |db_path| {
             search_session_messages_db(
-                &db_path,
+                db_path,
                 &session_id,
                 &query,
                 before_message_index,
@@ -291,11 +282,6 @@ impl SessionSearchIndex {
             )
         })
         .await
-        .map_err(|error| {
-            to_io_error(format!(
-                "session-scoped message search query join error: {error}"
-            ))
-        })?
     }
 
     pub async fn read_compressed_cache(
@@ -304,19 +290,15 @@ impl SessionSearchIndex {
         offset: usize,
         limit: usize,
         truncate_chars: usize,
-    ) -> std::io::Result<SessionCompressedCacheSnapshot> {
-        let db_path = self.db_path.clone();
+    ) -> io::Result<SessionCompressedCacheSnapshot> {
         let session_id = session_id.to_string();
         let offset = offset.min(1_000_000);
         let limit = limit.min(500);
         let truncate_chars = truncate_chars.min(20_000);
-        task::spawn_blocking(move || {
-            read_compressed_cache_db(&db_path, &session_id, offset, limit, truncate_chars)
+        self.blocking("session compressed cache read", move |db_path| {
+            read_compressed_cache_db(db_path, &session_id, offset, limit, truncate_chars)
         })
         .await
-        .map_err(|error| {
-            to_io_error(format!("session compressed cache read join error: {error}"))
-        })?
     }
 }
 
@@ -328,13 +310,13 @@ pub fn should_purge_session(updated_at: DateTime<Utc>) -> bool {
     updated_at < Utc::now() - Duration::days(PURGE_OLDER_THAN_DAYS)
 }
 
-fn init_db(db_path: &Path) -> std::io::Result<()> {
+fn init_db(db_path: &Path) -> io::Result<()> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut conn = open_db(db_path)?;
     conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| to_io_error(format!("sqlite pragma journal_mode failed: {e}")))?;
+        .map_err_context("sqlite pragma journal_mode failed", io::Error::other)?;
     schema::initialize(&mut conn)
 }
 
@@ -342,132 +324,118 @@ fn upsert_session_db(
     db_path: &Path,
     session: &Session,
     source_revision: Option<&SearchSourceRevision>,
-) -> std::io::Result<delta::Changes> {
-    let conn = open_db(db_path)?;
-    upsert_with_connection(&conn, session, source_revision, None)
+) -> io::Result<delta::Changes> {
+    let mut conn = open_db(db_path)?;
+    upsert_with_connection(&mut conn, session, source_revision, None)
 }
 
 fn upsert_with_connection(
-    conn: &Connection,
+    conn: &mut Connection,
     session: &Session,
     source_revision: Option<&SearchSourceRevision>,
     mut prefixes: Option<&mut append::Prefixes>,
-) -> std::io::Result<delta::Changes> {
-    conn.execute_batch("BEGIN IMMEDIATE TRANSACTION;")
-        .map_err(|e| to_io_error(format!("sqlite begin transaction failed: {e}")))?;
+) -> io::Result<delta::Changes> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err_context("sqlite begin transaction failed", io::Error::other)?;
 
-    let result = (|| {
-        if let Some(source_revision) = source_revision {
-            match std::fs::read_to_string(&source_revision.path) {
-                Ok(current) if current.trim() == source_revision.expected => {}
-                Ok(_) => {
-                    conn.execute_batch("COMMIT;").map_err(|e| {
-                        to_io_error(format!("sqlite commit superseded no-op failed: {e}"))
-                    })?;
-                    return Ok(delta::Changes::default());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    conn.execute_batch("COMMIT;").map_err(|e| {
-                        to_io_error(format!("sqlite commit deleted-source no-op failed: {e}"))
-                    })?;
-                    return Ok(delta::Changes::default());
-                }
-                Err(error) => return Err(error),
+    if let Some(source_revision) = source_revision {
+        match std::fs::read_to_string(&source_revision.path) {
+            Ok(current) if current.trim() == source_revision.expected => {}
+            Ok(_) => {
+                tx.commit()
+                    .map_err_context("sqlite commit superseded no-op failed", io::Error::other)?;
+                return Ok(delta::Changes::default());
             }
-        }
-
-        let indexed_updated_at = conn
-            .query_row(
-                "SELECT updated_at FROM sessions_search WHERE session_id = ?1",
-                params![session.id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| to_io_error(format!("sqlite read indexed revision failed: {e}")))?
-            .and_then(|value| {
-                DateTime::parse_from_rfc3339(&value)
-                    .ok()
-                    .map(|value| value.with_timezone(&Utc))
-            });
-        if indexed_updated_at.is_some_and(|updated_at| updated_at > session.updated_at) {
-            conn.execute_batch("COMMIT;")
-                .map_err(|e| to_io_error(format!("sqlite commit stale no-op failed: {e}")))?;
-            return Ok(delta::Changes::default());
-        }
-
-        if !should_index_session(session.updated_at) {
-            delete_session_rows(conn, &session.id)?;
-            if let Some(cache) = prefixes.as_mut() {
-                cache.remove(&session.id);
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tx.commit().map_err_context(
+                    "sqlite commit deleted-source no-op failed",
+                    io::Error::other,
+                )?;
+                return Ok(delta::Changes::default());
             }
-            conn.execute_batch("COMMIT;")
-                .map_err(|e| to_io_error(format!("sqlite commit expiry delete failed: {e}")))?;
-            return Ok(delta::Changes::default());
+            Err(error) => return Err(error),
         }
-
-        let indexed_source_revision = source_revision.map(|revision| revision.expected.as_str());
-        let changes = delta::sync_session(conn, session, indexed_source_revision, prefixes)
-            .map_err(|e| to_io_error(format!("sqlite synchronize session search failed: {e}")))?;
-
-        conn.execute_batch("COMMIT;")
-            .map_err(|e| to_io_error(format!("sqlite commit failed: {e}")))?;
-        Ok(changes)
-    })();
-
-    if result.is_err() {
-        let _ = conn.execute_batch("ROLLBACK;");
     }
-    result
+
+    let indexed_updated_at = tx
+        .query_row(
+            "SELECT updated_at FROM sessions_search WHERE session_id = ?1",
+            params![session.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err_context("sqlite read indexed revision failed", io::Error::other)?
+        .and_then(|value| {
+            DateTime::parse_from_rfc3339(&value)
+                .ok()
+                .map(|value| value.with_timezone(&Utc))
+        });
+    if indexed_updated_at.is_some_and(|updated_at| updated_at > session.updated_at) {
+        tx.commit()
+            .map_err_context("sqlite commit stale no-op failed", io::Error::other)?;
+        return Ok(delta::Changes::default());
+    }
+
+    if !should_index_session(session.updated_at) {
+        delete_session_rows(&tx, &session.id)?;
+        if let Some(cache) = prefixes.as_mut() {
+            cache.remove(&session.id);
+        }
+        tx.commit()
+            .map_err_context("sqlite commit expiry delete failed", io::Error::other)?;
+        return Ok(delta::Changes::default());
+    }
+
+    let indexed_source_revision = source_revision.map(|revision| revision.expected.as_str());
+    let changes = delta::sync_session(&tx, session, indexed_source_revision, prefixes)
+        .map_err_context("sqlite synchronize session search failed", io::Error::other)?;
+
+    tx.commit()
+        .map_err_context("sqlite commit failed", io::Error::other)?;
+    Ok(changes)
 }
 
 fn delete_session_db(
     db_path: &Path,
     session_id: &str,
     required_missing_revision: Option<&Path>,
-) -> std::io::Result<()> {
-    let conn = open_db(db_path)?;
-    conn.execute_batch("BEGIN IMMEDIATE TRANSACTION;")
-        .map_err(|e| to_io_error(format!("sqlite begin delete transaction failed: {e}")))?;
-    let result = (|| {
-        if let Some(revision_path) = required_missing_revision {
-            match std::fs::metadata(revision_path) {
-                Ok(_) => {
-                    conn.execute_batch("COMMIT;").map_err(|e| {
-                        to_io_error(format!("sqlite commit recreated-source no-op failed: {e}"))
-                    })?;
-                    return Ok(());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+) -> io::Result<()> {
+    let mut conn = open_db(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err_context("sqlite begin delete transaction failed", io::Error::other)?;
+    if let Some(revision_path) = required_missing_revision {
+        if bamboo_domain::io_error::optional_io(std::fs::metadata(revision_path))?.is_some() {
+            tx.commit().map_err_context(
+                "sqlite commit recreated-source no-op failed",
+                io::Error::other,
+            )?;
+            return Ok(());
         }
-        delete_session_rows(&conn, session_id)?;
-        conn.execute_batch("COMMIT;")
-            .map_err(|e| to_io_error(format!("sqlite commit delete failed: {e}")))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = conn.execute_batch("ROLLBACK;");
     }
-    result
+    delete_session_rows(&tx, session_id)?;
+    tx.commit()
+        .map_err_context("sqlite commit delete failed", io::Error::other)?;
+    Ok(())
 }
 
-fn delete_session_rows(conn: &Connection, session_id: &str) -> std::io::Result<()> {
+fn delete_session_rows(conn: &Connection, session_id: &str) -> io::Result<()> {
     delta::delete_session(conn, session_id)
-        .map_err(|e| to_io_error(format!("sqlite delete session search rows failed: {e}")))
+        .map_err_context("sqlite delete session search rows failed", io::Error::other)
 }
 
-fn prune_stale_sessions_db(db_path: &Path) -> std::io::Result<usize> {
+fn prune_stale_sessions_db(db_path: &Path) -> io::Result<usize> {
     let conn = open_db(db_path)?;
     let cutoff = (Utc::now() - Duration::days(PURGE_OLDER_THAN_DAYS)).to_rfc3339();
     let mut stmt = conn
         .prepare("SELECT session_id FROM sessions_search WHERE updated_at < ?1")
-        .map_err(|e| to_io_error(format!("sqlite prepare prune query failed: {e}")))?;
+        .map_err_context("sqlite prepare prune query failed", io::Error::other)?;
     let ids = stmt
         .query_map(params![cutoff], |row| row.get::<_, String>(0))
-        .map_err(|e| to_io_error(format!("sqlite run prune query failed: {e}")))?
+        .map_err_context("sqlite run prune query failed", io::Error::other)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| to_io_error(format!("sqlite read prune rows failed: {e}")))?;
+        .map_err_context("sqlite read prune rows failed", io::Error::other)?;
     let count = ids.len();
     for id in ids {
         delete_session_db(db_path, &id, None)?;
@@ -475,7 +443,7 @@ fn prune_stale_sessions_db(db_path: &Path) -> std::io::Result<usize> {
     Ok(count)
 }
 
-fn maybe_vacuum_db(db_path: &Path, purged_rows: usize) -> std::io::Result<bool> {
+fn maybe_vacuum_db(db_path: &Path, purged_rows: usize) -> io::Result<bool> {
     if purged_rows < VACUUM_MIN_PURGED_ROWS {
         return Ok(false);
     }
@@ -488,7 +456,7 @@ fn maybe_vacuum_db(db_path: &Path, purged_rows: usize) -> std::io::Result<bool> 
 
     let conn = open_db(db_path)?;
     conn.execute_batch("VACUUM;")
-        .map_err(|e| to_io_error(format!("sqlite vacuum failed: {e}")))?;
+        .map_err_context("sqlite vacuum failed", io::Error::other)?;
     Ok(true)
 }
 
@@ -592,18 +560,14 @@ ORDER BY bamboo_session_match_class(content, ?3) DESC, message_index DESC
 LIMIT ?4
 "#;
 
-fn search_db(
-    db_path: &Path,
-    query: &str,
-    limit: usize,
-) -> std::io::Result<Vec<SessionSearchMatch>> {
+fn search_db(db_path: &Path, query: &str, limit: usize) -> io::Result<Vec<SessionSearchMatch>> {
     let conn = open_db(db_path)?;
     let fts_query = build_fts_query(query);
     let mut matches = Vec::new();
 
     let mut session_stmt = conn
         .prepare(SESSION_SEARCH_SQL)
-        .map_err(|e| to_io_error(format!("sqlite prepare session search failed: {e}")))?;
+        .map_err_context("sqlite prepare session search failed", io::Error::other)?;
     let session_rows = session_stmt
         .query_map(params![fts_query, limit as i64], |row| {
             Ok((
@@ -613,10 +577,10 @@ fn search_db(
                 row.get::<_, Option<String>>(4)?,
             ))
         })
-        .map_err(|e| to_io_error(format!("sqlite run session search failed: {e}")))?;
+        .map_err_context("sqlite run session search failed", io::Error::other)?;
     for row in session_rows {
         let (session_id, title, rank, snippet) =
-            row.map_err(|e| to_io_error(format!("sqlite read session match failed: {e}")))?;
+            row.map_err_context("sqlite read session match failed", io::Error::other)?;
         if let Some(meta) = conn
             .query_row(
                 r#"
@@ -646,7 +610,7 @@ fn search_db(
                 },
             )
             .optional()
-            .map_err(|e| to_io_error(format!("sqlite lookup session metadata failed: {e}")))?
+            .map_err_context("sqlite lookup session metadata failed", io::Error::other)?
         {
             matches.push(SessionSearchMatch {
                 match_type: "session".to_string(),
@@ -670,7 +634,7 @@ fn search_db(
         let remaining = limit - matches.len();
         let mut message_stmt = conn
             .prepare(MESSAGE_SEARCH_SQL)
-            .map_err(|e| to_io_error(format!("sqlite prepare message search failed: {e}")))?;
+            .map_err_context("sqlite prepare message search failed", io::Error::other)?;
         let message_rows = message_stmt
             .query_map(
                 params![build_message_fts_query(query), remaining as i64],
@@ -702,11 +666,10 @@ fn search_db(
                     })
                 },
             )
-            .map_err(|e| to_io_error(format!("sqlite run message search failed: {e}")))?;
+            .map_err_context("sqlite run message search failed", io::Error::other)?;
         for row in message_rows {
-            matches.push(
-                row.map_err(|e| to_io_error(format!("sqlite read message match failed: {e}")))?,
-            );
+            matches
+                .push(row.map_err_context("sqlite read message match failed", io::Error::other)?);
         }
     }
 
@@ -1106,13 +1069,12 @@ fn search_session_messages_db(
     before_message_index: usize,
     excluded_message_ids: &[String],
     limit: usize,
-) -> std::io::Result<SessionMessageSearchPage> {
+) -> io::Result<SessionMessageSearchPage> {
     let mut conn = open_db(db_path)?;
-    let transaction = conn.transaction().map_err(|error| {
-        to_io_error(format!(
-            "sqlite begin session-scoped search snapshot failed: {error}"
-        ))
-    })?;
+    let transaction = conn.transaction().map_err_context(
+        "sqlite begin session-scoped search snapshot failed",
+        io::Error::other,
+    )?;
     let page = search_session_messages_snapshot(
         &transaction,
         session_id,
@@ -1121,11 +1083,10 @@ fn search_session_messages_db(
         excluded_message_ids,
         limit,
     )?;
-    transaction.commit().map_err(|error| {
-        to_io_error(format!(
-            "sqlite commit session-scoped search snapshot failed: {error}"
-        ))
-    })?;
+    transaction.commit().map_err_context(
+        "sqlite commit session-scoped search snapshot failed",
+        io::Error::other,
+    )?;
     Ok(page)
 }
 
@@ -1139,7 +1100,7 @@ fn search_session_messages_snapshot(
     before_message_index: usize,
     excluded_message_ids: &[String],
     limit: usize,
-) -> std::io::Result<SessionMessageSearchPage> {
+) -> io::Result<SessionMessageSearchPage> {
     let (indexed_source_revision, indexed_updated_at) = conn
         .query_row(
             "SELECT source_revision, updated_at FROM sessions_search WHERE session_id = ?1",
@@ -1147,11 +1108,10 @@ fn search_session_messages_snapshot(
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
-        .map_err(|error| {
-            to_io_error(format!(
-                "sqlite read session-scoped search freshness failed: {error}"
-            ))
-        })?
+        .map_err_context(
+            "sqlite read session-scoped search freshness failed",
+            io::Error::other,
+        )?
         .map_or((None, None), |(revision, updated_at)| {
             let updated_at = DateTime::parse_from_rfc3339(&updated_at)
                 .ok()
@@ -1203,7 +1163,7 @@ fn search_session_messages_snapshot(
             (SESSION_MESSAGE_SEARCH_SQL, "FTS", [4, 5, 6, 7])
         };
     let mut stmt = conn.prepare(sql).map_err(|error| {
-        to_io_error(format!(
+        io::Error::other(format!(
             "sqlite prepare session-scoped {backend} message search failed: {error}"
         ))
     })?;
@@ -1227,7 +1187,7 @@ fn search_session_messages_snapshot(
         ])
     }
     .map_err(|error| {
-        to_io_error(format!(
+        io::Error::other(format!(
             "sqlite run session-scoped {backend} message search failed: {error}"
         ))
     })?;
@@ -1273,7 +1233,7 @@ fn search_session_messages_snapshot(
     for row in candidates {
         candidate_count += 1;
         let hit = row.map_err(|error| {
-            to_io_error(format!(
+            io::Error::other(format!(
                 "sqlite read session-scoped {backend} message match failed: {error}"
             ))
         })?;
@@ -1327,7 +1287,7 @@ fn read_compressed_cache_db(
     offset: usize,
     limit: usize,
     truncate_chars_limit: usize,
-) -> std::io::Result<SessionCompressedCacheSnapshot> {
+) -> io::Result<SessionCompressedCacheSnapshot> {
     let conn = open_db(db_path)?;
 
     let summary = conn
@@ -1337,7 +1297,7 @@ fn read_compressed_cache_db(
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()
-        .map_err(|e| to_io_error(format!("sqlite load summary failed: {e}")))?
+        .map_err_context("sqlite load summary failed", io::Error::other)?
         .flatten();
 
     let total_compressed_messages: usize = conn
@@ -1347,7 +1307,7 @@ fn read_compressed_cache_db(
             |row| row.get::<_, i64>(0),
         )
         .optional()
-        .map_err(|e| to_io_error(format!("sqlite count compressed rows failed: {e}")))?
+        .map_err_context("sqlite count compressed rows failed", io::Error::other)?
         .unwrap_or(0)
         .max(0) as usize;
 
@@ -1372,7 +1332,7 @@ fn read_compressed_cache_db(
             LIMIT ?2 OFFSET ?3
             "#,
         )
-        .map_err(|e| to_io_error(format!("sqlite prepare compressed rows failed: {e}")))?;
+        .map_err_context("sqlite prepare compressed rows failed", io::Error::other)?;
 
     let rows = stmt
         .query_map(params![session_id, limit as i64, offset as i64], |row| {
@@ -1397,9 +1357,9 @@ fn read_compressed_cache_db(
                 content_len,
             })
         })
-        .map_err(|e| to_io_error(format!("sqlite run compressed rows query failed: {e}")))?
+        .map_err_context("sqlite run compressed rows query failed", io::Error::other)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| to_io_error(format!("sqlite read compressed rows failed: {e}")))?;
+        .map_err_context("sqlite read compressed rows failed", io::Error::other)?;
 
     Ok(SessionCompressedCacheSnapshot {
         session_id: session_id.to_string(),
@@ -1412,6 +1372,16 @@ fn read_compressed_cache_db(
 }
 
 pub(super) fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> String {
+    search_excerpt(content, query, max_chars, false)
+}
+
+/// Preview a session inspection match, falling back to the longest query word
+/// if the full query is absent. Indexed literal searches never use this fallback.
+pub fn excerpt_around_match(content: &str, query: &str, max_chars: usize) -> String {
+    search_excerpt(content, query, max_chars, true)
+}
+
+fn search_excerpt(content: &str, query: &str, max_chars: usize, allow_word: bool) -> String {
     let content_len = content.chars().count();
     if content_len <= max_chars {
         return content.to_string();
@@ -1421,6 +1391,20 @@ pub(super) fn literal_excerpt(content: &str, query: &str, max_chars: usize) -> S
     let folded_query = query.to_lowercase();
     let match_char = folded_content
         .find(&folded_query)
+        .or_else(|| {
+            if !allow_word {
+                return None;
+            }
+            // FTS treats punctuation as token boundaries, so a query such as
+            // `release checklist` can match `release-checklist` without having
+            // one literal span. Anchor on the longest query token in that case
+            // so a long authoritative message still previews the real hit.
+            query
+                .split(|character: char| !character.is_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .max_by_key(|part| part.chars().count())
+                .and_then(|part| folded_content.find(&part.to_lowercase()))
+        })
         .map(|byte| folded_content[..byte].chars().count())
         .unwrap_or(0);
     let query_chars = query.chars().count();

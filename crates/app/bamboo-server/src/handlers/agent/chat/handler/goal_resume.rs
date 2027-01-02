@@ -17,11 +17,11 @@ pub(crate) async fn resume_goal(
     request: HttpRequest,
     path: web::Path<String>,
 ) -> HttpResponse {
-    use crate::handlers::agent::tickets::{require_supervisor_owner, TicketHttpError};
+    use crate::handlers::owner_access::require_supervisor_owner;
 
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
     let expected = match confirmed_revision(&request) {
         Ok(revision) => revision,
@@ -79,13 +79,7 @@ pub(super) async fn handle(
     }
     let config = {
         let current = state.config.read().await;
-        resolve_gold_config(
-            &current,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
-        )
+        resolve_gold_config(&current, session.raw_metadata(GOLD_CONFIG_METADATA_KEY))
     };
     let Some(config) = config.filter(|config| config.enabled && config.auto_continue_enabled)
     else {

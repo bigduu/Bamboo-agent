@@ -21,6 +21,7 @@
 //! [`EventJournal::open`] recovers the max seq from the last complete event near
 //! the tail rather than scanning an entire file.
 
+use bamboo_domain::io_error::optional_io;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -62,10 +63,8 @@ fn start_seq_from_name(name: &str) -> Option<u64> {
 /// List journal files in ascending seq order (by encoded start-seq).
 fn list_journal_files(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut files: Vec<(u64, PathBuf)> = Vec::new();
-    let read_dir = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
-        Err(e) => return Err(e),
+    let Some(read_dir) = optional_io(std::fs::read_dir(dir))? else {
+        return Ok(files);
     };
     for entry in read_dir {
         let entry = entry?;

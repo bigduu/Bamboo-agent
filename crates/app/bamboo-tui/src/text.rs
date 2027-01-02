@@ -7,8 +7,15 @@
 use std::borrow::Cow;
 
 use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Apply the style to the span alone so padding keeps the surrounding style.
+pub(crate) fn styled_line<'a>(text: impl Into<Cow<'a, str>>, style: impl Into<Style>) -> Line<'a> {
+    Line::from(Span::styled(text, style))
+}
 
 pub fn display_width(value: &str) -> usize {
     UnicodeWidthStr::width(value)
@@ -70,55 +77,40 @@ pub(crate) fn slice_cells(value: &str, first: usize, width: usize) -> String {
 }
 
 pub fn clip_cells(value: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if display_width(value) <= max_width && !value.contains('\n') {
-        return value.to_string();
-    }
-
-    let target = max_width.saturating_sub(1);
-    let mut output = String::new();
-    let mut used = 0;
-    for grapheme in value.graphemes(true) {
-        if grapheme.contains('\n') {
-            break;
-        }
-        let width = display_width(grapheme);
-        if used + width > target {
-            break;
-        }
-        output.push_str(grapheme);
-        used += width;
-    }
-    output.push('…');
-    output
+    clip_edge(value, max_width, false)
 }
 
 pub fn clip_tail_cells(value: &str, max_width: usize) -> String {
+    clip_edge(value, max_width, true)
+}
+
+fn clip_edge(value: &str, max_width: usize, keep_tail: bool) -> String {
     if max_width == 0 {
         return String::new();
     }
     if display_width(value) <= max_width && !value.contains('\n') {
         return value.to_string();
     }
-
-    let target = max_width.saturating_sub(1);
-    let mut suffix = Vec::new();
-    let mut used = 0;
-    for grapheme in value.graphemes(true).rev() {
-        if grapheme.contains('\n') {
-            break;
-        }
+    let mut graphemes = value.graphemes(true);
+    let mut remaining = max_width - 1;
+    let mut bytes = 0;
+    while let Some(grapheme) = if keep_tail {
+        graphemes.next_back()
+    } else {
+        graphemes.next()
+    } {
         let width = display_width(grapheme);
-        if used + width > target {
+        if grapheme.contains('\n') || width > remaining {
             break;
         }
-        suffix.push(grapheme);
-        used += width;
+        bytes += grapheme.len();
+        remaining -= width;
     }
-    suffix.reverse();
-    format!("…{}", suffix.concat())
+    if keep_tail {
+        format!("…{}", &value[value.len() - bytes..])
+    } else {
+        format!("{}…", &value[..bytes])
+    }
 }
 
 pub fn truncate_cells(value: &str, max_width: usize) -> String {

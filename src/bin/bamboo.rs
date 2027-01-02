@@ -2,6 +2,7 @@
 //!
 //! Standalone HTTP server for Bamboo
 
+use bamboo_agent::admin_cli::{ConnArgs, ScheduleCreateArgs};
 use bamboo_llm::Config;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -46,6 +47,12 @@ struct Cli {
         allow_hyphen_values = true
     )]
     prompt: Option<String>,
+
+    /// With -p: submit once per local profile and ID. Retry with the same input
+    /// to recover the terminal result for seven days. IDs cannot be reused.
+    /// Replays omit intermediate events and do not export artifacts again.
+    #[arg(long, requires = "prompt", conflicts_with = "echo")]
+    request_id: Option<String>,
 
     /// With -p: continue this existing session instead of creating a new one.
     #[arg(short = 's', long)]
@@ -147,7 +154,8 @@ struct Cli {
     #[arg(long = "skill-mode")]
     skill_mode: Option<String>,
 
-    /// With -p, cancel the whole run after this many seconds
+    /// With -p, cancel the whole run after this many seconds. Starts after
+    /// startup and discovery, or before input capture when requested
     /// (wall clock; counts any permission-gate round trips). Cancels the same
     /// way Ctrl-C does, then exits non-zero. The runner sees the remaining time.
     /// Each HTTP attempt has a separate response headers deadline.
@@ -159,6 +167,14 @@ struct Cli {
     /// Both variables take milliseconds. Explicit llm_retry settings take precedence.
     #[arg(long = "timeout", value_name = "SECONDS")]
     timeout: Option<u64>,
+
+    /// With -p, start a single deadline immediately after argument parsing.
+    /// Includes runtime initialization, stdin, discovery, admission, execution
+    /// and all round trips. Allow up to 12 more seconds for cancellation and
+    /// cleanup. Per-attempt request limits are unchanged.
+    #[arg(long, value_name = "SECONDS", requires = "prompt", conflicts_with_all = ["timeout", "echo"],
+        value_parser = clap::value_parser!(u64).range(1..))]
+    deadline: Option<u64>,
 
     /// Default log level when `RUST_LOG` is unset: error | warn | info | debug | trace.
     /// `RUST_LOG` still takes precedence when set. Takes priority over `-v`/`--verbose`.
@@ -494,40 +510,41 @@ enum Commands {
 
     /// Probe a running server's health endpoint. Exits non-zero if it is
     /// unreachable or reports unhealthy — usable as a readiness check.
-    Health {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Health(ConnArgs),
 
     /// One-screen overview of a running server: address, health, session counts.
-    Status {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Status(ConnArgs),
 
     /// List sessions on a running server (stop one with `bamboo stop <id>`).
-    Sessions {
-        #[command(flatten)]
-        conn: ConnArgs,
-    },
+    Sessions(ConnArgs),
 
-    /// Stop a running agent session's loop by id (POST /api/v1/stop/{id}).
+    /// Request cancellation of a run. Without --run-id the request is
+    /// session-wide and applies to the current run when the server receives it.
+    #[command(
+        after_help = "EXAMPLES:\n  bamboo stop <session-id>\n  bamboo stop <session-id> --run-id <run-id>"
+    )]
     Stop {
-        /// Session id to stop.
+        /// Session containing the run.
         session_id: String,
+        /// Target only this run. A failed request never retries session-wide.
+        /// Acknowledgement confirms the request, not termination.
+        #[arg(long)]
+        run_id: Option<String>,
         #[command(flatten)]
         conn: ConnArgs,
     },
 
     /// Answer a session's pending question (permission gate / clarification)
-    /// from the terminal (POST /api/v1/respond/{id}). Answering resumes the
-    /// blocked run server-side — handy for a headless/scheduled run that is
-    /// waiting on input. Use --pending to view the question first.
+    /// on a running server. Inspect --pending first. For a permission, use
+    /// Approve or Deny with the displayed --request-generation. Both choices
+    /// apply only to the reviewed operation.
     #[command(after_help = "EXAMPLES:\n  \
         # See what a blocked session is asking\n  \
         bamboo respond <session-id> --pending\n\n  \
-        # Answer it (the run resumes server-side)\n  \
-        bamboo respond <session-id> \"Yes\"")]
+        # Answer an ordinary clarification\n  \
+        bamboo respond <session-id> \"Yes\"\n\n  \
+        # Deny only the permission you reviewed\n  \
+        bamboo respond <session-id> Deny --request-generation <generation>")]
     Respond {
         /// Session id with the pending question.
         session_id: String,
@@ -537,6 +554,10 @@ enum Commands {
         /// the question.
         #[arg(required_unless_present = "pending", conflicts_with = "pending")]
         answer: Option<String>,
+
+        /// Bind a permission answer to the operation shown by --pending.
+        #[arg(long, conflicts_with = "pending")]
+        request_generation: Option<String>,
 
         /// Show the pending question (text + options) instead of answering.
         #[arg(long)]
@@ -598,6 +619,28 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SessionCommands {
+    /// Print the retained visible messages for one server run as JSON.
+    ///
+    /// Requires a running server that still holds the selected output.
+    /// Use the original session creation time and run ID from the submission.
+    /// Standalone -p invocations may have no server record. An unavailable
+    /// selection exits nonzero without fetching the latest session history.
+    Output {
+        /// Original session ID.
+        session_id: String,
+
+        /// Original session creation timestamp (RFC 3339, including fractional seconds).
+        #[arg(long)]
+        session_created_at: String,
+
+        /// Run ID from that session.
+        #[arg(long)]
+        run_id: String,
+
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+
     /// Show one session's detail (GET /api/v1/sessions/{id}): title, model,
     /// running state, pending question, message count, placement.
     Show {
@@ -941,55 +984,8 @@ enum SchedulesCommands {
         bamboo schedules create --json schedule.json\n  \
         cat schedule.json | bamboo schedules create --json -")]
     Create {
-        /// Schedule name.
-        #[arg(long, required_unless_present = "json")]
-        name: Option<String>,
-
-        /// Cron trigger: a seconds-first cron expression,
-        /// e.g. '0 30 9 * * *' = every day at 09:30:00.
-        #[arg(long, value_name = "EXPR")]
-        cron: Option<String>,
-
-        /// Interval trigger: fire every N seconds.
-        #[arg(long, value_name = "SECONDS")]
-        every: Option<u64>,
-
-        /// Daily trigger at a wall-clock time, e.g. '09:30' or '09:30:15'.
-        #[arg(long, value_name = "HH:MM[:SS]")]
-        daily: Option<String>,
-
-        /// Task prompt: each fire creates a fresh session with this user
-        /// message and auto-executes it.
-        #[arg(long, required_unless_present = "json")]
-        prompt: Option<String>,
-
-        /// Model as 'provider:model' for the fired sessions (defaults to the
-        /// server's configured schedule model).
-        #[arg(long)]
-        model: Option<String>,
-
-        /// Working directory for the fired sessions' file tools.
-        #[arg(long)]
-        workspace: Option<String>,
-
-        /// IANA timezone for wall-clock triggers, e.g. 'Asia/Shanghai'
-        /// (defaults to the server's timezone handling).
-        #[arg(long)]
-        timezone: Option<String>,
-
-        /// Create the schedule disabled (it won't fire until enabled).
-        #[arg(long)]
-        disabled: bool,
-
-        /// Raw CreateScheduleRequest JSON: a FILE path or '-' for stdin,
-        /// POSTed verbatim. Conflicts with the flag-based fields.
-        #[arg(
-            long,
-            value_name = "FILE|-",
-            conflicts_with_all = ["name", "prompt", "model", "workspace", "timezone", "disabled"]
-        )]
-        json: Option<String>,
-
+        #[command(flatten)]
+        args: ScheduleCreateArgs,
         #[command(flatten)]
         conn: ConnArgs,
     },
@@ -1028,35 +1024,6 @@ enum SchedulesCommands {
         #[command(flatten)]
         conn: ConnArgs,
     },
-}
-
-/// Connection options shared by the admin subcommands (`health` / `status` /
-/// `sessions` / `session` / `stop` / `respond` / `history`). Resolves which
-/// running server to talk to.
-#[derive(clap::Args, Clone)]
-struct ConnArgs {
-    /// Full base URL of the server, e.g. `http://127.0.0.1:9562`.
-    /// Overrides `--port` / `--data-dir`.
-    #[arg(long)]
-    server_url: Option<String>,
-
-    /// Server port (defaults to the configured port, normally 9562).
-    #[arg(long)]
-    port: Option<u16>,
-
-    /// Data dir holding config.json, to resolve the port/bind (defaults to ~/.bamboo).
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-}
-
-impl From<ConnArgs> for bamboo_agent::admin_cli::ConnArgs {
-    fn from(c: ConnArgs) -> Self {
-        bamboo_agent::admin_cli::ConnArgs {
-            server_url: c.server_url,
-            port: c.port,
-            data_dir: c.data_dir,
-        }
-    }
 }
 
 #[derive(Subcommand)]
@@ -1469,6 +1436,17 @@ fn main() {
     // opens any application sockets/files). The adjustment is best-effort and
     // reports failures directly to stderr because logging is not initialized yet.
     nofile_limit::raise_nofile_limit_best_effort();
+    let cli = Cli::parse();
+    if cli.deadline.is_some() && cli.command.is_some() {
+        eprintln!("--deadline requires a headless -p run");
+        std::process::exit(2);
+    }
+    let deadline = cli.deadline.map(|seconds| {
+        bamboo_agent::headless::CommandDeadline::start(
+            seconds,
+            cli.headless_json || cli.stream_json,
+        )
+    });
     // Explicitly enabled export is independent of logging. Failure is fail-open
     // and diagnostics never include the endpoint or exporter error payload.
     let mut telemetry = bamboo_infrastructure::telemetry::init_from_env().unwrap_or_else(|error| {
@@ -1480,11 +1458,22 @@ fn main() {
         .enable_all()
         .build()
         .expect("build Bamboo Tokio runtime");
-    runtime.block_on(run(&mut telemetry));
+    let command = run(cli, &mut telemetry);
+    let bounded = deadline.is_some();
+    if let Some(deadline) = deadline {
+        runtime.block_on(deadline.scope(command));
+    } else {
+        runtime.block_on(command);
+    }
     // Flush before runtime teardown: unrelated blocking tasks can delay Tokio's
     // Drop. The exporter has its own worker and a fixed shutdown budget.
     let _ = telemetry.shutdown();
     diagnostics::drain();
+    if bounded {
+        // Finishing a successful command must not wait indefinitely for
+        // unrelated blocking tasks during Tokio teardown.
+        runtime.shutdown_background();
+    }
 }
 
 fn exit_after_telemetry(
@@ -1518,9 +1507,8 @@ fn report<E: std::fmt::Display>(telemetry: &mut TelemetryGuard, result: Result<(
     }
 }
 
-async fn run(telemetry: &mut TelemetryGuard) {
+async fn run(cli: Cli, telemetry: &mut TelemetryGuard) {
     use bamboo_agent::admin_cli;
-    let cli = Cli::parse();
     let headless_json_output = startup::configure(&cli, telemetry);
     let Some(command) = cli.command else {
         return startup::quick(cli, headless_json_output, telemetry).await;
@@ -1535,8 +1523,13 @@ async fn run(telemetry: &mut TelemetryGuard) {
                 .clone()
                 .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
 
-            startup::bind_data_dir(&data_dir);
-            if let Err(error) = bamboo_agent::headless::acp::serve(args, data_dir).await {
+            if let Err(error) = bamboo_agent::headless::acp::serve_with_data_binding(
+                args,
+                data_dir,
+                startup::bind_data_env,
+            )
+            .await
+            {
                 eprintln!("ACP failed: {error}");
                 exit_after_telemetry(telemetry, 1);
             }
@@ -1679,36 +1672,48 @@ async fn run(telemetry: &mut TelemetryGuard) {
             }
         }
 
-        Commands::Health { conn } => report(telemetry, admin_cli::health(conn.into()).await),
-        Commands::Status { conn } => report(telemetry, admin_cli::status(conn.into()).await),
-        Commands::Sessions { conn } => {
-            report(telemetry, admin_cli::sessions_list(conn.into()).await)
-        }
-        Commands::Stop { session_id, conn } => {
-            report(telemetry, admin_cli::stop(conn.into(), &session_id).await)
+        Commands::Health(conn) => report(telemetry, admin_cli::health(conn).await),
+        Commands::Status(conn) => report(telemetry, admin_cli::status(conn).await),
+        Commands::Sessions(conn) => report(telemetry, admin_cli::sessions_list(conn).await),
+        Commands::Stop {
+            session_id,
+            run_id,
+            conn,
+        } => {
+            let result = match run_id {
+                Some(id) => admin_cli::stop_run(conn, &session_id, &id).await,
+                None => admin_cli::stop(conn, &session_id).await,
+            };
+            report(telemetry, result);
         }
         Commands::Respond {
             session_id,
             answer,
+            request_generation,
             pending,
             json,
             conn,
         } => {
             let result = if pending {
-                admin_cli::respond_pending(conn.into(), &session_id, json).await
+                admin_cli::respond_pending(conn, &session_id, json).await
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
-                admin_cli::respond(conn.into(), &session_id, &answer).await
+                admin_cli::respond_checked(
+                    conn,
+                    &session_id,
+                    &answer,
+                    request_generation.as_deref(),
+                )
+                .await
             };
 
             report(telemetry, result);
         }
         Commands::Session { command } => report(telemetry, command.run().await),
-        Commands::History { session_id, conn } => report(
-            telemetry,
-            admin_cli::history(conn.into(), &session_id).await,
-        ),
+        Commands::History { session_id, conn } => {
+            report(telemetry, admin_cli::history(conn, &session_id).await)
+        }
         Commands::Schedules { command } => report(telemetry, command.run().await),
         Commands::Skills {
             command: SkillsCommands::List { data_dir },
@@ -1743,6 +1748,22 @@ fn serialize_config_for_cli(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn command_deadline_requires_one_positive_headless_budget() {
+        use clap::Parser;
+        for args in [
+            &["--deadline", "1"][..],
+            &["-p", "run", "--deadline", "0"],
+            &["-p", "run", "--deadline", "1", "--timeout", "2"],
+            &["-p", "run", "--deadline", "1", "--echo"],
+        ] {
+            assert!(super::Cli::try_parse_from(
+                std::iter::once("bamboo").chain(args.iter().copied())
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn timeout_help_distinguishes_the_run_from_request_limits() {
         use clap::CommandFactory;
 
@@ -1752,6 +1773,8 @@ mod tests {
         for help in [&short, &long] {
             let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains("whole run"));
+            assert!(text.contains("Starts after startup and discovery"));
+            assert!(text.contains("immediately after argument parsing"));
             assert!(text.contains("response headers deadline"));
         }
         let defaults = bamboo_llm::retry::InitialRequestLimits::default();

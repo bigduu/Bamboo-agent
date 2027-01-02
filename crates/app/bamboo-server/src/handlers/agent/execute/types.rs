@@ -2,40 +2,17 @@ use bamboo_domain::reasoning::ReasoningEffort;
 use bamboo_domain::ProviderModelRef;
 use serde::{Deserialize, Serialize};
 
-/// Stable reasons explaining why the frontend must resynchronize before execute.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecuteSyncReason {
-    MessageCountMismatch,
-    LastMessageIdMismatch,
-    PendingQuestionMismatch,
-}
-
-impl ExecuteSyncReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MessageCountMismatch => "message_count_mismatch",
-            Self::LastMessageIdMismatch => "last_message_id_mismatch",
-            Self::PendingQuestionMismatch => "pending_question_mismatch",
-        }
+bamboo_domain::wire_enum! {
+    /// Stable reasons explaining why the frontend must resynchronize before execute.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum ExecuteSyncReason {
+        MessageCountMismatch => "message_count_mismatch",
+        LastMessageIdMismatch => "last_message_id_mismatch",
+        PendingQuestionMismatch => "pending_question_mismatch",
     }
 }
 
-/// Client waterline used to detect stale frontend state before execution starts.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ExecuteClientSync {
-    /// Number of messages the client last confirmed from the server.
-    pub client_message_count: usize,
-    /// Last confirmed backend message id known by the client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_last_message_id: Option<String>,
-    /// Whether the client currently believes the session is waiting for a question response.
-    #[serde(default)]
-    pub client_has_pending_question: bool,
-    /// Tool call id for the currently pending question, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_pending_question_tool_call_id: Option<String>,
-}
+pub use bamboo_engine::session_app::types::ExecuteClientSync;
 
 /// Server snapshot describing whether the frontend must reload state before execute.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,28 +83,23 @@ pub struct ExecuteResponse {
 /// }
 /// ```
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExecuteRequest {
     /// Optional model compatibility fallback for execution.
-    #[serde(default)]
     pub model: Option<String>,
     /// Optional provider name (used with provider_model_ref feature).
-    #[serde(default)]
     pub provider: Option<String>,
     /// Optional provider+model reference (takes priority when present).
-    #[serde(default)]
     pub model_ref: Option<ProviderModelRef>,
     /// Optional per-execution skill mode override (for example: "code", "ask").
     ///
     /// When provided, skill discovery prefers `skills-<mode>` directories.
-    #[serde(default)]
     pub skill_mode: Option<String>,
     /// Optional reasoning effort override for this execution.
     ///
     /// When omitted, the active provider default from config is used.
-    #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional server-confirmed client cursor used for pre-execution sync checks.
-    #[serde(default)]
     pub client_sync: Option<ExecuteClientSync>,
     /// Whether this run has NO interactive human approver (headless `-p`, a
     /// scheduled job, a deployed broker). #74: this is re-derived per
@@ -136,7 +108,6 @@ pub struct ExecuteRequest {
     /// interactively (UI omits this → `false`) correctly resets to the
     /// human-present posture. Suspend/resume does NOT go through this handler,
     /// so a within-run resume keeps the persisted posture.
-    #[serde(default)]
     pub no_human_approver: bool,
     /// Optional per-run resource guardrail override (issue #221): token /
     /// tool-call / subagent budget for THIS execution. TIGHTEN-ONLY: per
@@ -145,18 +116,15 @@ pub struct ExecuteRequest {
     /// ceiling for one run but can never raise or remove it (a looser value
     /// is silently clamped to the config default). An unset field keeps the
     /// config default, which may itself be unlimited.
-    #[serde(default)]
     pub run_budget: Option<bamboo_config::RunBudgetConfig>,
     /// Explicit initial upstream HTTP retry option for THIS execute only.
     /// Omission keeps finite automatic retries; Stop cancels continuous retries.
-    #[serde(default)]
     pub upstream_retry: Option<bamboo_llm::retry::UpstreamRetry>,
     /// Opt into a nonterminal live bootstrap offer for this interactive Root.
     /// Omission keeps the existing finite failure behavior.
-    #[serde(default)]
     pub live_bootstrap_resume: bool,
     /// Resume the previous interrupted run from its saved context.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resume_interrupted: bool,
 }
 

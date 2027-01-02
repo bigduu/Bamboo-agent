@@ -35,7 +35,6 @@ pub const SUMMARY_PINS: &str = "summary.pins.v1";
 /// Admit ordinary human instructions only. Keyed directives have their own
 /// withdrawal semantics and cannot be reactivated by pinning an old revision.
 pub fn summary_pin_id(session: &Session, row: &Message) -> Option<String> {
-    use sha2::{Digest, Sha256};
     if !row.compressed
         || row.content.len() > 4096
         || row.content.trim().is_empty()
@@ -53,16 +52,12 @@ pub fn summary_pin_id(session: &Session, row: &Message) -> Option<String> {
         &row.content,
     ))
     .ok()?;
-    Some(hex::encode(Sha256::digest(bytes)))
+    Some(bamboo_domain::sha256_hex(&bytes))
 }
 
 /// Only loaded through exact matches against the canonical input.
 pub fn summary_pins(session: &Session) -> std::collections::BTreeSet<String> {
-    session
-        .metadata
-        .get(SUMMARY_PINS)
-        .and_then(|v| serde_json::from_str(v).ok())
-        .unwrap_or_default()
+    session.metadata_json(SUMMARY_PINS).unwrap_or_default()
 }
 
 // Only an entire, explicitly keyed chat message can revise a pin. Quoted
@@ -254,21 +249,17 @@ pub(super) fn user_sources(
         {
             return None;
         }
-        let tasks = session
-            .task_list
-            .as_ref()
-            .filter(|list| list.session_id == session.id)
-            .map(|list| {
-                let mut counts = BTreeMap::new();
-                for item in &list.items {
-                    *counts
-                        .entry(bamboo_domain::session::task::task_status_label(
-                            &item.status,
-                        ))
-                        .or_insert(0usize) += 1;
-                }
-                counts
-            });
+        let tasks = session.own_task_list().map(|list| {
+            let mut counts = BTreeMap::new();
+            for item in &list.items {
+                *counts
+                    .entry(bamboo_domain::session::task::task_status_label(
+                        &item.status,
+                    ))
+                    .or_insert(0usize) += 1;
+            }
+            counts
+        });
         records.push(serde_json::json!({
             "opening_user_request": opening_request,
             "latest_verified_user_request": latest_request,
@@ -543,7 +534,9 @@ mod tests {
             assert!(text.contains(&selected));
             assert_eq!(text.contains("STAGING-ONLY"), cycle < 26);
             assert_eq!(text.contains("HOLD-ALL"), (26..45).contains(&cycle));
-            let work = build_task_list_context_block(&session).unwrap().content;
+            let work = build_task_list_context_block(&session, None)
+                .unwrap()
+                .content;
             assert!(work.contains(if cycle < 20 {
                 "[ ] step-7"
             } else if cycle < 35 {

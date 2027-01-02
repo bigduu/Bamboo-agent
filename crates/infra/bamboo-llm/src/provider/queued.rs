@@ -2,12 +2,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bamboo_domain::{CapabilityLoadingMode, Message, ToolSchema};
+use bamboo_domain::{Message, ToolSchema};
 
-use super::{
-    LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderModelInfo,
-    ProviderVisibleToolFootprint, RequestToolSelection, Result,
-};
+use super::{LLMProvider, LLMRequestOptions, LLMStream, Result};
 use crate::prompt_ir::PromptIR;
 
 /// Observes the concrete provider selected for one scoped main dispatch.
@@ -182,21 +179,7 @@ enum Binding {
 
 #[async_trait]
 impl LLMProvider for QueuedBudgetProvider {
-    fn masking_activity(&self) -> crate::masking::Activity {
-        self.inner.masking_activity()
-    }
-
-    fn holds_unchecked_media(&self) -> bool {
-        self.inner.holds_unchecked_media()
-    }
-
-    fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
-        Some(self.inner.clone())
-    }
-
-    fn local_dispatch_refused(&self) -> bool {
-        self.inner.local_dispatch_refused()
-    }
+    crate::provider::forward_fixed_delegate!(inner, route_and_status);
 
     fn queue_requires_current_route(&self) -> bool {
         self.require_current || self.inner.queue_requires_current_route()
@@ -217,58 +200,12 @@ impl LLMProvider for QueuedBudgetProvider {
         })))
     }
 
-    fn queued_route_identity(&self) -> QueuedRouteIdentity {
-        queued_identity_for(&self.inner)
-    }
-
-    fn known_pre_dispatch_error(&self) -> Option<LLMError> {
-        self.inner.known_pre_dispatch_error()
-    }
-
     fn resource_allocation_identity(&self) -> Option<usize> {
-        Some(
-            self.original
-                .resource_allocation_identity()
-                .unwrap_or(Arc::as_ptr(&self.original) as *const () as usize),
-        )
+        Some(crate::provider::allocation_identity_for(&self.original))
     }
 
     async fn supports_vision(&self, model: &str) -> bool {
         self.inner.supports_vision(model).await
-    }
-
-    async fn vision_support_override(&self, model: &str) -> Option<bool> {
-        self.inner.vision_support_override(model).await
-    }
-
-    async fn uses_client_tool_search(&self) -> bool {
-        self.inner.uses_client_tool_search().await
-    }
-
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required_tool: Option<&str>,
-    ) -> CapabilityLoadingMode {
-        self.inner
-            .capability_loading_mode(model, required_tool)
-            .await
-    }
-
-    async fn request_tool_selection(&self, model: &str) -> Result<RequestToolSelection> {
-        self.inner.request_tool_selection(model).await
-    }
-
-    async fn provider_visible_tool_footprint(
-        &self,
-        ir: &PromptIR,
-        tools: &[ToolSchema],
-        model: &str,
-        required_tool: Option<&str>,
-    ) -> Result<ProviderVisibleToolFootprint> {
-        self.inner
-            .provider_visible_tool_footprint(ir, tools, model, required_tool)
-            .await
     }
 
     async fn chat_stream(
@@ -316,17 +253,5 @@ impl LLMProvider for QueuedBudgetProvider {
         self.inner
             .chat_stream_ir(ir, tools, max_output_tokens, model, options)
             .await
-    }
-
-    async fn list_models(&self) -> Result<Vec<String>> {
-        self.inner.list_models().await
-    }
-
-    async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
-        self.inner.list_model_info().await
-    }
-
-    async fn model_info_for_request(&self, model: &str) -> Result<Option<ProviderModelInfo>> {
-        self.inner.model_info_for_request(model).await
     }
 }

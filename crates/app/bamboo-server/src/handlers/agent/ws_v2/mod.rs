@@ -125,16 +125,6 @@ const PING_INTERVAL: Duration = Duration::from_secs(2);
 /// connection in [`drive`]. Production NEVER sets it.
 const PING_INTERVAL_OVERRIDE_ENV: &str = "BAMBOO_WS_PING_INTERVAL_MS";
 
-/// The effective ping interval: the [`PING_INTERVAL`] default unless
-/// [`PING_INTERVAL_OVERRIDE_ENV`] is set to a valid millisecond count (test-only).
-fn ping_interval() -> Duration {
-    std::env::var(PING_INTERVAL_OVERRIDE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(PING_INTERVAL)
-}
-
 /// How long an UNAUTHORIZED connection may stay open before it must present a
 /// valid `hello` device token. A connection that opens the (now public) upgrade
 /// without a header/cookie credential and never authenticates is CLOSED when
@@ -148,14 +138,13 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(10);
 /// 10s [`AUTH_DEADLINE`] default is unchanged.
 const AUTH_DEADLINE_OVERRIDE_ENV: &str = "BAMBOO_WS_AUTH_DEADLINE_MS";
 
-/// The effective unauthorized deadline: the [`AUTH_DEADLINE`] default unless
-/// [`AUTH_DEADLINE_OVERRIDE_ENV`] is set to a valid millisecond count (test-only).
-fn auth_deadline() -> Duration {
-    std::env::var(AUTH_DEADLINE_OVERRIDE_ENV)
+/// Read each test override once per connection, falling back on invalid input.
+fn duration_from_env(variable: &str, default: Duration) -> Duration {
+    std::env::var(variable)
         .ok()
-        .and_then(|v| v.parse::<u64>().ok())
+        .and_then(|v| v.parse().ok())
         .map(Duration::from_millis)
-        .unwrap_or(AUTH_DEADLINE)
+        .unwrap_or(default)
 }
 
 /// The verdict for one client frame while a connection is NOT yet authorized.
@@ -371,6 +360,16 @@ pub async fn handler(
     Ok(response)
 }
 
+async fn write_frame(
+    session: &mut actix_ws::Session,
+    frame: OutFrame,
+) -> Result<(), actix_ws::Closed> {
+    match frame {
+        OutFrame::Text(text) => session.text(text).await,
+        OutFrame::Binary(bytes) => session.binary(bytes).await,
+    }
+}
+
 /// The per-connection driver: owns the WS `session` (write) + `msg_stream`
 /// (read), the shared outbound mpsc, the per-channel forwarder handles, and the
 /// keepalive ping timer.
@@ -393,7 +392,8 @@ async fn drive(
     let mut queues: StreamMap<String, ReceiverStream<OutFrame>> = StreamMap::new();
     let (sys_tx, sys_rx) = mpsc::channel::<OutFrame>(SYS_OUTBOUND_BUFFER);
     queues.insert(SYS_CHANNEL.to_string(), ReceiverStream::new(sys_rx));
-    let mut ping = tokio::time::interval(ping_interval());
+    let mut ping =
+        tokio::time::interval(duration_from_env(PING_INTERVAL_OVERRIDE_ENV, PING_INTERVAL));
     ping.tick().await; // skip the immediate tick
 
     // Authorization state (#189). Seeded from the upgrade-time decision so local
@@ -408,7 +408,8 @@ async fn drive(
     // The unauthorized-deadline timer. Pinned + biased to fire while `!authorized`
     // and disarmed once the connection authorizes, so an unauthenticated socket
     // is closed but an authorized one runs indefinitely.
-    let auth_deadline = tokio::time::sleep(auth_deadline());
+    let auth_deadline =
+        tokio::time::sleep(duration_from_env(AUTH_DEADLINE_OVERRIDE_ENV, AUTH_DEADLINE));
     tokio::pin!(auth_deadline);
 
     loop {
@@ -430,11 +431,7 @@ async fn drive(
             // MessagePack `Binary`. If the write fails the peer is gone — break and
             // tear down.
             Some((_ch, frame)) = queues.next() => {
-                let write = match frame {
-                    OutFrame::Text(s) => session.text(s).await,
-                    OutFrame::Binary(b) => session.binary(b).await,
-                };
-                if write.is_err() {
+                if write_frame(&mut session, frame).await.is_err() {
                     break;
                 }
             }
@@ -461,11 +458,7 @@ async fn drive(
                 // channel data) and is closed by the auth deadline anyway.
                 if authorized {
                     if let Some(frame) = sys_keepalive_envelope().encode(encoding) {
-                        let write = match frame {
-                            OutFrame::Text(s) => session.text(s).await,
-                            OutFrame::Binary(b) => session.binary(b).await,
-                        };
-                        if write.is_err() {
+                        if write_frame(&mut session, frame).await.is_err() {
                             break;
                         }
                     }
@@ -477,68 +470,14 @@ async fn drive(
             // ignored (a Binary frame in JSON mode, a Text frame in msgpack mode),
             // exactly as a malformed frame is — it never tears down the connection.
             msg = msg_stream.next() => {
-                match msg {
-                    // The inbound frame type that matches the active encoding.
-                    Some(Ok(Message::Text(text))) if encoding == Encoding::Json => {
-                        let outcome = handle_client_bytes(ClientDispatchContext {
-                            state: &state,
-                            forwarders: &mut forwarders,
-                            queues: &mut queues,
-                            sys_tx: &sys_tx,
-                            batch_ms,
-                            encoding,
-                            authorized: &mut authorized,
-                            actor_host_owner: &mut actor_host_owner,
-                            welcome_sent,
-                        }, text.as_bytes())
-                        .await;
-                        match outcome {
-                            ClientFrameOutcome::Continue => {}
-                            ClientFrameOutcome::Close => break,
-                            ClientFrameOutcome::WriteWelcome(frame) => {
-                                let write = match frame {
-                                    OutFrame::Text(s) => session.text(s).await,
-                                    OutFrame::Binary(b) => session.binary(b).await,
-                                };
-                                if write.is_err() {
-                                    break;
-                                }
-                                welcome_sent = true;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) if encoding == Encoding::Msgpack => {
-                        let outcome = handle_client_bytes(ClientDispatchContext {
-                            state: &state,
-                            forwarders: &mut forwarders,
-                            queues: &mut queues,
-                            sys_tx: &sys_tx,
-                            batch_ms,
-                            encoding,
-                            authorized: &mut authorized,
-                            actor_host_owner: &mut actor_host_owner,
-                            welcome_sent,
-                        }, &bytes)
-                        .await;
-                        match outcome {
-                            ClientFrameOutcome::Continue => {}
-                            ClientFrameOutcome::Close => break,
-                            ClientFrameOutcome::WriteWelcome(frame) => {
-                                let write = match frame {
-                                    OutFrame::Text(s) => session.text(s).await,
-                                    OutFrame::Binary(b) => session.binary(b).await,
-                                };
-                                if write.is_err() {
-                                    break;
-                                }
-                                welcome_sent = true;
-                            }
-                        }
-                    }
+                let bytes = match &msg {
+                    Some(Ok(Message::Text(text))) if encoding == Encoding::Json => text.as_bytes(),
+                    Some(Ok(Message::Binary(bytes))) if encoding == Encoding::Msgpack => bytes.as_ref(),
                     Some(Ok(Message::Ping(bytes))) => {
-                        if session.pong(&bytes).await.is_err() {
+                        if session.pong(bytes).await.is_err() {
                             break;
                         }
+                        continue;
                     }
                     // A frame of the WRONG kind for the active encoding (a Binary
                     // frame in JSON mode / a Text frame in msgpack mode), plus Pong /
@@ -547,11 +486,33 @@ async fn drive(
                     | Some(Ok(Message::Binary(_)))
                     | Some(Ok(Message::Pong(_)))
                     | Some(Ok(Message::Continuation(_)))
-                    | Some(Ok(Message::Nop)) => {}
+                    | Some(Ok(Message::Nop)) => continue,
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(e)) => {
                         tracing::debug!("ws_v2: message stream error: {e}");
                         break;
+                    }
+                };
+                let outcome = handle_client_bytes(ClientDispatchContext {
+                    state: &state,
+                    forwarders: &mut forwarders,
+                    queues: &mut queues,
+                    sys_tx: &sys_tx,
+                    batch_ms,
+                    encoding,
+                    authorized: &mut authorized,
+                    actor_host_owner: &mut actor_host_owner,
+                    welcome_sent,
+                }, bytes)
+                .await;
+                match outcome {
+                    ClientFrameOutcome::Continue => {}
+                    ClientFrameOutcome::Close => break,
+                    ClientFrameOutcome::WriteWelcome(frame) => {
+                        if write_frame(&mut session, frame).await.is_err() {
+                            break;
+                        }
+                        welcome_sent = true;
                     }
                 }
             }

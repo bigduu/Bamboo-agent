@@ -3,15 +3,16 @@
 //! The broker supplies connection identity; this file is control-plane state,
 //! not a broker mailbox. All readers and writers take one physical file lock.
 
+use bamboo_domain::io_error::invalid_input;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use bamboo_domain::{
-    HostPlacementRequest, HostRegistryError, RegisteredWorkerHost, WorkerHostRegistration,
-    WorkerRunReservation, WorkerRunReservationCheck, WorkerSlotLease, HOST_REGISTRY_SCHEMA_VERSION,
-    MAX_REGISTERED_HOSTS,
+    HostPlacementRequest, HostRegistryError, RegisteredWorkerHost, ResultContext,
+    WorkerHostRegistration, WorkerRunReservation, WorkerRunReservationCheck, WorkerSlotLease,
+    HOST_REGISTRY_SCHEMA_VERSION, MAX_REGISTERED_HOSTS,
 };
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -48,6 +49,23 @@ impl Default for RegistryState {
 }
 
 impl RegistryState {
+    // Release still needs the exact generation and lease, but is allowed to
+    // remove an expired slot. Validation and renewal also require liveness.
+    fn slot_host(
+        &mut self,
+        lease: &WorkerSlotLease,
+        live_at: Option<DateTime<Utc>>,
+    ) -> Result<&mut RegisteredWorkerHost, HostRegistryError> {
+        self.hosts
+            .get_mut(&lease.host_ref)
+            .filter(|host| {
+                host.connection_generation == lease.connection_generation
+                    && host.slots.get(&lease.slot) == Some(lease)
+                    && live_at.is_none_or(|now| host.is_live(now) && lease.expires_at > now)
+            })
+            .ok_or(HostRegistryError::StaleLease)
+    }
+
     fn validate(&self) -> Result<(), HostRegistryError> {
         if self.schema_version != HOST_REGISTRY_SCHEMA_VERSION
             || self.revision == 0
@@ -162,10 +180,7 @@ pub struct FileHostRegistry {
 impl FileHostRegistry {
     pub async fn new(home: PathBuf) -> io::Result<Self> {
         if !home.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WorkerHost registry home must be absolute",
-            ));
+            return Err(invalid_input("WorkerHost registry home must be absolute"));
         }
         tokio::fs::create_dir_all(&home).await?;
         Ok(Self { home })
@@ -199,9 +214,7 @@ impl FileHostRegistry {
             Ok(result)
         })
         .await
-        .map_err(|error| {
-            HostRegistryError::Storage(format!("join registry transaction: {error}"))
-        })?
+        .map_err_context("join registry transaction", HostRegistryError::Storage)?
     }
 
     pub async fn inspect_host(
@@ -413,17 +426,7 @@ impl FileHostRegistry {
     ) -> Result<(), HostRegistryError> {
         let lease = lease.clone();
         self.transact(move |state| {
-            let host = state
-                .hosts
-                .get(&lease.host_ref)
-                .ok_or(HostRegistryError::StaleLease)?;
-            if !host.is_live(now)
-                || host.connection_generation != lease.connection_generation
-                || host.slots.get(&lease.slot) != Some(&lease)
-                || lease.expires_at <= now
-            {
-                return Err(HostRegistryError::StaleLease);
-            }
+            state.slot_host(&lease, Some(now))?;
             Ok(((), false))
         })
         .await
@@ -514,17 +517,7 @@ impl FileHostRegistry {
     ) -> Result<WorkerSlotLease, HostRegistryError> {
         let lease = lease.clone();
         self.transact(move |state| {
-            let host = state
-                .hosts
-                .get_mut(&lease.host_ref)
-                .ok_or(HostRegistryError::StaleLease)?;
-            if !host.is_live(now)
-                || host.connection_generation != lease.connection_generation
-                || host.slots.get(&lease.slot) != Some(&lease)
-                || lease.expires_at <= now
-            {
-                return Err(HostRegistryError::StaleLease);
-            }
+            let host = state.slot_host(&lease, Some(now))?;
             if new_expires_at <= lease.expires_at
                 || new_expires_at - now > chrono::Duration::minutes(5)
                 || new_expires_at > host.lease_expires_at
@@ -543,15 +536,7 @@ impl FileHostRegistry {
     pub async fn release_slot(&self, lease: &WorkerSlotLease) -> Result<(), HostRegistryError> {
         let lease = lease.clone();
         self.transact(move |state| {
-            let host = state
-                .hosts
-                .get_mut(&lease.host_ref)
-                .ok_or(HostRegistryError::StaleLease)?;
-            if host.connection_generation != lease.connection_generation
-                || host.slots.get(&lease.slot) != Some(&lease)
-            {
-                return Err(HostRegistryError::StaleLease);
-            }
+            let host = state.slot_host(&lease, None)?;
             host.slots.remove(&lease.slot);
             Ok(((), true))
         })

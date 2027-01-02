@@ -1,116 +1,13 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-use crate::app_state::{AgentRunner, AppState};
+use crate::app_state::AppState;
 use bamboo_agent_core::AgentEvent;
-use bamboo_agent_core::NativeToolEventDisplay;
 use bamboo_engine::config::GoldConfig;
-use bamboo_engine::events::{
-    account_sink::ReservedAccountEvent, PreparedRootActorEvent, RootActorEventPublication,
-};
-use bamboo_engine::execution::event_forwarder::{
-    capture_root_startup_transport, interrupt_root_on_authority_loss, publish_budget_gauge,
-};
+use bamboo_engine::events::RootActorEventPublication;
+use bamboo_engine::execution::event_forwarder::SessionEventForwarder;
 use bamboo_engine::execution::{history_commit_barrier, HistoryCommitBarrier};
 use bamboo_engine::gold_auto_answer::{maybe_auto_answer_pending_question, GoldAutoAnswerOutcome};
-
-fn visible_terminal_reason(event: &AgentEvent) -> Option<&'static str> {
-    match event {
-        AgentEvent::Complete { .. } => Some("complete"),
-        AgentEvent::Cancelled { .. } => Some("cancelled"),
-        AgentEvent::Error { .. } => Some("error"),
-        _ => None,
-    }
-}
-
-/// Returns true for events that carry critical state a late subscriber must see.
-///
-/// These are cached on the runner and replayed when an SSE client connects
-/// after the live stream has already started.
-fn is_critical_event(event: &AgentEvent) -> bool {
-    event.is_replayable_session_state()
-}
-
-enum PreparedSessionEvent {
-    Root(PreparedRootActorEvent),
-    Legacy(Option<ReservedAccountEvent>),
-}
-
-impl PreparedSessionEvent {
-    async fn publish(
-        self,
-        publish: impl FnOnce(Option<ReservedAccountEvent>) -> bool + Send + 'static,
-    ) -> std::io::Result<()> {
-        match self {
-            Self::Root(root) => root.publish(Box::new(move || publish(None))).await,
-            Self::Legacy(account) => publish(account)
-                .then_some(())
-                .ok_or_else(|| std::io::Error::other("per-session event publication was retired")),
-        }
-    }
-
-    async fn publish_to_runner(
-        self,
-        runners: Arc<tokio::sync::RwLock<HashMap<String, AgentRunner>>>,
-        session_id: &str,
-        run_id: &str,
-        publish: impl FnOnce(&mut AgentRunner, Option<ReservedAccountEvent>) -> bool + Send + 'static,
-    ) -> std::io::Result<()> {
-        match self {
-            Self::Root(root) => {
-                root.publish_to_runner(runners, session_id, run_id, move |runner| {
-                    publish(runner, None)
-                })
-                .await
-            }
-            Self::Legacy(account) => {
-                let mut runners = runners.write().await;
-                let runner = runners
-                    .get_mut(session_id)
-                    .filter(|runner| runner.run_id == run_id)
-                    .ok_or_else(|| {
-                        std::io::Error::other("per-session event publication was retired")
-                    })?;
-                publish(runner, account).then_some(()).ok_or_else(|| {
-                    std::io::Error::other("per-session event publication was retired")
-                })
-            }
-        }
-    }
-}
-
-async fn prepare_session_event(
-    state: &AppState,
-    owner: Option<&bamboo_domain::RootActorRuntimeWrite>,
-    session_id: &str,
-    event: &AgentEvent,
-) -> std::io::Result<PreparedSessionEvent> {
-    if let Some(owner) = owner {
-        RootActorEventPublication::new(
-            state.storage.clone(),
-            state.account_sink.clone(),
-            owner.clone(),
-        )
-        .prepare(session_id, event)
-        .await
-        .map(PreparedSessionEvent::Root)
-    } else {
-        match state
-            .account_sink
-            .reserve_session_event(session_id, event)
-            .await
-        {
-            Ok(account) => Ok(PreparedSessionEvent::Legacy(account)),
-            Err(error) if matches!(event, AgentEvent::SessionHistoryCommitted { .. }) => Err(error),
-            Err(error) => {
-                tracing::warn!(%error, "session event could not enter the account change feed");
-                Ok(PreparedSessionEvent::Legacy(None))
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 pub(crate) fn spawn_event_forwarder(
@@ -155,8 +52,7 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
     // first wins.
     state.ensure_notification_relay(&session_id, session_tx.clone());
 
-    let span_session_id = session_id.clone();
-    let session_span = tracing::info_span!("event_forwarder", session_id = %span_session_id);
+    let session_span = tracing::info_span!("event_forwarder", %session_id);
 
     tokio::spawn(
         async move {
@@ -179,160 +75,19 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
             // may start only after a clarification answer has replaced the
             // shared runner entry; reading that mutable registry here would
             // tag the old activation's terminal with the successor run id.
-            let started_event = AgentEvent::ExecutionStarted {
-                run_id: run_id.clone(),
-                session_id: session_id.clone(),
-                started_at: chrono::Utc::now().to_rfc3339(),
+            let owner = root_actor.map(|owner| RootActorEventPublication::new(
+                state.storage.clone(), state.account_sink.clone(), owner,
+            ));
+            let forwarder = SessionEventForwarder {
+                session_id: &session_id,
+                run_id: &run_id,
+                runners: &state.agent_runners,
+                tx: &session_tx,
+                root_actor: owner.as_ref(),
+                history: &history_commit_acknowledger,
             };
-            let Some((publication, visible_messages, cancel_token)) =
-                capture_root_startup_transport(&state.agent_runners, &session_id, &run_id).await
-            else {
+            if !forwarder.forward_server(&mut mpsc_rx, state.account_sink.clone()).await {
                 return;
-            };
-            let started = match prepare_session_event(
-                state.get_ref(), root_actor.as_ref(), &session_id, &started_event,
-            ).await {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    tracing::warn!(%session_id, %run_id, %error, "Root start account reservation failed");
-                    interrupt_root_on_authority_loss(
-                        &error, &session_id, &run_id, &state.agent_runners,
-                        &publication, &visible_messages, &cancel_token,
-                    ).await;
-                    return;
-                }
-            };
-            let publish_tx = session_tx.clone();
-            let result = started.publish_to_runner(
-                state.agent_runners.clone(), &session_id, &run_id, move |runner, account| {
-                    runner.published_execution_started = Some(started_event.clone());
-                    if let Some(account) = account { account.enqueue(); }
-                    let _ = publish_tx.send(started_event);
-                    true
-                }
-            ).await;
-            if let Err(error) = result {
-                interrupt_root_on_authority_loss(
-                    &error, &session_id, &run_id, &state.agent_runners,
-                    &publication, &visible_messages, &cancel_token,
-                ).await;
-                return;
-            }
-            let mut forwarded_lifecycle_ids = HashSet::new();
-            let mut tool_event_display = NativeToolEventDisplay::default();
-            while let Some(event) = mpsc_rx.recv().await {
-                match &event {
-                    AgentEvent::TokenBudgetUpdated { usage } => {
-                        if !publish_budget_gauge(&state.agent_runners, &session_id, &run_id, &publication, &session_tx, usage.clone()) {
-                            return;
-                        }
-                        continue;
-                    }
-                    AgentEvent::VisibleMessageStart {
-                        message_id,
-                        created_at,
-                    } => {
-                        if !publication.publish(|| {
-                            visible_messages.start(message_id.clone(), created_at.to_owned())
-                        }) {
-                            return;
-                        }
-                        continue;
-                    }
-                    AgentEvent::VisibleMessageDiscard { message_id } => {
-                        if !publication.publish(|| visible_messages.discard(message_id)) {
-                            return;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                let event = tool_event_display.project(event);
-                let event = bamboo_engine::external_agents::live::approval_event_for_display(event)
-                    .bind_connection_retry_run(&run_id);
-                let lifecycle_id = match &event {
-                    AgentEvent::WorkflowActivated { event_id, .. }
-                    | AgentEvent::WorkflowDeactivated { event_id, .. } => Some(event_id),
-                    _ => None,
-                };
-                if lifecycle_id
-                    .is_some_and(|event_id| !forwarded_lifecycle_ids.insert(event_id.clone()))
-                {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        "duplicate workflow lifecycle event suppressed before forwarding"
-                    );
-                    continue;
-                }
-                let needs_runner_update = is_critical_event(&event);
-                let tool_activity = match &event {
-                    AgentEvent::ToolStart { tool_name, .. } => Some((tool_name.clone(), "begin".into())),
-                    AgentEvent::ToolLifecycle { tool_name, phase, .. } => Some((tool_name.clone(), phase.clone())),
-                    _ => None,
-                };
-                let is_history_commit =
-                    matches!(&event, AgentEvent::SessionHistoryCommitted { .. });
-                let terminal_reason = visible_terminal_reason(&event);
-                let owner = root_actor.as_ref().filter(|_| {
-                    needs_runner_update || terminal_reason.is_some()
-                        || is_history_commit || event.is_durable_change()
-                });
-                let route = event.session_id().unwrap_or(&session_id);
-                let prepared = prepare_session_event(state.get_ref(), owner, route, &event).await;
-                let publish_tx = session_tx.clone();
-                let result = match prepared {
-                    Err(error) => Err(error),
-                    Ok(prepared) if needs_runner_update || tool_activity.is_some() => {
-                        prepared.publish_to_runner(state.agent_runners.clone(), &session_id, &run_id, move |runner, account| {
-                            if is_critical_event(&event) { runner.push_critical_event(event.clone()); }
-                            let forward = || {
-                                if let Some(account) = account { account.enqueue(); }
-                                let _ = publish_tx.send(event);
-                            };
-                            if let Some((name, phase)) = tool_activity {
-                                let publication = runner.event_publication.clone();
-                                return publication.publish(|| {
-                                    runner.last_tool_name = Some(name);
-                                    runner.last_tool_phase = Some(phase);
-                                    forward();
-                                });
-                            }
-                            forward();
-                            true
-                        }).await
-                    }
-                    Ok(prepared) => {
-                        let visible_token = match &event {
-                            AgentEvent::Token { content } => Some(content.clone()),
-                            _ => None,
-                        };
-                        let round_count = match &event {
-                            AgentEvent::RunnerProgress { round_count, .. } => Some(*round_count),
-                            _ => None,
-                        };
-                        let event_publication = publication.clone();
-                        let visible = visible_messages.clone();
-                        prepared.publish(move |account| {
-                            event_publication.publish(|| {
-                                if let Some(round_count) = round_count { visible.begin_round(round_count); }
-                                if let Some(content) = visible_token { visible.append(content); }
-                                if let Some(account) = account { account.enqueue(); }
-                                let _ = publish_tx.send(event);
-                                if let Some(reason) = terminal_reason { visible.mark_terminal(reason); }
-                                if is_history_commit { visible.history_committed(); }
-                            })
-                        }).await
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::warn!(%session_id, %run_id, %error, "runtime session event publication rejected");
-                    interrupt_root_on_authority_loss(
-                        &error, &session_id, &run_id, &state.agent_runners,
-                        &publication, &visible_messages, &cancel_token,
-                    ).await;
-                    return;
-                }
-                if is_history_commit { history_commit_acknowledger.acknowledge(); }
             }
 
             // Gold auto-answer responds to a pending clarification that genuinely
@@ -977,7 +732,7 @@ mod tests {
 
     #[test]
     fn critical_event_identifies_task_list_updated() {
-        assert!(is_critical_event(&task_list_updated()));
+        assert!(AgentEvent::is_replayable_session_state(&task_list_updated()));
     }
 
     #[test]
@@ -989,12 +744,12 @@ mod tests {
             total_tool_calls: 10,
             version: Some(2),
         };
-        assert!(is_critical_event(&event));
+        assert!(AgentEvent::is_replayable_session_state(&event));
     }
 
     #[test]
     fn critical_event_identifies_sub_agent_started() {
-        assert!(is_critical_event(&sub_agent_started()));
+        assert!(AgentEvent::is_replayable_session_state(&sub_agent_started()));
     }
 
     #[test]
@@ -1005,7 +760,7 @@ mod tests {
             status: "completed".into(),
             error: None,
         };
-        assert!(is_critical_event(&event));
+        assert!(AgentEvent::is_replayable_session_state(&event));
     }
 
     #[test]
@@ -1020,7 +775,7 @@ mod tests {
             source: TitleSource::Manual,
             updated_at: Utc::now(),
         };
-        assert!(is_critical_event(&event));
+        assert!(AgentEvent::is_replayable_session_state(&event));
     }
 
     #[test]
@@ -1030,37 +785,45 @@ mod tests {
             pinned: true,
             updated_at: Utc::now(),
         };
-        assert!(is_critical_event(&event));
+        assert!(AgentEvent::is_replayable_session_state(&event));
     }
 
     #[test]
     fn non_critical_events_are_not_flagged() {
         // Token events are NOT critical.
-        assert!(!is_critical_event(&AgentEvent::Token {
-            content: "hello".into(),
-        }));
+        assert!(!AgentEvent::is_replayable_session_state(
+            &AgentEvent::Token {
+                content: "hello".into(),
+            }
+        ));
         // ToolStart is NOT critical.
-        assert!(!is_critical_event(&AgentEvent::ToolStart {
-            tool_call_id: "tc-1".into(),
-            tool_name: "Bash".into(),
-            arguments: serde_json::json!(null),
-        }));
+        assert!(!AgentEvent::is_replayable_session_state(
+            &AgentEvent::ToolStart {
+                tool_call_id: "tc-1".into(),
+                tool_name: "Bash".into(),
+                arguments: serde_json::json!(null),
+            }
+        ));
         // Complete is NOT critical (terminal event is handled separately).
-        assert!(!is_critical_event(&AgentEvent::Complete {
-            usage: bamboo_domain::TokenUsage::from_counts(0, 0),
-        }));
+        assert!(!AgentEvent::is_replayable_session_state(
+            &AgentEvent::Complete {
+                usage: bamboo_domain::TokenUsage::from_counts(0, 0),
+            }
+        ));
     }
 
     #[test]
     fn clarification_is_replayed_to_late_subscribers() {
-        assert!(is_critical_event(&AgentEvent::NeedClarification {
-            question: "Choose".to_string(),
-            options: Some(vec!["A".to_string()]),
-            tool_call_id: Some("call-1".to_string()),
-            tool_name: Some("ConclusionWithOptions".to_string()),
-            allow_custom: false,
-            source: Some(bamboo_agent_core::PendingQuestionSource::PauseTool),
-        }));
+        assert!(AgentEvent::is_replayable_session_state(
+            &AgentEvent::NeedClarification {
+                question: "Choose".to_string(),
+                options: Some(vec!["A".to_string()]),
+                tool_call_id: Some("call-1".to_string()),
+                tool_name: Some("ConclusionWithOptions".to_string()),
+                allow_custom: false,
+                source: Some(bamboo_agent_core::PendingQuestionSource::PauseTool),
+            }
+        ));
     }
 
     // ── Event forwarder integration ────────────────────────────────────

@@ -1,4 +1,5 @@
 use crate::types::LLMChunk;
+use bamboo_domain::json_size;
 use bamboo_domain::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptGroup,
     ProviderTranscriptItem, ProviderTranscriptOrigin,
@@ -193,9 +194,7 @@ impl NativeCapture {
                 .unwrap_or_default();
             limit.check(count, initial.len())?;
         }
-        self.bytes = self
-            .bytes
-            .saturating_add(serde_json::to_vec(payload).ok()?.len());
+        self.bytes = self.bytes.saturating_add(json_size::measure(payload).ok()?);
         Limit::TotalBytes.check(count, self.bytes)?;
         self.blocks.insert(
             index,

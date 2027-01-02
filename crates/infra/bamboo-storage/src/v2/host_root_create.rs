@@ -1,6 +1,7 @@
 //! A creation permit is distinct from target SendPeer or management authority.
 
 use super::*;
+use bamboo_domain::io_error::{unsupported, would_block};
 use bamboo_domain::{
     host_session_create_identity, HostScopeSessionObservation, HostSessionScopeToken,
     SessionCallerReference,
@@ -16,10 +17,6 @@ pub(crate) struct HostCreatedRootDeliveryGuards {
     _authority: super::host_session_scope::HostScopedSessionGuards,
 }
 
-fn denied(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
-}
-
 fn root_first_input_request(
     caller: &SessionCallerReference,
     operation_id: Uuid,
@@ -27,7 +24,7 @@ fn root_first_input_request(
     envelope: &bamboo_domain::SessionMessageEnvelope,
     allow_ultra: bool,
 ) -> io::Result<(Option<bamboo_domain::ProjectId>, String)> {
-    use bamboo_domain::{SessionMessageBody, SessionMessageKind, SessionMessageSource};
+    use bamboo_domain::{SessionMessageBody, SessionMessageKind};
     let project = super::supervisor_management::new_root_candidate_project(candidate, allow_ultra)?;
     let workspace = candidate
         .workspace_path_meta()
@@ -35,9 +32,7 @@ fn root_first_input_request(
     let (id, thread) =
         bamboo_domain::host_root_first_input_identity(caller, operation_id, candidate)
             .map_err(denied)?;
-    envelope
-        .validate()
-        .map_err(|error| denied(error.to_string()))?;
+    envelope.validate().map_err(denied)?;
     let text = match &envelope.body {
         SessionMessageBody::Content(content)
             if content.parts.is_empty() && content.skill_request.is_none() =>
@@ -46,10 +41,7 @@ fn root_first_input_request(
         }
         _ => return Err(denied("host_root_first_input_requires_bounded_text")),
     };
-    if envelope.source
-        != (SessionMessageSource::Session {
-            session_id: caller.session_id.clone(),
-        })
+    if !envelope.source.is_session(&caller.session_id)
         || envelope.target_session_id != candidate.id
         || envelope.kind != SessionMessageKind::PeerMessage
         || envelope.id != id
@@ -117,19 +109,13 @@ impl SessionStoreV2 {
         let binding = scope.token().binding();
         binding
             .create(operation_id, &project, &workspace)
-            .map_err(|error| denied(error.to_string()))?;
-        let target = HostScopeSessionObservation::capture(candidate, vec![])
-            .map_err(|error| denied(error.to_string()))?;
+            .map_err(denied)?;
+        let target = HostScopeSessionObservation::capture(candidate, vec![]).map_err(denied)?;
         let observations = [binding.caller.clone(), target];
         let authority = self
             .lock_host_scope_observations(&observations, Some(scope), &[])
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         self.check_first_input_reserved_root(candidate).await?;
         Ok(HostCreatedRootDeliveryGuards {
             inbox_dir: self
@@ -166,13 +152,11 @@ impl SessionStoreV2 {
         let manager = self
             .peer_delivery_session(&caller.session_id, &caller.root_session_id)
             .await?;
-        let mut observations = vec![HostScopeSessionObservation::capture(&manager, vec![])
-            .map_err(|error| denied(error.to_string()))?];
+        let mut observations =
+            vec![HostScopeSessionObservation::capture(&manager, vec![]).map_err(denied)?];
         if first_input {
-            observations.push(
-                HostScopeSessionObservation::capture(candidate, vec![])
-                    .map_err(|error| denied(error.to_string()))?,
-            );
+            observations
+                .push(HostScopeSessionObservation::capture(candidate, vec![]).map_err(denied)?);
         }
         let mut guards = self
             .lock_host_scope_observations(
@@ -189,8 +173,7 @@ impl SessionStoreV2 {
             .peer_delivery_session(&caller.session_id, &caller.root_session_id)
             .await?;
         if !caller.matches_session(&manager)
-            || manager.kind != bamboo_domain::SessionKind::Root
-            || !manager.authority_identity.is_ordinary()
+            || !manager.has_ordinary_root_authority()
             || manager.project_id_meta().as_deref() != Some(project.as_str())
         {
             return Err(denied("project_manager_root_caller_changed"));
@@ -270,20 +253,16 @@ impl SessionStoreV2 {
         let binding = scope.token().binding();
         let permit = binding
             .create(operation_id, &project, &workspace)
-            .map_err(|error| denied(error.to_string()))?;
+            .map_err(denied)?;
         if !permit.created_target_rights.is_empty() {
             // Publishing a new target grant requires its own explicit Host CAS.
             // Never claim to install recorded rights as a creation side effect.
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(unsupported(
                 "host_session_created_target_rights_require_separate_host_installation",
             ));
         }
         if expected_revision.is_some_and(|expected| expected != binding.revision) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "host_session_create_scope_revision_changed",
-            ));
+            return Err(would_block("host_session_create_scope_revision_changed"));
         }
         let observations = [binding.caller.clone()];
         let guards = self
@@ -293,12 +272,7 @@ impl SessionStoreV2 {
                 std::slice::from_ref(&reserved_id),
             )
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         self.publish_reserved_ordinary_root(candidate, expected_revision.is_none(), guards)
             .await
     }
@@ -318,8 +292,7 @@ impl SessionStoreV2 {
             Some(_) => Err(denied(
                 "host_session_create_target_lifetime_or_context_changed",
             )),
-            None if replayed => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            None if replayed => Err(would_block(
                 "host_session_create_pending_root_absent_requires_recovery",
             )),
             None => {

@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     fn handle_paste(&mut self, text: &str) {
-        if self.active_action_contexts().first() == Some(&ActionContext::SchedulePrompt) {
+        if self.primary_action_context() == ActionContext::SchedulePrompt {
             self.pending_key_sequence = None;
             if !self.schedule_prompt_is_saving() {
                 if let Some(editor) = self.schedule_prompt.as_mut() {
@@ -80,12 +80,13 @@ impl App {
             } => {
                 self.finish_schedule_toggle(generation, schedule_id, result);
             }
-            AppEvent::ScheduleRenameFinished {
+            AppEvent::ScheduleTextFinished {
+                field,
                 generation,
                 schedule_id,
                 result,
             } => {
-                self.finish_schedule_rename(generation, schedule_id, result);
+                self.finish_schedule_text(field, generation, schedule_id, result);
             }
             AppEvent::ScheduleCadenceFinished {
                 generation,
@@ -93,13 +94,6 @@ impl App {
                 result,
             } => {
                 self.finish_schedule_cadence(generation, schedule_id, result);
-            }
-            AppEvent::SchedulePromptFinished {
-                generation,
-                schedule_id,
-                result,
-            } => {
-                self.finish_schedule_prompt(generation, schedule_id, result);
             }
             AppEvent::SkillsLoaded(result) => {
                 let tab = &mut self.skills;

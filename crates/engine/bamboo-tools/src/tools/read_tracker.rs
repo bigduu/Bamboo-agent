@@ -1,4 +1,5 @@
 use bamboo_agent_core::ToolError;
+use bamboo_domain::io_error::{invalid_data, invalid_input};
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -93,22 +94,6 @@ impl StableFileRead {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ValidatedFileRead {
-    slot: MutationSlot,
-    bytes: Vec<u8>,
-}
-
-impl ValidatedFileRead {
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn slot(&self) -> &MutationSlot {
-        &self.slot
-    }
-}
-
 #[derive(Debug, Default)]
 struct SessionReads {
     files: HashMap<String, TrackedEntry>,
@@ -175,7 +160,7 @@ fn modified_ns(metadata: &std::fs::Metadata) -> Option<u128> {
         .map(|duration| duration.as_nanos())
 }
 
-fn metadata_matches(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+pub(super) fn metadata_matches(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.len() == right.len()
         && left.file_type() == right.file_type()
         && modified_ns(left) == modified_ns(right)
@@ -192,10 +177,9 @@ fn snapshot_from_bytes(metadata: &std::fs::Metadata, bytes: &[u8]) -> FileSnapsh
 }
 
 fn tracked_size_error(max_bytes: u64) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("file exceeds maximum tracked size of {max_bytes} bytes"),
-    )
+    invalid_data(format!(
+        "file exceeds maximum tracked size of {max_bytes} bytes"
+    ))
 }
 
 fn read_bounded(path: &str, expected_size: usize, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -257,10 +241,7 @@ fn capture_stable_file(path: &str, max_bytes: u64) -> io::Result<StableFileRead>
     for _ in 0..STABLE_READ_ATTEMPTS {
         let before = std::fs::metadata(path)?;
         if !before.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "tracked path is not a regular file",
-            ));
+            return Err(invalid_input("tracked path is not a regular file"));
         }
         if before.len() > max_bytes {
             return Err(tracked_size_error(max_bytes));
@@ -359,10 +340,24 @@ pub async fn read_state(session_id: &str, path: &str) -> ReadState {
     }
 }
 
-pub(crate) async fn read_if_fresh(
+pub(super) async fn require_fresh_read(
     session_id: &str,
     path: &str,
-) -> Result<ValidatedFileRead, ReadState> {
+    operation: &str,
+    missing: fn() -> ToolError,
+) -> Result<(Vec<u8>, MutationSlot), ToolError> {
+    read_if_fresh(session_id, path)
+        .await
+        .map_err(|state| match state {
+            ReadState::Unread => missing(),
+            ReadState::Stale => ToolError::execution(format!(
+                "Target file changed after last Read; call Read again before {operation}"
+            )),
+            ReadState::Fresh => unreachable!("Fresh is returned as a validated read"),
+        })
+}
+
+async fn read_if_fresh(session_id: &str, path: &str) -> Result<(Vec<u8>, MutationSlot), ReadState> {
     let normalized = normalize_path(path).await;
     let Some(entry) = tracker().get(session_id).map(|value| value.clone()) else {
         return Err(ReadState::Unread);
@@ -389,15 +384,15 @@ pub(crate) async fn read_if_fresh(
         return Err(ReadState::Stale);
     }
 
-    Ok(ValidatedFileRead {
-        slot: MutationSlot {
+    Ok((
+        current.bytes,
+        MutationSlot {
             session_id: session_id.to_string(),
             normalized_path: normalized,
             session_reads: entry,
             generation: Some(baseline.0),
         },
-        bytes: current.bytes,
-    })
+    ))
 }
 
 /// Capture the tracker slot before creating a path. The generation is a CAS
@@ -632,11 +627,11 @@ mod tests {
         let session = session_id("advance");
 
         mark_read(&session, &path).await.unwrap();
-        let validated = read_if_fresh(&session, &path).await.unwrap();
+        let (_, slot) = read_if_fresh(&session, &path).await.unwrap();
         tokio::fs::write(file.path(), "after").await.unwrap();
 
         assert_eq!(
-            verify_committed_write("Write", &path, Some(validated.slot()), b"after")
+            verify_committed_write("Write", &path, Some(&slot), b"after")
                 .await
                 .unwrap(),
             BaselineAdvance::Advanced
@@ -652,10 +647,10 @@ mod tests {
         let session = session_id("verify-mismatch");
 
         mark_read(&session, &path).await.unwrap();
-        let validated = read_if_fresh(&session, &path).await.unwrap();
+        let (_, slot) = read_if_fresh(&session, &path).await.unwrap();
         tokio::fs::write(file.path(), "external").await.unwrap();
 
-        let error = verify_committed_write("Write", &path, Some(validated.slot()), b"intended")
+        let error = verify_committed_write("Write", &path, Some(&slot), b"intended")
             .await
             .unwrap_err();
         assert!(error.to_string().contains("byte offset 0"));
@@ -708,14 +703,14 @@ mod tests {
         let session = session_id("concurrent-read-cas");
 
         mark_read(&session, &path).await.unwrap();
-        let old_validation = read_if_fresh(&session, &path).await.unwrap();
+        let (_, slot) = read_if_fresh(&session, &path).await.unwrap();
 
         tokio::fs::write(file.path(), "after").await.unwrap();
         let concurrent_read = stable_read(&path).await.unwrap();
         mark_stable_read(&session, &path, &concurrent_read).await;
 
         assert_eq!(
-            verify_committed_write("Write", &path, Some(old_validation.slot()), b"after")
+            verify_committed_write("Write", &path, Some(&slot), b"after")
                 .await
                 .unwrap(),
             BaselineAdvance::AlreadyCurrent
@@ -731,17 +726,16 @@ mod tests {
         let session = session_id("concurrent-other-cas");
 
         mark_read(&session, &path).await.unwrap();
-        let old_validation = read_if_fresh(&session, &path).await.unwrap();
+        let (_, slot) = read_if_fresh(&session, &path).await.unwrap();
 
         tokio::fs::write(file.path(), "other").await.unwrap();
         let concurrent_read = stable_read(&path).await.unwrap();
         mark_stable_read(&session, &path, &concurrent_read).await;
         tokio::fs::write(file.path(), "intended").await.unwrap();
 
-        let error =
-            verify_committed_write("Write", &path, Some(old_validation.slot()), b"intended")
-                .await
-                .unwrap_err();
+        let error = verify_committed_write("Write", &path, Some(&slot), b"intended")
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, ToolError::Execution(message) if message.contains("target changed") && !message.contains("byte offset"))
         );

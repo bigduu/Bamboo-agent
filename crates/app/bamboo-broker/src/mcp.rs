@@ -9,6 +9,7 @@
 //! - Orchestrator side: [`serve_mcp_proxy`] answers `McpRequest`s from a backend
 //!   [`ToolExecutor`] (the real `McpServerManager`).
 
+use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, RwLock};
@@ -706,7 +707,7 @@ impl McpProxyExecutor {
             )
             .await?;
         let reply: McpReply = serde_json::from_value(reply)
-            .map_err(|e| BrokerError::Protocol(format!("bad manifest reply: {e}")))?;
+            .map_err_context("bad manifest reply", BrokerError::Protocol)?;
         if let Some(error) = reply.error {
             return Err(BrokerError::Protocol(error));
         }
@@ -771,9 +772,9 @@ impl ToolExecutor for McpProxyExecutor {
                 self.timeout,
             )
             .await
-            .map_err(|error| ToolError::Execution(format!("mcp proxy: {error}")))?;
-        let reply: McpReply = serde_json::from_value(reply)
-            .map_err(|e| ToolError::Execution(format!("bad mcp reply: {e}")))?;
+            .map_err_context("mcp proxy", ToolError::Execution)?;
+        let reply: McpReply =
+            serde_json::from_value(reply).map_err_context("bad mcp reply", ToolError::Execution)?;
         if let Some(err) = reply.error {
             return Err(ToolError::Execution(err));
         }

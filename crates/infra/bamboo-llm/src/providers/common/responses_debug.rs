@@ -34,11 +34,9 @@ fn debug_enabled() -> bool {
 
 fn debug_log_path() -> &'static PathBuf {
     RESPONSES_DEBUG_LOG_PATH.get_or_init(|| {
-        let from_env = std::env::var("BAMBOO_RESPONSES_DEBUG_FILE")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
+        let from_env =
+            bamboo_domain::trim_optional_string(std::env::var("BAMBOO_RESPONSES_DEBUG_FILE").ok())
+                .map(PathBuf::from);
 
         from_env.unwrap_or_else(|| std::env::temp_dir().join("bamboo-responses-debug.log"))
     })
@@ -47,8 +45,7 @@ fn debug_log_path() -> &'static PathBuf {
 fn now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_millis())
 }
 
 fn escaped(text: &str) -> String {

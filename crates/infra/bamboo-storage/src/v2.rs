@@ -16,8 +16,14 @@
 //! [`SessionStoreV2::rebuild_index_from_disk`] to recover rows from session files.
 
 use bamboo_domain::future::boxed_for_debug;
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{
+    already_exists, invalid_input, not_found, permission_denied, would_block,
+};
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, Error};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -125,6 +131,7 @@ mod resident_idle_assignment;
 mod root_child_budget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod search_revision;
+mod supervisor_history;
 pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
@@ -236,8 +243,8 @@ use crate::search_index::{should_index_session, SessionSearchIndex};
 use bamboo_domain::AttachmentReader;
 use bamboo_domain::Storage;
 
-pub(crate) fn other_io_error(message: impl Into<String>) -> io::Error {
-    io::Error::other(message.into())
+fn denied(message: impl std::fmt::Display) -> io::Error {
+    permission_denied(message.to_string())
 }
 
 /// A full-save snapshot predates a durable direct-parent decision. Callers that
@@ -249,13 +256,6 @@ pub(crate) struct DirectParentTerminalConflict;
 #[derive(Debug, thiserror::Error)]
 #[error("invalid direct-parent terminal proof")]
 pub(crate) struct DirectParentTerminalProofError;
-
-fn canonical_session_message(message: &Message, envelope: &SessionMessageEnvelope) -> bool {
-    is_matching_session_message(message, envelope)
-        && envelope.to_provider_message().ok().is_some_and(|expected| {
-            serde_json::to_value(message).ok() == serde_json::to_value(expected).ok()
-        })
-}
 
 fn reject_regressing_direct_parent_terminals(
     incoming: &Session,
@@ -276,7 +276,7 @@ fn reject_regressing_direct_parent_terminals(
         let invalid_proof = || crate::invalid_data(DirectParentTerminalProofError);
         let terminal: SessionMessageEnvelope =
             serde_json::from_value(marker.clone()).map_err(|_| invalid_proof())?;
-        if !canonical_session_message(terminal_message, &terminal)
+        if !terminal.matches_exact_provider_message(terminal_message)
             || durable
                 .messages
                 .iter()
@@ -321,7 +321,7 @@ fn reject_regressing_direct_parent_terminals(
                     && ParentQuestionResolution::from_terminal(&request, &terminal).is_some()
             })
         };
-        if !canonical_session_message(request_message, &request) || !typed_proof {
+        if !request.matches_exact_provider_message(request_message) || !typed_proof {
             return Err(invalid_proof());
         }
 
@@ -331,10 +331,7 @@ fn reject_regressing_direct_parent_terminals(
                 .iter()
                 .filter(|message| message.id == durable_message.id);
             let Some(matched) = matching.next() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DirectParentTerminalConflict,
-                ));
+                return Err(would_block(DirectParentTerminalConflict));
             };
             if matching.next().is_some()
                 || serde_json::to_value(matched).ok() != serde_json::to_value(durable_message).ok()
@@ -599,20 +596,33 @@ impl Drop for SessionIndexFileGuard {
     }
 }
 
-async fn lock_index_file_exclusive_at(bamboo_home_dir: &Path) -> io::Result<SessionIndexFileGuard> {
-    let path = bamboo_home_dir.join(SESSION_INDEX_LOCK_FILE);
-    let file = tokio::task::spawn_blocking(move || {
+// Never truncate a lock file. Opening and acquiring the physical lock
+// belong to the same blocking task, even if the async waiter goes away.
+async fn open_lock_file(
+    path: PathBuf,
+    context: &'static str,
+    acquire: impl FnOnce(&std::fs::File, &Path) -> io::Result<()> + Send + 'static,
+) -> io::Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(path)?;
-        FileExt::lock_exclusive(&file)?;
-        Ok::<_, io::Error>(file)
+            .open(&path)?;
+        acquire(&file, &path)?;
+        Ok(file)
     })
     .await
-    .map_err(|error| other_io_error(format!("join session index lock task: {error}")))??;
+    .map_err_context(context, Error::other)?
+}
+
+async fn lock_index_file_exclusive_at(bamboo_home_dir: &Path) -> io::Result<SessionIndexFileGuard> {
+    let path = bamboo_home_dir.join(SESSION_INDEX_LOCK_FILE);
+    let file = open_lock_file(path, "join session index lock task", |file, _| {
+        FileExt::lock_exclusive(file)
+    })
+    .await?;
     Ok(SessionIndexFileGuard { file })
 }
 
@@ -689,7 +699,7 @@ fn reject_incompatible_session_write(session: &Session) -> io::Result<()> {
     })?;
     session
         .validate_conversation_state()
-        .map_err(|error| bamboo_domain::SessionAuthorityConflict::unsupported(error.to_string()))
+        .map_err_text(bamboo_domain::SessionAuthorityConflict::unsupported)
 }
 
 fn reject_conversation_generation_change(
@@ -698,7 +708,7 @@ fn reject_conversation_generation_change(
 ) -> io::Result<()> {
     incoming
         .check_conversation_generation(canonical)
-        .map_err(|error| bamboo_domain::SessionAuthorityConflict::would_block(error.to_string()))
+        .map_err_text(bamboo_domain::SessionAuthorityConflict::would_block)
 }
 
 fn reject_session_version_change(incoming: &Session, durable: &Session) -> io::Result<()> {
@@ -755,17 +765,6 @@ const MAIN_RUN_CHECKPOINT_KEYS: &[&str] = &[
     resident_idle_assignment::RECEIPT,
 ];
 
-fn retain_main_run_checkpoint(main: &Session, target: &mut Session, key: &str) {
-    match main.metadata.get(key) {
-        Some(checkpoint) => {
-            target.metadata.insert(key.into(), checkpoint.clone());
-        }
-        None => {
-            target.metadata.remove(key);
-        }
-    }
-}
-
 /// Build the runtime sidecar from control state. Main owns the transcripts
 /// and the receipts that commit with them.
 pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
@@ -774,9 +773,7 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
     snapshot.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
     snapshot.metadata.remove(resident_idle_assignment::PREPARED);
     if let Some(receipt) = session.metadata.get(resident_idle_assignment::RECEIPT) {
-        snapshot
-            .metadata
-            .insert(resident_idle_assignment::BASE.into(), receipt.clone());
+        snapshot.set_raw_metadata(resident_idle_assignment::BASE, receipt.clone());
     }
     // The handoff's acknowledgement shares the response's Main boundary.
     // Runtime-only writes cannot publish or consume it.
@@ -807,9 +804,7 @@ pub(crate) fn runtime_sidecar_snapshot(session: &Session) -> Session {
 fn retain_side_chat_clear_epoch(main: &Session, target: &mut Session) {
     match main.metadata.get(SIDE_CHAT_CLEAR_EPOCH_KEY) {
         Some(epoch) => {
-            target
-                .metadata
-                .insert(SIDE_CHAT_CLEAR_EPOCH_KEY.into(), epoch.clone());
+            target.set_raw_metadata(SIDE_CHAT_CLEAR_EPOCH_KEY, epoch.clone());
         }
         None => {
             target.metadata.remove(SIDE_CHAT_CLEAR_EPOCH_KEY);
@@ -832,18 +827,12 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
             side.observe_main_session_version(main.session_version);
             crate::session_merge::retain_pending_permission_until_main(&main, &mut side);
             for key in MAIN_RUN_CHECKPOINT_KEYS {
-                retain_main_run_checkpoint(&main, &mut side, key);
+                side.copy_raw_metadata_from(&main, key);
             }
             retain_side_chat_clear_epoch(&main, &mut side);
             root_actor_input::retain_managed_workspace_bindings(&mut side, Some(&main));
-            let admission = main
-                .runtime_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.session_inbox_admission.clone());
-            let outcomes = main
-                .runtime_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.supervised_root_outcomes.clone());
+            let admission = main.session_inbox_admission().cloned();
+            let outcomes = main.supervised_root_outcomes().cloned();
             side.messages = main.messages;
             side.provider_transcript = main.provider_transcript;
             if let Some(admission) = admission {
@@ -943,11 +932,8 @@ fn supervised_input_insertions<'a>(
         let typed = message
             .metadata_value("session_message")
             .is_some_and(|marker| {
-                marker.get("id").and_then(serde_json::Value::as_str) == Some(message.id.as_str())
-                    && marker
-                        .get("target_session_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(durable.id.as_str())
+                marker.str_field("id") == Some(message.id.as_str())
+                    && marker.str_field("target_session_id") == Some(durable.id.as_str())
                     && bamboo_domain::SessionMessageId::parse(message.id.clone()).is_ok()
             });
         typed || admission.is_some_and(|state| state.contains_str(&message.id))
@@ -1065,13 +1051,18 @@ fn actor_tree_session_projection(session: &Session) -> serde_json::Value {
     })
 }
 
+// Main and runtime views must agree on the same immutable identity.
+// Project and revision checks belong to the caller's consistency policy.
+fn same_runtime_identity(main: &Session, side: &Session) -> bool {
+    main.same_birth_and_position(side)
+        && main.kind == side.kind
+        && main.parent_created_at == side.parent_created_at
+        && main.authority_identity == side.authority_identity
+}
+
 fn actor_tree_runtime_projection(side: &Session, expected: &Session) -> Option<serde_json::Value> {
-    if side.id != expected.id
-        || side.created_at != expected.created_at
+    if !side.same_birth_and_position(expected)
         || side.kind != expected.kind
-        || side.parent_session_id != expected.parent_session_id
-        || side.root_session_id != expected.root_session_id
-        || side.spawn_depth != expected.spawn_depth
         || side.project_id_meta() != expected.project_id_meta()
     {
         return None;
@@ -1088,7 +1079,7 @@ pub(crate) fn validate_session_id(session_id: &str) -> io::Result<()> {
         || session_id.contains('\\')
         || session_id.contains("..")
     {
-        return Err(other_io_error(format!("invalid session id: {session_id}")));
+        return Err(Error::other(format!("invalid session id: {session_id}")));
     }
     Ok(())
 }
@@ -1902,7 +1893,7 @@ impl SessionLockWait {
                         Some(code) == fs2::lock_contended_error().raw_os_error()
                     });
                 if contended {
-                    io::Error::new(io::ErrorKind::WouldBlock, "Session proof I/O is busy")
+                    would_block("Session proof I/O is busy")
                 } else {
                     error
                 }
@@ -2262,6 +2253,7 @@ pub struct SessionStoreV2 {
     /// Empty unless a trusted Host explicitly installs a finite caller scope.
     host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry,
     root_executions: root_actor_runtime::RootExecutions,
+    supervisor_history: supervisor_history::History,
     /// When true, ordinary control-plane access fails closed until the retained
     /// undo journal has restored both sides of an interrupted transaction.
     runtime_task_recovery_required: AtomicBool,
@@ -2413,9 +2405,7 @@ fn copied_session_snapshot(source: &Session, new_id: &str, is_fork: bool) -> Ses
         Some(state) => Some(state.effective_permission_mode()),
         // Match the engine's typed-first read of older persisted sessions.
         None if is_fork => source
-            .metadata
-            .get("agent.runtime.state")
-            .and_then(|raw| serde_json::from_str::<bamboo_domain::AgentRuntimeState>(raw).ok())
+            .metadata_json::<bamboo_domain::AgentRuntimeState>("agent.runtime.state")
             .map(|state| state.effective_permission_mode()),
         None => None,
     };
@@ -2578,18 +2568,12 @@ impl SessionStoreV2 {
         let provider_transcript_retention =
             match std::env::var("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION") {
                 Ok(config) => Some(serde_json::from_str(&config).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be a JSON object with \
-                         historical_epochs, retained_groups, and compact_json_bytes as nonnegative integers",
-                    )
+                    invalid_input("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be a JSON object with \
+                         historical_epochs, retained_groups, and compact_json_bytes as nonnegative integers")
                 })?),
                 Err(std::env::VarError::NotPresent) => None,
                 Err(std::env::VarError::NotUnicode(_)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be UTF-8",
-                    ));
+                    return Err(invalid_input("BAMBOO_PROVIDER_TRANSCRIPT_RETENTION must be UTF-8"));
                 }
             };
         Self::open(
@@ -2656,6 +2640,7 @@ impl SessionStoreV2 {
             runtime_task_transaction_gate: std::sync::Arc::new(RwLock::new(())),
             host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry::default(),
             root_executions: Default::default(),
+            supervisor_history: Default::default(),
             runtime_task_recovery_required: AtomicBool::new(false),
             #[cfg(test)]
             runtime_task_faults: std::sync::Mutex::new(Vec::new()),
@@ -2720,8 +2705,7 @@ impl SessionStoreV2 {
         // a live commit. A second store can therefore recover an orphan, but
         // can never mistake another process's in-flight journal for one.
         {
-            let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-            let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+            let (_lifecycle, _runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
             // Upgrade old valid Root pairs before journal recovery invokes the
             // strict sidecar writer. Scan again afterward for any Root a copy
             // recovery completed, then publish the one-shot migration marker.
@@ -2744,8 +2728,7 @@ impl SessionStoreV2 {
             // fallback from an unavailable recreated Root. Reconcile the same
             // canonical revocation evidence after the scan as well, without
             // introducing another durable quarantine or recovery state.
-            let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-            let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+            let (_lifecycle, _runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
             self.recover_all_runtime_task_transactions_locked(&_runtime_task)
                 .await?;
             self.recover_all_session_copy_transactions_locked().await?;
@@ -2796,105 +2779,66 @@ impl SessionStoreV2 {
     /// locks; callers must stop the importing Host before copying the tree.
     /// This does not confer execution, Supervisor, or owned-Inbox authority.
     pub async fn rebuild_index_from_disk(&self) -> io::Result<()> {
-        let mut recovered = 0usize;
+        // End just the affected scan on iteration errors. A partial rebuild
+        // must not make startup fail or hide the remaining roots.
+        async fn next_session_dir(
+            entries: &mut fs::ReadDir,
+            parent: Option<&str>,
+        ) -> Option<(String, PathBuf)> {
+            loop {
+                let entry = match entries.next_entry().await {
+                    Ok(entry) => entry?,
+                    Err(error) => {
+                        if let Some(root) = parent {
+                            tracing::warn!(
+                                "index rebuild: error scanning children of {root}: {error}"
+                            );
+                        } else {
+                            tracing::warn!("index rebuild: error scanning sessions dir: {error}");
+                        }
+                        return None;
+                    }
+                };
+                if entry.file_type().await.is_ok_and(|ty| ty.is_dir()) {
+                    if let Ok(id) = entry.file_name().into_string() {
+                        return Some((id, entry.path()));
+                    }
+                }
+            }
+        }
 
-        let mut root_dirs = match fs::read_dir(&self.sessions_dir).await {
-            Ok(rd) => rd,
-            // No sessions directory at all — nothing to recover.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+        // Re-probe and publish each directory under its own lifecycle guard
+        // so that a concurrent deletion cannot be resurrected by this scan.
+        let recover = async |dir: &Path, id: &str, parent: Option<&str>| {
+            let (kind, rel_path) = match parent {
+                Some(root) => ("child", Self::child_rel_path(root, id)),
+                None => ("root", Self::root_rel_path(id)),
+            };
+            match self.rebuild_index_entry_from_dir(dir, id, rel_path).await {
+                Ok(saved) => usize::from(saved),
+                Err(error) => {
+                    tracing::warn!("index rebuild: failed to index {kind} {id}: {error}");
+                    0
+                }
+            }
         };
-
-        loop {
-            // Directory-iteration errors are tolerated, not `?`-propagated: an
-            // error here would abort the whole rebuild and make `new()` return
-            // Err — the exact boot-fatal failure this rebuild exists to prevent.
-            let root_entry = match root_dirs.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!("index rebuild: error scanning sessions dir: {error}");
-                    break;
-                }
-            };
-            if !root_entry
-                .file_type()
-                .await
-                .map(|t| t.is_dir())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Ok(root_id) = root_entry.file_name().into_string() else {
-                // Non-UTF-8 directory name cannot be a valid session id.
-                continue;
-            };
-
-            // Re-probe and publish under the shared lifecycle boundary so a
-            // concurrent exclusive delete either completes before this read or
-            // removes the entry after this upsert; a late rebuild can never
-            // resurrect a deleted directory.
-            match self
-                .rebuild_index_entry_from_dir(
-                    &root_entry.path(),
-                    &root_id,
-                    Self::root_rel_path(&root_id),
-                )
-                .await
-            {
-                Ok(true) => recovered += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!("index rebuild: failed to index root {root_id}: {error}")
-                }
-            }
-
-            // Recover its children (a flat `children/<child_id>/` layer).
-            let children_dir = root_entry.path().join("children");
-            let mut child_dirs = match fs::read_dir(&children_dir).await {
-                Ok(rd) => rd,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+        let Some(mut roots) = optional_io(fs::read_dir(&self.sessions_dir).await)? else {
+            return Ok(());
+        };
+        let mut recovered = 0usize;
+        while let Some((root_id, dir)) = next_session_dir(&mut roots, None).await {
+            recovered += recover(&dir, &root_id, None).await;
+            // Children are recoverable even if the root session itself is not.
+            let mut children = match optional_io(fs::read_dir(dir.join("children")).await) {
+                Ok(Some(entries)) => entries,
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!("index rebuild: cannot read children of {root_id}: {error}");
                     continue;
                 }
             };
-            loop {
-                let child_entry = match child_dirs.next_entry().await {
-                    Ok(Some(entry)) => entry,
-                    Ok(None) => break,
-                    Err(error) => {
-                        tracing::warn!(
-                            "index rebuild: error scanning children of {root_id}: {error}"
-                        );
-                        break;
-                    }
-                };
-                if !child_entry
-                    .file_type()
-                    .await
-                    .map(|t| t.is_dir())
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Ok(child_id) = child_entry.file_name().into_string() else {
-                    continue;
-                };
-                match self
-                    .rebuild_index_entry_from_dir(
-                        &child_entry.path(),
-                        &child_id,
-                        Self::child_rel_path(&root_id, &child_id),
-                    )
-                    .await
-                {
-                    Ok(true) => recovered += 1,
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!("index rebuild: failed to index child {child_id}: {error}")
-                    }
-                }
+            while let Some((id, dir)) = next_session_dir(&mut children, Some(&root_id)).await {
+                recovered += recover(&dir, &id, Some(&root_id)).await;
             }
         }
 
@@ -2934,8 +2878,7 @@ impl SessionStoreV2 {
         session_id: &str,
         rel_path: String,
     ) -> io::Result<bool> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         let Some((session, count)) = self.load_session_from_dir(abs_dir, session_id).await else {
             return Ok(false);
         };
@@ -3072,10 +3015,8 @@ impl SessionStoreV2 {
                 Ok(Arc::new(bytes))
             })
         };
-        let bytes = match source {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = optional_io(source)? else {
+            return Ok(None);
         };
         let raw = std::str::from_utf8(&bytes).map_err(crate::invalid_data)?;
         let main = Self::decode_strict_main(raw, control_only)?;
@@ -3100,7 +3041,7 @@ impl SessionStoreV2 {
         } else {
             serde_json::from_str::<Session>(raw)
         }
-        .map_err(|error| crate::invalid_data(format!("invalid source session.json: {error}")))
+        .map_err_context("invalid source session.json", crate::invalid_data)
     }
 
     async fn finish_strict_view(
@@ -3115,14 +3056,12 @@ impl SessionStoreV2 {
         let canonical_legacy_root = expected_kind == SessionKind::Root
             && expected_root_id == id
             && main.root_session_id.is_empty();
-        if main.id != id
-            || main.kind != expected_kind
-            || (!canonical_legacy_root && main.root_session_id != expected_root_id)
-        {
-            return Err(crate::invalid_data(
-                "session identity does not match its expected canonical path",
-            ));
-        }
+        crate::invalid_data_if(
+            main.id != id
+                || main.kind != expected_kind
+                || (!canonical_legacy_root && main.root_session_id != expected_root_id),
+            "session identity does not match its expected canonical path",
+        )?;
         // `root_session_id` predates some on-disk root sessions and therefore
         // deserializes to an empty string through serde(default). Only a root
         // found at its own canonical root path may use that legacy encoding;
@@ -3151,27 +3090,19 @@ impl SessionStoreV2 {
                 } else {
                     serde_json::from_str::<Session>(raw)
                 }
-                .map_err(|error| {
-                    crate::invalid_data(format!("invalid source runtime.json: {error}"))
-                })?;
+                .map_err_context("invalid source runtime.json", crate::invalid_data)?;
                 if expected_kind == SessionKind::Root
                     && expected_root_id == id
                     && sidecar.root_session_id.is_empty()
                 {
                     sidecar.root_session_id = id.to_string();
                 }
-                if sidecar.id != id
-                    || sidecar.kind != main.kind
-                    || sidecar.root_session_id != main.root_session_id
-                    || sidecar.parent_session_id != main.parent_session_id
-                    || sidecar.parent_created_at != main.parent_created_at
-                    || sidecar.spawn_depth != main.spawn_depth
-                    || sidecar.created_at != main.created_at
-                {
-                    return Err(crate::invalid_data(
-                        "source runtime sidecar identity does not match session.json",
-                    ));
-                }
+                crate::invalid_data_if(
+                    !sidecar.same_birth_and_position(&main)
+                        || sidecar.kind != main.kind
+                        || sidecar.parent_created_at != main.parent_created_at,
+                    "source runtime sidecar identity does not match session.json",
+                )?;
                 Some(sidecar)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -3184,10 +3115,7 @@ impl SessionStoreV2 {
             .as_ref()
             .is_some_and(|side| !resident_idle_assignment::views_match(&main, side))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "resident assignment changed during read",
-            ));
+            return Err(would_block("resident assignment changed during read"));
         }
         if let Some(raw) = control_source.filter(|_| {
             sidecar.as_ref().is_some_and(|side| {
@@ -3207,10 +3135,8 @@ impl SessionStoreV2 {
     }
 
     async fn directory_has_regular_files(path: &Path) -> io::Result<bool> {
-        let mut entries = match fs::read_dir(path).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Some(mut entries) = optional_io(fs::read_dir(path).await)? else {
+            return Ok(false);
         };
         while let Some(entry) = entries.next_entry().await? {
             if entry.file_type().await?.is_file() {
@@ -3253,7 +3179,7 @@ impl SessionStoreV2 {
     /// after a queue flush; absence or mismatch means search completeness is
     /// unknown and must fail over to canonical Session data.
     pub async fn search_source_revision(&self, session_id: &str) -> io::Result<Option<String>> {
-        let Some(session_json) = self.session_json_path(session_id).await? else {
+        let Some(session_json) = self.session_json_path(session_id).await else {
             return Ok(None);
         };
         let session_dir = session_json
@@ -3302,6 +3228,63 @@ impl SessionStoreV2 {
             return Err(error);
         }
         Ok((revision_path, revision))
+    }
+
+    // Bind both guards in acquisition order so locals release Task first.
+    async fn lock_exclusive_lifecycle_and_task(
+        &self,
+    ) -> io::Result<(SessionLifecycleWriteGuard, RuntimeTaskTransactionWriteGuard)> {
+        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
+        Ok((
+            lifecycle,
+            self.lock_runtime_task_transaction_exclusive().await?,
+        ))
+    }
+
+    async fn lock_lifecycle_and_task(
+        &self,
+    ) -> io::Result<(SessionLifecycleReadGuard, RuntimeTaskTransactionReadGuard)> {
+        let lifecycle = self.lock_session_lifecycle_shared().await?;
+        Ok((lifecycle, self.lock_runtime_task_sidecar_shared().await?))
+    }
+
+    // Default writers additionally recover an idle home removed between uses.
+    async fn lock_writer_and_task(
+        &self,
+    ) -> io::Result<(SessionLifecycleReadGuard, RuntimeTaskTransactionReadGuard)> {
+        let lifecycle = self.lock_default_writer_lifecycle().await?;
+        Ok((lifecycle, self.lock_runtime_task_sidecar_shared().await?))
+    }
+
+    async fn lock_shared_maintenance(&self, id: &str) -> io::Result<Arc<DefaultWriterGuards>> {
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
+        let session = self.acquire_session_maintenance_lock(id).await?;
+        Ok(DefaultWriterGuards::shared(lifecycle, task, session))
+    }
+
+    async fn lock_default_writer(
+        &self,
+        id: &str,
+        kind: SaveKind,
+    ) -> io::Result<Arc<DefaultWriterGuards>> {
+        self.lock_writer_with_proof(id, kind, || None).await
+    }
+
+    async fn lock_writer_with_proof(
+        &self,
+        id: &str,
+        kind: SaveKind,
+        proof: impl FnOnce() -> Option<root_actor_runtime::RootActorWriteProof>,
+    ) -> io::Result<Arc<DefaultWriterGuards>> {
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
+        let session = self.acquire_session_write_lock(id, kind).await?;
+        // Consult active Root execution state only after admitting the Session writer.
+        Ok(DefaultWriterGuards::shared_with_root_actor(
+            lifecycle,
+            task,
+            session,
+            proof(),
+        ))
     }
 
     async fn acquire_session_write_lock(
@@ -3361,18 +3344,10 @@ impl SessionStoreV2 {
         let directory = self.bamboo_home_dir.join(ACTOR_TREE_LOCK_DIR);
         fs::create_dir_all(&directory).await?;
         let path = directory.join(format!("{:x}.lock", hash.finalize()));
-        let file = tokio::task::spawn_blocking(move || {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            wait.lock_exclusive(&file)?;
-            Ok::<_, io::Error>(file)
+        let file = open_lock_file(path, "join Actor tree lock task", move |file, _| {
+            wait.lock_exclusive(file)
         })
-        .await
-        .map_err(|error| other_io_error(format!("join Actor tree lock task: {error}")))??;
+        .await?;
         Ok(ActorTreeWriteGuard { file })
     }
 
@@ -3385,12 +3360,9 @@ impl SessionStoreV2 {
                 root_id,
             )
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Actor tree Root is missing"))?;
+            .ok_or_else(|| not_found("Actor tree Root is missing"))?;
         if !self.session_lifetime_is_live(&root).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Actor tree Root was revoked",
-            ));
+            return Err(not_found("Actor tree Root was revoked"));
         }
         Ok(root)
     }
@@ -3408,25 +3380,17 @@ impl SessionStoreV2 {
         if self.get_index_entry(root_id).await.is_some()
             || self.root_revocation(root_id).await?.is_some()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "Actor tree Root is missing",
-            ));
+            return Err(not_found("Actor tree Root is missing"));
         }
         let directory = self.sessions_dir.join(root_id);
         let metadata = fs::symlink_metadata(&directory).await?;
         if !metadata.file_type().is_dir() {
-            return Err(other_io_error(
-                "Actor tree Root path is not a real directory",
-            ));
+            return Err(Error::other("Actor tree Root path is not a real directory"));
         }
         let mut entries = fs::read_dir(&directory).await?;
         while let Some(entry) = entries.next_entry().await? {
             if entry.file_name() != "children" || !entry.file_type().await?.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Actor tree Root is missing",
-                ));
+                return Err(not_found("Actor tree Root is missing"));
             }
         }
         Ok(None)
@@ -3448,7 +3412,7 @@ impl SessionStoreV2 {
         let previous = match fs::symlink_metadata(directory.join(RUNTIME_SIDECAR_FILE)).await {
             Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
             Ok(_) => {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "Root runtime availability source is not regular",
                 ))
             }
@@ -3496,14 +3460,11 @@ impl SessionStoreV2 {
     }
 
     async fn prepare_actor_tree_revision(&self, root: &Session) -> io::Result<(PathBuf, Vec<u8>)> {
-        if root.kind != SessionKind::Root
-            || (!root.root_session_id.is_empty() && root.id != root.root_session_id)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Actor tree revision requires canonical Root identity",
-            ));
-        }
+        crate::invalid_input_if(
+            root.kind != SessionKind::Root
+                || (!root.root_session_id.is_empty() && root.id != root.root_session_id),
+            "Actor tree revision requires canonical Root identity",
+        )?;
         let path = self
             .sessions_dir
             .join(&root.id)
@@ -3512,21 +3473,21 @@ impl SessionStoreV2 {
             Ok(metadata) if metadata.file_type().is_file() => {
                 let bytes = fs::read(&path).await?;
                 if bytes.len() > 4096 {
-                    return Err(other_io_error("Actor tree revision marker is oversized"));
+                    return Err(Error::other("Actor tree revision marker is oversized"));
                 }
                 let marker: ActorTreeRevision = serde_json::from_slice(&bytes)
-                    .map_err(|_| other_io_error("Actor tree revision marker is invalid"))?;
+                    .map_err(|_| Error::other("Actor tree revision marker is invalid"))?;
                 if marker.version != 1
                     || marker.root_id != root.id
                     || marker.root_created_at != root.created_at
                     || marker.revision == 0
                     || marker.revision > MAX_ACTOR_TREE_REVISION
                 {
-                    return Err(other_io_error("Actor tree revision identity mismatch"));
+                    return Err(Error::other("Actor tree revision identity mismatch"));
                 }
                 marker
             }
-            Ok(_) => return Err(other_io_error("Actor tree revision marker is not regular")),
+            Ok(_) => return Err(Error::other("Actor tree revision marker is not regular")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => ActorTreeRevision::new(root),
             Err(error) => return Err(error),
         };
@@ -3535,7 +3496,7 @@ impl SessionStoreV2 {
                 .revision
                 .checked_add(1)
                 .filter(|revision| *revision <= MAX_ACTOR_TREE_REVISION)
-                .ok_or_else(|| other_io_error("Actor tree revision exhausted"))?;
+                .ok_or_else(|| Error::other("Actor tree revision exhausted"))?;
         }
         marker.project_id = normalized_project_id(root);
         let bytes = serde_json::to_vec(&marker).map_err(io::Error::other)?;
@@ -3554,18 +3515,10 @@ impl SessionStoreV2 {
         path: PathBuf,
         wait: SessionLockWait,
     ) -> io::Result<std::fs::File> {
-        tokio::task::spawn_blocking(move || {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?;
-            wait.lock_exclusive(&file)?;
-            Ok(file)
+        open_lock_file(path, "join session write-lock task", move |file, _| {
+            wait.lock_exclusive(file)
         })
         .await
-        .map_err(|error| other_io_error(format!("join session write-lock task: {error}")))?
     }
 
     async fn open_session_write_lock_file(
@@ -3617,9 +3570,9 @@ impl SessionStoreV2 {
         };
         session_guard.guard = Some(match wait {
             SessionLockWait::Wait => lock.lock_owned().await,
-            SessionLockWait::Try => lock.try_lock_owned().map_err(|_| {
-                io::Error::new(io::ErrorKind::WouldBlock, "Session proof I/O is busy")
-            })?,
+            SessionLockWait::Try => lock
+                .try_lock_owned()
+                .map_err(|_| would_block("Session proof I/O is busy"))?,
         });
         let file = self.open_session_write_lock_file(session_id, wait).await?;
         session_guard.file = Some(file);
@@ -3745,10 +3698,7 @@ impl SessionStoreV2 {
         retry: Option<&bamboo_domain::TaskRequestGuard>,
     ) -> io::Result<Option<Arc<DefaultWriterPhysicalGuards>>> {
         validate_session_id(session_id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self.acquire_session_maintenance_lock(session_id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let guards = self.lock_shared_maintenance(session_id).await?;
         let current = self.load_root_authority_unchecked(session_id).await?;
         if let Some(retry) = retry {
             let retry = retry.clone();
@@ -3774,24 +3724,20 @@ impl SessionStoreV2 {
 
     async fn open_session_lifecycle_file(&self, exclusive: bool) -> io::Result<std::fs::File> {
         let path = self.bamboo_home_dir.join(SESSION_LIFECYCLE_LOCK_FILE);
-        tokio::task::spawn_blocking(move || {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            if exclusive {
-                #[cfg(test)]
-                session_version_migration_tests::lifecycle_attempted(&path);
-                FileExt::lock_exclusive(&file)?;
-            } else {
-                FileExt::lock_shared(&file)?;
-            }
-            Ok(file)
-        })
+        open_lock_file(
+            path,
+            "join session lifecycle lock task",
+            move |file, _path| {
+                if exclusive {
+                    #[cfg(test)]
+                    session_version_migration_tests::lifecycle_attempted(_path);
+                    FileExt::lock_exclusive(file)
+                } else {
+                    FileExt::lock_shared(file)
+                }
+            },
+        )
         .await
-        .map_err(|error| other_io_error(format!("join session lifecycle lock task: {error}")))?
     }
 
     async fn open_runtime_task_transaction_file(
@@ -3801,25 +3747,15 @@ impl SessionStoreV2 {
         let path = self
             .bamboo_home_dir
             .join(RUNTIME_TASK_TRANSACTION_LOCK_FILE);
-        let open = |path: PathBuf| async move {
-            tokio::task::spawn_blocking(move || {
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&path)?;
+        let open = |path| {
+            open_lock_file(path, "join runtime Task lock task", move |file, _| {
                 if exclusive {
-                    FileExt::lock_exclusive(&file)?;
+                    FileExt::lock_exclusive(file)
                 } else {
-                    FileExt::lock_shared(&file)?;
+                    FileExt::lock_shared(file)
                 }
-                Ok::<_, io::Error>(file)
             })
-            .await
-            .map_err(|error| other_io_error(format!("join runtime Task lock task: {error}")))?
         };
-
         match open(path.clone()).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Keep the existing save-session recovery contract when an
@@ -3852,7 +3788,7 @@ impl SessionStoreV2 {
         target: &bamboo_domain::ActorSession,
         reply_to: Option<&SessionMessageEnvelope>,
     ) -> io::Result<PeerDeliveryGuard> {
-        let denied = || other_io_error("peer Session identity or tree changed");
+        let denied = || Error::other("peer Session identity or tree changed");
         if source.actor_id == target.actor_id
             || source.root_actor_id != target.root_actor_id
             || source.project_id != target.project_id
@@ -3883,8 +3819,7 @@ impl SessionStoreV2 {
                 && current.spawn_depth == expected.spawn_depth
                 && current.project_id == expected.project_id
         };
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let mut ids = vec![(0, source.root_actor_id.as_str())];
         for expected in [source, target] {
             let current = self
@@ -3945,8 +3880,7 @@ impl SessionStoreV2 {
                         .metadata
                         .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
                 }
-                bamboo_domain::ActorSession::from_session(&session)
-                    .map_err(|error| other_io_error(error.to_string()))?
+                bamboo_domain::ActorSession::from_session(&session).map_err_text(Error::other)?
             };
             if !matches(&current, expected) {
                 return Err(denied());
@@ -3999,7 +3933,7 @@ impl SessionStoreV2 {
             .iter()
             .any(|message| is_matching_session_message(message, proof))
         {
-            return Err(other_io_error("peer reply proof changed before admission"));
+            return Err(Error::other("peer reply proof changed before admission"));
         }
         Ok(())
     }
@@ -4018,7 +3952,7 @@ impl SessionStoreV2 {
             .peer_delivery_control_session(&child.actor_id, &child.root_actor_id)
             .await?;
         if !record.key.matches_sessions(&current_parent, &current_child) {
-            return Err(other_io_error("Child steering delivery lifetime changed"));
+            return Err(Error::other("Child steering delivery lifetime changed"));
         }
         let stopped = current_child
             .last_run_status()
@@ -4041,8 +3975,7 @@ impl SessionStoreV2 {
         root_id: &str,
     ) -> io::Result<bamboo_domain::ActorSession> {
         let session = self.peer_delivery_session(id, root_id).await?;
-        bamboo_domain::ActorSession::from_session(&session)
-            .map_err(|error| other_io_error(error.to_string()))
+        bamboo_domain::ActorSession::from_session(&session).map_err_text(Error::other)
     }
 
     async fn peer_delivery_control_session(&self, id: &str, root_id: &str) -> io::Result<Session> {
@@ -4079,9 +4012,9 @@ impl SessionStoreV2 {
                 .await
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
             {
-                return Err(io::Error::new(io::ErrorKind::NotFound, message));
+                return Err(not_found(message));
             }
-            return Err(other_io_error(message));
+            return Err(Error::other(message));
         };
         if session
             .runtime_metadata
@@ -4090,7 +4023,7 @@ impl SessionStoreV2 {
             .zip(session.metadata.get("project_id"))
             .is_some_and(|(typed, legacy)| typed != legacy)
         {
-            return Err(other_io_error("peer Session Project mirror changed"));
+            return Err(Error::other("peer Session Project mirror changed"));
         }
         Ok(session)
     }
@@ -4173,7 +4106,7 @@ impl SessionStoreV2 {
                 if !should_index_session(session.updated_at) {
                     continue;
                 }
-                let Some(session_path) = self.session_json_path(&session_id).await? else {
+                let Some(session_path) = self.session_json_path(&session_id).await else {
                     continue;
                 };
                 let abs_dir = session_path
@@ -4565,8 +4498,7 @@ impl SessionStoreV2 {
         expected_hint: &str,
     ) -> io::Result<()> {
         validate_session_id(session_id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _session = self.acquire_session_maintenance_lock(session_id).await?;
         let Some(session) = self
             .load_authoritative_root_session(session_id)
@@ -4648,8 +4580,7 @@ impl SessionStoreV2 {
         id: &str,
     ) -> io::Result<Option<Session>> {
         validate_session_id(id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         let _session = self.try_acquire_session_maintenance_lock(id).await?;
         self.load_execution_admission_unchecked(id).await
     }
@@ -4663,8 +4594,7 @@ impl SessionStoreV2 {
         reminder_since: Option<DateTime<Utc>>,
     ) -> io::Result<bool> {
         validate_session_id(id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _session = self.try_acquire_session_maintenance_lock(id).await?;
         let Some(current) = self.load_execution_admission_unchecked(id).await? else {
             return Ok(false);
@@ -4719,8 +4649,7 @@ impl SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<Session>> {
         validate_session_id(session_id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         let Some(session) = self.load_authoritative_root_session(session_id).await? else {
             return Ok(None);
         };
@@ -4742,8 +4671,7 @@ impl SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<Session>> {
         validate_session_id(session_id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         self.load_authoritative_root_session(session_id).await
     }
 
@@ -4755,10 +4683,9 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let abs_dir = self.sessions_dir.join(session_id);
-        let raw = match cold_main::read_text(abs_dir.join("session.json")).await {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(raw) = optional_io(cold_main::read_text(abs_dir.join("session.json")).await)?
+        else {
+            return Ok(None);
         };
         compact_main::validate_full_main(raw.as_bytes()).map_err(|error| {
             io::Error::new(
@@ -4769,9 +4696,8 @@ impl SessionStoreV2 {
         // Unlike best-effort global-index rebuild, operation recovery must not
         // collapse an unreadable/corrupt authoritative result into "missing":
         // doing so could turn a repairable failure into terminal 410 truth.
-        let main: Session = serde_json::from_str(&raw).map_err(|error| {
-            other_io_error(format!("invalid authoritative session.json: {error}"))
-        })?;
+        let main: Session = serde_json::from_str(&raw)
+            .map_err_context("invalid authoritative session.json", Error::other)?;
         let sidecar =
             Self::read_runtime_sidecar_at(&abs_dir.join(RUNTIME_SIDECAR_FILE), session_id).await?;
         supervisor::validate_overlay(&main, sidecar.as_ref())?;
@@ -4780,7 +4706,7 @@ impl SessionStoreV2 {
         let mut session = overlay_runtime_sidecar(main, sidecar);
         session.clear_stale_root_token_budget();
         if session.id != session_id || session.kind != SessionKind::Root {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "authoritative root session identity or kind mismatch",
             ));
         }
@@ -4800,7 +4726,7 @@ impl SessionStoreV2 {
                 let root_id = session.root_session_id.trim();
                 let parent_id = session.parent_session_id.as_deref().unwrap_or("").trim();
                 if root_id.is_empty() || parent_id.is_empty() {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "child session missing root_session_id/parent_session_id",
                     ));
                 }
@@ -4823,22 +4749,15 @@ impl SessionStoreV2 {
         Ok(rel_path)
     }
 
-    async fn session_json_path(&self, session_id: &str) -> io::Result<Option<PathBuf>> {
-        if let Some(rel) = self.resolve_rel_path(session_id).await {
-            Ok(Some(self.abs_path_from_rel(&rel).join("session.json")))
-        } else {
-            Ok(None)
-        }
+    async fn session_json_path(&self, session_id: &str) -> Option<PathBuf> {
+        self.resolve_rel_path(session_id)
+            .await
+            .map(|rel| self.abs_path_from_rel(&rel).join("session.json"))
     }
-
-    async fn runtime_json_path(&self, session_id: &str) -> io::Result<Option<PathBuf>> {
-        if let Some(rel) = self.resolve_rel_path(session_id).await {
-            Ok(Some(
-                self.abs_path_from_rel(&rel).join(RUNTIME_SIDECAR_FILE),
-            ))
-        } else {
-            Ok(None)
-        }
+    async fn runtime_json_path(&self, session_id: &str) -> Option<PathBuf> {
+        self.resolve_rel_path(session_id)
+            .await
+            .map(|rel| self.abs_path_from_rel(&rel).join(RUNTIME_SIDECAR_FILE))
     }
 
     fn runtime_task_transaction_dir(&self) -> PathBuf {
@@ -4854,15 +4773,8 @@ impl SessionStoreV2 {
     }
 
     fn session_write_lock_path(&self, session_id: &str) -> PathBuf {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = Sha256::digest(session_id.as_bytes());
-        let mut name = String::with_capacity(digest.len() * 2 + 5);
-        for byte in digest {
-            name.push(HEX[(byte >> 4) as usize] as char);
-            name.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        name.push_str(".lock");
-        self.session_write_lock_dir().join(name)
+        let digest = bamboo_domain::sha256_hex(session_id.as_bytes());
+        self.session_write_lock_dir().join(format!("{digest}.lock"))
     }
 
     fn session_copy_staging_dir(&self, journal: &SessionCopyTransactionJournal) -> PathBuf {
@@ -4905,13 +4817,12 @@ impl SessionStoreV2 {
     }
 
     fn runtime_task_recovery_error() -> io::Error {
-        other_io_error("runtime Task transaction recovery is required before control-plane access")
+        Error::other("runtime Task transaction recovery is required before control-plane access")
     }
 
     async fn ensure_no_runtime_task_journal_locked(&self) -> io::Result<()> {
         if !self.session_version_migration_journals().await?.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "Session version migration recovery is required before control-plane access",
             ));
         }
@@ -5018,7 +4929,7 @@ impl SessionStoreV2 {
                 .expect("runtime task fault lock");
             if let Some(index) = faults.iter().position(|candidate| *candidate == fault) {
                 faults.remove(index);
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "injected runtime Task transaction fault: {fault:?}"
                 )));
             }
@@ -5052,14 +4963,14 @@ impl SessionStoreV2 {
                 {
                     return Ok(None);
                 }
-                let Some(path) = self.session_json_path(&session.id).await? else {
+                let Some(path) = self.session_json_path(&session.id).await else {
                     return Ok(None);
                 };
                 let (mut main, _) = Self::load_session_main_at(&path).await?;
                 session
                     .check_conversation_generation(&main)
                     .map_err(io::Error::other)?;
-                if session.created_at != main.created_at || session.id != main.id {
+                if !session.same_birth(&main) {
                     return Ok(None);
                 }
                 // The Root input write advances its writer fence before ACK.
@@ -5128,17 +5039,14 @@ impl SessionStoreV2 {
         // Inbox admission and claim hold the Session lifecycle guard. Main
         // owns the conversation ledger and the legacy clear epoch.
         let path = self.sessions_dir.join(session_id).join("session.json");
-        let bytes = match control_main::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Some(bytes) = optional_io(control_main::read(&path).await)? else {
+            return Ok(false);
         };
         let main = serde_json::from_slice::<SessionControlPlane>(&bytes)
             .map_err(io::Error::other)?
             .session;
         Ok(main.id == session_id
-            && main.kind == SessionKind::Root
-            && main.authority_identity.is_ordinary()
+            && main.has_ordinary_root_authority()
             && conversation.matches(&main))
     }
 
@@ -5168,7 +5076,7 @@ impl SessionStoreV2 {
             self.validate_root_tool_authority_against_proof(session_id, &side)
                 .await?;
             if crate::session_merge::has_uncommitted_response_marker(&side) {
-                if let Some(path) = self.session_json_path(session_id).await? {
+                if let Some(path) = self.session_json_path(session_id).await {
                     let raw = cold_main::read_text(path).await?;
                     compact_main::validate_full_main(raw.as_bytes())?;
                     let main = decode_main_control_plane(&raw, Some(&side))?;
@@ -5178,7 +5086,7 @@ impl SessionStoreV2 {
             }
             return Ok(self.session_lifetime_is_live(&side).await?.then_some(side));
         }
-        let Some(path) = self.session_json_path(session_id).await? else {
+        let Some(path) = self.session_json_path(session_id).await else {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
@@ -5191,8 +5099,8 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
         compact_main::validate_full_main(raw.as_bytes())?;
-        let mut session: Box<Session> = serde_json::from_str(&raw)
-            .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
+        let mut session: Box<Session> =
+            serde_json::from_str(&raw).map_err_context("invalid session.json", Error::other)?;
         supervisor::validate_identity(&session)?;
         self.validate_root_tool_authority_overlay(session_id, &session, None)
             .await?;
@@ -5226,10 +5134,8 @@ impl SessionStoreV2 {
     }
 
     async fn runtime_task_recovery_real_directory(path: &Path) -> io::Result<bool> {
-        let metadata = match fs::symlink_metadata(path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Some(metadata) = optional_io(fs::symlink_metadata(path).await)? else {
+            return Ok(false);
         };
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(crate::invalid_data(format!(
@@ -5241,10 +5147,8 @@ impl SessionStoreV2 {
     }
 
     async fn runtime_task_recovery_real_file(path: &Path) -> io::Result<bool> {
-        let metadata = match fs::symlink_metadata(path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Some(metadata) = optional_io(fs::symlink_metadata(path).await)? else {
+            return Ok(false);
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(crate::invalid_data(format!(
@@ -5300,8 +5204,7 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<(PathBuf, Session)>> {
         validate_session_id(session_id)?;
         if !Self::runtime_task_recovery_real_directory(&self.sessions_dir).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
+            return Err(not_found(
                 "runtime Task recovery sessions directory is missing",
             ));
         }
@@ -5319,10 +5222,8 @@ impl SessionStoreV2 {
             candidates.push((root_dir, session));
         }
 
-        let mut root_dirs = match fs::read_dir(&self.sessions_dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidates.pop()),
-            Err(error) => return Err(error),
+        let Some(mut root_dirs) = optional_io(fs::read_dir(&self.sessions_dir).await)? else {
+            return Ok(candidates.pop());
         };
         while let Some(root_entry) = root_dirs.next_entry().await? {
             if !root_entry.file_type().await?.is_dir() {
@@ -5335,10 +5236,9 @@ impl SessionStoreV2 {
                 continue;
             }
             let children_dir = root_entry.path().join("children");
-            let children_metadata = match fs::symlink_metadata(&children_dir).await {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let Some(children_metadata) = optional_io(fs::symlink_metadata(&children_dir).await)?
+            else {
+                continue;
             };
             // This is an intermediate container rather than an exact journal
             // target. Match rebuild semantics by ignoring malformed/symlinked
@@ -5388,8 +5288,7 @@ impl SessionStoreV2 {
         current: &Session,
     ) -> io::Result<()> {
         if !Self::runtime_task_recovery_real_directory(&self.sessions_dir).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
+            return Err(not_found(
                 "runtime Task recovery sessions directory is missing",
             ));
         }
@@ -5427,13 +5326,10 @@ impl SessionStoreV2 {
             }
             let children_dir = root_dir.join("children");
             if !Self::runtime_task_recovery_real_directory(&children_dir).await? {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "runtime Task recovery children directory disappeared for {}",
-                        current.id
-                    ),
-                ));
+                return Err(not_found(format!(
+                    "runtime Task recovery children directory disappeared for {}",
+                    current.id
+                )));
             }
         }
         let Some(main) = Self::read_runtime_task_recovery_main_at(
@@ -5444,13 +5340,10 @@ impl SessionStoreV2 {
         )
         .await?
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "runtime Task recovery target disappeared for {}",
-                    current.id
-                ),
-            ));
+            return Err(not_found(format!(
+                "runtime Task recovery target disappeared for {}",
+                current.id
+            )));
         };
         if main.parent_session_id != current.parent_session_id
             || main.parent_created_at != current.parent_created_at
@@ -5514,10 +5407,10 @@ impl SessionStoreV2 {
         self.ensure_no_session_version_migration_locked().await?;
         validate_session_id(&session.id)?;
         let Some(rel) = self.resolve_rel_path(&session.id).await else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("session {} has no persisted runtime target", session.id),
-            ));
+            return Err(not_found(format!(
+                "session {} has no persisted runtime target",
+                session.id
+            )));
         };
         self.write_runtime_sidecar_durable(&self.abs_path_from_rel(&rel), session, guard)
             .await?;
@@ -5527,19 +5420,13 @@ impl SessionStoreV2 {
 
     async fn runtime_task_journal_paths(&self) -> io::Result<Vec<PathBuf>> {
         let dir = self.runtime_task_transaction_dir();
-        let mut entries = match fs::read_dir(dir).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut entries) = optional_io(fs::read_dir(dir).await)? else {
+            return Ok(Vec::new());
         };
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if entry
-                .file_type()
-                .await
-                .map(|kind| kind.is_file())
-                .unwrap_or(false)
+            if entry.file_type().await.is_ok_and(|kind| kind.is_file())
                 && RuntimeTaskJournalMarkerState::from_path(&path).is_some()
             {
                 paths.push(path);
@@ -5563,31 +5450,26 @@ impl SessionStoreV2 {
             .file_stem()
             .and_then(|value| value.to_str())
             .ok_or_else(|| crate::invalid_data("invalid journal name"))?;
-        Uuid::parse_str(file_id).map_err(|error| {
-            crate::invalid_data(format!(
-                "invalid runtime Task transaction journal UUID: {error}"
-            ))
-        })?;
-        if journal.transaction_id != file_id {
-            return Err(crate::invalid_data(
-                "runtime Task transaction journal id does not match its filename",
-            ));
-        }
+        Uuid::parse_str(file_id).map_err_context(
+            "invalid runtime Task transaction journal UUID",
+            crate::invalid_data,
+        )?;
+        crate::invalid_data_if(
+            journal.transaction_id != file_id,
+            "runtime Task transaction journal id does not match its filename",
+        )?;
         validate_session_id(&journal.first.session_id)?;
         validate_session_id(&journal.second.session_id)?;
-        if journal.first.session_id >= journal.second.session_id {
-            return Err(crate::invalid_data(
-                "runtime Task transaction journal pair is not lexically ordered",
-            ));
-        }
+        crate::invalid_data_if(
+            journal.first.session_id >= journal.second.session_id,
+            "runtime Task transaction journal pair is not lexically ordered",
+        )?;
         for undo in [&journal.first, &journal.second] {
-            if (journal.version == RUNTIME_TASK_TRANSACTION_VERSION)
-                != undo.conversation_witness.is_some()
-            {
-                return Err(crate::invalid_data(
-                    "Task journal version and conversation witness disagree",
-                ));
-            }
+            crate::invalid_data_if(
+                (journal.version == RUNTIME_TASK_TRANSACTION_VERSION)
+                    != undo.conversation_witness.is_some(),
+                "Task journal version and conversation witness disagree",
+            )?;
         }
         Ok(())
     }
@@ -5597,10 +5479,10 @@ impl SessionStoreV2 {
         path: &Path,
     ) -> io::Result<RuntimeTaskTransactionJournal> {
         let raw = fs::read_to_string(path).await?;
-        let journal: RuntimeTaskTransactionJournal =
-            serde_json::from_str(&raw).map_err(|error| {
-                crate::invalid_data(format!("invalid runtime Task transaction journal: {error}"))
-            })?;
+        let journal: RuntimeTaskTransactionJournal = serde_json::from_str(&raw).map_err_context(
+            "invalid runtime Task transaction journal",
+            crate::invalid_data,
+        )?;
         Self::validate_runtime_task_journal(path, &journal)?;
         Ok(journal)
     }
@@ -5621,7 +5503,7 @@ impl SessionStoreV2 {
         let dir = self.ensure_runtime_task_transaction_dir().await?;
         let path = dir.join(format!("{}.json", journal.transaction_id));
         let bytes = serde_json::to_vec(journal)
-            .map_err(|error| other_io_error(format!("serialize Task undo journal: {error}")))?;
+            .map_err_context("serialize Task undo journal", Error::other)?;
         let target = path.clone();
         owned_filesystem_job(guard, move || {
             durable_atomic_write_blocking(&target, &bytes, |_| Ok(()))
@@ -5709,10 +5591,10 @@ impl SessionStoreV2 {
             .load_runtime_task_recovery_control_plane(&undo.session_id)
             .await?
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("cannot recover missing session {}", undo.session_id),
-            ));
+            return Err(not_found(format!(
+                "cannot recover missing session {}",
+                undo.session_id
+            )));
         };
         reject_incompatible_session_write(&current)?;
         match undo.conversation_witness.as_ref() {
@@ -5731,31 +5613,6 @@ impl SessionStoreV2 {
         Ok((abs_dir, current))
     }
 
-    async fn restore_runtime_task_undo(
-        &self,
-        prepared: &(PathBuf, Session),
-        fault: RuntimeTaskTransactionFault,
-        guard: &(impl Clone + Send + Sync + 'static),
-    ) -> io::Result<()> {
-        self.maybe_fail_runtime_task_transaction(fault)?;
-        let (abs_dir, current) = prepared;
-        let event = match fault {
-            RuntimeTaskTransactionFault::FirstRollbackWrite => {
-                RuntimeTaskDurabilityEvent::FirstRollbackSidecarPublished
-            }
-            RuntimeTaskTransactionFault::SecondRollbackWrite => {
-                RuntimeTaskDurabilityEvent::SecondRollbackSidecarPublished
-            }
-            _ => unreachable!("rollback helper only accepts rollback write faults"),
-        };
-        self.validate_runtime_task_recovery_write_target(abs_dir, current)
-            .await?;
-        self.write_runtime_sidecar_durable(abs_dir, current, guard)
-            .await?;
-        self.record_runtime_task_durability_event(event);
-        Ok(())
-    }
-
     async fn rollback_runtime_task_journal(
         &self,
         journal: &RuntimeTaskTransactionJournal,
@@ -5765,31 +5622,43 @@ impl SessionStoreV2 {
         // inside each physical write would still permit a partial rollback.
         let first = self.prepare_runtime_task_undo(&journal.first).await?;
         let second = self.prepare_runtime_task_undo(&journal.second).await?;
+        use RuntimeTaskDurabilityEvent::{
+            FirstRollbackSidecarPublished, SecondRollbackSidecarPublished,
+        };
+        use RuntimeTaskTransactionFault::{FirstRollbackWrite, SecondRollbackWrite};
         let mut errors = Vec::new();
-        if let Err(error) = self
-            .restore_runtime_task_undo(
+        // Restore both sides even when the first write fails.
+        for ((path, session), id, fault, event) in [
+            (
                 &first,
-                RuntimeTaskTransactionFault::FirstRollbackWrite,
-                guard,
-            )
-            .await
-        {
-            errors.push(format!("{}: {error}", journal.first.session_id));
-        }
-        if let Err(error) = self
-            .restore_runtime_task_undo(
+                &journal.first.session_id,
+                FirstRollbackWrite,
+                FirstRollbackSidecarPublished,
+            ),
+            (
                 &second,
-                RuntimeTaskTransactionFault::SecondRollbackWrite,
-                guard,
-            )
-            .await
-        {
-            errors.push(format!("{}: {error}", journal.second.session_id));
+                &journal.second.session_id,
+                SecondRollbackWrite,
+                SecondRollbackSidecarPublished,
+            ),
+        ] {
+            let restore = async {
+                self.maybe_fail_runtime_task_transaction(fault)?;
+                self.validate_runtime_task_recovery_write_target(path, session)
+                    .await?;
+                self.write_runtime_sidecar_durable(path, session, guard)
+                    .await
+            }
+            .await;
+            match restore {
+                Ok(()) => self.record_runtime_task_durability_event(event),
+                Err(error) => errors.push(format!("{id}: {error}")),
+            }
         }
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(other_io_error(format!(
+            Err(Error::other(format!(
                 "runtime Task transaction rollback failed for {}",
                 errors.join(", ")
             )))
@@ -5823,8 +5692,7 @@ impl SessionStoreV2 {
         guard: &RuntimeTaskTransactionWriteGuard,
     ) -> io::Result<()> {
         if !self.session_version_migration_journals().await?.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "Session version migration must recover before Task transactions",
             ));
         }
@@ -5853,10 +5721,10 @@ impl SessionStoreV2 {
     }
 
     async fn session_copy_journal_paths(&self) -> io::Result<Vec<PathBuf>> {
-        let mut entries = match fs::read_dir(self.session_copy_transaction_dir()).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut entries) =
+            optional_io(fs::read_dir(self.session_copy_transaction_dir()).await)?
+        else {
+            return Ok(Vec::new());
         };
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -5885,21 +5753,18 @@ impl SessionStoreV2 {
             .file_stem()
             .and_then(|value| value.to_str())
             .ok_or_else(|| crate::invalid_data("invalid copy journal name"))?;
-        Uuid::parse_str(file_id).map_err(|error| {
-            crate::invalid_data(format!("invalid session copy transaction UUID: {error}"))
-        })?;
-        if journal.transaction_id != file_id {
-            return Err(crate::invalid_data(
-                "session copy transaction id does not match its filename",
-            ));
-        }
+        Uuid::parse_str(file_id)
+            .map_err_context("invalid session copy transaction UUID", crate::invalid_data)?;
+        crate::invalid_data_if(
+            journal.transaction_id != file_id,
+            "session copy transaction id does not match its filename",
+        )?;
         validate_session_id(&journal.source_id)?;
         validate_session_id(&journal.target_id)?;
-        if journal.source_id == journal.target_id {
-            return Err(crate::invalid_data(
-                "session copy transaction source and target must differ",
-            ));
-        }
+        crate::invalid_data_if(
+            journal.source_id == journal.target_id,
+            "session copy transaction source and target must differ",
+        )?;
         Ok(())
     }
 
@@ -5908,9 +5773,10 @@ impl SessionStoreV2 {
         path: &Path,
     ) -> io::Result<SessionCopyTransactionJournal> {
         let raw = fs::read_to_string(path).await?;
-        let journal = serde_json::from_str(&raw).map_err(|error| {
-            crate::invalid_data(format!("invalid session copy transaction journal: {error}"))
-        })?;
+        let journal = serde_json::from_str(&raw).map_err_context(
+            "invalid session copy transaction journal",
+            crate::invalid_data,
+        )?;
         Self::validate_session_copy_journal(path, &journal)?;
         Ok(journal)
     }
@@ -5922,7 +5788,7 @@ impl SessionStoreV2 {
         let dir = self.ensure_session_copy_transaction_dir().await?;
         let path = dir.join(format!("{}.json", journal.transaction_id));
         let bytes = serde_json::to_vec(journal)
-            .map_err(|error| other_io_error(format!("serialize session copy journal: {error}")))?;
+            .map_err_context("serialize session copy journal", Error::other)?;
         durable_atomic_write(&path, &bytes).await?;
         Ok(path)
     }
@@ -5958,18 +5824,18 @@ impl SessionStoreV2 {
         let state = SessionCopyJournalMarkerState::from_path(marker_path)
             .ok_or_else(|| crate::invalid_data("invalid copy rollback marker"))?;
         if state == SessionCopyJournalMarkerState::Committed {
-            return Err(other_io_error("copy rollback decision is not durable"));
+            return Err(Error::other("copy rollback decision is not durable"));
         }
         if !Self::runtime_task_recovery_real_file(marker_path).await?
             || &self.read_session_copy_journal(marker_path).await? != journal
         {
-            return Err(other_io_error("copy rollback marker identity changed"));
+            return Err(Error::other("copy rollback marker identity changed"));
         }
         let staging_dir = self.session_copy_staging_dir(journal);
         let staging_exists = match fs::symlink_metadata(&staging_dir).await {
             Ok(metadata) if metadata.file_type().is_dir() => true,
             Ok(_) => {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "copy rollback staging is not a real directory",
                 ))
             }
@@ -5986,7 +5852,7 @@ impl SessionStoreV2 {
         match fs::symlink_metadata(&deleting).await {
             Ok(metadata) if metadata.file_type().is_file() => {
                 if &self.read_session_copy_journal(&deleting).await? != journal {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "copy rollback deleting marker identity changed",
                     ));
                 }
@@ -5994,7 +5860,7 @@ impl SessionStoreV2 {
                 return Ok(staging_dir);
             }
             Ok(_) => {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "copy rollback deleting marker is not a real file",
                 ))
             }
@@ -6014,7 +5880,7 @@ impl SessionStoreV2 {
                 let runtime_path = target_dir.join(RUNTIME_SIDECAR_FILE);
                 for path in [&main_path, &runtime_path] {
                     if !Self::runtime_task_recovery_real_file(path).await? {
-                        return Err(other_io_error("copy rollback target pair is unavailable"));
+                        return Err(Error::other("copy rollback target pair is unavailable"));
                     }
                 }
                 let raw = cold_main::read(&main_path).await?;
@@ -6022,9 +5888,9 @@ impl SessionStoreV2 {
                 let main: Session = serde_json::from_slice(&raw).map_err(io::Error::other)?;
                 let side = Self::read_runtime_sidecar_at(&runtime_path, &journal.target_id)
                     .await?
-                    .ok_or_else(|| other_io_error("copy rollback target runtime is unavailable"))?;
+                    .ok_or_else(|| Error::other("copy rollback target runtime is unavailable"))?;
                 if main.id != journal.target_id || main.kind != SessionKind::Root {
-                    return Err(other_io_error("copy rollback target identity changed"));
+                    return Err(Error::other("copy rollback target identity changed"));
                 }
                 reject_incompatible_session_write(&main)?;
                 reject_incompatible_session_write(&side)?;
@@ -6033,11 +5899,7 @@ impl SessionStoreV2 {
                 target_created_at = Some(main.created_at);
                 true
             }
-            Ok(_) => {
-                return Err(other_io_error(
-                    "copy rollback target is not a real directory",
-                ))
-            }
+            Ok(_) => return Err(Error::other("copy rollback target is not a real directory")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
@@ -6058,7 +5920,7 @@ impl SessionStoreV2 {
                             && (!canonical
                                 || target_created_at.is_some_and(|birth| birth != entry.created_at))
                         {
-                            return Err(other_io_error(
+                            return Err(Error::other(
                                 "copy rollback target index identity changed",
                             ));
                         }
@@ -6120,11 +5982,7 @@ impl SessionStoreV2 {
             .await?;
         // The durable Deleting marker owns only this UUID staging path. Partial
         // recursive cleanup can remove Main/runtime without losing ownership.
-        match fs::remove_dir_all(&staging_dir).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        optional_io(fs::remove_dir_all(&staging_dir).await)?;
         sync_parent_directory_entry(&staging_dir).await
     }
 
@@ -6149,17 +6007,11 @@ impl SessionStoreV2 {
                     &journal.target_id,
                 )
                 .await?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "committed copied session target is missing",
-                    )
-                })?;
-            if target.kind != SessionKind::Root || target.root_session_id != target.id {
-                return Err(crate::invalid_data(
-                    "committed copied session is not an independent root",
-                ));
-            }
+                .ok_or_else(|| not_found("committed copied session target is missing"))?;
+            crate::invalid_data_if(
+                target.kind != SessionKind::Root || target.root_session_id != target.id,
+                "committed copied session is not an independent root",
+            )?;
             let has_attachments =
                 Self::directory_has_regular_files(&target_dir.join("attachments")).await?;
             self.upsert_index_from_session_inner(
@@ -6182,8 +6034,7 @@ impl SessionStoreV2 {
 
     async fn recover_all_session_copy_transactions_locked(&self) -> io::Result<()> {
         if !self.session_version_migration_journals().await?.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "Session version migration must recover before copy transactions",
             ));
         }
@@ -6192,7 +6043,7 @@ impl SessionStoreV2 {
             let id = path
                 .file_stem()
                 .and_then(|value| value.to_str())
-                .ok_or_else(|| other_io_error("invalid session copy journal name"))?
+                .ok_or_else(|| Error::other("invalid session copy journal name"))?
                 .to_string();
             families.entry(id).or_default().push(path);
         }
@@ -6207,7 +6058,7 @@ impl SessionStoreV2 {
             // lower-state sibling, so retries never return to the canonical ID.
             for path in &paths {
                 if self.read_session_copy_journal(path).await? != journal {
-                    return Err(other_io_error("conflicting session copy journal family"));
+                    return Err(Error::other("conflicting session copy journal family"));
                 }
             }
             self.recover_session_copy_journal(selected, &journal)
@@ -6231,12 +6082,10 @@ impl SessionStoreV2 {
         self.ensure_no_session_version_migration_locked().await?;
         validate_session_id(first_session_id)?;
         validate_session_id(second_session_id)?;
-        if first_session_id >= second_session_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "runtime Task recovery pair must be lexically ordered",
-            ));
-        }
+        crate::invalid_input_if(
+            first_session_id >= second_session_id,
+            "runtime Task recovery pair must be lexically ordered",
+        )?;
 
         let paths = self.runtime_task_journal_paths().await?;
         for path in paths {
@@ -6253,7 +6102,7 @@ impl SessionStoreV2 {
             {
                 self.runtime_task_recovery_required
                     .store(true, Ordering::Release);
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "pending runtime Task transaction for {}/{} must be recovered before accessing {}/{}",
                     journal.first.session_id,
                     journal.second.session_id,
@@ -6275,45 +6124,32 @@ impl SessionStoreV2 {
         Ok(())
     }
 
-    async fn fail_runtime_task_transaction_with_rollback(
+    async fn rollback_runtime_task_error(
         &self,
-        _path: &Path,
         journal: &RuntimeTaskTransactionJournal,
         primary: io::Error,
         guard: &RuntimeTaskPairGuard,
-    ) -> io::Result<()> {
+    ) -> io::Error {
         let primary_kind = primary.kind();
         let primary_message = primary.to_string();
-        match self.rollback_runtime_task_journal(journal, guard).await {
-            Ok(()) => match self
+        let pending = match self.rollback_runtime_task_journal(journal, guard).await {
+            Err(error) => Some(error.to_string()),
+            Ok(()) => self
                 .remove_runtime_task_journal_family(journal, guard)
                 .await
-            {
-                Ok(()) => {
-                    self.runtime_task_recovery_required
-                        .store(false, Ordering::Release);
-                    Err(io::Error::new(
-                        primary_kind,
-                        format!(
-                            "runtime Task transaction failed and was rolled back: {primary_message}"
-                        ),
-                    ))
-                }
-                Err(cleanup_error) => {
-                    self.runtime_task_recovery_required
-                        .store(true, Ordering::Release);
-                    Err(other_io_error(format!(
-                        "runtime Task transaction failed ({primary_message}); rollback succeeded but journal cleanup failed ({cleanup_error}); recovery required"
-                    )))
-                }
-            },
-            Err(rollback_error) => {
-                self.runtime_task_recovery_required
-                    .store(true, Ordering::Release);
-                Err(other_io_error(format!(
-                    "runtime Task transaction failed ({primary_message}); {rollback_error}; recovery required"
-                )))
-            }
+                .err()
+                .map(|error| format!("rollback succeeded but journal cleanup failed ({error})")),
+        };
+        self.runtime_task_recovery_required
+            .store(pending.is_some(), Ordering::Release);
+        match pending {
+            Some(error) => Error::other(format!(
+                "runtime Task transaction failed ({primary_message}); {error}; recovery required"
+            )),
+            None => io::Error::new(
+                primary_kind,
+                format!("runtime Task transaction failed and was rolled back: {primary_message}"),
+            ),
         }
     }
 
@@ -6330,9 +6166,10 @@ impl SessionStoreV2 {
             validate_task_status_update_base(&current.id, Some(current))?;
         }
         reject_incompatible_session_write(current)?;
-        let rel = self.resolve_rel_path(&current.id).await.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "Task target has no canonical path")
-        })?;
+        let rel = self
+            .resolve_rel_path(&current.id)
+            .await
+            .ok_or_else(|| not_found("Task target has no canonical path"))?;
         let (kind, root_id) = Self::copy_source_identity_from_rel(&current.id, &rel)?;
         let directory = self.abs_path_from_rel(&rel);
         // An owner-approved edit binds the reviewed message IDs. Load history
@@ -6346,9 +6183,7 @@ impl SessionStoreV2 {
                 edit.is_none(),
             )
             .await?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Task target has no live Main")
-            })?;
+            .ok_or_else(|| not_found("Task target has no live Main"))?;
         reject_incompatible_session_write(&durable)?;
         reject_conversation_generation_change(current, &durable)?;
         if edit.is_some() {
@@ -6371,39 +6206,31 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<(Session, PreparedTaskSidecar)>> {
         validate_session_id(&original.id)?;
         validate_session_id(&updated.id)?;
-        if original.id != updated.id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "single Task snapshots must preserve the session id",
-            ));
-        }
+        crate::invalid_input_if(
+            original.id != updated.id,
+            "single Task snapshots must preserve the session id",
+        )?;
         reject_incompatible_session_write(original)?;
         reject_incompatible_session_write(updated)?;
-        if Self::runtime_task_non_task_snapshot(original)?
-            != Self::runtime_task_non_task_snapshot(updated)?
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "single Task update modifies fields outside Task list/generation",
-            ));
-        }
-        if updated.task_list.is_none() || updated.task_list_version_meta().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "single Task update requires a list and generation",
-            ));
-        }
+        crate::invalid_input_if(
+            Self::runtime_task_non_task_snapshot(original)?
+                != Self::runtime_task_non_task_snapshot(updated)?,
+            "single Task update modifies fields outside Task list/generation",
+        )?;
+        crate::invalid_input_if(
+            updated.task_list.is_none() || updated.task_list_version_meta().is_none(),
+            "single Task update requires a list and generation",
+        )?;
         let Some(current) = self
             .load_runtime_control_plane_unchecked(&original.id)
             .await?
         else {
             return Ok(None);
         };
-        if current.id != original.id {
-            return Err(crate::invalid_data(
-                "Task snapshot does not match its Session ID",
-            ));
-        }
+        crate::invalid_data_if(
+            current.id != original.id,
+            "Task snapshot does not match its Session ID",
+        )?;
         let (directory, canonical) = self
             .validate_runtime_task_execution_contract(&current)
             .await?;
@@ -6440,15 +6267,12 @@ impl SessionStoreV2 {
             validate_session_id(&session.id)?;
             reject_incompatible_session_write(session)?;
         }
-        if first_original.id != first_updated.id
-            || second_original.id != second_updated.id
-            || first_original.id >= second_original.id
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "paired Task snapshots must preserve ids and be lexically ordered",
-            ));
-        }
+        crate::invalid_input_if(
+            first_original.id != first_updated.id
+                || second_original.id != second_updated.id
+                || first_original.id >= second_original.id,
+            "paired Task snapshots must preserve ids and be lexically ordered",
+        )?;
         for (label, original, updated) in [
             ("first", first_original, first_updated),
             ("second", second_original, second_updated),
@@ -6456,24 +6280,18 @@ impl SessionStoreV2 {
             if Self::runtime_task_non_task_snapshot(original)?
                 != Self::runtime_task_non_task_snapshot(updated)?
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "{label} paired Task update modifies fields outside Task list/generation"
-                    ),
-                ));
+                return Err(invalid_input(format!(
+                    "{label} paired Task update modifies fields outside Task list/generation"
+                )));
             }
         }
         if first_updated.task_list.is_none()
             || first_updated.task_list_version_meta().is_none()
             || first_updated.task_list_version_meta() != second_updated.task_list_version_meta()
-            || serde_json::to_value(&first_updated.task_list)
-                .map_err(|error| other_io_error(error.to_string()))?
-                != serde_json::to_value(&second_updated.task_list)
-                    .map_err(|error| other_io_error(error.to_string()))?
+            || serde_json::to_value(&first_updated.task_list).map_err_text(Error::other)?
+                != serde_json::to_value(&second_updated.task_list).map_err_text(Error::other)?
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "paired Task updates must publish identical Task lists/generations",
             ));
         }
@@ -6517,18 +6335,12 @@ impl SessionStoreV2 {
             return Ok(false);
         }
 
-        let first_version = current_first.task_list_version_meta().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "first current Task snapshot has no generation",
-            )
-        })?;
-        let second_version = current_second.task_list_version_meta().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "second current Task snapshot has no generation",
-            )
-        })?;
+        let first_version = current_first
+            .task_list_version_meta()
+            .ok_or_else(|| invalid_input("first current Task snapshot has no generation"))?;
+        let second_version = current_second
+            .task_list_version_meta()
+            .ok_or_else(|| invalid_input("second current Task snapshot has no generation"))?;
         // The staging snapshots may predate unrelated status/round/inbox or
         // metadata writes from another store. Build the physical writes from
         // the just-revalidated durable snapshots and patch only Task-owned
@@ -6536,30 +6348,23 @@ impl SessionStoreV2 {
         let first_commit = Self::apply_unowned_task_update(&current_first, first_updated)?;
         let second_commit = Self::apply_unowned_task_update(&current_second, second_updated)?;
 
-        let transaction_id = Uuid::new_v4().to_string();
+        let undo = |current: &Session, task_list_version| -> io::Result<TaskControlPlaneUndo> {
+            Ok(TaskControlPlaneUndo {
+                session_id: current.id.clone(),
+                conversation_witness: Some(TaskConversationWitness::capture(current)?),
+                task_list: current.task_list.clone(),
+                task_list_version,
+                managed_task_blocker: current
+                    .runtime_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.managed_task_blocker.clone()),
+            })
+        };
         let journal = RuntimeTaskTransactionJournal {
             version: RUNTIME_TASK_TRANSACTION_VERSION,
-            transaction_id,
-            first: TaskControlPlaneUndo {
-                session_id: current_first.id.clone(),
-                conversation_witness: Some(TaskConversationWitness::capture(&current_first)?),
-                task_list: current_first.task_list.clone(),
-                task_list_version: first_version,
-                managed_task_blocker: current_first
-                    .runtime_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.managed_task_blocker.clone()),
-            },
-            second: TaskControlPlaneUndo {
-                session_id: current_second.id.clone(),
-                conversation_witness: Some(TaskConversationWitness::capture(&current_second)?),
-                task_list: current_second.task_list.clone(),
-                task_list_version: second_version,
-                managed_task_blocker: current_second
-                    .runtime_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.managed_task_blocker.clone()),
-            },
+            transaction_id: Uuid::new_v4().to_string(),
+            first: undo(&current_first, first_version)?,
+            second: undo(&current_second, second_version)?,
         };
         let journal_path = self
             .write_runtime_task_journal_owned(&journal, guard)
@@ -6567,78 +6372,54 @@ impl SessionStoreV2 {
         self.runtime_task_recovery_required
             .store(true, Ordering::Release);
 
-        if let Err(error) =
-            self.maybe_fail_runtime_task_transaction(RuntimeTaskTransactionFault::FirstUpdatedWrite)
-        {
-            return self
-                .fail_runtime_task_transaction_with_rollback(&journal_path, &journal, error, guard)
-                .await
-                .map(|()| true);
-        }
-        if let Err(error) = self
-            .write_existing_runtime_sidecar_durable_unchecked(
-                &first_commit,
-                RuntimeTaskDurabilityEvent::FirstUpdatedSidecarPublished,
-                guard,
-            )
-            .await
-        {
-            return self
-                .fail_runtime_task_transaction_with_rollback(&journal_path, &journal, error, guard)
-                .await
-                .map(|()| true);
-        }
-
-        #[cfg(test)]
-        self.maybe_pause_runtime_task_transaction_after_first_write()
-            .await;
-
-        if let Err(error) = self
-            .maybe_fail_runtime_task_transaction(RuntimeTaskTransactionFault::SecondUpdatedWrite)
-        {
-            return self
-                .fail_runtime_task_transaction_with_rollback(&journal_path, &journal, error, guard)
-                .await
-                .map(|()| true);
-        }
-        if let Err(error) = self
-            .write_existing_runtime_sidecar_durable_unchecked(
-                &second_commit,
-                RuntimeTaskDurabilityEvent::SecondUpdatedSidecarPublished,
-                guard,
-            )
-            .await
-        {
-            return self
-                .fail_runtime_task_transaction_with_rollback(&journal_path, &journal, error, guard)
-                .await
-                .map(|()| true);
-        }
-
-        match self
-            .finalize_runtime_task_journal(&journal_path, guard)
-            .await
-        {
-            Ok(()) => {}
-            Err(RuntimeTaskJournalFinalizeError::Rollback(error)) => {
-                return self
-                    .fail_runtime_task_transaction_with_rollback(
-                        &journal_path,
-                        &journal,
-                        error,
-                        guard,
-                    )
+        use RuntimeTaskDurabilityEvent::{
+            FirstUpdatedSidecarPublished, SecondUpdatedSidecarPublished,
+        };
+        use RuntimeTaskJournalFinalizeError::{RecoveryRequired, Rollback};
+        use RuntimeTaskTransactionFault::{FirstUpdatedWrite, SecondUpdatedWrite};
+        let publish = async {
+            for (commit, fault, event) in [
+                (
+                    &first_commit,
+                    FirstUpdatedWrite,
+                    FirstUpdatedSidecarPublished,
+                ),
+                (
+                    &second_commit,
+                    SecondUpdatedWrite,
+                    SecondUpdatedSidecarPublished,
+                ),
+            ] {
+                self.maybe_fail_runtime_task_transaction(fault)
+                    .map_err(Rollback)?;
+                self.write_existing_runtime_sidecar_durable_unchecked(commit, event, guard)
                     .await
-                    .map(|()| true);
+                    .map_err(Rollback)?;
+                #[cfg(test)]
+                if fault == FirstUpdatedWrite {
+                    self.maybe_pause_runtime_task_transaction_after_first_write()
+                        .await;
+                }
             }
-            Err(RuntimeTaskJournalFinalizeError::RecoveryRequired(error)) => {
+            self.finalize_runtime_task_journal(&journal_path, guard)
+                .await
+        }
+        .await;
+        match publish {
+            Ok(()) => {}
+            Err(Rollback(error)) => {
+                return Err(self
+                    .rollback_runtime_task_error(&journal, error, guard)
+                    .await)
+            }
+            Err(RecoveryRequired(error)) => {
                 // Both sidecars were synchronized before the committed marker
                 // transition began. Never roll them back after a committed
                 // marker may be visible: exclusive recovery will retain the
                 // committed pair and durably deactivate that marker.
                 self.runtime_task_recovery_required
                     .store(true, Ordering::Release);
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "runtime Task transaction committed durably but marker cleanup requires recovery: {error}"
                 )));
             }
@@ -6670,10 +6451,8 @@ impl SessionStoreV2 {
     ) -> io::Result<bool> {
         Ok(
             current.task_list_version_meta() == expected.task_list_version_meta()
-                && serde_json::to_value(&current.task_list)
-                    .map_err(|error| other_io_error(error.to_string()))?
-                    == serde_json::to_value(&expected.task_list)
-                        .map_err(|error| other_io_error(error.to_string()))?,
+                && serde_json::to_value(&current.task_list).map_err_text(Error::other)?
+                    == serde_json::to_value(&expected.task_list).map_err_text(Error::other)?,
         )
     }
 
@@ -6731,13 +6510,10 @@ impl SessionStoreV2 {
         validate_task_status_update_base(&incoming.id, durable)?;
         if let Some(durable) = durable {
             if Self::ordinary_task_write_would_regress(incoming, durable)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "Task control-plane changed while saving session {}",
-                        incoming.id
-                    ),
-                ));
+                return Err(would_block(format!(
+                    "Task control-plane changed while saving session {}",
+                    incoming.id
+                )));
             }
         }
         Ok(())
@@ -6775,10 +6551,7 @@ impl SessionStoreV2 {
             })
             .and_then(|previous| {
                 let version: u64 = snapshot.task_list_version_meta()?.parse().ok()?;
-                let tasks = snapshot
-                    .task_list
-                    .as_ref()
-                    .filter(|tasks| tasks.session_id == snapshot.id)?;
+                let tasks = snapshot.own_task_list()?;
                 let previous_version = match previous.task_list_version_meta() {
                     Some(value) => value.parse::<u64>().ok()?,
                     None => 0,
@@ -6847,23 +6620,9 @@ impl SessionStoreV2 {
 
     fn runtime_task_non_task_snapshot(session: &Session) -> io::Result<serde_json::Value> {
         let mut snapshot = session.clone();
-        snapshot.task_list = None;
-        snapshot
-            .metadata
-            .remove(bamboo_domain::session::runtime_metadata::keys::TASK_LIST_VERSION);
-        if let Some(runtime_metadata) = snapshot.runtime_metadata.as_mut() {
-            runtime_metadata.task_list_version = None;
-        }
-        if snapshot
-            .runtime_metadata
-            .as_ref()
-            .is_some_and(bamboo_domain::session::SessionRuntimeMetadata::is_empty)
-        {
-            snapshot.runtime_metadata = None;
-        }
-        serde_json::to_value(snapshot).map_err(|error| {
-            other_io_error(format!("serialize Task transaction snapshot: {error}"))
-        })
+        snapshot.replace_task_control_plane(None, None);
+        serde_json::to_value(snapshot)
+            .map_err_context("serialize Task transaction snapshot", Error::other)
     }
 
     /// Task CAS/transaction replacement with a file+directory durability
@@ -6887,8 +6646,7 @@ impl SessionStoreV2 {
         self.validate_root_context_for_save(session).await?;
         let path = abs_dir.join(RUNTIME_SIDECAR_FILE);
         let snapshot = runtime_sidecar_snapshot(session);
-        let bytes = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|error| other_io_error(error.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(&snapshot).map_err_text(Error::other)?;
         let availability_changed = self
             .actor_tree_runtime_availability_changed(session, abs_dir, bytes.len())
             .await?;
@@ -6953,7 +6711,7 @@ impl SessionStoreV2 {
             Ok(())
         })
         .await
-        .map_err(|error| other_io_error(format!("join Task runtime publication job: {error}")))?
+        .map_err_context("join Task runtime publication job", Error::other)?
     }
 
     /// One-shot migration of legacy Child sidecars (`runtime.json`).
@@ -7011,10 +6769,7 @@ impl SessionStoreV2 {
         if entry.kind != kind || entry.root_session_id != root {
             return Err(crate::invalid_data("migration index identity mismatch"));
         }
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_guard = self.acquire_session_maintenance_lock(&entry.id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, session_guard);
+        let guards = self.lock_shared_maintenance(&entry.id).await?;
         let directory = self.abs_path_from_rel(&entry.rel_path);
         match fs::symlink_metadata(&directory).await {
             Ok(meta) if meta.file_type().is_dir() => {}
@@ -7044,10 +6799,8 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
             Ok(_) => return Err(crate::invalid_data("migration main is not a regular file")),
         }
-        let raw = match cold_main::read(&main).await {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Some(raw) = optional_io(cold_main::read(&main).await)? else {
+            return Ok(false);
         };
         if let Err(error) = compact_main::validate_full_main(&raw) {
             tracing::warn!(session_id = %entry.id, %error, "runtime migration skipped invalid compact Main");
@@ -7067,37 +6820,34 @@ impl SessionStoreV2 {
         if session.kind == SessionKind::Root && session.root_session_id.is_empty() {
             session.root_session_id = session.id.clone();
         }
-        if session.id != entry.id
-            || session.kind != kind
-            || session.root_session_id != root
-            || session.parent_session_id != entry.parent_session_id
-            || session.spawn_depth != entry.spawn_depth
-            || session.created_at != entry.created_at
-            || Self::default_writer_rel_path(&session)? != entry.rel_path
-        {
-            return Err(crate::invalid_data(
-                "migration main creation identity mismatch",
-            ));
-        }
+        crate::invalid_data_if(
+            session.id != entry.id
+                || session.kind != kind
+                || session.root_session_id != root
+                || session.parent_session_id != entry.parent_session_id
+                || session.spawn_depth != entry.spawn_depth
+                || session.created_at != entry.created_at
+                || Self::default_writer_rel_path(&session)? != entry.rel_path,
+            "migration main creation identity mismatch",
+        )?;
         // Local typed identity validation; no Actor ensure, repair or lineage
         // enumeration. Existing Root/Supervisor proof checks retain their gate.
         bamboo_domain::ActorSession::from_session(&session)
             .map_err(|_| crate::invalid_data("migration main lineage is invalid"))?;
         supervisor::validate_identity(&session)?;
-        if !matches!(
-            session.authority_identity,
-            SessionAuthorityIdentity::Ordinary
-        ) {
-            return Err(crate::invalid_data(
-                "cannot reconstruct missing Supervisor authority from session.json",
-            ));
-        }
+        crate::invalid_data_if(
+            !matches!(
+                session.authority_identity,
+                SessionAuthorityIdentity::Ordinary
+            ),
+            "cannot reconstruct missing Supervisor authority from session.json",
+        )?;
         self.validate_root_context_for_save(&session).await?;
         self.check_actor_reconstruction(&session, &directory)
             .await?;
         reject_incompatible_session_write(&session)?;
         let bytes = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(&session))
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err_text(Error::other)?;
         self.write_default_bytes(&path, bytes, &guards).await?;
         Ok(true)
     }
@@ -7116,7 +6866,7 @@ impl SessionStoreV2 {
         &self,
         session_id: &str,
     ) -> io::Result<Option<Box<Session>>> {
-        let Some(path) = self.runtime_json_path(session_id).await? else {
+        let Some(path) = self.runtime_json_path(session_id).await else {
             return Ok(None);
         };
         Self::read_effective_runtime_sidecar_at(&path, session_id).await
@@ -7150,13 +6900,13 @@ impl SessionStoreV2 {
         {
             let directory = path
                 .parent()
-                .ok_or_else(|| other_io_error("runtime sidecar has no session directory"))?;
+                .ok_or_else(|| Error::other("runtime sidecar has no session directory"))?;
             let raw = cold_main::read_text(directory.join("session.json")).await?;
             compact_main::validate_full_main(raw.as_bytes())?;
             let main = decode_main_control_plane(&raw, Some(&side))?;
             supervisor::validate_overlay(&main, Some(&side))?;
-            if main.id != side.id || main.created_at != side.created_at {
-                return Err(other_io_error(
+            if !main.same_birth(&side) {
+                return Err(Error::other(
                     "idle resident assignment sidecar birth changed",
                 ));
             }
@@ -7394,19 +7144,10 @@ impl SessionStoreV2 {
         // path into `metadata["placement"]` as a JSON `{kind,host}` object for
         // remote/deployed children; local sessions leave it unset and the DTO
         // layer defaults them to this backend's own host.
-        let placement = session
-            .metadata
-            .get("placement")
-            .and_then(|v| serde_json::from_str::<SessionPlacement>(v).ok());
-        let workspace_path = session
-            .workspace_path_meta()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let placement = session.metadata_json::<SessionPlacement>("placement");
+        let workspace_path = bamboo_domain::trim_optional_string(session.workspace_path_meta());
         let project_id = normalized_project_id(session);
-        let outcomes = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
+        let outcomes = session.supervised_root_outcomes();
         let material_notification_hint = Self::session_material_notification_hint(session);
         let has_pending_question = session.has_pending_question();
         let pending_material_run = has_pending_question.then(|| {
@@ -7500,8 +7241,7 @@ impl SessionStoreV2 {
         mime_hint: Option<&str>,
         deduplicate: bool,
     ) -> io::Result<(String, String)> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         let (mime, base64_data) =
             parse_data_url_base64(raw_base64_or_data_url).unwrap_or_else(|| {
                 (
@@ -7512,7 +7252,7 @@ impl SessionStoreV2 {
 
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(base64_data.as_bytes())
-            .map_err(|e| other_io_error(format!("invalid base64 image data: {e}")))?;
+            .map_err_context("invalid base64 image data", Error::other)?;
 
         let attachment_id = if deduplicate {
             use sha2::{Digest, Sha256};
@@ -7520,11 +7260,7 @@ impl SessionStoreV2 {
             digest.update(mime.as_bytes());
             digest.update([0]);
             digest.update(&bytes);
-            digest
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+            hex::encode(digest.finalize())
         } else {
             Uuid::new_v4().to_string()
         };
@@ -7617,7 +7353,7 @@ impl SessionStoreV2 {
             .await
             .map_err(|error| match error {
                 SessionForkError::Io(error) => error,
-                error => io::Error::new(io::ErrorKind::InvalidInput, error),
+                error => invalid_input(error),
             })
     }
 
@@ -7642,11 +7378,10 @@ impl SessionStoreV2 {
         validate_session_id(source_id)?;
         validate_session_id(new_id)?;
         if source_id == new_id {
-            return Err(other_io_error("source and copied session ids must differ").into());
+            return Err(Error::other("source and copied session ids must differ").into());
         }
 
-        let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (_lifecycle, _runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
         self.recover_all_runtime_task_transactions_locked(&_runtime_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
@@ -7660,15 +7395,10 @@ impl SessionStoreV2 {
         let (expected_source_kind, expected_source_root) =
             Self::copy_source_identity_from_rel(source_id, &source_rel)?;
         if self.resolve_rel_path(new_id).await.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "copied session id already exists",
-            )
-            .into());
+            return Err(already_exists("copied session id already exists").into());
         }
         if self.root_revocation(new_id).await?.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+            return Err(already_exists(
                 "copied session ID was deleted; use a new ID or trusted Root recreation",
             )
             .into());
@@ -7683,23 +7413,14 @@ impl SessionStoreV2 {
                 &expected_source_root,
             )
             .await?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "indexed source session.json is missing",
-                )
-            })?;
+            .ok_or_else(|| not_found("indexed source session.json is missing"))?;
         if let Some(message_id) = up_to_message_id {
             session_fork::retain_message_prefix(&mut source.messages, message_id)?;
         }
         let target_rel = Self::root_rel_path(new_id);
         let target_dir = self.abs_path_from_rel(&target_rel);
         if fs::try_exists(&target_dir).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "copied session directory already exists",
-            )
-            .into());
+            return Err(already_exists("copied session directory already exists").into());
         }
         let transaction_id = Uuid::new_v4().to_string();
         let journal = SessionCopyTransactionJournal {
@@ -7718,91 +7439,54 @@ impl SessionStoreV2 {
             retained_attachments.as_mut(),
         );
         let main_bytes = compact_main::serialize_main(&copied)?;
-        let journal_path = self.write_session_copy_journal(&journal).await?;
-        let has_attachments = match self
-            .write_copied_session(
-                &source_dir,
-                &staging_dir,
-                &target_dir,
-                &copied,
-                &main_bytes,
-                retained_attachments.as_ref(),
-                &index_guards,
-            )
-            .await
-        {
-            Ok(has_attachments) => has_attachments,
-            Err(error) => {
-                return Err(self
-                    .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
-                    .await
-                    .into());
+        let mut marker = self.write_session_copy_journal(&journal).await?;
+        let publish = async {
+            let has_attachments = self
+                .write_copied_session(
+                    &source_dir,
+                    &staging_dir,
+                    &target_dir,
+                    &copied,
+                    &main_bytes,
+                    retained_attachments.as_ref(),
+                    &index_guards,
+                )
+                .await?;
+            let revision = self.publish_search_revision(&target_dir).await?;
+            for phase in ["committing", "committed"] {
+                let next = marker.with_extension(phase);
+                atomic_rename(&marker, &next).await?;
+                // A sync failure must roll back the name that now exists.
+                marker = next;
+                sync_parent_directory_entry(&marker).await?;
             }
-        };
-        let (search_revision_path, search_revision) =
-            match self.publish_search_revision(&target_dir).await {
-                Ok(revision) => revision,
-                Err(error) => {
-                    return Err(self
-                        .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
-                        .await
-                        .into());
-                }
-            };
-        let committing = journal_path.with_extension("committing");
-        if let Err(error) = atomic_rename(&journal_path, &committing).await {
-            return Err(self
-                .rollback_session_copy_error(&journal_path, &journal, error, &index_guards)
-                .await
-                .into());
-        }
-        if let Err(error) = sync_parent_directory_entry(&committing).await {
-            return Err(self
-                .rollback_session_copy_error(&committing, &journal, error, &index_guards)
-                .await
-                .into());
-        }
-        let committed = journal_path.with_extension("committed");
-        if let Err(error) = atomic_rename(&committing, &committed).await {
-            return Err(self
-                .rollback_session_copy_error(&committing, &journal, error, &index_guards)
-                .await
-                .into());
-        }
-        if let Err(error) = sync_parent_directory_entry(&committed).await {
-            // A rename is not a durable commit boundary until its containing
-            // directory is synchronized. Do not acknowledge a copy whose
-            // recovery decision could revert to `.committing` after power loss.
-            return Err(self
-                .rollback_session_copy_error(&committed, &journal, error, &index_guards)
-                .await
-                .into());
-        }
-        // Only a durable committed marker may precede public index visibility.
-        // A crash from here is completed by startup recovery; while this call
-        // remains alive, any publication error is synchronously rolled back.
-        if let Err(error) = self
-            .upsert_index_from_session_inner(
+            self.upsert_index_from_session_inner(
                 &copied,
                 target_rel,
                 false,
                 Some(has_attachments),
                 Some(index_guards.clone()),
             )
-            .await
-        {
-            return Err(self
-                .rollback_session_copy_error(&committed, &journal, error, &index_guards)
-                .await
-                .into());
+            .await?;
+            Ok::<_, io::Error>(revision)
         }
+        .await;
+        let (search_revision_path, search_revision) = match publish {
+            Ok(revision) => revision,
+            Err(error) => {
+                return Err(self
+                    .rollback_session_copy_error(&marker, &journal, error, &index_guards)
+                    .await
+                    .into())
+            }
+        };
         self.search_index_queue
             .enqueue_upsert(&copied, search_revision_path, search_revision);
         // A retained committed marker is safe: every target-removing lifecycle
         // operation recovers committed copies before it mutates the tree. This
         // marker cleanup is therefore retryable maintenance after the durable
         // commit decision, not a reason to report a committed copy as failed.
-        if let Err(error) = durable_deactivate_recovery_marker(&committed).await {
+        if let Err(error) = durable_deactivate_recovery_marker(&marker).await {
             tracing::warn!(session_id = new_id, %error, "copied session committed; journal cleanup deferred to lifecycle recovery");
         }
         Ok(Some((
@@ -7854,8 +7538,8 @@ impl SessionStoreV2 {
         sync_directory(&staging_attachments).await?;
 
         let runtime_snapshot = runtime_sidecar_snapshot(copied);
-        let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
-            .map_err(|error| other_io_error(error.to_string()))?;
+        let runtime_bytes =
+            serde_json::to_vec_pretty(&runtime_snapshot).map_err_text(Error::other)?;
         durable_atomic_write(&staging_dir.join(RUNTIME_SIDECAR_FILE), &runtime_bytes).await?;
         durable_atomic_write(&staging_dir.join("session.json"), main_bytes).await?;
         session_metadata::write_initial(staging_dir, copied).await?;
@@ -7894,7 +7578,7 @@ impl SessionStoreV2 {
             }
             .await
             {
-                return other_io_error(format!(
+                return Error::other(format!(
                     "session copy failed ({primary_message}); could not persist rollback decision ({error}); recovery required"
                 ));
             }
@@ -7908,11 +7592,11 @@ impl SessionStoreV2 {
                     primary_kind,
                     format!("session copy failed and was rolled back: {primary_message}"),
                 ),
-                Err(cleanup_error) => other_io_error(format!(
+                Err(cleanup_error) => Error::other(format!(
                     "session copy failed ({primary_message}); rollback succeeded but journal cleanup failed ({cleanup_error}); recovery required"
                 )),
             },
-            Err(rollback_error) => other_io_error(format!(
+            Err(rollback_error) => Error::other(format!(
                 "session copy failed ({primary_message}); rollback failed ({rollback_error}); recovery required"
             )),
         }
@@ -7941,14 +7625,11 @@ impl SessionStoreV2 {
 
         let caller = SessionCallerReference::from(expected);
         if !caller.is_ordinary_root() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "paced loop requires an ordinary Root",
-            ));
+            return Err(permission_denied("paced loop requires an ordinary Root"));
         }
         let id = &expected.id;
         validate_session_id(id)?;
-        let missing = || io::Error::new(io::ErrorKind::NotFound, "paced loop Session not found");
+        let missing = || not_found("paced loop Session not found");
         let started = Instant::now();
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         if !self.root_has_birth_files(id).await? {
@@ -7991,8 +7672,7 @@ impl SessionStoreV2 {
 
     pub async fn clear_session(&self, session_id: &str) -> io::Result<bool> {
         validate_session_id(session_id)?;
-        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (lifecycle, runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
         self.recover_all_runtime_task_transactions_locked(&runtime_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
@@ -8026,12 +7706,7 @@ impl SessionStoreV2 {
         if session.conversation_reset.is_some() {
             return Err(bamboo_domain::SessionAuthorityConflict::unsupported("conversation generation requires a fenced reset transaction; legacy clear is unavailable"));
         }
-        if session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-            .is_some()
-        {
+        if session.supervised_root_outcomes().is_some() {
             return Err(bamboo_domain::SessionAuthorityConflict::unsupported("Root outcome facts require a fenced reset transaction; legacy clear is unavailable"));
         }
         // Keep only the first System message if present; drop all other messages.
@@ -8065,9 +7740,7 @@ impl SessionStoreV2 {
 
         // Commit the epoch with Main so a first-question retry cannot cross
         // this clear, including when no attached side chat existed yet.
-        session
-            .metadata
-            .insert(SIDE_CHAT_CLEAR_EPOCH_KEY.into(), Uuid::new_v4().to_string());
+        session.set_raw_metadata(SIDE_CHAT_CLEAR_EPOCH_KEY, Uuid::new_v4().to_string());
 
         // One started job owns cleanup and the resulting canonical files.
         let (revision_path, revision) = self
@@ -8093,8 +7766,7 @@ impl SessionStoreV2 {
         mode: CleanupMode,
         keep_pinned: bool,
     ) -> Result<CleanupResult, CleanupFailure> {
-        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (lifecycle, runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
         let guards = Arc::new(SessionDeletionGuards {
             runtime_task,
             _lifecycle: lifecycle,
@@ -8282,8 +7954,7 @@ impl SessionStoreV2 {
     pub async fn dev_reset_with_progress(&self) -> Result<CleanupResult, CleanupFailure> {
         let mut candidates = Vec::new();
         let result: io::Result<()> = async {
-            let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-            let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+            let (_lifecycle, _runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
             self.recover_all_runtime_task_transactions_locked(&_runtime_task)
                 .await?;
             self.recover_all_session_copy_transactions_locked().await?;
@@ -8391,7 +8062,7 @@ impl SessionStoreV2 {
                 Err(error) => return Err(error),
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
                 Ok(_) => {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "canonical session tree is not a real directory",
                     ))
                 }
@@ -8404,7 +8075,7 @@ impl SessionStoreV2 {
                 let id = entry
                     .file_name()
                     .into_string()
-                    .map_err(|_| other_io_error("invalid canonical Child directory name"))?;
+                    .map_err(|_| Error::other("invalid canonical Child directory name"))?;
                 validate_session_id(&id)?;
                 ids.push(id);
             }
@@ -8420,8 +8091,7 @@ impl SessionStoreV2 {
         session_id: &str,
         force: bool,
     ) -> Result<SessionDeletionResult, CleanupFailure> {
-        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (lifecycle, runtime_task) = self.lock_exclusive_lifecycle_and_task().await?;
         let guards = Arc::new(SessionDeletionGuards {
             runtime_task,
             _lifecycle: lifecycle,
@@ -8490,7 +8160,7 @@ impl SessionStoreV2 {
             std::fs::remove_dir_all(directory)
         })
         .await
-        .map_err(|_| other_io_error("background task failed"))?
+        .map_err(|_| Error::other("background task failed"))?
     }
 
     async fn delete_session_recursive_locked(
@@ -8518,7 +8188,7 @@ impl SessionStoreV2 {
                         .await?
                         .is_some_and(|root| root.pinned))
             {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "refusing to delete pinned session without force",
                 ));
             }
@@ -8528,7 +8198,7 @@ impl SessionStoreV2 {
             let sessions = self.acquire_session_maintenance_locks(ids).await?;
             let scoped = Arc::new((sessions, guards.clone()));
             if !self.revoke_root_lifetime_owned(session_id, &scoped).await? {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "cannot revoke Root without canonical birth evidence",
                 ));
             }
@@ -8563,7 +8233,7 @@ impl SessionStoreV2 {
         };
 
         if !force && entry.pinned {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "refusing to delete pinned session without force",
             ));
         }
@@ -8700,34 +8370,10 @@ async fn atomic_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 // Owned writer jobs retain their authority while the complete rename and
 // caller-owned directory synchronization run on the same blocking worker.
-fn atomic_rename_blocking(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(from, to)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let source: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-        let destination: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}
+#[cfg(windows)]
+use bamboo_domain::windows_path::replace_path as atomic_rename_blocking;
+#[cfg(not(windows))]
+use std::fs::rename as atomic_rename_blocking;
 
 /// Flush the directory entry containing `path` after a create/rename/remove.
 /// Unix exposes directory handles through `std`; Windows does not, so Windows
@@ -8739,7 +8385,7 @@ async fn sync_directory(path: &Path) -> io::Result<()> {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
             .await
-            .map_err(|error| other_io_error(format!("join directory sync task: {error}")))?
+            .map_err_context("join directory sync task", Error::other)?
     }
     #[cfg(windows)]
     {
@@ -8756,7 +8402,7 @@ async fn sync_directory(path: &Path) -> io::Result<()> {
 async fn sync_parent_directory_entry(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+        .ok_or_else(|| invalid_input("path has no parent"))?;
     sync_directory(parent).await
 }
 
@@ -8765,7 +8411,7 @@ fn sync_parent_directory_entry_blocking(path: &Path) -> io::Result<()> {
     {
         let parent = path
             .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+            .ok_or_else(|| invalid_input("path has no parent"))?;
         std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -8826,10 +8472,7 @@ async fn durable_copy_file(source: &Path, target: &Path) -> io::Result<u64> {
 /// check actor authority. Use Storage::load_session for live requests.
 pub fn read_session_main_snapshot_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !history_log::is_main(path) || !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular session.json",
-        ));
+        return Err(invalid_input("expected a regular session.json"));
     }
     let bytes = cold_main::read_blocking(path, limit)?;
     compact_main::validate_full_main(&bytes)?;
@@ -9062,27 +8705,7 @@ impl StagedReplacement {
                 unreachable!()
             };
             publication_hook(DurableWritePhase::BeforeReplace)?;
-            #[cfg(not(windows))]
-            std::fs::rename(tmp, path)?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::ffi::OsStrExt;
-                use windows_sys::Win32::Storage::FileSystem::{
-                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                };
-                let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-                let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                if unsafe {
-                    MoveFileExW(
-                        source.as_ptr(),
-                        destination.as_ptr(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                    )
-                } == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
+            atomic_rename_blocking(tmp, path)?;
             self.action = Replacement::Published;
             if let Some(log) = self.history.as_mut() {
                 log.published();
@@ -9090,9 +8713,10 @@ impl StagedReplacement {
             publication_hook(DurableWritePhase::AfterReplace)?;
             #[cfg(unix)]
             if sync_directory {
-                std::fs::File::open(path.parent().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
-                })?)?
+                std::fs::File::open(
+                    path.parent()
+                        .ok_or_else(|| invalid_input("path has no parent"))?,
+                )?
                 .sync_all()?;
             }
             if let Some(log) = self.history.take() {
@@ -9167,12 +8791,12 @@ impl SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<Session>> {
         validate_session_id(session_id)?;
-        let Some(path) = self.session_json_path(session_id).await? else {
+        let Some(path) = self.session_json_path(session_id).await else {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
-        let session = match Self::load_session_main_at(&path).await {
-            Ok((session, _)) => session,
+        let session = match self.read_full_session_main(session_id, &path).await {
+            Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.ensure_no_unindexed_root(session_id).await?;
                 return Ok(None);
@@ -9180,6 +8804,18 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
         self.finish_session_read(session_id, session).await
+    }
+
+    async fn read_full_session_main(&self, id: &str, path: &Path) -> io::Result<Session> {
+        if id == DEFAULT_SUPERVISOR_SESSION_ID {
+            self.supervisor_history
+                .read(path, supervisor_history::parse_session)
+                .await
+        } else {
+            Self::load_session_main_at(path)
+                .await
+                .map(|(session, _)| session)
+        }
     }
 
     async fn load_session_main_at(
@@ -9194,8 +8830,7 @@ impl SessionStoreV2 {
     ) -> io::Result<(T, Option<compact_main::CompactMainAuthority>)> {
         let raw = cold_main::read_text(path).await?;
         let authority = compact_main::validate_full_main(raw.as_bytes())?;
-        let session = decode(&raw)
-            .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
+        let session = decode(&raw).map_err_context("invalid session.json", Error::other)?;
         Ok((session, authority))
     }
 
@@ -9204,7 +8839,7 @@ impl SessionStoreV2 {
         session_id: &str,
         main: &Session,
     ) -> io::Result<Option<Session>> {
-        let sidecar = if let Some(path) = self.runtime_json_path(session_id).await? {
+        let sidecar = if let Some(path) = self.runtime_json_path(session_id).await {
             Self::read_runtime_sidecar_boxed_at(&path, session_id)
                 .await?
                 .map(|side| *side)
@@ -9253,7 +8888,7 @@ impl SessionStoreV2 {
             if attempt + 1 == PAIR_ATTEMPTS {
                 break;
             }
-            let Some(path) = self.session_json_path(session_id).await? else {
+            let Some(path) = self.session_json_path(session_id).await else {
                 return Ok(None);
             };
             let (newer_main, _) = Self::load_session_main_at(&path).await?;
@@ -9263,10 +8898,7 @@ impl SessionStoreV2 {
             original_main_projection = None;
             session = newer_main;
         }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "resident assignment changed during read",
-        ))
+        Err(would_block("resident assignment changed during read"))
     }
     async fn save_runtime_state_with_owner(
         &self,
@@ -9323,13 +8955,9 @@ impl SessionStoreV2 {
             // authorize it: the final guard requires the complete valid pair.
             let directory = self.sessions_dir.join(&session.id);
             for file in ["session.json", RUNTIME_SIDECAR_FILE] {
-                match fs::symlink_metadata(directory.join(file)).await {
-                    Ok(_) => {
-                        rel = Some(Self::root_rel_path(&session.id));
-                        break;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
+                if optional_io(fs::symlink_metadata(directory.join(file)).await)?.is_some() {
+                    rel = Some(Self::root_rel_path(&session.id));
+                    break;
                 }
             }
         }
@@ -9346,20 +8974,14 @@ impl SessionStoreV2 {
             return self.save_session(session).await.map(|_| None);
         };
         let total_started = Instant::now();
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self
-            .acquire_session_write_lock(&session.id, SaveKind::Runtime)
+        let guards = self
+            .lock_writer_with_proof(&session.id, SaveKind::Runtime, || {
+                owner.map(|owner| {
+                    self.root_executions
+                        .proof(self.sessions_dir.join(&session.id), owner)
+                })
+            })
             .await?;
-        let guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            runtime_task,
-            session_write,
-            owner.map(|owner| {
-                self.root_executions
-                    .proof(self.sessions_dir.join(&session.id), owner)
-            }),
-        );
         self.save_runtime_state_after_lock(
             session,
             &rel,
@@ -9387,8 +9009,7 @@ impl SessionStoreV2 {
             .metadata
             .contains_key(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "scoped Loop checkpoint outcome is uncertain; strict canonical reload required",
             ));
         }
@@ -9528,11 +9149,10 @@ impl SessionStoreV2 {
                 // indexed path remains bounded independently of transcript size.
                 self.load_authoritative_root_session(&session.id)
                     .await
-                    .map_err(|error| {
-                        bamboo_domain::SessionAuthorityConflict::would_block(format!(
-                            "Root canonical index recovery unavailable: {error}"
-                        ))
-                    })?
+                    .map_err_context(
+                        "Root canonical index recovery unavailable",
+                        bamboo_domain::SessionAuthorityConflict::would_block,
+                    )?
                     .ok_or_else(|| {
                         bamboo_domain::SessionAuthorityConflict::would_block(
                             "Root canonical index recovery is missing",
@@ -9545,8 +9165,8 @@ impl SessionStoreV2 {
         let serialization_started = Instant::now();
         let runtime_snapshot =
             Self::runtime_snapshot_for_write(session, previous, guards.root_actor.as_ref());
-        let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
-            .map_err(|error| other_io_error(error.to_string()))?;
+        let runtime_bytes =
+            serde_json::to_vec_pretty(&runtime_snapshot).map_err_text(Error::other)?;
         stages.serialization = serialization_started.elapsed();
         let serialized_bytes = runtime_bytes.len();
         let root_id = Self::actor_tree_write_root(session);
@@ -9575,10 +9195,7 @@ impl SessionStoreV2 {
         stages.filesystem_commit = filesystem_started.elapsed();
 
         // Reflect runtime-only changes to fields exposed by the list API.
-        let workspace_path = session
-            .workspace_path_meta()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let workspace_path = bamboo_domain::trim_optional_string(session.workspace_path_meta());
         let project_id = normalized_project_id(session);
         let waits = runtime_snapshot.persisted_wait_presence();
         // A different store may have registered a wait after this store
@@ -9609,14 +9226,11 @@ impl SessionStoreV2 {
                 let authoritative = self
                     .load_authoritative_root_session(&session.id)
                     .await
-                    .map_err(|error| {
-                        bamboo_domain::SessionAuthorityConflict::would_block(format!(
-                            "Root canonical index recovery unavailable: {error}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        other_io_error("runtime Root disappeared during index repair")
-                    })?;
+                    .map_err_context(
+                        "Root canonical index recovery unavailable",
+                        bamboo_domain::SessionAuthorityConflict::would_block,
+                    )?
+                    .ok_or_else(|| Error::other("runtime Root disappeared during index repair"))?;
                 self.repair_index_from_authoritative_session(
                     &authoritative,
                     rel.to_string(),
@@ -9735,8 +9349,7 @@ impl SessionStoreV2 {
             .metadata
             .contains_key(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "scoped Loop checkpoint outcome is uncertain; strict canonical reload required",
             ));
         }
@@ -9762,10 +9375,7 @@ impl SessionStoreV2 {
             .normalize_terminal_from_previous(candidate, &intended_rel, guards, previous)
             .await?;
         if let Some(value) = paced_loop {
-            normalized.metadata.insert(
-                bamboo_domain::session::PACED_LOOP_METADATA_KEY.into(),
-                value,
-            );
+            normalized.set_raw_metadata(bamboo_domain::session::PACED_LOOP_METADATA_KEY, value);
         }
         let session = &normalized;
         if checkpoint_main.is_none() {
@@ -9815,12 +9425,11 @@ impl SessionStoreV2 {
             (None, Some(child)) => {
                 child_runtime_bytes = Some(child.runtime);
                 serde_json::from_str(&child.main)
-                    .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
+                    .map_err_context("invalid session.json", Error::other)
             }
             (None, None) => cold_main::read_text(&current_main).await.and_then(|raw| {
                 compact_main::validate_full_main(raw.as_bytes())?;
-                serde_json::from_str(&raw)
-                    .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
+                serde_json::from_str(&raw).map_err_context("invalid session.json", Error::other)
             }),
         };
         let previous_main = match previous {
@@ -9910,8 +9519,7 @@ impl SessionStoreV2 {
                     continue;
                 }
                 let owns_checkpoint = final_owner.is_some_and(|actor| {
-                    normalized.metadata.get(key)
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    normalized.metadata_json::<serde_json::Value>(key)
                         .is_some_and(|checkpoint| {
                             checkpoint["run_id"].as_str() == Some(actor.owner().fence.run_id.as_str())
                                 && (key != bamboo_domain::session::SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY
@@ -9921,7 +9529,7 @@ impl SessionStoreV2 {
                         })
                 });
                 if !owns_checkpoint {
-                    retain_main_run_checkpoint(previous, normalized, key);
+                    normalized.copy_raw_metadata_from(previous, key);
                 }
             }
         }
@@ -9977,10 +9585,7 @@ impl SessionStoreV2 {
         // Main-owned facts. The bound Root writer adopts the current Main and,
         // only for its exact retained Inbox lease, derives the input transition.
         // Other writers must preserve the exact durable value.
-        let incoming_outcomes = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
+        let incoming_outcomes = session.supervised_root_outcomes();
         let durable_outcomes = previous_main
             .as_ref()
             .and_then(|previous| previous.runtime_metadata.as_ref())
@@ -10010,7 +9615,7 @@ impl SessionStoreV2 {
                 ) {
                     let reset = durable
                         .conversation_reset_sha256()
-                        .map_err(|error| other_io_error(error.to_string()))?;
+                        .map_err_text(Error::other)?;
                     outcomes
                         .reserve_permission_resume(
                             &root_actor.owner().fence,
@@ -10047,20 +9652,18 @@ impl SessionStoreV2 {
                 None
             };
             if guards.root_outcome_finalized {
-                if guards.input.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Root input and final outcome cannot share a transition",
-                    ));
-                }
+                crate::invalid_input_if(
+                    guards.input.is_some(),
+                    "Root input and final outcome cannot share a transition",
+                )?;
                 let owner = root_actor.owner();
                 if let Some(outcomes) = outcomes.as_mut() {
                     if outcomes.facts.last().is_some_and(|fact| {
                         fact.result.is_none() && fact.run_id != owner.fence.run_id
                     }) {
-                        let reset = durable.conversation_reset_sha256().map_err(|error| {
-                            bamboo_domain::SessionAuthorityConflict::would_block(error.to_string())
-                        })?;
+                        let reset = durable
+                            .conversation_reset_sha256()
+                            .map_err_text(bamboo_domain::SessionAuthorityConflict::would_block)?;
                         outcomes
                             .mark_predecessor_interrupted(&owner.fence, reset.as_deref())
                             .map_err(bamboo_domain::SessionAuthorityConflict::would_block)?;
@@ -10125,20 +9728,15 @@ impl SessionStoreV2 {
                 *normalized = current;
             }
         } else if incoming_outcomes != durable_outcomes {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                bamboo_domain::SessionAuthorityConflict(
-                    "Root outcome facts require a fenced Main transition".into(),
-                ),
-            ));
+            return Err(permission_denied(bamboo_domain::SessionAuthorityConflict(
+                "Root outcome facts require a fenced Main transition".into(),
+            )));
         }
         if let Some(previous) = previous_main.as_ref() {
             normalized
                 .provider_transcript
                 .adopt_retention_floor(&previous.provider_transcript)
-                .map_err(|error| {
-                    bamboo_domain::SessionAuthorityConflict::would_block(error.to_string())
-                })?;
+                .map_err_text(bamboo_domain::SessionAuthorityConflict::would_block)?;
         }
         Ok(())
     }
@@ -10255,7 +9853,7 @@ impl SessionStoreV2 {
 
         if let Some(observations) = presentation_observations {
             let base_version = previous_version
-                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?;
+                .ok_or_else(|| Error::other("presentation commit requires canonical Main"))?;
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, Some(base_version))?,
@@ -10304,8 +9902,7 @@ impl SessionStoreV2 {
         let revision_path = abs_dir.join(SEARCH_INDEX_REVISION_FILE);
         let revision = Uuid::new_v4().to_string();
         let incremental = guards.root_actor.is_some()
-            && session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            && session.has_ordinary_root_authority()
             && guards.input.is_none()
             && guards.scoped_loop.is_none()
             && guards.root_mode_context.is_none()
@@ -10335,7 +9932,7 @@ impl SessionStoreV2 {
                 .as_ref()
                 .or(save.previous_main.as_ref())
                 .ok_or_else(|| {
-                    other_io_error("idle resident assignment requires an existing Child")
+                    Error::other("idle resident assignment requires an existing Child")
                 })?;
             // Keep the prior control plane readable until Main publishes the
             // matching receipt. After publication Main can also supply the
@@ -10345,11 +9942,9 @@ impl SessionStoreV2 {
                 .metadata
                 .get(resident_idle_assignment::RECEIPT)
                 .ok_or_else(|| {
-                    other_io_error("idle resident assignment is missing its Main receipt")
+                    Error::other("idle resident assignment is missing its Main receipt")
                 })?;
-            prepared
-                .metadata
-                .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
+            prepared.set_raw_metadata(resident_idle_assignment::PREPARED, receipt.clone());
             self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
                 .await?;
             (
@@ -10804,7 +10399,7 @@ impl Storage for SessionStoreV2 {
                 .await
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {
-            return Err(io::Error::new(io::ErrorKind::NotFound, error));
+            return Err(not_found(error));
         }
         Err(error)
     }
@@ -10846,8 +10441,7 @@ impl Storage for SessionStoreV2 {
         let total_started = Instant::now();
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         if session.kind == SessionKind::Root && !self.root_has_birth_files(&session.id).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
+            return Err(not_found(
                 "presentation metadata target has no canonical Root source",
             ));
         }
@@ -11115,21 +10709,18 @@ impl Storage for SessionStoreV2 {
         request: &RootModeOperationRequest,
     ) -> io::Result<RootModeOperationDecision> {
         validate_session_id(&request.session_id)?;
-        if !bamboo_domain::root_mode_operation_id_matches_epoch(
-            &request.operation_id,
-            request.expected_epoch,
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Root mode operation_id must be <expected_epoch>:<canonical UUID>",
-            ));
-        }
+        crate::invalid_input_if(
+            !bamboo_domain::root_mode_operation_id_matches_epoch(
+                &request.operation_id,
+                request.expected_epoch,
+            ),
+            "Root mode operation_id must be <expected_epoch>:<canonical UUID>",
+        )?;
         let total_started = Instant::now();
         // Deletion and trusted same-ID recreation hold the exclusive form.
         // Keep one Root birth stable from the authoritative load through the
         // completed operation proof, before taking runtime-task and writer locks.
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, runtime_task) = self.lock_lifecycle_and_task().await?;
         let session_write = self
             .acquire_session_write_lock(&request.session_id, SaveKind::Full)
             .await?;
@@ -11192,7 +10783,7 @@ impl Storage for SessionStoreV2 {
                         Ok(()) => true,
                         Err(RootToolAuthorityError::LegacyPlanActive)
                         | Err(RootToolAuthorityError::WorkflowSelected) => false,
-                        Err(error) => return Err(other_io_error(error.to_string())),
+                        Err(error) => return Err(Error::other(error.to_string())),
                     } && (!request.requested_enabled
                         || !candidate.model_orchestration_only_enabled()
                         || {
@@ -11204,11 +10795,10 @@ impl Storage for SessionStoreV2 {
                                 .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
                                 .is_some_and(|raw| {
                                     serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw)
-                                        .map(|workflow| {
+                                        .map_or(true, |workflow| {
                                             workflow.status
                                             != bamboo_skills::WorkflowActivationStatus::Deactivated
                                         })
-                                        .unwrap_or(true)
                                 });
                             !pending && !active
                         });
@@ -11231,7 +10821,7 @@ impl Storage for SessionStoreV2 {
         };
         session
             .record_root_mode_operation(receipt)
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err_text(Error::other)?;
         // A pending ledger reset may coalesce across a quick mode round trip,
         // while the native transcript still invalidates on each selection.
         if session.authority_identity.is_ordinary()
@@ -11284,8 +10874,7 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn load_root_authority(&self, session_id: &str) -> io::Result<Option<Session>> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _session = self.acquire_session_maintenance_lock(session_id).await?;
         self.load_root_authority_unchecked(session_id).await
     }
@@ -11351,8 +10940,7 @@ impl Storage for SessionStoreV2 {
         };
         // Exact inspection treats missing Actors and excluded pre-schema
         // Children (#2424) as absent from its result.
-        target
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "current-user target not found"))
+        target.ok_or_else(|| not_found("current-user target not found"))
     }
 
     fn supports_supervisor_current_user_bound_history(&self) -> bool {
@@ -11368,10 +10956,7 @@ impl Storage for SessionStoreV2 {
             .lock_current_user_target(supervisor, &expected.session_id)
             .await?;
         if guard.reference != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "target observation changed",
-            ));
+            return Err(would_block("target observation changed"));
         }
         let durable = self
             .peer_delivery_session(&expected.session_id, &guard.target.root_session_id)
@@ -11389,10 +10974,7 @@ impl Storage for SessionStoreV2 {
             .lock_current_user_target(supervisor, &expected.session_id)
             .await?;
         if guard.reference != *expected {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "target observation changed",
-            ));
+            return Err(would_block("target observation changed"));
         }
         let durable = self
             .peer_delivery_session(&expected.session_id, &guard.target.root_session_id)
@@ -11504,19 +11086,13 @@ impl Storage for SessionStoreV2 {
     ) -> io::Result<()> {
         let started = Instant::now();
         validate_session_id(&session.id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self
-            .acquire_session_write_lock(&session.id, SaveKind::Full)
+        let mut guards = self
+            .lock_writer_with_proof(&session.id, SaveKind::Full, || {
+                root_writer
+                    .as_ref()
+                    .map(|(owner, _)| self.new_root_proof(&session.id, owner))
+            })
             .await?;
-        let proof = root_writer.as_ref().map(|(owner, _)| {
-            root_actor_runtime::RootActorWriteProof::new(
-                self.sessions_dir.join(&session.id),
-                owner.clone(),
-            )
-        });
-        let mut guards =
-            DefaultWriterGuards::shared_with_root_actor(lifecycle, task, session_write, proof);
         if root_writer.is_some() {
             Arc::get_mut(&mut guards)
                 .expect("new inherited Root final writer has no borrowers")
@@ -11532,12 +11108,7 @@ impl Storage for SessionStoreV2 {
                 ))
             })?;
         let mut reconciled = session.clone();
-        if reconciled
-            .agent_runtime_state
-            .as_ref()
-            .and_then(|state| state.waiting_for_children.as_ref())
-            == Some(inherited)
-        {
+        if reconciled.child_wait() == Some(inherited) {
             if let Some(registered_at) =
                 crate::session_merge::adopt_finalized_child_wait(&mut reconciled, &latest, true)
             {
@@ -11611,19 +11182,13 @@ impl Storage for SessionStoreV2 {
         }
         let started = Instant::now();
         validate_session_id(&session.id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self
-            .acquire_session_write_lock(&session.id, SaveKind::Full)
+        let guards = self
+            .lock_writer_with_proof(&session.id, SaveKind::Full, || {
+                root_writer
+                    .as_ref()
+                    .map(|(owner, _)| self.new_root_proof(&session.id, owner))
+            })
             .await?;
-        let proof = root_writer.as_ref().map(|(owner, _)| {
-            root_actor_runtime::RootActorWriteProof::new(
-                self.sessions_dir.join(&session.id),
-                owner.clone(),
-            )
-        });
-        let guards =
-            DefaultWriterGuards::shared_with_root_actor(lifecycle, task, session_write, proof);
         let reconciled = self
             .reconcile_inherited_runtime_snapshot(session, inherited, false)
             .await?;
@@ -11674,8 +11239,7 @@ impl Storage for SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<Session>> {
         validate_session_id(session_id)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         let _session = self.acquire_session_maintenance_lock(session_id).await?;
         let current = self.load_execution_admission_unchecked(session_id).await?;
         if let Some(session) = current.as_ref().filter(|session| {
@@ -11778,8 +11342,7 @@ impl Storage for SessionStoreV2 {
         session_id: &str,
         birth_token: &str,
     ) -> io::Result<bool> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
         if self.root_revocation(session_id).await?.is_some() {
             return Ok(false);
         }
@@ -12109,7 +11672,7 @@ mod tests {
         store.save_session(&child).await?;
         assert_eq!(store.load_session(&child.id).await?.unwrap().id, child.id);
 
-        let main = store.session_json_path(&child.id).await?.unwrap();
+        let main = store.session_json_path(&child.id).await.unwrap();
         fs::remove_file(&main).await?;
         assert!(store.load_session(&child.id).await?.is_none());
         fs::create_dir(&main).await?;
@@ -12572,7 +12135,7 @@ mod tests {
                 .managed_task_blocker = Some(proof.clone());
         }
         fs::write(
-            storage.runtime_json_path(&root_original.id).await?.unwrap(),
+            storage.runtime_json_path(&root_original.id).await.unwrap(),
             serde_json::to_vec(&runtime_sidecar_snapshot(&root_original))?,
         )
         .await?;
@@ -13026,11 +12589,11 @@ mod tests {
         assert!(journal_path.exists());
         let child_sidecar = storage
             .runtime_json_path("tx-child")
-            .await?
+            .await
             .expect("child runtime sidecar path");
         let root_sidecar = storage
             .runtime_json_path("tx-root")
-            .await?
+            .await
             .expect("root runtime sidecar path");
         assert!(child_sidecar.exists());
         assert!(root_sidecar.exists());
@@ -13057,7 +12620,7 @@ mod tests {
         assert!(temp.path().join("sessions.json.bak").exists());
         let rebuilt_raw = fs::read_to_string(reopened.index_path()).await?;
         let rebuilt: SessionsIndex = serde_json::from_str(&rebuilt_raw)
-            .map_err(|error| other_io_error(format!("parse rebuilt sessions index: {error}")))?;
+            .map_err(|error| Error::other(format!("parse rebuilt sessions index: {error}")))?;
         assert_eq!(rebuilt.version, SESSIONS_INDEX_VERSION);
         assert!(!rebuilt.rebuild_in_progress);
         assert_eq!(rebuilt.sessions.len(), 2);
@@ -13645,7 +13208,7 @@ mod tests {
     }
 
     async fn read_session_json_raw(storage: &SessionStoreV2, id: &str) -> String {
-        let path = storage.session_json_path(id).await.unwrap().unwrap();
+        let path = storage.session_json_path(id).await.unwrap();
         tokio::fs::read_to_string(path).await.unwrap()
     }
 
@@ -13726,7 +13289,7 @@ mod tests {
             .unwrap();
         storage.save_session(&s).await?;
 
-        let sidecar_path = storage.runtime_json_path("sc-1").await?.unwrap();
+        let sidecar_path = storage.runtime_json_path("sc-1").await.unwrap();
         assert!(
             sidecar_path.exists(),
             "save_session must write runtime.json"
@@ -13833,7 +13396,7 @@ mod tests {
         storage.save_session(&s).await?;
         let raw_before = read_session_json_raw(&storage, "sc-2").await;
         assert!(!raw_before.contains("msg-2"));
-        let path = storage.session_json_path("sc-2").await?.unwrap();
+        let path = storage.session_json_path("sc-2").await.unwrap();
         let history = cold_main::read_text(&path).await?;
         assert!(history.contains("msg-2"));
 
@@ -14447,7 +14010,7 @@ mod tests {
         storage.save_session(&s).await?;
 
         // Corrupt the sidecar.
-        let sidecar_path = storage.runtime_json_path("sc-4").await?.unwrap();
+        let sidecar_path = storage.runtime_json_path("sc-4").await.unwrap();
         tokio::fs::write(&sidecar_path, b"{ not valid json").await?;
 
         // A Child still loads from session.json; its corrupt sidecar is ignored.
@@ -14552,7 +14115,7 @@ mod tests {
         let index_path = bamboo_home.join("sessions.json");
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&index_path).await?)
-                .map_err(|error| other_io_error(error.to_string()))?;
+                .map_err(|error| Error::other(error.to_string()))?;
         legacy["version"] = serde_json::json!(2);
         for entry in legacy["sessions"]
             .as_object_mut()
@@ -14566,8 +14129,7 @@ mod tests {
         }
         tokio::fs::write(
             &index_path,
-            serde_json::to_vec_pretty(&legacy)
-                .map_err(|error| other_io_error(error.to_string()))?,
+            serde_json::to_vec_pretty(&legacy).map_err(|error| Error::other(error.to_string()))?,
         )
         .await?;
 
@@ -14596,7 +14158,7 @@ mod tests {
         );
 
         let persisted: SessionsIndex = serde_json::from_slice(&tokio::fs::read(index_path).await?)
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err(|error| Error::other(error.to_string()))?;
         assert_eq!(persisted.version, SESSIONS_INDEX_VERSION);
         Ok(())
     }
@@ -14689,7 +14251,7 @@ mod tests {
         let index_path = bamboo_home.join("sessions.json");
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&index_path).await?)
-                .map_err(|error| other_io_error(error.to_string()))?;
+                .map_err(|error| Error::other(error.to_string()))?;
         legacy["version"] = serde_json::json!(3);
         for entry in legacy["sessions"]
             .as_object_mut()
@@ -14700,8 +14262,7 @@ mod tests {
         }
         tokio::fs::write(
             &index_path,
-            serde_json::to_vec_pretty(&legacy)
-                .map_err(|error| other_io_error(error.to_string()))?,
+            serde_json::to_vec_pretty(&legacy).map_err(|error| Error::other(error.to_string()))?,
         )
         .await?;
 
@@ -14729,7 +14290,7 @@ mod tests {
         );
 
         let persisted: SessionsIndex = serde_json::from_slice(&tokio::fs::read(index_path).await?)
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err(|error| Error::other(error.to_string()))?;
         assert_eq!(persisted.version, SESSIONS_INDEX_VERSION);
         Ok(())
     }
@@ -14953,7 +14514,7 @@ mod tests {
         storage.save_session(&a).await?;
         storage.save_session(&b).await?;
         for id in ["mig-a", "mig-b"] {
-            let sidecar = storage.runtime_json_path(id).await?.unwrap();
+            let sidecar = storage.runtime_json_path(id).await.unwrap();
             tokio::fs::remove_file(&sidecar).await?;
             assert!(!sidecar.exists());
         }
@@ -15018,12 +14579,12 @@ mod tests {
             serde_json::to_vec_pretty(&value).unwrap(),
         )
         .await?;
-        tokio::fs::remove_file(storage.runtime_json_path("mig-legacy").await?.unwrap()).await?;
+        tokio::fs::remove_file(storage.runtime_json_path("mig-legacy").await.unwrap()).await?;
 
         assert_eq!(storage.migrate_runtime_sidecars().await?, 1);
 
         let raw_sidecar =
-            tokio::fs::read_to_string(storage.runtime_json_path("mig-legacy").await?.unwrap())
+            tokio::fs::read_to_string(storage.runtime_json_path("mig-legacy").await.unwrap())
                 .await?;
         assert!(
             !raw_sidecar.contains("ghost-child") && !raw_sidecar.contains("active_ids"),
@@ -16388,6 +15949,34 @@ mod tests {
     #[test]
     fn test_validate_session_id_valid() {
         assert!(validate_session_id("session-123").is_ok());
+    }
+
+    #[test]
+    fn runtime_pair_checks_parent_birth_and_authority_beyond_tree_position() {
+        let parent = Session::new("root", "model");
+        let main = Session::new_child_of("child", &parent, "model", "task");
+        let mut side = main.clone();
+        side.metadata_version += 1;
+        assert!(same_runtime_identity(&main, &side));
+
+        side.parent_created_at = None;
+        assert!(main.same_birth_and_position(&side));
+        assert!(!same_runtime_identity(&main, &side));
+
+        side = main.clone();
+        side.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        assert!(main.same_birth_and_position(&side));
+        assert!(!same_runtime_identity(&main, &side));
+
+        side = main.clone();
+        side.root_session_id = "another-root".into();
+        assert!(main.same_birth(&side));
+        assert!(!main.same_birth_and_position(&side));
+        side = main.clone();
+        side.created_at += chrono::Duration::seconds(1);
+        assert!(!main.same_birth(&side));
     }
 
     #[test]

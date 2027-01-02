@@ -24,6 +24,7 @@
 
 mod direct_loopback;
 pub(crate) mod minilm;
+pub(crate) mod owner_access;
 
 // Agent API handlers (core functionality)
 pub mod agent;
@@ -52,4 +53,20 @@ where
     T: serde::Deserialize<'de>,
 {
     T::deserialize(input).map(Some)
+}
+
+/// Successful JSON replies containing live state must not be cached.
+pub(crate) fn no_store_json(body: impl serde::Serialize) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(body)
+}
+
+pub(crate) fn no_store(mut response: actix_web::HttpResponse) -> actix_web::HttpResponse {
+    use actix_web::http::header;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }

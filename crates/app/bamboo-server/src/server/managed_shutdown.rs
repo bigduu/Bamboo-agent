@@ -1,6 +1,8 @@
 //! Cooperative shutdown for a desktop host's own Bamboo process.
 
 use actix_server::Server;
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{already_exists, invalid_data, invalid_input, unsupported};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io;
@@ -59,8 +61,7 @@ impl ManagedShutdownCommit {
 impl ManagedShutdown {
     pub(super) fn new(directory: PathBuf) -> io::Result<Self> {
         if !directory.is_absolute() || !fs::symlink_metadata(&directory)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "managed shutdown requires an absolute, private directory",
             ));
         }
@@ -72,15 +73,10 @@ impl ManagedShutdown {
             UPDATE_COMMAND,
             UPDATE_RESULT,
         ] {
-            match fs::symlink_metadata(directory.join(name)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "managed shutdown directory already contains a marker",
-                    ));
-                }
+            if optional_io(fs::symlink_metadata(directory.join(name)))?.is_some() {
+                return Err(already_exists(
+                    "managed shutdown directory already contains a marker",
+                ));
             }
         }
         Ok(Self { directory })
@@ -240,8 +236,7 @@ impl UpdateProtocol<'_> {
         }
         if matches!(self.phase, UpdatePhase::Idle) {
             if !self.state.supports_managed_planned_update() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
+                return Err(unsupported(
                     "The running Host cannot prepare a planned update",
                 ));
             }
@@ -396,10 +391,7 @@ fn read_command(path: &Path) -> io::Result<UpdateCommand> {
     )?;
     let request: UpdateCommand = serde_json::from_slice(&bytes)?;
     if request.version != UPDATE_VERSION || request.request_id.is_nil() || request.sequence == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid desktop update command identity",
-        ));
+        return Err(invalid_data("Invalid desktop update command identity"));
     }
     Ok(request)
 }

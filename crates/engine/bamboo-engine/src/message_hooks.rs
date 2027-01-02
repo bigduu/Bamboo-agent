@@ -22,14 +22,6 @@ pub async fn apply_message_preflight_hooks(
     _model: &str,
     messages: &mut [Message],
 ) -> Result<(), HookError> {
-    apply_image_fallback_hook(attachment_reader, config, messages).await
-}
-
-async fn apply_image_fallback_hook(
-    attachment_reader: Option<&dyn bamboo_agent_core::storage::AttachmentReader>,
-    config: &Config,
-    messages: &mut [Message],
-) -> Result<(), HookError> {
     let hook_cfg = &config.hooks.image_fallback;
     if !hook_cfg.enabled {
         return Ok(());

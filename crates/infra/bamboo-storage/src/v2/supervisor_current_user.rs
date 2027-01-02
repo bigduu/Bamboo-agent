@@ -1,11 +1,12 @@
 //! Canonical current-user resolution. No ACL population or target mutation.
 
+use bamboo_domain::io_error::{not_found, would_block};
 use std::collections::BTreeSet;
 use std::fs as disk;
 
 use super::*;
 use bamboo_domain::{
-    ActorDirectoryError, HostScopeSessionObservation, SupervisorCurrentUserPage,
+    ActorDirectoryError, HostScopeSessionObservation, ResultContext, SupervisorCurrentUserPage,
     SupervisorCurrentUserScope, SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
 };
 
@@ -77,7 +78,7 @@ impl DirectoryRootCandidates {
 
 fn directory_roots(sessions: &Path) -> io::Result<Vec<DirectoryRoot>> {
     if !disk::symlink_metadata(sessions)?.is_dir() {
-        return Err(other_io_error(
+        return Err(Error::other(
             "canonical session tree is not a real directory",
         ));
     }
@@ -104,7 +105,7 @@ fn directory_roots(sessions: &Path) -> io::Result<Vec<DirectoryRoot>> {
         let children_stamp = match disk::symlink_metadata(entry.path().join("children")) {
             Ok(metadata) if metadata.is_dir() => Some((metadata.modified()?, metadata.len())),
             Ok(_) => {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "canonical session tree is not a real directory",
                 ))
             }
@@ -148,7 +149,7 @@ fn unindexed_directory_children(
         let id = entry
             .file_name()
             .into_string()
-            .map_err(|_| other_io_error("invalid canonical Child directory name"))?;
+            .map_err(|_| Error::other("invalid canonical Child directory name"))?;
         validate_session_id(&id)?;
         if !indexed.contains(&id) {
             candidate.inspect(children, id)?;
@@ -240,7 +241,7 @@ impl SessionStoreV2 {
             result
         })
         .await
-        .map_err(|error| io::Error::other(format!("Root control job failed: {error}")))?
+        .map_err_context("Root control job failed", io::Error::other)?
     }
 
     /// Read both canonical Main sessions under the original Supervisor,
@@ -265,7 +266,7 @@ impl SessionStoreV2 {
             result
         })
         .await
-        .map_err(|error| io::Error::other(format!("Root approval job failed: {error}")))?
+        .map_err_context("Root approval job failed", io::Error::other)?
     }
 
     pub(crate) async fn lock_supervisor_approval(
@@ -328,8 +329,7 @@ impl SessionStoreV2 {
         reference: &SupervisorReference,
     ) -> io::Result<SupervisorCurrentUserScope> {
         reference_is_valid(reference)?;
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _sessions = self.management_session_locks(None).await?;
         let current = self.management_supervisor_locked(reference).await?;
         Ok(current_user_scope(reference, &current))
@@ -370,8 +370,7 @@ impl SessionStoreV2 {
         wait: SessionLockWait,
         view: CurrentUserView,
     ) -> io::Result<Option<(Session, HostScopeSessionObservation)>> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _target = match wait {
             SessionLockWait::Wait => self.acquire_session_maintenance_lock(target_id).await?,
             SessionLockWait::Try => self.try_acquire_session_maintenance_lock(target_id).await?,
@@ -396,8 +395,7 @@ impl SessionStoreV2 {
         if matches!(view, CurrentUserView::LocalPeer) && !Self::local_peer_origin(&target) {
             return Ok(None);
         }
-        let actor = bamboo_domain::ActorSession::from_session(&target)
-            .map_err(|error| denied(&error.to_string()))?;
+        let actor = bamboo_domain::ActorSession::from_session(&target).map_err(denied)?;
         if target_id == DEFAULT_SUPERVISOR_SESSION_ID {
             if target.supervisor_incarnation_id().is_none() {
                 return Err(denied("invalid Supervisor peer identity"));
@@ -422,10 +420,10 @@ impl SessionStoreV2 {
             {
                 return Ok(None)
             }
-            Err(error) => return Err(other_io_error(error.to_string())),
+            Err(error) => return Err(Error::other(error.to_string())),
         };
-        let observation = HostScopeSessionObservation::capture(&target, ancestors)
-            .map_err(|error| denied(&error.to_string()))?;
+        let observation =
+            HostScopeSessionObservation::capture(&target, ancestors).map_err(denied)?;
         Ok(Some((target, observation)))
     }
 
@@ -572,17 +570,11 @@ impl SessionStoreV2 {
         {
             return Err(denied("Supervisor proof and full source lifetime changed"));
         }
-        let caller = HostScopeSessionObservation::capture(&source, vec![])
-            .map_err(|error| denied(&error.to_string()))?;
+        let caller = HostScopeSessionObservation::capture(&source, vec![]).map_err(denied)?;
         let (_, target) = self
             .current_user_target_source(target_id, wait)
             .await?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "current-user target has no usable actor authority",
-                )
-            })?;
+            .ok_or_else(|| not_found("current-user target has no usable actor authority"))?;
         let (authority, [source, current]) = self
             .lock_host_scope_control_observations(&[caller, target.clone()], wait)
             .await?;
@@ -597,9 +589,7 @@ impl SessionStoreV2 {
         self.load_root_authority_unchecked(&target.identity.root_session_id)
             .await?
             .ok_or_else(|| denied("canonical target Root authority changed"))?;
-        target
-            .check_session(&current)
-            .map_err(|error| denied(&error.to_string()))?;
+        target.check_session(&current).map_err(denied)?;
         let reference =
             SupervisorCurrentUserTarget::capture_with_ancestors(&current, &target.ancestors)
                 .map_err(denied)?;
@@ -766,8 +756,7 @@ impl SessionStoreV2 {
     }
 
     async fn current_user_project_candidate(&self, id: &str, query: &str) -> io::Result<bool> {
-        let _lifecycle = self.lock_session_lifecycle_shared().await?;
-        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let (_lifecycle, _task) = self.lock_lifecycle_and_task().await?;
         let _session = self.acquire_session_maintenance_lock(id).await?;
         let (relative, _) = self
             .actor_authority_location(id)
@@ -803,8 +792,7 @@ impl SessionStoreV2 {
             #[serde(default)]
             runtime_metadata: Option<Project>,
         }
-        let candidate: Candidate =
-            serde_json::from_slice(&raw).map_err(|error| other_io_error(error.to_string()))?;
+        let candidate: Candidate = serde_json::from_slice(&raw).map_err_text(Error::other)?;
         Ok(candidate
             .runtime_metadata
             .and_then(|m| m.project_id)
@@ -931,10 +919,7 @@ impl SessionStoreV2 {
             }
         }
         if self.current_user_supervisor_scope(reference).await? != scope {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Supervisor directory caller changed",
-            ));
+            return Err(would_block("Supervisor directory caller changed"));
         }
         let next_after = (targets.len() > limit).then(|| targets[limit - 1].session_id.clone());
         targets.truncate(limit);

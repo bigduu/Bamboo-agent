@@ -133,17 +133,13 @@ impl App {
         let Some(tx) = self.event_tx.clone() else {
             return;
         };
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .get_subagent_snapshot()
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::ChildApprovalSnapshotLoaded {
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.get_subagent_snapshot().await);
+            AppEvent::ChildApprovalSnapshotLoaded {
                 epoch,
                 session_id,
                 result,
-            });
+            }
         });
     }
 

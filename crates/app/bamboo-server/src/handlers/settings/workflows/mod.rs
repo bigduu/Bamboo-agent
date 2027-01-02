@@ -6,7 +6,6 @@ mod proposals;
 #[cfg(test)]
 mod tests;
 mod types;
-mod validation;
 
 pub use handlers::{
     clone_workflow, delete_workflow, get_workflow, list_workflow_catalog, list_workflows,
@@ -17,7 +16,7 @@ pub use types::{
     WorkflowCatalogQuery,
 };
 
-pub(crate) use validation::is_safe_workflow_name;
+pub(crate) use bamboo_config::paths::is_safe_workflow_name;
 
 pub use definitions::{
     create_workflow_definition, get_workflow_definition, update_workflow_definition,

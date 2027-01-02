@@ -94,102 +94,61 @@ fn active_task_summary(session: &Session) -> Option<String> {
     Some(summary)
 }
 
+// The prompt uses the field names in this exact order and omits only None.
+macro_rules! summary_fields {
+    ($out:ident, $source:ident, $($field:ident),+ $(,)?) => {{
+        use std::fmt::Write;
+        $(if let Some(value) = &$source.$field {
+            write!($out, concat!("\n- ", stringify!($field), ": {}"), value)
+                .expect("writing to a String cannot fail");
+        })+
+    }};
+}
+
 fn format_state_summary(state: &PlanStateArtifact) -> String {
-    let mut lines = vec![
-        format!("- updated_at: {}", state.updated_at.to_rfc3339()),
-        format!(
-            "- status: {}",
-            state.status.as_deref().unwrap_or("(unknown)")
-        ),
-    ];
-    if let Some(active_task_id) = state.active_task_id.as_deref() {
-        lines.push(format!("- active_task_id: {active_task_id}"));
-    }
-    if let Some(active_step_id) = state.active_step_id.as_deref() {
-        lines.push(format!("- active_step_id: {active_step_id}"));
-    }
-    if let Some(next_step_id) = state.next_step_id.as_deref() {
-        lines.push(format!("- next_step_id: {next_step_id}"));
-    }
-    if let Some(active_section_id) = state.active_section_id.as_deref() {
-        lines.push(format!("- active_section_id: {active_section_id}"));
-    }
-    if let Some(next_section_id) = state.next_section_id.as_deref() {
-        lines.push(format!("- next_section_id: {next_section_id}"));
-    }
-    if let Some(last_completed_task_id) = state.last_completed_task_id.as_deref() {
-        lines.push(format!(
-            "- last_completed_task_id: {last_completed_task_id}"
-        ));
-    }
-    if let Some(last_completed_section_id) = state.last_completed_section_id.as_deref() {
-        lines.push(format!(
-            "- last_completed_section_id: {last_completed_section_id}"
-        ));
-    }
-    if let Some(round_hint) = state.round_hint {
-        lines.push(format!("- round_hint: {round_hint}"));
-    }
-    lines.join("\n")
+    let mut summary = format!(
+        "- updated_at: {}\n- status: {}",
+        state.updated_at.to_rfc3339(),
+        state.status.as_deref().unwrap_or("(unknown)")
+    );
+    summary_fields!(
+        summary,
+        state,
+        active_task_id,
+        active_step_id,
+        next_step_id,
+        active_section_id,
+        next_section_id,
+        last_completed_task_id,
+        last_completed_section_id,
+        round_hint,
+    );
+    summary
 }
 
 fn format_cursor_summary(cursor: &PlanCursorArtifact) -> String {
-    let mut lines = vec![format!("- updated_at: {}", cursor.updated_at.to_rfc3339())];
-    if let Some(cursor_type) = cursor.cursor_type.as_deref() {
-        lines.push(format!("- cursor_type: {cursor_type}"));
-    }
-    if let Some(current_task_id) = cursor.current_task_id.as_deref() {
-        lines.push(format!("- current_task_id: {current_task_id}"));
-    }
-    if let Some(current_task_ordinal) = cursor.current_task_ordinal {
-        lines.push(format!("- current_task_ordinal: {current_task_ordinal}"));
-    }
-    if let Some(current_step_id) = cursor.current_step_id.as_deref() {
-        lines.push(format!("- current_step_id: {current_step_id}"));
-    }
-    if let Some(current_section_id) = cursor.current_section_id.as_deref() {
-        lines.push(format!("- current_section_id: {current_section_id}"));
-    }
-    if let Some(next_task_id) = cursor.next_task_id.as_deref() {
-        lines.push(format!("- next_task_id: {next_task_id}"));
-    }
-    if let Some(next_task_ordinal) = cursor.next_task_ordinal {
-        lines.push(format!("- next_task_ordinal: {next_task_ordinal}"));
-    }
-    if let Some(next_section_id) = cursor.next_section_id.as_deref() {
-        lines.push(format!("- next_section_id: {next_section_id}"));
-    }
-    if let Some(last_completed_task_id) = cursor.last_completed_task_id.as_deref() {
-        lines.push(format!(
-            "- last_completed_task_id: {last_completed_task_id}"
-        ));
-    }
-    if let Some(last_completed_section_id) = cursor.last_completed_section_id.as_deref() {
-        lines.push(format!(
-            "- last_completed_section_id: {last_completed_section_id}"
-        ));
-    }
-    if let Some(last_completed_checkpoint) = cursor.last_completed_checkpoint.as_deref() {
-        lines.push(format!(
-            "- last_completed_checkpoint: {last_completed_checkpoint}"
-        ));
-    }
-    if let Some(round_hint) = cursor.round_hint {
-        lines.push(format!("- round_hint: {round_hint}"));
-    }
-    if let Some(round_id_hint) = cursor.round_id_hint.as_deref() {
-        lines.push(format!("- round_id_hint: {round_id_hint}"));
-    }
-    if let Some(suspension_hook_point) = cursor.suspension_hook_point.as_deref() {
-        lines.push(format!("- suspension_hook_point: {suspension_hook_point}"));
-    }
-    if let Some(tool_call_boundary) = cursor.tool_call_boundary.as_deref() {
-        lines.push(format!("- tool_call_boundary: {tool_call_boundary}"));
-    }
-    if let Some(resume_note) = cursor.resume_note.as_deref() {
-        lines.push(format!("- resume_note: {resume_note}"));
-    }
-    lines.join("\n")
+    let mut summary = format!("- updated_at: {}", cursor.updated_at.to_rfc3339());
+    summary_fields!(
+        summary,
+        cursor,
+        cursor_type,
+        current_task_id,
+        current_task_ordinal,
+        current_step_id,
+        current_section_id,
+        next_task_id,
+        next_task_ordinal,
+        next_section_id,
+        last_completed_task_id,
+        last_completed_section_id,
+        last_completed_checkpoint,
+        round_hint,
+        round_id_hint,
+        suspension_hook_point,
+        tool_call_boundary,
+        resume_note,
+    );
+    summary
 }
 
 fn push_unique_term(target: &mut Vec<String>, value: Option<&str>) {
@@ -197,7 +156,7 @@ fn push_unique_term(target: &mut Vec<String>, value: Option<&str>) {
         return;
     };
 
-    if trimmed.chars().count() < 2 {
+    if trimmed.chars().nth(1).is_none() {
         return;
     }
 
@@ -209,112 +168,62 @@ fn push_unique_term(target: &mut Vec<String>, value: Option<&str>) {
     }
 }
 
-fn collect_anchor_terms(
+fn plan_terms(
     session: &Session,
-    state_artifact: Option<&PlanStateArtifact>,
-    cursor_artifact: Option<&PlanCursorArtifact>,
-) -> Vec<String> {
+    state: Option<&PlanStateArtifact>,
+    cursor: Option<&PlanCursorArtifact>,
+) -> (Vec<String>, Vec<String>) {
     let mut terms = Vec::new();
+    let mut section_ids = Vec::new();
+    let mut term = |value: &Option<String>| push_unique_term(&mut terms, value.as_deref());
+    let mut section = |value: &Option<String>| push_unique_term(&mut section_ids, value.as_deref());
 
-    if let Some(state_artifact) = state_artifact {
-        push_unique_term(&mut terms, state_artifact.active_task_id.as_deref());
-        push_unique_term(&mut terms, state_artifact.active_step_id.as_deref());
-        push_unique_term(&mut terms, state_artifact.next_step_id.as_deref());
-        push_unique_term(&mut terms, state_artifact.active_section_id.as_deref());
-        push_unique_term(&mut terms, state_artifact.next_section_id.as_deref());
-        push_unique_term(&mut terms, state_artifact.last_completed_task_id.as_deref());
-        push_unique_term(
-            &mut terms,
-            state_artifact.last_completed_section_id.as_deref(),
-        );
+    if let Some(state) = state {
+        term(&state.active_task_id);
+        term(&state.active_step_id);
+        term(&state.next_step_id);
+        term(&state.active_section_id);
+        term(&state.next_section_id);
+        term(&state.last_completed_task_id);
+        term(&state.last_completed_section_id);
+        section(&state.active_section_id);
+        section(&state.next_section_id);
+        section(&state.last_completed_section_id);
     }
-
-    if let Some(cursor_artifact) = cursor_artifact {
-        push_unique_term(&mut terms, cursor_artifact.current_task_id.as_deref());
-        push_unique_term(&mut terms, cursor_artifact.current_step_id.as_deref());
-        push_unique_term(
-            &mut terms,
-            cursor_artifact.last_completed_checkpoint.as_deref(),
-        );
-        push_unique_term(&mut terms, cursor_artifact.current_section_id.as_deref());
-        push_unique_term(&mut terms, cursor_artifact.next_task_id.as_deref());
-        push_unique_term(&mut terms, cursor_artifact.next_section_id.as_deref());
-        push_unique_term(
-            &mut terms,
-            cursor_artifact.last_completed_task_id.as_deref(),
-        );
-        push_unique_term(
-            &mut terms,
-            cursor_artifact.last_completed_section_id.as_deref(),
-        );
-        push_unique_term(&mut terms, cursor_artifact.round_id_hint.as_deref());
-        push_unique_term(&mut terms, cursor_artifact.suspension_hook_point.as_deref());
-        push_unique_term(&mut terms, cursor_artifact.tool_call_boundary.as_deref());
+    if let Some(cursor) = cursor {
+        term(&cursor.current_task_id);
+        term(&cursor.current_step_id);
+        term(&cursor.last_completed_checkpoint);
+        term(&cursor.current_section_id);
+        term(&cursor.next_task_id);
+        term(&cursor.next_section_id);
+        term(&cursor.last_completed_task_id);
+        term(&cursor.last_completed_section_id);
+        term(&cursor.round_id_hint);
+        term(&cursor.suspension_hook_point);
+        term(&cursor.tool_call_boundary);
+        section(&cursor.current_section_id);
+        section(&cursor.next_section_id);
+        section(&cursor.last_completed_section_id);
     }
-
     if let Some(active) = active_task(session) {
         push_unique_term(&mut terms, Some(active.id.as_str()));
         push_unique_term(&mut terms, active.effective_active_form());
     }
 
-    terms
-}
-
-fn collect_section_ids(
-    state_artifact: Option<&PlanStateArtifact>,
-    cursor_artifact: Option<&PlanCursorArtifact>,
-) -> Vec<String> {
-    let mut section_ids = Vec::new();
-
-    if let Some(state_artifact) = state_artifact {
-        push_unique_term(
-            &mut section_ids,
-            state_artifact.active_section_id.as_deref(),
-        );
-        push_unique_term(&mut section_ids, state_artifact.next_section_id.as_deref());
-        push_unique_term(
-            &mut section_ids,
-            state_artifact.last_completed_section_id.as_deref(),
-        );
-    }
-
-    if let Some(cursor_artifact) = cursor_artifact {
-        push_unique_term(
-            &mut section_ids,
-            cursor_artifact.current_section_id.as_deref(),
-        );
-        push_unique_term(&mut section_ids, cursor_artifact.next_section_id.as_deref());
-        push_unique_term(
-            &mut section_ids,
-            cursor_artifact.last_completed_section_id.as_deref(),
-        );
-    }
-
-    section_ids
+    (terms, section_ids)
 }
 
 fn truncate_to_char_budget(text: &str, budget: usize) -> String {
-    let char_count = text.chars().count();
-    if char_count <= budget {
-        return text.to_string();
-    }
-
-    if budget == 0 {
-        return String::new();
-    }
-
+    let Some((end, _)) = text.char_indices().nth(budget) else {
+        return text.to_owned();
+    };
     let suffix_chars = TRUNCATION_SUFFIX.chars().count();
     if budget <= suffix_chars + 1 {
-        return text.chars().take(budget).collect();
+        return text[..end].trim_end().to_owned();
     }
-
-    let keep_chars = budget - suffix_chars;
-    let mut truncated = text.chars().take(keep_chars).collect::<String>();
-    while truncated.ends_with(char::is_whitespace) {
-        truncated.pop();
-    }
-    truncated.push_str(TRUNCATION_SUFFIX);
-    truncated
+    let prefix = text.chars().take(budget - suffix_chars).collect::<String>();
+    format!("{}{TRUNCATION_SUFFIX}", prefix.trim_end())
 }
 
 fn is_markdown_heading(line: &str) -> bool {
@@ -324,8 +233,7 @@ fn is_markdown_heading(line: &str) -> bool {
         && trimmed
             .chars()
             .nth(hashes)
-            .map(|ch| ch.is_whitespace())
-            .unwrap_or(false)
+            .is_some_and(|ch| ch.is_whitespace())
 }
 
 fn nearest_heading_index(lines: &[&str], index: usize) -> Option<usize> {
@@ -335,99 +243,49 @@ fn nearest_heading_index(lines: &[&str], index: usize) -> Option<usize> {
         .find(|candidate| is_markdown_heading(lines[*candidate]))
 }
 
-fn anchor_hits(line: &str, anchor_terms: &[String]) -> Vec<String> {
-    let normalized_line = line.to_lowercase();
-    let mut hits = Vec::new();
-
-    for term in anchor_terms {
-        if normalized_line.contains(&term.to_lowercase()) {
-            push_unique_term(&mut hits, Some(term));
-        }
-    }
-
-    hits
-}
-
 fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
-    if ranges.is_empty() {
-        return;
-    }
-
-    ranges.sort_unstable_by_key(|(start, _)| *start);
-    let mut merged = Vec::with_capacity(ranges.len());
-    let mut current = ranges[0];
-
-    for &(start, end) in ranges.iter().skip(1) {
-        if start <= current.1.saturating_add(1) {
-            current.1 = current.1.max(end);
-        } else {
-            merged.push(current);
-            current = (start, end);
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1.saturating_add(1) {
+            return false;
         }
-    }
-
-    merged.push(current);
-    *ranges = merged;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
-fn build_excerpt_from_ranges(lines: &[&str], ranges: &[(usize, usize)], budget: usize) -> String {
+fn build_excerpt_from_ranges(lines: &[&str], mut ranges: Vec<(usize, usize)>) -> String {
+    merge_ranges(&mut ranges);
+    let mut remaining = SELECTIVE_PLAN_EXCERPT_CHAR_BUDGET;
     let mut excerpt = String::new();
-
-    for &(start, end) in ranges {
-        if start >= lines.len() || start > end {
-            continue;
-        }
-
-        let block = lines[start..=end].join("\n");
-        let block = block.trim();
-        if block.is_empty() {
-            continue;
-        }
-
-        let remaining_budget = budget.saturating_sub(excerpt.chars().count());
-        if remaining_budget == 0 {
-            break;
-        }
-
+    for (start, end) in ranges {
         let separator = if excerpt.is_empty() {
             ""
         } else {
             EXCERPT_SEPARATOR
         };
-        let separator_chars = separator.chars().count();
-        if remaining_budget <= separator_chars {
+        let available = remaining.saturating_sub(separator.chars().count());
+        if available == 0 {
             break;
         }
 
-        let available_for_block = remaining_budget - separator_chars;
-        let block_text = truncate_to_char_budget(block, available_for_block);
-        if block_text.is_empty() {
-            break;
-        }
-
-        if !excerpt.is_empty() {
-            excerpt.push_str(EXCERPT_SEPARATOR);
-        }
-        excerpt.push_str(block_text.trim_end());
-
-        if excerpt.chars().count() >= budget {
-            break;
-        }
+        let Some(slice) = lines.get(start..=end) else {
+            continue;
+        };
+        let block = slice.join("\n");
+        let Some(block) = bamboo_domain::trim_nonempty(&block) else {
+            continue;
+        };
+        let block = truncate_to_char_budget(block, available);
+        excerpt.push_str(separator);
+        excerpt.push_str(&block);
+        remaining = available - block.chars().count();
     }
-
     excerpt
 }
 
 fn fallback_excerpt(lines: &[&str]) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-
-    build_excerpt_from_ranges(
-        lines,
-        &[(0, lines.len() - 1)],
-        SELECTIVE_PLAN_EXCERPT_CHAR_BUDGET,
-    )
+    truncate_to_char_budget(lines.join("\n").trim(), SELECTIVE_PLAN_EXCERPT_CHAR_BUDGET)
 }
 
 fn section_matches_id(section: &PlanSection, section_id: &str) -> bool {
@@ -466,17 +324,8 @@ fn indexed_section_excerpt(
         }
     }
 
-    merge_ranges(&mut ranges);
-    if ranges.is_empty() {
-        return None;
-    }
-
-    let excerpt = build_excerpt_from_ranges(lines, &ranges, SELECTIVE_PLAN_EXCERPT_CHAR_BUDGET);
-    if excerpt.trim().is_empty() {
-        None
-    } else {
-        Some((excerpt, matched_section_ids))
-    }
+    let excerpt = build_excerpt_from_ranges(lines, ranges);
+    (!excerpt.is_empty()).then_some((excerpt, matched_section_ids))
 }
 
 fn select_plan_content_for_prompt(
@@ -488,54 +337,59 @@ fn select_plan_content_for_prompt(
 ) -> PlanInjection {
     let trimmed = plan.trim();
     let total_chars = trimmed.chars().count();
-    let anchor_terms = collect_anchor_terms(session, state_artifact, cursor_artifact);
-    let requested_section_ids = collect_section_ids(state_artifact, cursor_artifact);
-
-    if total_chars <= SMALL_PLAN_FULL_INJECTION_CHAR_THRESHOLD {
-        return PlanInjection {
-            mode: PlanInjectionMode::Full,
-            content: trimmed.to_string(),
-            total_chars,
-            injected_chars: total_chars,
-            anchor_terms,
-            matched_anchor_terms: Vec::new(),
-            matched_section_ids: Vec::new(),
-        };
-    }
-
-    let lines: Vec<&str> = trimmed.lines().collect();
-
-    if let Some((content, matched_section_ids)) =
-        indexed_section_excerpt(&lines, sections, &requested_section_ids)
-    {
-        let injected_chars = content.chars().count();
-        return PlanInjection {
-            mode: PlanInjectionMode::IndexedSection,
-            content,
-            total_chars,
-            injected_chars,
-            anchor_terms,
-            matched_anchor_terms: Vec::new(),
-            matched_section_ids,
-        };
-    }
-
+    let (anchor_terms, section_ids) = plan_terms(session, state_artifact, cursor_artifact);
     let mut matched_anchor_terms = Vec::new();
+    let mut matched_section_ids = Vec::new();
+    let (mode, content) = if total_chars <= SMALL_PLAN_FULL_INJECTION_CHAR_THRESHOLD {
+        (PlanInjectionMode::Full, trimmed.to_string())
+    } else {
+        let lines: Vec<_> = trimmed.lines().collect();
+        if let Some((excerpt, ids)) = indexed_section_excerpt(&lines, sections, &section_ids) {
+            matched_section_ids = ids;
+            (PlanInjectionMode::IndexedSection, excerpt)
+        } else {
+            anchor_excerpt(&lines, &anchor_terms, &mut matched_anchor_terms)
+        }
+    };
+    let injected_chars = if mode == PlanInjectionMode::Full {
+        total_chars
+    } else {
+        content.chars().count()
+    };
+    PlanInjection {
+        mode,
+        content,
+        total_chars,
+        injected_chars,
+        anchor_terms,
+        matched_anchor_terms,
+        matched_section_ids,
+    }
+}
+
+fn anchor_excerpt(
+    lines: &[&str],
+    anchors: &[String],
+    matches: &mut Vec<String>,
+) -> (PlanInjectionMode, String) {
+    let needles: Vec<_> = anchors.iter().map(|term| term.to_lowercase()).collect();
     let mut ranges = Vec::new();
     let mut index = 0;
-
-    while index < lines.len() {
-        let hits = anchor_hits(lines[index], &anchor_terms);
-        if hits.is_empty() {
+    while index < lines.len() && !needles.is_empty() {
+        let line = lines[index].to_lowercase();
+        let mut found = false;
+        for (needle, term) in needles.iter().zip(anchors) {
+            if line.contains(needle) {
+                found = true;
+                push_unique_term(matches, Some(term));
+            }
+        }
+        if !found {
             index += 1;
             continue;
         }
 
-        for hit in hits {
-            push_unique_term(&mut matched_anchor_terms, Some(hit.as_str()));
-        }
-
-        let heading_start = nearest_heading_index(&lines, index);
+        let heading_start = nearest_heading_index(lines, index);
         let context_start = index.saturating_sub(ANCHOR_CONTEXT_LINES_BEFORE);
         let start = heading_start
             .map(|heading_index| heading_index.min(context_start))
@@ -545,34 +399,14 @@ fn select_plan_content_for_prompt(
         index = end.saturating_add(1);
     }
 
-    merge_ranges(&mut ranges);
-
-    let (mode, content) = if ranges.is_empty() {
-        (PlanInjectionMode::FallbackExcerpt, fallback_excerpt(&lines))
-    } else {
-        (
-            PlanInjectionMode::SelectiveExcerpt,
-            build_excerpt_from_ranges(&lines, &ranges, SELECTIVE_PLAN_EXCERPT_CHAR_BUDGET),
-        )
-    };
-
-    let content = if content.trim().is_empty() {
-        fallback_excerpt(&lines)
-    } else {
-        content
-    };
-
-    let injected_chars = content.chars().count();
-
-    PlanInjection {
-        mode,
-        content,
-        total_chars,
-        injected_chars,
-        anchor_terms,
-        matched_anchor_terms,
-        matched_section_ids: Vec::new(),
+    if ranges.is_empty() {
+        return (PlanInjectionMode::FallbackExcerpt, fallback_excerpt(lines));
     }
+    let mut content = build_excerpt_from_ranges(lines, ranges);
+    if content.is_empty() {
+        content = fallback_excerpt(lines);
+    }
+    (PlanInjectionMode::SelectiveExcerpt, content)
 }
 
 pub(crate) fn build_plan_runtime_context(

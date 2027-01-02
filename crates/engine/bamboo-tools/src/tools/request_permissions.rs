@@ -43,13 +43,10 @@ fn parse_permission_type(s: &str) -> Result<PermissionType, String> {
 
 #[async_trait]
 impl Tool for RequestPermissionsTool {
-    fn name(&self) -> &str {
-        "request_permissions"
-    }
-
-    fn description(&self) -> &str {
-        "Request one or more permissions through Bamboo's typed approval flow. Each item is reviewed independently; proactive requests support remembered scopes, while one-shot approval belongs to the actual target operation."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "request_permissions",
+        "Request one or more permissions through Bamboo's typed approval flow. Each item is reviewed independently; proactive requests support remembered scopes, while one-shot approval belongs to the actual target operation.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -99,19 +96,16 @@ impl Tool for RequestPermissionsTool {
             .ok_or_else(|| ToolError::invalid_arguments("Missing 'reason' parameter"))?
             .trim();
 
-        if reason.is_empty() {
-            return Err(ToolError::invalid_arguments("'reason' cannot be empty"));
-        }
+        ToolError::invalid_if(reason.is_empty(), "'reason' cannot be empty")?;
 
         let permissions = args["permissions"]
             .as_array()
             .ok_or_else(|| ToolError::invalid_arguments("Missing 'permissions' array parameter"))?;
 
-        if permissions.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "'permissions' array must contain at least one item",
-            ));
-        }
+        ToolError::invalid_if(
+            permissions.is_empty(),
+            "'permissions' array must contain at least one item",
+        )?;
         if permissions.len() > MAX_PROACTIVE_PERMISSION_BATCH {
             return Err(ToolError::InvalidArguments(format!(
                 "'permissions' array cannot contain more than {MAX_PROACTIVE_PERMISSION_BATCH} items"

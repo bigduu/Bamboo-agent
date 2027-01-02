@@ -6,6 +6,7 @@
 use crate::tools::{normalize_tool_name, ToolError, ToolRegistry, ToolResult};
 use futures::future::join_all;
 use regex::Regex;
+use serde_json::Value;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,11 +90,7 @@ impl CompositionExecutor {
         })
     }
 
-    async fn execute_call(
-        &self,
-        tool: &str,
-        args: &serde_json::Value,
-    ) -> Result<ToolResult, ToolError> {
+    async fn execute_call(&self, tool: &str, args: &Value) -> Result<ToolResult, ToolError> {
         let normalized = normalize_tool_name(tool);
         let tool_impl = self
             .registry
@@ -305,17 +302,12 @@ impl CompositionExecutor {
             Condition::Success => result.success,
             Condition::Contains { path, value } => {
                 Self::extract_value_at_path(&result.result, path)
-                    .map(|current| current.contains(value))
-                    .unwrap_or(false)
+                    .is_some_and(|current| current.contains(value))
             }
             Condition::Matches { path, pattern } => {
-                Self::extract_value_at_path(&result.result, path)
-                    .map(|current| {
-                        Regex::new(pattern)
-                            .map(|regex| regex.is_match(&current))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+                Self::extract_value_at_path(&result.result, path).is_some_and(|current| {
+                    Regex::new(pattern).is_ok_and(|regex| regex.is_match(&current))
+                })
             }
             Condition::And { conditions } => conditions
                 .iter()
@@ -327,7 +319,7 @@ impl CompositionExecutor {
     }
 
     fn extract_value_at_path(payload: &str, path: &str) -> Option<String> {
-        let parsed: serde_json::Value = serde_json::from_str(payload).ok()?;
+        let parsed: Value = serde_json::from_str(payload).ok()?;
 
         if path.is_empty() {
             return Some(Self::value_as_string(&parsed));
@@ -346,9 +338,9 @@ impl CompositionExecutor {
         Some(Self::value_as_string(current))
     }
 
-    fn value_as_string(value: &serde_json::Value) -> String {
+    fn value_as_string(value: &Value) -> String {
         match value {
-            serde_json::Value::String(inner) => inner.clone(),
+            Value::String(inner) => inner.clone(),
             _ => value.to_string(),
         }
     }

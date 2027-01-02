@@ -4,6 +4,24 @@ use super::lifecycle::RetiredRuntimeCleanup;
 use super::*;
 use std::collections::HashSet;
 
+/// A staging failure never enters the caller's durable commit. A rejected
+/// commit leaves the previous runtime generation authoritative.
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError<E> {
+    #[error("MCP runtime staging failed")]
+    Stage(#[from] McpError),
+    #[error("MCP commit failed")]
+    Commit(E),
+}
+
+impl ReconcileError<McpError> {
+    fn into_mcp(self) -> McpError {
+        match self {
+            Self::Stage(error) | Self::Commit(error) => error,
+        }
+    }
+}
+
 enum ReconcileMode<'a> {
     Startup,
     Transaction { force: &'a HashSet<String> },
@@ -82,9 +100,27 @@ impl McpServerManager {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.reconcile_and_commit(config, None, force_replacements, before_publish)
+            .await
+            .map_err(ReconcileError::into_mcp)
+    }
+
+    /// Stage a complete generation, then run the caller's commit exactly once
+    /// before the swap. The receipt becomes available only after publication.
+    /// On either failure path, staged transports are discarded.
+    pub async fn reconcile_and_commit<T, E, Fut>(
+        &self,
+        config: &McpConfig,
+        runtime_config: Option<&Config>,
+        force_replacements: &HashSet<String>,
+        before_publish: impl FnOnce() -> Fut,
+    ) -> std::result::Result<T, ReconcileError<E>>
+    where
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
+    {
         self.reconcile_generation(
             config,
-            None,
+            runtime_config,
             ReconcileMode::Transaction {
                 force: force_replacements,
             },
@@ -105,15 +141,14 @@ impl McpServerManager {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.reconcile_generation(
+        self.reconcile_and_commit(
             config,
             Some(runtime_config),
-            ReconcileMode::Transaction {
-                force: &HashSet::new(),
-            },
+            &HashSet::new(),
             before_publish,
         )
         .await
+        .map_err(ReconcileError::into_mcp)
     }
 
     /// Restore an already persisted configuration. Publish healthy runtimes
@@ -130,21 +165,20 @@ impl McpServerManager {
     {
         self.reconcile_generation(config, None, ReconcileMode::Startup, before_publish)
             .await
+            .map_err(ReconcileError::into_mcp)
     }
 
-    async fn reconcile_generation<F, Fut>(
+    async fn reconcile_generation<T, E, Fut>(
         &self,
         config: &McpConfig,
         runtime_config: Option<&Config>,
         mode: ReconcileMode<'_>,
-        before_publish: F,
-    ) -> Result<()>
+        before_publish: impl FnOnce() -> Fut,
+    ) -> std::result::Result<T, ReconcileError<E>>
     where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
+        Fut: std::future::Future<Output = std::result::Result<T, E>>,
     {
-        let sequence = self.event_sequence_lock.clone().lock_owned().await;
-        let reconcile = self.reconcile_lock.lock().await;
+        let (sequence, reconcile) = self.publication_locks().await;
         let live_snapshot = if runtime_config.is_none() {
             match self.config.as_ref() {
                 Some(config) => Some(config.read().await.clone()),
@@ -157,15 +191,16 @@ impl McpServerManager {
         let mut seen = HashSet::new();
         for server in &config.servers {
             if server.id.trim().is_empty() {
-                return Err(McpError::InvalidConfig(
-                    "MCP server id cannot be empty".to_string(),
-                ));
+                return Err(
+                    McpError::InvalidConfig("MCP server id cannot be empty".to_string()).into(),
+                );
             }
             if !seen.insert(server.id.clone()) {
                 return Err(McpError::InvalidConfig(format!(
                     "duplicate MCP server id '{}'",
                     server.id
-                )));
+                ))
+                .into());
             }
         }
 
@@ -191,18 +226,12 @@ impl McpServerManager {
                 }
             }
             let needs_replacement = forced
-                || base
-                    .servers
-                    .get(&desired.id)
-                    .map(|publication| {
-                        let runtime = &publication.runtime.runtime;
-                        effective_server_config(&runtime.config) != effective_server_config(desired)
-                            || matches!(
-                                runtime.config.transport,
-                                TransportConfig::StreamableHttp(_)
-                            ) && runtime.proxy_fingerprint != desired_proxy_fingerprint
-                    })
-                    .unwrap_or(true);
+                || base.servers.get(&desired.id).is_none_or(|publication| {
+                    let runtime = &publication.runtime.runtime;
+                    effective_server_config(&runtime.config) != effective_server_config(desired)
+                        || matches!(runtime.config.transport, TransportConfig::StreamableHttp(_))
+                            && runtime.proxy_fingerprint != desired_proxy_fingerprint
+                });
             if needs_replacement {
                 match self
                     .prepare_server_runtime_with_snapshot(
@@ -216,7 +245,7 @@ impl McpServerManager {
                     Ok(runtime) => prepared.push(runtime),
                     Err(error) if startup => {
                         let Some(message) = startup_message(&error) else {
-                            return Err(error);
+                            return Err(error.into());
                         };
                         failures.push((
                             desired.id.clone(),
@@ -229,7 +258,7 @@ impl McpServerManager {
                             },
                         ));
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -249,18 +278,12 @@ impl McpServerManager {
             .collect::<Vec<_>>();
         let replacements = prepared
             .iter()
-            .map(|prepared| prepared.publication().clone())
+            .map(|prepared| prepared.publication.clone())
             .collect::<Vec<_>>();
 
         // Collision/history/capacity/schema/revision validation and full next
         // generation allocation all precede the durable callback.
-        let mut next = McpRuntimeGeneration::plan(
-            &base,
-            &replacements,
-            &removals,
-            self.authority.ledger_relationship_limit,
-            true,
-        )?;
+        let mut next = self.plan_generation(&base, &replacements, &removals)?;
         let retirements = base
             .servers
             .values()
@@ -272,9 +295,9 @@ impl McpServerManager {
             })
             .collect::<Vec<_>>();
         if !self.authority.is_current(&base) {
-            return Err(McpError::Connection(
-                "stale MCP reconcile base generation".to_string(),
-            ));
+            return Err(
+                McpError::Connection("stale MCP reconcile base generation".to_string()).into(),
+            );
         }
 
         let mut events = Vec::new();
@@ -305,36 +328,19 @@ impl McpServerManager {
             })
             .collect();
         let event_batch = self.prepare_event_batch(sequence, events, retired);
-        let mut commits = prepared
-            .into_iter()
-            .map(PreparedServerRuntime::into_commit)
-            .collect::<Vec<_>>();
-
-        before_publish().await?;
+        let mut candidates = prepared;
+        let receipt = before_publish().await.map_err(ReconcileError::Commit)?;
 
         // No await or fallible operation is permitted after the durable
         // boundary. The reconcile lock proves the prevalidated base is current.
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
-        self.authority.replace_prevalidated_with(&base, next, || {
+        self.publish_generation(&base, next, &mut candidates, || {
             for publication in &retirements {
                 publication.retire_with_runtime();
             }
-            #[cfg(test)]
-            self.observe_publish(PublishProbePhase::AfterFencesBeforeSwap);
         });
-
-        for commit in &mut commits {
-            commit.mark_published();
-        }
-        for commit in &mut commits {
-            commit.activate();
-        }
-        #[cfg(test)]
-        self.observe_publish(PublishProbePhase::AfterTransferAndSwapBeforeUnlock);
         drop(reconcile);
         event_batch.activate();
-        Ok(())
+        Ok(receipt)
     }
 
     /// Initialize the enabled configuration as one generation instead of

@@ -1,5 +1,7 @@
 //! Positive, immutable native tool ceiling at the callable boundary.
 use super::*;
+use crate::session_app::child_session::named_profile::{delegation, DELEGATION_UNAVAILABLE};
+use crate::session_app::child_session::shared_brief::{Binding, CONTRACT, READER, UNAVAILABLE};
 use bamboo_agent_core::tools::{
     input_guard::{check_parsed_tool_input, check_raw_tool_input},
     parse_tool_args_best_effort, retained_tool_execution_for, retained_tool_execution_for_call,
@@ -7,6 +9,8 @@ use bamboo_agent_core::tools::{
     HostFrameworkSessionTool, RetainedToolExecution, Tool, ToolCall, ToolError,
     ToolExecutionContext, ToolOutcome, ToolResult, ToolSchema,
 };
+use bamboo_domain::ResultContext;
+use bamboo_skills::named_agents::BuiltinDelegate;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct LocalChildTools {
@@ -14,14 +18,57 @@ pub(super) struct LocalChildTools {
     allowed: BTreeSet<String>,
     legacy_allowed: BTreeSet<String>,
     framework: BTreeMap<String, HostFrameworkSessionTool>,
+    brief: Option<Binding>,
     session_version: Option<u32>,
     child_id: String,
     read_only: bool,
-    nested_allowed: bool,
+    nested: Nested,
     subagent: Option<Arc<dyn Tool>>,
     store: Arc<bamboo_storage::SessionStoreV2>,
     owner: ChildActorRuntimeWrite,
 }
+
+enum Nested {
+    None,
+    Ordinary,
+    Inspection(BuiltinDelegate),
+}
+
+struct InspectionTool {
+    canonical: Arc<dyn Tool>,
+    role: BuiltinDelegate,
+    caller: String,
+}
+
+#[async_trait]
+impl Tool for InspectionTool {
+    fn name(&self) -> &str {
+        "SubAgent"
+    }
+    fn execution_contract(&self) -> Option<&'static str> {
+        Some(delegation::CONTRACT)
+    }
+    fn description(&self) -> &str {
+        "Only when explicitly authorized, start a local inspection with intent=chat, role and message. Wait for that direct Child with intent=wait and target. No edits or shell in the inspection."
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        delegation::parameters(self.role)
+    }
+    async fn invoke(
+        &self,
+        args: serde_json::Value,
+        ctx: bamboo_agent_core::tools::ToolCtx,
+    ) -> Result<ToolOutcome, ToolError> {
+        if ctx.plan_read_only
+            || ctx.session_id() != Some(self.caller.as_str())
+            || !delegation::accepts(self.role, &args)
+        {
+            return Err(ToolError::invalid_arguments(DELEGATION_UNAVAILABLE));
+        }
+        self.canonical.invoke(args, ctx).await
+    }
+}
+
 impl LocalChildTools {
     pub fn new(
         inner: Arc<dyn ToolExecutor>,
@@ -49,7 +96,8 @@ impl LocalChildTools {
         for denied in denied {
             // Resolve against all exact identities before applying restrictions:
             // an unavailable exact foreign::Read must never fall through to Read.
-            let contains = |name: &str| name == "SubAgent" || inner.owns_exact_tool(name);
+            let contains =
+                |name: &str| name == "SubAgent" || name == READER || inner.owns_exact_tool(name);
             let resolved = if bamboo_domain::independent_root_spawn_reference(&denied) {
                 bamboo_domain::resolve_session_tool_reference(
                     session.session_version,
@@ -68,10 +116,11 @@ impl LocalChildTools {
                 }
             }
         }
-        let read_only = session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.read_only || state.plan_mode.is_some());
+        // Never adopt a registry/MCP tool as the private assignment reader.
+        allowed.remove(READER);
+        let brief = Binding::current(session)
+            .filter(|_| !disabled_names.contains(READER) && !inner.owns_exact_tool(READER));
+        let read_only = session.runtime_read_only_or_planning();
         if read_only {
             allowed.retain(|name| {
                 matches!(
@@ -81,10 +130,20 @@ impl LocalChildTools {
             });
         }
         let strict = skill_host::strict_child(session)?;
+        let nested = if read_only || subagent_denied {
+            Nested::None
+        } else if strict {
+            delegation::target(session).map_or(Nested::None, Nested::Inspection)
+        } else {
+            Nested::Ordinary
+        };
         if strict {
             // These routes already request an empty Skills set. Keep schema,
             // exact ownership, dispatch and permission gates on that same set.
-            allowed.retain(|name| !skill_host::skill_interface(name));
+            allowed.retain(|name| {
+                !skill_host::skill_interface(name)
+                    && bamboo_domain::canonical_tool_name(name) != "SubAgent"
+            });
         }
         // Catalog-derived strings never install a framework capability. Retain
         // the previous non-strict set only for a proven frozen custom replay.
@@ -118,22 +177,29 @@ impl LocalChildTools {
             allowed,
             legacy_allowed,
             framework,
+            brief,
             session_version: session.session_version,
             child_id: session.id.clone(),
             read_only,
-            nested_allowed: !strict && !read_only && !subagent_denied,
+            nested,
             subagent: None,
         })
     }
 
-    /// Install only the application's already-bound logical Child tool. Strict,
-    /// read-only and explicitly disabled routes cannot widen their fixed ceiling.
+    /// Install only the application's already-bound logical Child tool.
+    /// A named coordinator never gets the unrestricted instance.
     pub fn with_canonical_subagent(mut self, subagent: Option<Arc<dyn Tool>>) -> Self {
-        if self.nested_allowed {
-            if let Some(tool) = subagent.filter(|tool| tool.name() == "SubAgent") {
-                self.allowed.insert("SubAgent".into());
-                self.subagent = Some(tool);
-            }
+        if let Some(canonical) = subagent.filter(|tool| tool.name() == "SubAgent") {
+            self.subagent = Some(match self.nested {
+                Nested::None => return self,
+                Nested::Ordinary => canonical,
+                Nested::Inspection(role) => Arc::new(InspectionTool {
+                    canonical,
+                    role,
+                    caller: self.child_id.clone(),
+                }),
+            });
+            self.allowed.insert("SubAgent".into());
         }
         self
     }
@@ -142,12 +208,27 @@ impl LocalChildTools {
     /// All callable/retained aliases share these same sets; no ordinary file,
     /// shell, delegation, send or control tool survives this native ceiling.
     pub fn restrict_to_observer(mut self) -> Self {
+        self.brief = None;
         self.allowed.clear();
         self.legacy_allowed.clear();
         self.framework.retain(|_, tool| tool.kind().is_reader());
-        self.nested_allowed = false;
+        self.nested = Nested::None;
         self.subagent = None;
         self
+    }
+
+    fn check_inspection(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<(), ToolError> {
+        if let ("SubAgent", Nested::Inspection(role)) = (name, &self.nested) {
+            if ctx.plan_read_only || !delegation::accepts(*role, args) {
+                return Err(ToolError::invalid_arguments(DELEGATION_UNAVAILABLE));
+            }
+        }
+        Ok(())
     }
 
     fn registered(&self, name: &str) -> bool {
@@ -179,40 +260,41 @@ impl LocalChildTools {
         call: &ToolCall,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<(), ToolError> {
-        if ctx.session_id != Some(self.child_id.as_str()) || ctx.tool_call_id != call.id {
-            return Err(ToolError::execution("local Child tool owner changed"));
-        }
+        ToolError::fail_if(
+            ctx.session_id != Some(self.child_id.as_str()) || ctx.tool_call_id != call.id,
+            "local Child tool owner changed",
+        )?;
         Ok(())
     }
     fn fresh_name(&self, reference: &str) -> Option<String> {
+        if reference == READER {
+            return self.brief.as_ref().map(|_| READER.to_owned());
+        }
         bamboo_domain::resolve_session_tool_reference(self.session_version, reference, |name| {
             self.registered(name)
         })
         .filter(|name| self.allowed.contains(name) || self.framework.contains_key(name))
     }
     fn check_retained(&self, retained: &RetainedToolExecution) -> Result<(), ToolError> {
-        if retained.execution_name() == "spawn_session" && !retained.contract_known() {
-            return Err(ToolError::execution(
-                "retained Child spawn owner has unknown provenance; resend explicitly",
-            ));
-        }
-        if !retained.owner_is_available(self) {
-            return Err(ToolError::execution(
-                "retained Child exact owner/instance is unavailable; resend explicitly",
-            ));
-        }
-        if SessionToolKind::from_execution_name(retained.execution_name()).is_some()
-            && !retained.framework_instance_is_available(self)
-            && !(retained.execution_name() == "spawn_session"
-                && retained.contract_known()
-                && retained.execution_contract()
-                    != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
-                && self.legacy_allowed.contains("spawn_session"))
-        {
-            return Err(ToolError::execution(
-                "retained Child framework instance is unavailable; resend explicitly",
-            ));
-        }
+        ToolError::fail_if(retained.execution_name() == READER, UNAVAILABLE)?;
+        ToolError::fail_if(
+            retained.execution_name() == "spawn_session" && !retained.contract_known(),
+            "retained Child spawn owner has unknown provenance; resend explicitly",
+        )?;
+        ToolError::fail_if(
+            !retained.owner_is_available(self),
+            "retained Child exact owner/instance is unavailable; resend explicitly",
+        )?;
+        ToolError::fail_if(
+            SessionToolKind::from_execution_name(retained.execution_name()).is_some()
+                && !retained.framework_instance_is_available(self)
+                && !(retained.execution_name() == "spawn_session"
+                    && retained.contract_known()
+                    && retained.execution_contract()
+                        != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
+                    && self.legacy_allowed.contains("spawn_session")),
+            "retained Child framework instance is unavailable; resend explicitly",
+        )?;
         Ok(())
     }
     fn framework_for_call(
@@ -240,6 +322,14 @@ impl LocalChildTools {
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<(), ToolError> {
         self.check_context(call, ctx)?;
+        // max_subagents counts the original model call by exact name. Enforce
+        // that same spelling for bounded delegation, including retained calls.
+        if matches!(self.nested, Nested::Inspection(_))
+            && name == "SubAgent"
+            && call.function.name != name
+        {
+            return Err(ToolError::NotFound(call.function.name.clone()));
+        }
         if let Some(retained) = retained_tool_execution_for(call, name)? {
             return self.check_retained(&retained);
         }
@@ -253,9 +343,39 @@ impl LocalChildTools {
         self.store
             .publish_child_actor_runtime_event(&self.owner, Box::new(|validate| validate()))
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("local Child tool fence rejected: {error}"))
-            })
+            .map_err_context("local Child tool fence rejected", ToolError::Execution)
+    }
+
+    async fn read_brief(&self, ctx: &ToolExecutionContext<'_>) -> Result<ToolOutcome, ToolError> {
+        let missing = || ToolError::execution(UNAVAILABLE);
+        let brief = self.brief.as_ref().ok_or_else(missing)?;
+        // The permission review may have waited for input.
+        self.check_live().await?;
+        // Never use a tool argument, title or arbitrary metadata as an address.
+        let parent = self
+            .store
+            .load_session(&self.owner.parent_session_id)
+            .await
+            .map_err(|_| missing())?
+            .ok_or_else(missing)?;
+        let child = self
+            .store
+            .load_session(&self.child_id)
+            .await
+            .map_err(|_| missing())?
+            .ok_or_else(missing)?;
+        if self.inner.owns_exact_tool(READER)
+            || !ctx
+                .to_tool_ctx()
+                .executing_caller_for(&self.child_id)
+                .is_some_and(|c| c.matches_session(&child))
+            || Binding::current(&child).as_ref() != Some(brief)
+        {
+            return Err(missing());
+        }
+        let text = brief.read(&parent, &child).ok_or_else(missing)?;
+        self.check_live().await?;
+        Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
     }
 
     async fn execute_selected(
@@ -268,6 +388,30 @@ impl LocalChildTools {
         self.check_live().await?;
         ctx.plan_read_only |= self.read_only;
         let invoke = async {
+            if name == READER {
+                check_raw_tool_input(name, &call.function.arguments)?;
+                let args = ctx.arguments_for(call);
+                check_parsed_tool_input(name, &args)?;
+                if !args.as_object().is_some_and(|object| object.is_empty())
+                    || !serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                        .is_ok_and(|raw| raw == *args)
+                {
+                    return Err(ToolError::invalid_arguments(
+                        "read_assignment_brief accepts only {}",
+                    ));
+                }
+                if let Some(outcome) = bamboo_tools::executor::check_assignment_brief_permissions(
+                    self.inner.as_ref(),
+                    call,
+                    &args,
+                    &ctx,
+                )
+                .await?
+                {
+                    return Ok(outcome);
+                }
+                return self.read_brief(&ctx).await;
+            }
             if let Some(proof) = self.framework_for_call(call, name)? {
                 check_raw_tool_input(name, &call.function.arguments)?;
                 let args = ctx.arguments_for(call);
@@ -288,6 +432,7 @@ impl LocalChildTools {
                 check_raw_tool_input(name, &call.function.arguments)?;
                 let args = ctx.arguments_for(call);
                 check_parsed_tool_input(name, &args)?;
+                self.check_inspection(name, &args, &ctx)?;
                 if let Some(outcome) = self
                     .inner
                     .check_permissions_for_resolved(call, name, &args, &ctx)
@@ -297,6 +442,16 @@ impl LocalChildTools {
                 }
                 // A permission review can await a parent decision. Recheck the
                 // exact canonical owner immediately before invoking its Child port.
+                if let Nested::Inspection(role) = self.nested {
+                    let current = self
+                        .store
+                        .load_session(&self.child_id)
+                        .await
+                        .map_err(ToolError::execution)?;
+                    if current.as_ref().and_then(delegation::target) != Some(role) {
+                        return Err(ToolError::execution(DELEGATION_UNAVAILABLE));
+                    }
+                }
                 self.check_live().await?;
                 subagent.invoke(args.into_owned(), ctx.to_tool_ctx()).await
             } else {
@@ -366,12 +521,22 @@ impl ToolExecutor for LocalChildTools {
             let args = ctx.arguments_for(call);
             return proof.check_permissions(call, &args, &ctx).await;
         }
+        if name == READER {
+            return bamboo_tools::executor::check_assignment_brief_permissions(
+                self.inner.as_ref(),
+                call,
+                &ctx.arguments_for(call),
+                &ctx,
+            )
+            .await;
+        }
         if self
             .subagent
             .as_ref()
             .is_some_and(|tool| tool.name() == name)
         {
             let args = ctx.arguments_for(call);
+            self.check_inspection(name, &args, &ctx)?;
             self.inner
                 .check_permissions_for_resolved(call, name, &args, &ctx)
                 .await
@@ -395,6 +560,16 @@ impl ToolExecutor for LocalChildTools {
         if let Some(proof) = self.framework_for_call(call, name)? {
             return proof.check_permissions(call, args, &ctx).await;
         }
+        self.check_inspection(name, args, &ctx)?;
+        if name == READER {
+            return bamboo_tools::executor::check_assignment_brief_permissions(
+                self.inner.as_ref(),
+                call,
+                args,
+                &ctx,
+            )
+            .await;
+        }
         self.inner
             .check_permissions_for_resolved(call, name, args, &ctx)
             .await
@@ -415,6 +590,13 @@ impl ToolExecutor for LocalChildTools {
         if let Some(subagent) = &self.subagent {
             schemas.push(subagent.to_schema());
         }
+        if self.brief.is_some() {
+            schemas.push(ToolSchema::function(
+                READER,
+                "Read the optional data supplied for this assignment. It grants no authority.",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ));
+        }
         schemas.extend(
             self.framework
                 .values()
@@ -424,6 +606,9 @@ impl ToolExecutor for LocalChildTools {
         schemas
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
+        if name == READER {
+            return self.brief.is_some() && retained_tool_owner_lookup(name).is_none();
+        }
         if let Some(retained) = retained_tool_owner_lookup(name) {
             if name == "spawn_session" && !retained.contract_known() {
                 return false;
@@ -440,6 +625,9 @@ impl ToolExecutor for LocalChildTools {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         if !self.owns_exact_tool(name) {
             return None;
+        }
+        if name == READER {
+            return Some(self);
         }
         if self
             .framework
@@ -459,6 +647,9 @@ impl ToolExecutor for LocalChildTools {
         }
     }
     fn local_execution_contract(&self, name: &str) -> Option<&'static str> {
+        if name == READER && self.brief.is_some() {
+            return Some(CONTRACT);
+        }
         self.framework
             .get(name)
             .filter(|proof| proof.is_current())
@@ -612,11 +803,18 @@ mod tests {
     }
     impl Fixture {
         async fn new() -> Self {
+            Self::with_coordinator(false).await
+        }
+        async fn with_coordinator(coordinator: bool) -> Self {
             let home = tempfile::tempdir().unwrap();
             let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let root = Session::new("tool-root", "model");
             store.save_session(&root).await.unwrap();
-            let child = Session::new_child_of("tool-child", &root, "model", "Child");
+            let child = if coordinator {
+                crate::session_app::child_session::named_profile::test_coordinator(&root)
+            } else {
+                Session::new_child_of("tool-child", &root, "model", "Child")
+            };
             store.save_session(&child).await.unwrap();
             let now = chrono::Utc::now();
             let activation = store
@@ -868,6 +1066,96 @@ mod tests {
             .await
             .unwrap();
         assert!(f.base.readonly.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn bounded_delegation_checks_actual_calls_and_permissions() {
+        let f = Fixture::with_coordinator(true).await;
+        let canonical = Arc::new(Subagent(AtomicUsize::new(0)));
+        let install = |deny: &[String]| {
+            f.tools(&f.child, &["Read"], deny)
+                .with_canonical_subagent(Some(canonical.clone()))
+        };
+        assert!(!install(&["legacy::SubAgent".into()]).owns_exact_tool("SubAgent"));
+        assert!(!install(&[])
+            .restrict_to_observer()
+            .owns_exact_tool("SubAgent"));
+        let tools = install(&[]);
+        assert!(tools.owns_exact_tool("SubAgent"));
+        assert!(!tools.owns_exact_tool(READER));
+        let chat = json!({"intent":"chat","role":"explorer","message":"Inspect input"});
+        let wait = json!({"intent":"wait","target":"direct-child"});
+        for alias in ["legacy::SubAgent", "default::SubAgent", " SubAgent "] {
+            let call = ToolCall::function("call", alias, chat.to_string());
+            let mut ctx = ToolExecutionContext::none(&call.id);
+            ctx.session_id = Some(&f.child.id);
+            ctx.bypass_permissions = true;
+            assert!(tools
+                .check_permissions_for_resolved(&call, "SubAgent", &chat, &ctx)
+                .await
+                .is_err());
+            assert!(tools
+                .execute_exact_with_context_outcome(&call, "SubAgent", ctx)
+                .await
+                .is_err());
+            assert!(tools
+                .execute_with_context_outcome(&call, ctx)
+                .await
+                .is_err());
+        }
+        for args in [
+            json!({"action":"create","subagent_type":"explorer","prompt":"legacy"}),
+            json!({"intent":"chat","message":"worker"}),
+            json!({"intent":"chat","role":"reviewer","message":"other"}),
+            json!({"intent":"chat","role":"explorer","message":"task","workspace":"/"}),
+            json!({"intent":"chat","role":"explorer","message":"task",
+                "shared_brief":{"title":"Nested","text":"must not be forwarded"}}),
+            json!({"intent":"chat","target":"other","message":"correction"}),
+            json!({"intent":"chat","reply_to":"r","message":"approve_once"}),
+            json!({"intent":"control","target":"other","message":"cancel"}),
+            json!({"intent":"inspect"}),
+            json!({"intent":"ask_parent","message":"approve"}),
+            json!({"intent":"wait"}),
+            json!({"intent":"wait","target":"prior/other"}),
+        ] {
+            let call = ToolCall::function("call", "SubAgent", args.to_string());
+            let mut ctx = ToolExecutionContext::none(&call.id);
+            ctx.session_id = Some(&f.child.id);
+            ctx.bypass_permissions = true;
+            assert!(tools
+                .check_permissions_for_resolved(&call, "SubAgent", &args, &ctx)
+                .await
+                .is_err());
+            assert!(
+                tools
+                    .execute_with_context_outcome(&call, ctx)
+                    .await
+                    .is_err(),
+                "{args}"
+            );
+        }
+        for args in [chat, wait] {
+            let call = ToolCall::function("call", "SubAgent", args.to_string());
+            let mut ctx = ToolExecutionContext::none(&call.id);
+            ctx.session_id = Some(&f.child.id);
+            ctx.plan_read_only = true;
+            assert!(tools
+                .execute_with_context_outcome(&call, ctx)
+                .await
+                .is_err());
+            ctx.plan_read_only = false;
+            f.base.deny.store(true, Ordering::SeqCst);
+            assert!(tools
+                .execute_with_context_outcome(&call, ctx)
+                .await
+                .is_err());
+            f.base.deny.store(false, Ordering::SeqCst);
+            tools
+                .execute_with_context_outcome(&call, ctx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(canonical.0.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

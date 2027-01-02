@@ -133,9 +133,7 @@ pub struct ClusterUpsertRequest {
 // ─── Validation ────────────────────────────────────────────────────────
 
 fn validate_node(req: &NodeUpsertRequest) -> Result<(), AppError> {
-    if req.label.trim().is_empty() {
-        return Err(AppError::bad_request("Node label is required"));
-    }
+    AppError::bad_request_if(req.label.trim().is_empty(), "Node label is required")?;
     if let NodePlacementRequest::Ssh {
         host,
         port,
@@ -143,15 +141,9 @@ fn validate_node(req: &NodeUpsertRequest) -> Result<(), AppError> {
         ..
     } = &req.placement
     {
-        if host.trim().is_empty() {
-            return Err(AppError::bad_request("SSH host is required"));
-        }
-        if username.trim().is_empty() {
-            return Err(AppError::bad_request("SSH username is required"));
-        }
-        if *port == 0 {
-            return Err(AppError::bad_request("SSH port must be non-zero"));
-        }
+        AppError::bad_request_if(host.trim().is_empty(), "SSH host is required")?;
+        AppError::bad_request_if(username.trim().is_empty(), "SSH username is required")?;
+        AppError::bad_request_if(*port == 0, "SSH port must be non-zero")?;
     }
     validate_credential_actions(&req.placement, &req.credential_changes)?;
     Ok(())
@@ -171,52 +163,45 @@ fn validate_credential_actions(
             auth: SshAuthRequest::SystemSshConfig {},
             ..
         } => {
-            if !is_clear(&changes.password)
-                || !is_clear(&changes.private_key)
-                || !is_clear(&changes.passphrase)
-            {
-                return Err(AppError::bad_request(
-                    "this placement requires clearing all stored SSH credentials",
-                ));
-            }
+            AppError::bad_request_if(
+                !is_clear(&changes.password)
+                    || !is_clear(&changes.private_key)
+                    || !is_clear(&changes.passphrase),
+                "this placement requires clearing all stored SSH credentials",
+            )?;
         }
         NodePlacementRequest::Ssh {
             auth: SshAuthRequest::Password {},
             ..
         } => {
-            if is_clear(&changes.password) {
-                return Err(AppError::bad_request(
-                    "password authentication requires keep or replace",
-                ));
-            }
-            if !is_clear(&changes.private_key) || !is_clear(&changes.passphrase) {
-                return Err(AppError::bad_request(
-                    "password authentication requires clearing private-key credentials",
-                ));
-            }
+            AppError::bad_request_if(
+                is_clear(&changes.password),
+                "password authentication requires keep or replace",
+            )?;
+            AppError::bad_request_if(
+                !is_clear(&changes.private_key) || !is_clear(&changes.passphrase),
+                "password authentication requires clearing private-key credentials",
+            )?;
         }
         NodePlacementRequest::Ssh {
             auth: SshAuthRequest::PrivateKey { private_key_path },
             ..
         } => {
-            if !is_clear(&changes.password) {
-                return Err(AppError::bad_request(
-                    "private-key authentication requires clearing the password credential",
-                ));
-            }
+            AppError::bad_request_if(
+                !is_clear(&changes.password),
+                "private-key authentication requires clearing the password credential",
+            )?;
             let uses_path = private_key_path
                 .as_deref()
                 .is_some_and(|path| !path.trim().is_empty());
-            if uses_path && !is_clear(&changes.private_key) {
-                return Err(AppError::bad_request(
-                    "private-key-path authentication requires clearing the inline private key",
-                ));
-            }
-            if !uses_path && is_clear(&changes.private_key) {
-                return Err(AppError::bad_request(
-                    "private-key authentication requires an inline key or key path",
-                ));
-            }
+            AppError::bad_request_if(
+                uses_path && !is_clear(&changes.private_key),
+                "private-key-path authentication requires clearing the inline private key",
+            )?;
+            AppError::bad_request_if(
+                !uses_path && is_clear(&changes.private_key),
+                "private-key authentication requires an inline key or key path",
+            )?;
         }
     }
     Ok(())
@@ -456,16 +441,11 @@ fn replace_node_membership(
     let mut names = BTreeSet::new();
     for name in &membership.cluster_names {
         let name = name.trim();
-        if name.is_empty() {
-            return Err(AppError::bad_request(
-                "Cluster membership names must be nonempty",
-            ));
-        }
-        if !names.insert(name.to_string()) {
-            return Err(AppError::bad_request(
-                "Cluster membership names must be unique",
-            ));
-        }
+        AppError::bad_request_if(name.is_empty(), "Cluster membership names must be nonempty")?;
+        AppError::bad_request_if(
+            !names.insert(name.to_string()),
+            "Cluster membership names must be unique",
+        )?;
     }
     for name in &names {
         if fabric.cluster(name).is_none() {
@@ -515,13 +495,11 @@ pub async fn pool_decision(
         return HttpResponse::Unauthorized().finish();
     }
     let last = app_state.external_child_runner.last_pool_decision();
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({
-            "observed_at":chrono::Utc::now(),
-            "pool_bindings":app_state.external_child_runner.pool_bindings(),
-            "last_decision":last,
-        }))
+    crate::handlers::no_store_json(json!({
+        "observed_at":chrono::Utc::now(),
+        "pool_bindings":app_state.external_child_runner.pool_bindings(),
+        "last_decision":last,
+    }))
 }
 
 /// `GET /v1/bamboo/settings/nodes` — list nodes (redacted) + clusters.
@@ -632,15 +610,10 @@ pub async fn update_node(
                 .node(&id)
                 .cloned()
                 .ok_or_else(|| AppError::NotFound(format!("Node '{id}'")))?;
-            if retaining
+            AppError::bad_request_if(retaining
                 && !matches!((&existing.placement, &placement),
                 (NodePlacement::Ssh(old), NodePlacement::Ssh(new))
-                    if old.host == new.host && old.port == new.port && old.username == new.username)
-            {
-                return Err(AppError::bad_request(
-                    "Changing the SSH destination requires fresh credentials",
-                ));
-            }
+                    if old.host == new.host && old.port == new.port && old.username == new.username), "Changing the SSH destination requires fresh credentials")?;
             let node = Node {
                 id: existing.id.clone(),
                 label: label.clone(),
@@ -706,9 +679,7 @@ pub async fn create_cluster(
     payload: web::Json<ClusterUpsertRequest>,
 ) -> Result<HttpResponse, AppError> {
     let req = payload.into_inner();
-    if req.name.trim().is_empty() {
-        return Err(AppError::bad_request("Cluster name is required"));
-    }
+    AppError::bad_request_if(req.name.trim().is_empty(), "Cluster name is required")?;
     let expected_revision = req.expected_revision;
 
     let snapshot = app_state
@@ -739,9 +710,7 @@ pub async fn update_cluster(
 ) -> Result<HttpResponse, AppError> {
     let name = path.into_inner();
     let req = payload.into_inner();
-    if req.name.trim().is_empty() {
-        return Err(AppError::bad_request("Cluster name is required"));
-    }
+    AppError::bad_request_if(req.name.trim().is_empty(), "Cluster name is required")?;
     let expected_revision = req.expected_revision;
 
     let snapshot = app_state
@@ -830,14 +799,12 @@ pub async fn node_status(
             "unknown"
         }
     };
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({
-            "ownership": ownership,
-            "id": node.id,
-            "enabled": node.enabled,
-            "state": node.state,
-        })))
+    Ok(crate::handlers::no_store_json(json!({
+        "ownership": ownership,
+        "id": node.id,
+        "enabled": node.enabled,
+        "state": node.state,
+    })))
 }
 
 /// Query params for `node_deploy`.

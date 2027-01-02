@@ -1,3 +1,6 @@
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{invalid_data, invalid_input};
+use bamboo_domain::ResultContext;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -42,10 +45,38 @@ static RECORD_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn new_record_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let seq = RECORD_SEQ.fetch_add(1, Ordering::Relaxed) & 0xfff;
     format!("rec_{nanos:x}{seq:03x}")
+}
+
+/// Start a partial update with the stored revision, or build a fresh record.
+/// Only the caller knows the authenticated author and authorized project.
+pub fn prepare_upsert(
+    existing: Option<LedgerRecordDocument>,
+    id: Option<&str>,
+    title: Option<&str>,
+    kind: Option<&str>,
+) -> Result<(LedgerRecord, Option<DateTime<Utc>>), String> {
+    use bamboo_domain::ledger::input::parse_kind;
+    let title = title.and_then(bamboo_domain::trim_nonempty);
+    if let Some(document) = existing {
+        let mut record = document.record;
+        if let Some(title) = title {
+            record.title = title.to_owned();
+        }
+        if let Some(kind) = kind {
+            record.kind = parse_kind(kind)?;
+        }
+        let revision = record.updated_at;
+        return Ok((record, Some(revision)));
+    }
+    let title = title.ok_or("creating a record requires a title")?;
+    let id = id
+        .and_then(bamboo_domain::trim_nonempty_owned)
+        .unwrap_or_else(new_record_id);
+    let kind = kind.map(parse_kind).transpose()?.unwrap_or_default();
+    Ok((LedgerRecord::new(id, kind, title), None))
 }
 
 /// Exact identity for extractor suggestions within one Ledger scope.
@@ -337,53 +368,20 @@ impl LedgerStore {
         self
     }
 
-    async fn reserve_change(&self) -> io::Result<Option<LedgerChangePermit>> {
-        match &self.change_reservation {
-            Some(reserve) => reserve().await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    fn notify_change(
-        permit: Option<LedgerChangePermit>,
-        scope: LedgerScope,
-        project_key: Option<&str>,
-        record: &LedgerRecord,
-        previous_status: Option<RecordStatus>,
-    ) {
-        let Some(send) = permit else {
-            return;
-        };
-        let kind = match previous_status {
-            None => LedgerRecordChangeKind::Created,
-            Some(previous)
-                if previous != RecordStatus::Cancelled
-                    && record.status == RecordStatus::Cancelled =>
-            {
-                LedgerRecordChangeKind::Cancelled
-            }
-            Some(_) => LedgerRecordChangeKind::Updated,
-        };
-        send(LedgerRecordChange {
-            record_id: record.id.clone(),
-            scope,
-            project_key: project_key
-                .filter(|_| scope == LedgerScope::Project)
-                .map(str::to_owned),
-            revision: record.updated_at,
-            kind,
-        });
-    }
-
     pub fn resolver(&self) -> &LedgerPathResolver {
         &self.resolver
     }
 
-    fn scope_lock(&self, scope: LedgerScope, project_key: Option<&str>) -> Arc<Mutex<()>> {
-        scope_locks()
+    async fn lock_scope(
+        &self,
+        scope: LedgerScope,
+        project_key: Option<&str>,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = scope_locks()
             .entry(self.resolver.scope_root(scope, project_key))
             .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .clone();
+        lock.lock_owned().await
     }
 
     /// Create or replace a record document. Preserves `created_at` (and the
@@ -395,8 +393,9 @@ impl LedgerStore {
         body: Option<String>,
     ) -> io::Result<LedgerRecordDocument> {
         let path = self.validated_record_path(&record)?;
-        let lock = self.scope_lock(record.scope, record.project_key.as_deref());
-        let _guard = lock.lock().await;
+        let _guard = self
+            .lock_scope(record.scope, record.project_key.as_deref())
+            .await;
         let existing = self.load_record_at(&path).await?;
         self.write_record_locked(record, body, path, existing).await
     }
@@ -410,8 +409,9 @@ impl LedgerStore {
         expected: Option<DateTime<Utc>>,
     ) -> io::Result<Option<LedgerRecordDocument>> {
         let path = self.validated_record_path(&record)?;
-        let lock = self.scope_lock(record.scope, record.project_key.as_deref());
-        let _guard = lock.lock().await;
+        let _guard = self
+            .lock_scope(record.scope, record.project_key.as_deref())
+            .await;
         let existing = self.load_record_at(&path).await?;
         if existing.as_ref().map(|doc| doc.record.updated_at) != expected {
             return Ok(None);
@@ -429,12 +429,13 @@ impl LedgerStore {
         bridge: &dyn super::LedgerScheduleBridge,
     ) -> Result<LedgerRecordDocument, String> {
         let record = &doc.record;
-        let lock = self.scope_lock(record.scope, record.project_key.as_deref());
-        let _guard = lock.lock().await;
+        let _guard = self
+            .lock_scope(record.scope, record.project_key.as_deref())
+            .await;
         let existing = self
             .get_record(record.scope, record.project_key.as_deref(), &record.id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or("ledger record missing")?;
         if existing.record != *record {
             return Err("ledger record changed during sync".into());
@@ -445,13 +446,13 @@ impl LedgerStore {
             bridge
                 .sync_record_schedules(record)
                 .await
-                .map_err(|e| format!("schedule sync failed: {e}"))?
+                .error_context("schedule sync failed")?
         } else {
             if !record.schedule_ids.is_empty() {
                 bridge
                     .release_schedules(&record.schedule_ids)
                     .await
-                    .map_err(|e| format!("schedule release failed: {e}"))?;
+                    .error_context("schedule release failed")?;
             }
             Vec::new()
         };
@@ -485,8 +486,7 @@ impl LedgerStore {
         let path = self.validated_record_path(&record)?;
         let scope = record.scope;
         let project_key = record.project_key.as_deref();
-        let lock = self.scope_lock(scope, project_key);
-        let _guard = lock.lock().await;
+        let _guard = self.lock_scope(scope, project_key).await;
         if self.load_record_at(&path).await?.is_some() {
             // The original write may have committed the record before a
             // refresh failed. Repair derived artifacts without rewriting it.
@@ -514,8 +514,7 @@ impl LedgerStore {
         validate_record_id(&record.id)?;
         validate_record_title(&record.title)?;
         if record.scope == LedgerScope::Project && record.project_key.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "project-scoped records require a project_key",
             ));
         }
@@ -531,57 +530,99 @@ impl LedgerStore {
         path: PathBuf,
         existing: Option<LedgerRecordDocument>,
     ) -> io::Result<LedgerRecordDocument> {
-        let scope = record.scope;
-        let project_key = record.project_key.as_deref();
-        let action = if existing.is_some() {
-            "update"
-        } else {
-            "create"
-        };
-        let body = match (body, &existing) {
-            (Some(body), _) => body,
-            (None, Some(existing)) => existing.body.clone(),
-            (None, None) => String::new(),
-        };
-        if let Some(existing) = &existing {
-            record.created_at = existing.record.created_at;
-        }
+        let previous = existing.as_ref().map(|old| {
+            record.created_at = old.record.created_at;
+            old.record.status
+        });
+        let body = body
+            .or_else(|| existing.map(|old| old.body))
+            .unwrap_or_default();
         record.updated_at = Utc::now();
+        let doc = LedgerRecordDocument { record, body, path };
+        let record = &doc.record;
+        let reason = record
+            .transitions
+            .last()
+            .and_then(|change| change.reason.as_deref());
+        self.persist_locked(
+            &doc,
+            record.scope,
+            record.project_key.as_deref(),
+            &record.id,
+            previous,
+            reason,
+        )
+        .await?;
+        Ok(doc)
+    }
 
-        let rendered = render_record_document(&record, &body)?;
-        let change_permit = self.reserve_change().await?;
-        atomic_write(&path, rendered.as_bytes()).await?;
+    async fn persist_locked(
+        &self,
+        doc: &LedgerRecordDocument,
+        scope: LedgerScope,
+        project_key: Option<&str>,
+        record_id: &str,
+        previous: Option<RecordStatus>,
+        reason: Option<&str>,
+    ) -> io::Result<()> {
+        let record = &doc.record;
+        let rendered = render_record_document(record, &doc.body)?;
+        let permit = match &self.change_reservation {
+            Some(reserve) => Some(reserve().await?),
+            None => None,
+        };
+        atomic_write(&doc.path, rendered.as_bytes()).await?;
         self.refresh_scope_artifacts(scope, project_key).await?;
-        if existing
-            .as_ref()
-            .is_some_and(|previous| previous.record.status != record.status)
-        {
-            let reason = record
-                .transitions
-                .last()
-                .and_then(|change| change.reason.as_deref())
-                .unwrap_or_default();
-            self.append_audit(
-                scope,
-                project_key,
-                &record.id,
-                &format!("transition:{}", record.status.as_str()),
-                reason,
-            )
-            .await?;
-        } else {
-            self.append_audit(scope, project_key, &record.id, action, &record.title)
-                .await?;
-        }
-        Self::notify_change(
-            change_permit,
-            scope,
-            project_key,
-            &record,
-            existing.as_ref().map(|document| document.record.status),
-        );
 
-        Ok(LedgerRecordDocument { record, body, path })
+        use LedgerRecordChangeKind::{Cancelled, Created, Updated};
+        let (action, summary, kind) = match previous {
+            None => ("create".into(), record.title.as_str(), Created),
+            Some(status) if status == record.status => {
+                ("update".into(), record.title.as_str(), Updated)
+            }
+            Some(_) => (
+                format!("transition:{}", record.status.as_str()),
+                reason.unwrap_or_default(),
+                if record.status == RecordStatus::Cancelled {
+                    Cancelled
+                } else {
+                    Updated
+                },
+            ),
+        };
+        self.append_audit(scope, project_key, record_id, action, summary)
+            .await?;
+        if let Some(send) = permit {
+            send(LedgerRecordChange {
+                record_id: record.id.clone(),
+                scope,
+                project_key: project_key
+                    .filter(|_| scope == LedgerScope::Project)
+                    .map(str::to_owned),
+                revision: record.updated_at,
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    /// Look up an id in the requested scope, or globally before trying
+    /// the caller's project. A missing project key never authorizes a read.
+    pub async fn locate_record(
+        &self,
+        id: &str,
+        scope: Option<LedgerScope>,
+        project_key: Option<&str>,
+    ) -> io::Result<Option<LedgerRecordDocument>> {
+        if scope != Some(LedgerScope::Project) {
+            if let Some(doc) = self.get_record(LedgerScope::Global, None, id).await? {
+                return Ok(Some(doc));
+            }
+        }
+        if scope != Some(LedgerScope::Global) && project_key.is_some() {
+            return self.get_record(LedgerScope::Project, project_key, id).await;
+        }
+        Ok(None)
     }
 
     pub async fn get_record(
@@ -607,8 +648,7 @@ impl LedgerStore {
         reason: Option<&str>,
     ) -> io::Result<Option<LedgerRecordDocument>> {
         let record_id = validate_record_id(record_id)?;
-        let lock = self.scope_lock(scope, project_key);
-        let _guard = lock.lock().await;
+        let _guard = self.lock_scope(scope, project_key).await;
 
         let path = self.resolver.record_path(scope, project_key, record_id);
         let Some(mut doc) = self.load_record_at(&path).await? else {
@@ -619,25 +659,15 @@ impl LedgerStore {
             return Ok(None);
         }
 
-        let rendered = render_record_document(&doc.record, &doc.body)?;
-        let change_permit = self.reserve_change().await?;
-        atomic_write(&path, rendered.as_bytes()).await?;
-        self.refresh_scope_artifacts(scope, project_key).await?;
-        self.append_audit(
+        self.persist_locked(
+            &doc,
             scope,
             project_key,
             record_id,
-            &format!("transition:{}", status.as_str()),
-            reason.unwrap_or(""),
+            Some(previous_status),
+            reason,
         )
         .await?;
-        Self::notify_change(
-            change_permit,
-            scope,
-            project_key,
-            &doc.record,
-            Some(previous_status),
-        );
         Ok(Some(doc))
     }
 
@@ -700,30 +730,20 @@ impl LedgerStore {
             .resolver
             .indexes_dir(scope, project_key)
             .join(BY_TIME_INDEX_FILE);
-        match fs::read_to_string(&path).await {
-            Ok(raw) => Ok(serde_json::from_str(&raw).ok()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(optional_io(fs::read_to_string(&path).await)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
     /// Project keys that have a ledger scope directory on disk — the iteration
     /// surface for background maintenance across every scope.
     pub async fn list_project_keys(&self) -> io::Result<Vec<String>> {
         let dir = self.resolver.projects_root();
-        let mut reader = match fs::read_dir(&dir).await {
-            Ok(reader) => reader,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut reader) = optional_io(fs::read_dir(&dir).await)? else {
+            return Ok(Vec::new());
         };
         let mut keys = Vec::new();
         while let Some(entry) = reader.next_entry().await? {
-            if entry
-                .file_type()
-                .await
-                .map(|ft| ft.is_dir())
-                .unwrap_or(false)
-            {
+            if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
                 if let Some(name) = entry.file_name().to_str() {
                     keys.push(name.to_string());
                 }
@@ -739,16 +759,13 @@ impl LedgerStore {
         scope: LedgerScope,
         project_key: Option<&str>,
     ) -> io::Result<()> {
-        let lock = self.scope_lock(scope, project_key);
-        let _guard = lock.lock().await;
+        let _guard = self.lock_scope(scope, project_key).await;
         self.refresh_scope_artifacts(scope, project_key).await
     }
 
     async fn load_record_at(&self, path: &PathBuf) -> io::Result<Option<LedgerRecordDocument>> {
-        let raw = match fs::read_to_string(path).await {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(raw) = optional_io(fs::read_to_string(path).await)? else {
+            return Ok(None);
         };
         let (record, body) = parse_record_document(&raw)?;
         Ok(Some(LedgerRecordDocument {
@@ -764,10 +781,8 @@ impl LedgerStore {
         project_key: Option<&str>,
     ) -> io::Result<Vec<LedgerRecordDocument>> {
         let dir = self.resolver.records_dir(scope, project_key);
-        let mut reader = match fs::read_dir(&dir).await {
-            Ok(reader) => reader,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut reader) = optional_io(fs::read_dir(&dir).await)? else {
+            return Ok(Vec::new());
         };
         let mut docs = Vec::new();
         while let Some(entry) = reader.next_entry().await? {
@@ -810,13 +825,11 @@ impl LedgerStore {
         atomic_write_batch(vec![
             (
                 indexes_dir.join(BY_TIME_INDEX_FILE),
-                serde_json::to_vec_pretty(&time_index)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+                serde_json::to_vec_pretty(&time_index).map_err(invalid_data)?,
             ),
             (
                 indexes_dir.join(BY_STATUS_INDEX_FILE),
-                serde_json::to_vec_pretty(&status_index)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+                serde_json::to_vec_pretty(&status_index).map_err(invalid_data)?,
             ),
             (
                 views_dir.join(AGENDA_VIEW_FILE),
@@ -835,12 +848,12 @@ impl LedgerStore {
         scope: LedgerScope,
         project_key: Option<&str>,
         record_id: &str,
-        action: &str,
+        action: String,
         summary: &str,
     ) -> io::Result<()> {
         let entry = LedgerAuditEntry {
             timestamp: Utc::now().to_rfc3339(),
-            action: action.to_string(),
+            action,
             scope,
             project_key: project_key.map(ToOwned::to_owned),
             record_id: record_id.to_string(),
@@ -853,8 +866,7 @@ impl LedgerStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let mut line = serde_json::to_string(&entry)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut line = serde_json::to_string(&entry).map_err(invalid_data)?;
         line.push('\n');
         use tokio::io::AsyncWriteExt;
         let mut file = fs::OpenOptions::new()
@@ -1086,6 +1098,44 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn record_lookup_honors_scope_and_prefers_global_for_ambiguous_ids() {
+        let dir = tempdir().unwrap();
+        let store = LedgerStore::new(dir.path());
+        let mut local = todo("rec_shared", "Local", None);
+        local.scope = LedgerScope::Project;
+        local.project_key = Some("p".into());
+        store.write_record(local, None).await.unwrap();
+        assert!(store
+            .locate_record("rec_shared", None, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .locate_record("rec_shared", Some(LedgerScope::Global), Some("p"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .locate_record("rec_shared", None, Some("p"))
+            .await
+            .unwrap()
+            .is_some());
+        store
+            .write_record(todo("rec_shared", "Global", None), None)
+            .await
+            .unwrap();
+        for (scope, key, expected) in [
+            (None, Some("p"), Some("Global")),
+            (Some(LedgerScope::Project), Some("p"), Some("Local")),
+            (Some(LedgerScope::Project), None, None),
+            (Some(LedgerScope::Project), Some("q"), None),
+        ] {
+            let doc = store.locate_record("rec_shared", scope, key).await.unwrap();
+            assert_eq!(doc.as_ref().map(|doc| doc.record.title.as_str()), expected);
+        }
     }
 
     #[tokio::test]

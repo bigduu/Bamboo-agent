@@ -52,7 +52,12 @@ pub(crate) struct SpawnAgentExecution {
     pub(crate) history_commit_barrier: bamboo_engine::execution::HistoryCommitBarrier,
     pub(crate) image_fallback: Option<ImageFallbackConfig>,
     pub(crate) gold_config: Option<GoldConfig>,
-    pub(crate) app_data_dir: Option<std::path::PathBuf>,
+    pub(crate) inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
+    pub(crate) native_binding: Option<crate::skill_runtime::NativeExecutionBinding>,
+    pub(crate) upstream_retry: bamboo_llm::retry::UpstreamRetry,
+    pub(crate) live_bootstrap_resume: bool,
+    pub(crate) image_fallback_from_config: bool,
+    pub(crate) reconsider_title_after_reply: bool,
     /// Optional per-run resource guardrail override from `execution.run_budget`
     /// in the Chat submission (issue #221). `None` uses the config-level default.
     pub(crate) run_budget: Option<bamboo_config::RunBudgetConfig>,
@@ -133,75 +138,7 @@ pub(crate) fn make_disabled_filter_resolver(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn spawn_agent_execution(args: SpawnAgentExecution) {
-    args.spawn_with_inputs(None);
-}
-
-impl SpawnAgentExecution {
-    /// Separate untrusted transport parameter; the existing argument layout and
-    /// ordinary spawner remain compatible and default to absence.
-    #[cfg(test)]
-    pub(crate) fn spawn_with_inputs(
-        self,
-        inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
-    ) {
-        spawn_agent_execution_with_inputs(
-            self,
-            inputs,
-            None,
-            Default::default(),
-            false,
-            false,
-            true,
-        );
-    }
-
-    pub(crate) fn spawn_with_native_inputs(
-        self,
-        inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
-        native_binding: Option<crate::skill_runtime::NativeExecutionBinding>,
-    ) {
-        spawn_agent_execution_with_inputs(
-            self,
-            inputs,
-            native_binding,
-            Default::default(),
-            false,
-            false,
-            true,
-        );
-    }
-
-    pub(crate) fn spawn_with_native_inputs_and_retry(
-        self,
-        inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
-        native_binding: Option<crate::skill_runtime::NativeExecutionBinding>,
-        upstream_retry: bamboo_llm::retry::UpstreamRetry,
-        live_bootstrap_resume: bool,
-        reconsider_title_after_reply: bool,
-    ) {
-        spawn_agent_execution_with_inputs(
-            self,
-            inputs,
-            native_binding,
-            upstream_retry,
-            live_bootstrap_resume,
-            true,
-            reconsider_title_after_reply,
-        );
-    }
-}
-
-fn spawn_agent_execution_with_inputs(
-    mut args: SpawnAgentExecution,
-    inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
-    native_binding: Option<crate::skill_runtime::NativeExecutionBinding>,
-    upstream_retry: bamboo_llm::retry::UpstreamRetry,
-    live_bootstrap_resume: bool,
-    image_fallback_from_config: bool,
-    reconsider_title_after_reply: bool,
-) {
+pub(crate) fn spawn_agent_execution(mut args: SpawnAgentExecution) {
     let session_model_ref = session_effective_model_ref(&args.session);
     let provider_override = match (session_model_ref.as_ref(), args.provider_override.take()) {
         (Some(_), Some(provider)) => Some(provider),
@@ -226,7 +163,7 @@ fn spawn_agent_execution_with_inputs(
             return;
         }
     }
-    let live_retry = (live_bootstrap_resume && !args.is_child_session)
+    let live_retry = (args.live_bootstrap_resume && !args.is_child_session)
         .then(|| {
             crate::app_state::live_retry::bind(
                 args.state.as_ref(),
@@ -235,13 +172,13 @@ fn spawn_agent_execution_with_inputs(
             )
         })
         .flatten();
-    let (agent, tools) = native_binding.unwrap_or_else(|| {
+    let (agent, tools) = args.native_binding.unwrap_or_else(|| {
         (
             args.state.agent.clone(),
             tools_for_execution(args.state.as_ref(), args.is_child_session),
         )
     });
-    let agent = if image_fallback_from_config {
+    let agent = if args.image_fallback_from_config {
         Arc::new(agent.with_config_derived_image_fallback())
     } else {
         agent
@@ -278,7 +215,7 @@ fn spawn_agent_execution_with_inputs(
     model_roster.provider_name = Some(args.provider_name);
 
     #[cfg(test)]
-    crate::handlers::agent::execute::tests::observe_inputs(&args.session_id, inputs.as_ref());
+    crate::handlers::agent::execute::tests::observe_inputs(&args.session_id, args.inputs.as_ref());
 
     let run_deadline = args
         .state
@@ -319,7 +256,7 @@ fn spawn_agent_execution_with_inputs(
             // finished background shell pushes its result into this loop (injected at
             // the next round boundary, issue #84 Phase 2b follow-up).
             bash_completion_sink: Some(args.state.child_completion_coordinator.clone()),
-            app_data_dir: args.app_data_dir,
+            app_data_dir: Some(args.state.app_data_dir.clone()),
             run_budget: args.run_budget,
             runners: args.state.agent_runners.clone(),
             sessions_cache: args.state.sessions.clone(),
@@ -329,9 +266,9 @@ fn spawn_agent_execution_with_inputs(
             // publish is gated on kind=Child inside `spawn_session_execution`.
             child_completion_handler: Some(args.state.child_completion_coordinator.clone()),
         },
-        inputs,
-        upstream_retry,
-        reconsider_title_after_reply.then(|| {
+        args.inputs,
+        args.upstream_retry,
+        args.reconsider_title_after_reply.then(|| {
             args.state.into_inner() as Arc<dyn bamboo_engine::app_context::AgentSessionContext>
         }),
     );

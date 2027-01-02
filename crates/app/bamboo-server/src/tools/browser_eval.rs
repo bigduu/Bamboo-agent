@@ -1,9 +1,11 @@
 //! Root-only page-realm JavaScript on the browser page shared with the workbench.
 
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use bamboo_tools::permission::tool_permissions::ISOLATED_BROWSER_EPOCH;
 use serde_json::{json, Value};
 
@@ -24,51 +26,43 @@ impl BrowserEvalTool {
 
 fn validated_args(args: &Value) -> Result<(&str, u64, &str), ToolError> {
     let code = args
-        .get("code")
-        .and_then(Value::as_str)
+        .str_field("code")
         .filter(|code| !code.trim().is_empty() && code.len() <= MAX_CODE_BYTES)
         .ok_or_else(|| {
             ToolError::invalid_arguments("browser_eval code must be nonempty and at most 8 KiB")
         })?;
     let epoch = args
-        .get("expected_epoch")
-        .and_then(Value::as_u64)
+        .u64_field("expected_epoch")
         .filter(|epoch| *epoch < ISOLATED_BROWSER_EPOCH)
         .ok_or_else(|| {
             ToolError::invalid_arguments("browser_eval requires a safe expected_epoch")
         })?;
     let expected_url = args
-        .get("expected_url")
-        .and_then(Value::as_str)
+        .str_field("expected_url")
         .filter(|url| !url.is_empty() && url.len() <= MAX_URL_BYTES)
         .ok_or_else(|| {
             ToolError::invalid_arguments("browser_eval requires a bounded expected_url")
         })?;
     if expected_url != "about:blank" {
-        let parsed = url::Url::parse(expected_url).map_err(|error| {
-            ToolError::InvalidArguments(format!("invalid browser_eval URL: {error}"))
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(ToolError::invalid_arguments(
-                "browser_eval requires an http(s) URL without credentials or about:blank",
-            ));
-        }
+        let parsed = url::Url::parse(expected_url)
+            .map_err_context("invalid browser_eval URL", ToolError::InvalidArguments)?;
+        ToolError::invalid_if(
+            !matches!(parsed.scheme(), "http" | "https")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some(),
+            "browser_eval requires an http(s) URL without credentials or about:blank",
+        )?;
     }
     Ok((code, epoch, expected_url))
 }
 
 #[async_trait]
 impl Tool for BrowserEvalTool {
-    fn name(&self) -> &str {
-        "browser_eval"
-    }
-
-    fn description(&self) -> &str {
-        "Execute a bounded JavaScript expression or IIFE in this chat's active workbench page. Isolated instances are unsupported. This page-realm capability can read or change the DOM and can send page data and requests to other websites. First use browser snapshot to get page_epoch and exact URL, then pass them as expected_epoch and expected_url. A navigation or tab switch invalidates the request. The code cannot access Bamboo's Node host, local files, Playwright page object, or CDP. Return only JSON-safe values."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "browser_eval",
+        "Execute a bounded JavaScript expression or IIFE in this chat's active workbench page. Isolated instances are unsupported. This page-realm capability can read or change the DOM and can send page data and requests to other websites. First use browser snapshot to get page_epoch and exact URL, then pass them as expected_epoch and expected_url. A navigation or tab switch invalidates the request. The code cannot access Bamboo's Node host, local files, Playwright page object, or CDP. Return only JSON-safe values.",
+        ToolClass::MUTATING_SERIAL,
+    );
 
     fn parameters_schema(&self) -> Value {
         json!({
@@ -83,16 +77,11 @@ impl Tool for BrowserEvalTool {
         })
     }
 
-    fn classify(&self, _args: &Value) -> ToolClass {
-        ToolClass::MUTATING_SERIAL
-    }
-
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        if args.get("session_id").is_some() || args.get("instance").is_some() {
-            return Err(ToolError::invalid_arguments(
-                "browser_eval is bound to the current chat workbench",
-            ));
-        }
+        ToolError::invalid_if(
+            args.get("session_id").is_some() || args.get("instance").is_some(),
+            "browser_eval is bound to the current chat workbench",
+        )?;
         let session_id = ctx
             .session_id()
             .ok_or_else(|| ToolError::execution("browser_eval requires a chat session"))?;
@@ -105,10 +94,7 @@ impl Tool for BrowserEvalTool {
             )
             .await
             .map_err(ToolError::execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            true,
-            result.to_string(),
-        )))
+        Ok(ToolOutcome::text(true, result.to_string()))
     }
 }
 

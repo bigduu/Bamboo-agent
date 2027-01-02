@@ -2,6 +2,7 @@
 //! They own wait/control fields, never transcript or Actor execution authority.
 
 use super::*;
+use bamboo_domain::io_error::{not_found, permission_denied, unsupported, would_block};
 pub(crate) use bamboo_domain::is_terminal_child_status as terminal;
 use bamboo_domain::{
     AgentRuntimeState, ChildWaitPolicy, RootActorRuntimePublisher, WaitingForChildrenState,
@@ -11,19 +12,14 @@ pub(crate) fn runtime(session: &Session) -> AgentRuntimeState {
     session
         .agent_runtime_state
         .clone()
-        .or_else(|| {
-            session
-                .metadata
-                .get("agent.runtime.state")
-                .and_then(|raw| serde_json::from_str(raw).ok())
-        })
+        .or_else(|| session.metadata_json("agent.runtime.state"))
         .unwrap_or_else(|| AgentRuntimeState::new(format!("{}-child-wait", session.id)))
 }
 
 pub(crate) fn write_runtime(session: &mut Session, state: AgentRuntimeState) -> io::Result<()> {
-    session.metadata.insert(
-        "agent.runtime.state".into(),
-        serde_json::to_string(&state).map_err(|error| other_io_error(error.to_string()))?,
+    session.set_raw_metadata(
+        "agent.runtime.state",
+        serde_json::to_string(&state).map_err(|error| Error::other(error.to_string()))?,
     );
     session.agent_runtime_state = Some(state);
     Ok(())
@@ -31,13 +27,9 @@ pub(crate) fn write_runtime(session: &mut Session, state: AgentRuntimeState) -> 
 
 pub(crate) fn validate_incarnation(expected: &Session, latest: &Session) -> io::Result<()> {
     reject_conversation_generation_change(expected, latest)?;
-    if expected.id != latest.id
-        || expected.created_at != latest.created_at
+    if !expected.same_birth_and_position(latest)
         || expected.kind != latest.kind
-        || expected.parent_session_id != latest.parent_session_id
-        || expected.root_session_id != latest.root_session_id
         || expected.authority_identity != latest.authority_identity
-        || expected.spawn_depth != latest.spawn_depth
         || expected.project_id_meta() != latest.project_id_meta()
     {
         return Err(bamboo_domain::SessionAuthorityConflict::would_block(
@@ -58,10 +50,7 @@ pub(crate) fn validate_delivery_child(
     }) {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "Child Inbox wait target changed",
-    ))
+    Err(would_block("Child Inbox wait target changed"))
 }
 
 pub(crate) fn is_observation(expected: &Session, updated: &Session) -> bool {
@@ -100,10 +89,7 @@ pub(crate) fn register_pending(
     wait.child_session_ids.dedup();
     state.waiting_for_children = Some(wait);
     write_runtime(latest, state)?;
-    latest.metadata.insert(
-        "runtime.suspend_reason".into(),
-        "waiting_for_children".into(),
-    );
+    latest.set_raw_metadata("runtime.suspend_reason", "waiting_for_children");
     latest.updated_at = Utc::now();
     Ok(())
 }
@@ -130,14 +116,7 @@ pub(crate) fn apply_transition(
     write_runtime(latest, state)?;
     for key in ["runtime.suspend_reason", "guardian.state"] {
         if updated.metadata.get(key) != expected.metadata.get(key) {
-            match updated.metadata.get(key) {
-                Some(value) => {
-                    latest.metadata.insert(key.into(), value.clone());
-                }
-                None => {
-                    latest.metadata.remove(key);
-                }
-            }
+            latest.copy_raw_metadata_from(updated, key);
         }
     }
     latest.updated_at = Utc::now();
@@ -366,12 +345,7 @@ impl SessionStoreV2 {
 
     async fn child_wait_guards(&self, id: &str) -> io::Result<Arc<DefaultWriterGuards>> {
         validate_session_id(id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self
-            .acquire_session_write_lock(id, SaveKind::Runtime)
-            .await?;
-        Ok(DefaultWriterGuards::shared(lifecycle, task, session))
+        self.lock_default_writer(id, SaveKind::Runtime).await
     }
 
     /// Read the canonical owned child path without an instance index. Check
@@ -431,12 +405,8 @@ impl SessionStoreV2 {
             return Ok(side);
         };
         if let Some(side) = side.as_ref() {
-            if main.id != side.id
-                || main.created_at != side.created_at
-                || main.parent_session_id != side.parent_session_id
-                || main.root_session_id != side.root_session_id
+            if !main.same_birth_and_position(side)
                 || main.kind != side.kind
-                || main.spawn_depth != side.spawn_depth
                 || !super::resident_idle_assignment::views_match(&main, side)
             {
                 return Err(bamboo_domain::SessionAuthorityConflict::would_block(
@@ -473,8 +443,7 @@ impl SessionStoreV2 {
         }
         if let (Some(state), Some(child)) = (&parent.supervisor_management, child.as_ref()) {
             if state.classifies_observer(parent, child) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                return Err(permission_denied(
                     "an Observer cannot become a foreground child wait",
                 ));
             }
@@ -533,9 +502,7 @@ impl SessionStoreV2 {
         let mut latest = self
             .load_runtime_control_plane_unchecked(&expected.id)
             .await?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "child wait parent disappeared")
-            })?;
+            .ok_or_else(|| not_found("child wait parent disappeared"))?;
         validate_incarnation(expected, &latest)?;
         let mut pending = Vec::new();
         let mut satisfied = false;
@@ -604,12 +571,7 @@ impl SessionStoreV2 {
         let inbox = inbox
             .as_any()
             .and_then(|any| any.downcast_ref::<FileSessionInbox>())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Root child wait expiry requires the concrete Inbox",
-                )
-            })?;
+            .ok_or_else(|| unsupported("Root child wait expiry requires the concrete Inbox"))?;
         let started = Instant::now();
         let mut guards = self.child_wait_guards(&expected.id).await?;
         let Some(mut latest) = self.load_session_unlocked(&expected.id).await? else {
@@ -619,8 +581,7 @@ impl SessionStoreV2 {
         let expiry = &committed.expiry;
         let receipt = committed.receipt();
         let mut state = runtime(&latest);
-        if latest.kind != SessionKind::Root
-            || !latest.authority_identity.is_ordinary()
+        if !latest.has_ordinary_root_authority()
             || latest.metadata.contains_key("ticket.runtime.dispatch.v1")
             || latest.has_pending_question()
             || latest
@@ -675,8 +636,8 @@ impl SessionStoreV2 {
         state.suspension = None;
         write_runtime(&mut latest, state)?;
         latest.metadata.remove("runtime.suspend_reason");
-        latest.metadata.insert(
-            bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY.into(),
+        latest.set_raw_metadata(
+            bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY,
             serde_json::to_string(committed)?,
         );
         latest.updated_at = now;
@@ -702,7 +663,7 @@ impl SessionStoreV2 {
         } else {
             self.load_session_unlocked(&expected.id).await?
         }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "child wait parent disappeared"))?;
+        .ok_or_else(|| not_found("child wait parent disappeared"))?;
         validate_incarnation(expected, &latest)?;
         validate_incarnation(expected, updated)?;
         let state = runtime(&latest);

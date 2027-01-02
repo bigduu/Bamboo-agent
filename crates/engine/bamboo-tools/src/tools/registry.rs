@@ -1,5 +1,6 @@
 //! Tool registry with guide support for enhanced prompting.
 
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use bamboo_agent_core::{RegistryError, SharedTool, Tool, ToolSchema};
@@ -105,7 +106,7 @@ impl ToolRegistry {
         json_spec: &str,
     ) -> Result<(), RegistryError> {
         let spec = ToolGuideSpec::from_json_str(json_spec)
-            .map_err(|e| RegistryError::InvalidTool(format!("invalid guide JSON: {}", e)))?;
+            .map_err_context("invalid guide JSON", RegistryError::InvalidTool)?;
         self.register_guide(tool_name, spec)
     }
 
@@ -116,7 +117,7 @@ impl ToolRegistry {
         yaml_spec: &str,
     ) -> Result<(), RegistryError> {
         let spec = ToolGuideSpec::from_yaml_str(yaml_spec)
-            .map_err(|e| RegistryError::InvalidTool(format!("invalid guide YAML: {}", e)))?;
+            .map_err_context("invalid guide YAML", RegistryError::InvalidTool)?;
         self.register_guide(tool_name, spec)
     }
 

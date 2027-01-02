@@ -126,8 +126,7 @@ pub async fn on_disk_skill_dirs(plugin_dir: &Path) -> Vec<String> {
         let is_dir = entry
             .file_type()
             .await
-            .map(|file_type| file_type.is_dir())
-            .unwrap_or(false);
+            .is_ok_and(|file_type| file_type.is_dir());
         if !is_dir {
             continue;
         }
@@ -170,9 +169,10 @@ pub async fn preflight_install(
         if !supported {
             return Err(PluginError::UnsupportedPlatform {
                 plugin_id: manifest.id.clone(),
-                platform: current_platform
-                    .map(|platform| platform.as_str().to_string())
-                    .unwrap_or_else(|| std::env::consts::OS.to_string()),
+                platform: current_platform.map_or_else(
+                    || std::env::consts::OS.to_string(),
+                    |platform| platform.as_str().to_string(),
+                ),
             });
         }
     }

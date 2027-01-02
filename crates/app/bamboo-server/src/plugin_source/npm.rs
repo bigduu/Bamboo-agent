@@ -12,6 +12,7 @@
 //! cannot be confirmed the returned error says so, so an operator knows the
 //! tree needs manual attention.
 
+use bamboo_domain::{io_error::optional_io, JsonFields};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,7 +25,7 @@ use bamboo_plugin::{
 use tokio::process::Command;
 
 use crate::plugin_installer::ServerPluginInstaller;
-use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
+use crate::tool_event_policy::EventSinkGrantRequest;
 
 use super::{stopped_upgrade_failure, HOST_VERSION};
 
@@ -97,19 +98,13 @@ async fn read_installed_package(
             "`{package}` package.json is not valid JSON: {error}"
         ))
     })?;
-    let name = package_json
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let name = package_json.str_field("name").unwrap_or_default();
     if name != package {
         return Err(PluginError::Npm(format!(
             "installed package name '{name}' does not match requested '{package}'"
         )));
     }
-    let installed_version = package_json
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let installed_version = package_json.str_field("version").unwrap_or_default();
     if installed_version != version {
         return Err(PluginError::Npm(format!(
             "installed package version '{installed_version}' does not match requested '{version}'"
@@ -321,35 +316,26 @@ async fn run_npm_install(
 async fn restore_npm_project(
     plugins_root: &Path,
     plugin_dir: &Path,
-    project_path: &Path,
-    lock_path: &Path,
-    prior_project: &Option<Vec<u8>>,
-    prior_lock: &Option<Vec<u8>>,
+    prior_project: Option<&[u8]>,
+    prior_lock: Option<&[u8]>,
     npm_program: &str,
 ) -> bool {
     let mut restored = true;
-    match prior_project {
-        Some(bytes) => restored &= tokio::fs::write(project_path, bytes).await.is_ok(),
-        None => {
-            if let Err(error) = tokio::fs::remove_file(project_path).await {
-                restored &= error.kind() == std::io::ErrorKind::NotFound;
-            }
-        }
+    // Attempt every restore even if an earlier step failed.
+    for (file, prior) in [
+        ("package.json", prior_project),
+        ("package-lock.json", prior_lock),
+    ] {
+        let path = plugins_root.join(file);
+        restored &= match prior {
+            Some(bytes) => tokio::fs::write(path, bytes).await.is_ok(),
+            None => optional_io(tokio::fs::remove_file(path).await).is_ok(),
+        };
     }
-    match prior_lock {
-        Some(bytes) => restored &= tokio::fs::write(lock_path, bytes).await.is_ok(),
-        None => {
-            if let Err(error) = tokio::fs::remove_file(lock_path).await {
-                restored &= error.kind() == std::io::ErrorKind::NotFound;
-            }
-            // No prior lockfile means no prior dependency tree to reconcile:
-            // drop the package directory this install added.
-            if let Err(error) = tokio::fs::remove_dir_all(plugin_dir).await {
-                restored &= error.kind() == std::io::ErrorKind::NotFound;
-            }
-        }
-    }
-    if prior_lock.is_some() {
+    if prior_lock.is_none() {
+        // Without a previous lock there is no dependency tree to reconcile.
+        restored &= optional_io(tokio::fs::remove_dir_all(plugin_dir).await).is_ok();
+    } else {
         let ci = Command::new(npm_program)
             .arg("ci")
             .arg("--prefix")
@@ -417,161 +403,78 @@ pub(super) async fn install_server_npm_plugin(
         tokio::fs::write(&project_path, NPM_PROJECT_TEMPLATE).await?;
     }
 
-    if let Err(error) = run_npm_install(plugins_root, package, version, npm_program).await {
-        let restored = restore_npm_project(
-            plugins_root,
-            &package_dir(plugins_root, package),
-            &project_path,
-            &lock_path,
-            &prior_project,
-            &prior_lock,
-            npm_program,
-        )
-        .await;
-        return Err(with_rollback_note(error, restored, plugins_root));
-    }
-
     let plugin_dir = package_dir(plugins_root, package);
-    let outcome = finish_npm_install(
-        installer,
-        package,
-        version,
+    let mut stopped_services = Vec::new();
+    let outcome = async {
+        run_npm_install(plugins_root, package, version, npm_program).await?;
+        let manifest = read_installed_package(&plugin_dir, package, version).await?;
+
+        let previous = installer
+            .preflight_prepared_candidate(
+                &manifest,
+                &plugin_dir,
+                disposition,
+                expected_plugin_id,
+                &guard,
+            )
+            .await?;
+        let event_sink_grants = super::validate_install_grants(
+            &manifest,
+            previous.as_ref(),
+            requested_grants,
+            disposition,
+            &plugin_dir,
+        )?;
+        if disposition == InstallDisposition::Upgrade {
+            stopped_services = installer.stop_services_for_upgrade(&manifest.id).await;
+        }
+
+        let source = PluginSource::Npm {
+            package: package.to_string(),
+            version: version.to_string(),
+            bundle: None,
+        };
+        installer
+            .install_with_operation(
+                &manifest,
+                &plugin_dir,
+                source,
+                disposition,
+                chrono::Utc::now(),
+                Some(&event_sink_grants),
+                &guard,
+                crate::plugin_installer::InstallFault::None,
+            )
+            .await
+    }
+    .await;
+    let error = match outcome {
+        Ok(entry) => return Ok(entry),
+        Err(error) => error,
+    };
+    let restored = restore_npm_project(
+        plugins_root,
         &plugin_dir,
-        disposition,
-        expected_plugin_id,
-        requested_grants,
-        &guard,
+        prior_project.as_deref(),
+        prior_lock.as_deref(),
+        npm_program,
     )
     .await;
-    match outcome {
-        Ok(entry) => Ok(entry),
-        Err((error, stopped_services)) => {
-            let restored = restore_npm_project(
-                plugins_root,
-                &plugin_dir,
-                &project_path,
-                &lock_path,
-                &prior_project,
-                &prior_lock,
-                npm_program,
-            )
-            .await;
-            Err(stopped_upgrade_failure(
-                with_rollback_note(error, restored, plugins_root),
-                &stopped_services,
-            ))
-        }
-    }
-}
-
-/// Everything after `npm install` succeeded: validate the package, preflight,
-/// and run the shared installer transaction. Errors carry the services that
-/// were stopped for an upgrade so the caller can report them as stopped.
-#[allow(clippy::too_many_arguments)]
-async fn finish_npm_install(
-    installer: &ServerPluginInstaller,
-    package: &str,
-    version: &str,
-    plugin_dir: &Path,
-    disposition: InstallDisposition,
-    expected_plugin_id: Option<&str>,
-    requested_grants: Option<&[EventSinkGrantRequest]>,
-    guard: &crate::plugin_installer::PluginOperationGuard,
-) -> Result<InstalledPlugin, (PluginError, Vec<String>)> {
-    let manifest = read_installed_package(plugin_dir, package, version)
-        .await
-        .map_err(|error| (error, Vec::new()))?;
-
-    if let Some(expected_plugin_id) = expected_plugin_id {
-        if manifest.id != expected_plugin_id {
-            return Err((
-                PluginError::InvalidManifest(format!(
-                    "path id '{expected_plugin_id}' does not match the source's manifest id '{}'",
-                    manifest.id
-                )),
-                Vec::new(),
-            ));
-        }
-    }
-
-    let previous = match installer
-        .preflight_prepared_candidate(&manifest, plugin_dir, disposition, guard)
-        .await
-    {
-        Ok(previous) => previous,
-        Err(error) => return Err((error, Vec::new())),
-    };
-    let event_sink_grants = match resolve_event_sink_grants(
-        &manifest,
-        previous.as_ref().map(|entry| &entry.registered),
-        requested_grants,
-    ) {
-        Ok(grants) => grants,
-        Err(error) => return Err((error, Vec::new())),
-    };
-    let plugin_id = manifest.id.clone();
-    if disposition == InstallDisposition::Upgrade {
-        let Some(previous) = previous.as_ref() else {
-            return Err((
-                PluginError::Registration(format!(
-                    "upgrade for '{plugin_id}' has no unique previous provenance row"
-                )),
-                Vec::new(),
-            ));
-        };
-        if previous.plugin_dir != plugin_dir {
-            let fixed = plugin_dir.display().to_string();
-            let recorded = previous.plugin_dir.display().to_string();
-            return Err((
-                PluginError::Registration(format!(
-                    "upgrade for '{plugin_id}' requires previous provenance at fixed bundle path '{fixed}', but installed.json records '{recorded}'"
-                )),
-                Vec::new(),
-            ));
-        }
-    }
-
-    let stopped_services = if disposition == InstallDisposition::Upgrade {
-        installer.stop_services_for_upgrade(&plugin_id).await
-    } else {
-        Vec::new()
-    };
-
-    let source = PluginSource::Npm {
-        package: package.to_string(),
-        version: version.to_string(),
-        bundle: None,
-    };
-    match installer
-        .install_with_operation_and_event_sink_grants(
-            &manifest,
-            plugin_dir,
-            source,
-            disposition,
-            chrono::Utc::now(),
-            &event_sink_grants,
-            guard,
-        )
-        .await
-    {
-        Ok(entry) => Ok(entry),
-        Err(error) => Err((error, stopped_services)),
-    }
+    Err(stopped_upgrade_failure(
+        with_rollback_note(error, restored, plugins_root),
+        &stopped_services,
+    ))
 }
 
 /// Parse `npm:<package>@<version>` CLI specs into `(package, version)`.
 pub fn parse_npm_spec(spec: &str) -> Result<(String, String), String> {
     let body = spec.strip_prefix("npm:").unwrap_or(spec);
-    let Some((package, version)) = body.rsplit_once('@') else {
-        return Err(format!(
-            "npm source '{spec}' needs an exact version: use npm:<package>@<version>"
-        ));
-    };
-    if package.is_empty() || version.is_empty() {
-        return Err(format!(
-            "npm source '{spec}' needs an exact version: use npm:<package>@<version>"
-        ));
-    }
+    let (package, version) = body
+        .rsplit_once('@')
+        .filter(|(name, version)| !name.is_empty() && !version.is_empty())
+        .ok_or_else(|| {
+            format!("npm source '{spec}' needs an exact version: use npm:<package>@<version>")
+        })?;
     validate_package_name(package).map_err(|error| error.to_string())?;
     if !is_plausible_semver(version) {
         return Err(format!(

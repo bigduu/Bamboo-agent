@@ -1,3 +1,4 @@
+use crate::JsonFields;
 use serde_json::Value;
 
 /// Resolve a workflow value pointer against its schema. Numeric segments
@@ -130,12 +131,12 @@ fn validate_at(schema: &Value, value: &Value, path: &str) -> Result<(), String> 
             return Err(format!("{path}: value does not match schema type"));
         }
     }
-    if let Some(values) = object.get("enum").and_then(Value::as_array) {
+    if let Some(values) = object.array_field("enum") {
         if !values.contains(value) {
             return Err(format!("{path}: value is not in enum"));
         }
     }
-    if let Some(required) = object.get("required").and_then(Value::as_array) {
+    if let Some(required) = object.array_field("required") {
         let value_object = value
             .as_object()
             .ok_or_else(|| format!("{path}: required applies to an object"))?;
@@ -146,7 +147,7 @@ fn validate_at(schema: &Value, value: &Value, path: &str) -> Result<(), String> 
         }
     }
     if let Some(value_object) = value.as_object() {
-        let properties = object.get("properties").and_then(Value::as_object);
+        let properties = object.object_field("properties");
         for (key, child) in value_object {
             if let Some(child_schema) = properties.and_then(|schemas| schemas.get(key)) {
                 validate_at(child_schema, child, &format!("{path}/{key}"))?;

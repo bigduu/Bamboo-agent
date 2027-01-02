@@ -352,8 +352,8 @@ impl TeamCheck {
     }
 }
 
-/// Only replace a model turn that would copy a single, user-authorized
-/// intent. Rejoin the ordinary checkpoint, hooks, permission, execution
+/// Only replace a model turn that would copy an authorized intent or
+/// graph wave. Rejoin the ordinary checkpoint, hooks, permission, execution
 /// and receipt pipeline without opening a model span.
 pub(super) async fn host_tool(
     session: &Session,
@@ -365,18 +365,8 @@ pub(super) async fn host_tool(
 ) -> Option<super::super::round_lifecycle::RoundLlmExecutionOutput> {
     use super::super::round_lifecycle as round;
     use bamboo_agent_core::Tool;
-    let [schema] = schemas else {
-        return None;
-    };
-    let name = schema.function.name.as_str();
-    if !config.compact_read_context
-        || config.run_budget.max_total_tokens.is_some()
-        || !matches!(name, "Read" | "SubAgent")
-        || !session.allows_model_tool_execution(name)
+    if config.run_budget.max_total_tokens.is_some()
         || round::required_tool_for_session(session).is_some()
-        || !executor
-            .exact_tool_owner(name)?
-            .local_tool_is_native_builtin(name)
         || bamboo_tools::tools::exec_command::ExecCommandScope::current()
             .is_some_and(|scope| !scope.owns_live_root(&session.root_session_id))
     {
@@ -388,36 +378,59 @@ pub(super) async fn host_tool(
     }
     let selected = round::select_request_tool_schemas(session, schemas, &selection, mode).ok()?;
     let wire = round::request_tool_schemas_for_loading_mode(session, &selected, mode, true);
-    if !matches!(&*wire, [s] if s.function.name == name) {
-        return None;
-    }
-    let (call, origin) = if name == "Read" {
-        let builtin = bamboo_tools::tools::read::ReadTool::new().to_schema();
-        if session.kind != bamboo_domain::SessionKind::Child
-            || session.parent_session_id.as_deref()? != session.root_session_id
-            || schema.schema_type != builtin.schema_type
-            || schema.function.description != builtin.function.description
-            || schema.function.parameters != builtin.function.parameters
+    let (calls, origin, content) = if config.compact_read_context {
+        let [schema] = schemas else {
+            return None;
+        };
+        let name = schema.function.name.as_str();
+        if !matches!(name, "Read" | "SubAgent")
+            || !session.allows_model_tool_execution(name)
+            || !executor
+                .exact_tool_owner(name)?
+                .local_tool_is_native_builtin(name)
+            || !matches!(&*wire, [s] if s.function.name == name)
         {
             return None;
         }
-        let parent = config
-            .storage
-            .as_ref()?
-            .load_session(&session.root_session_id)
-            .await
-            .ok()??;
-        (
-            delivery::first_read(&parent, session).await?,
-            "host_first_read",
-        )
+        let (call, origin) = if name == "Read" {
+            let builtin = bamboo_tools::tools::read::ReadTool::new().to_schema();
+            if session.kind != bamboo_domain::SessionKind::Child
+                || session.parent_session_id.as_deref()? != session.root_session_id
+                || schema.schema_type != builtin.schema_type
+                || schema.function.description != builtin.function.description
+                || schema.function.parameters != builtin.function.parameters
+            {
+                return None;
+            }
+            let parent = config
+                .storage
+                .as_ref()?
+                .load_session(&session.root_session_id)
+                .await
+                .ok()??;
+            (
+                delivery::first_read(&parent, session).await?,
+                "host_first_read",
+            )
+        } else {
+            let call =
+                crate::session_app::child_session::team_review::host_update(session, schema)?;
+            (call, "host_review_update")
+        };
+        (vec![call], origin, String::new())
     } else {
-        let call = crate::session_app::child_session::team_review::host_update(session, schema)?;
-        (call, "host_review_update")
+        use super::super::goal_dispatch;
+        match goal_dispatch::next(session, config, executor, &wire).await? {
+            goal_dispatch::Next::Tools(calls) => (calls, goal_dispatch::ORIGIN, String::new()),
+            goal_dispatch::Next::Verified(report) => {
+                (Vec::new(), goal_dispatch::VERIFICATION_ORIGIN, report)
+            }
+        }
     };
     Some(round::RoundLlmExecutionOutput {
         stream_output: crate::runtime::stream::handler::StreamHandlingOutput {
-            tool_calls: vec![call],
+            tool_calls: calls,
+            content,
             ..Default::default()
         },
         tool_dispatch: round::RoundToolDispatch {
@@ -510,7 +523,7 @@ async fn reissue(
         .load_session(&session.id)
         .await
         .ok()??;
-    if saved.id != session.id || saved.created_at != session.created_at {
+    if !saved.same_birth(session) {
         return None;
     }
     let messages = check.replay(&saved, draft)?;

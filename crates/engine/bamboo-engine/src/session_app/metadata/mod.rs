@@ -39,7 +39,7 @@
 
 use bamboo_agent_core::{AgentEvent, Session, SessionKind, TitleSource};
 use bamboo_domain::{
-    normalize_session_category, InvalidSessionCategory, SessionPresentationMutation,
+    normalize_session_category, InvalidSessionCategory, ResultContext, SessionPresentationMutation,
     SESSION_CATEGORY_METADATA_KEY,
 };
 use bamboo_storage::v2::SIDE_CHAT_CLEAR_EPOCH_KEY;
@@ -109,7 +109,7 @@ async fn validate_presentation_metadata(
         .storage()
         .validate_presentation_metadata_observations(session)
         .await
-        .map_err(|e| MetadataError::Storage(format!("validate presentation metadata: {e}")))
+        .map_err_context("validate presentation metadata", MetadataError::Storage)
 }
 
 /// The caller holds the session lock and has checked this change against the
@@ -133,7 +133,7 @@ async fn commit_presentation_metadata<T>(
         .storage()
         .save_presentation_metadata_committed(&session, mutation)
         .await
-        .map_err(|e| MetadataError::Storage(format!("save presentation metadata: {e}")))?;
+        .map_err_context("save presentation metadata", MetadataError::Storage)?;
     validate_presentation_metadata(state, &committed).await?;
     drop(session);
 
@@ -367,9 +367,7 @@ impl SessionMetadataService {
         }
 
         if let Some(category) = category {
-            session
-                .metadata
-                .insert(SESSION_CATEGORY_METADATA_KEY.into(), category.into());
+            session.set_raw_metadata(SESSION_CATEGORY_METADATA_KEY, category);
         } else {
             session.metadata.remove(SESSION_CATEGORY_METADATA_KEY);
         }
@@ -419,16 +417,13 @@ impl SessionMetadataService {
         let current = session
             .metadata
             .get(GOLD_CONFIG_METADATA_KEY)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+            .and_then(|value| bamboo_domain::trim_nonempty_owned(value));
         if current == normalized {
             return Ok(None);
         }
 
         if let Some(value) = normalized.as_ref() {
-            session
-                .metadata
-                .insert(GOLD_CONFIG_METADATA_KEY.to_string(), value.clone());
+            session.set_raw_metadata(GOLD_CONFIG_METADATA_KEY, value.clone());
         } else {
             session.metadata.remove(GOLD_CONFIG_METADATA_KEY);
         }
@@ -440,7 +435,7 @@ impl SessionMetadataService {
             .storage()
             .save_session(&session)
             .await
-            .map_err(|e| MetadataError::Storage(format!("save_session: {e}")))?;
+            .map_err_context("save_session", MetadataError::Storage)?;
         state.sessions().insert(
             session_id.to_owned(),
             std::sync::Arc::new(crate::SessionSnapshot::new(session)),
@@ -461,6 +456,6 @@ async fn load_latest(
         .storage()
         .load_session(session_id)
         .await
-        .map_err(|e| MetadataError::Storage(format!("load_session: {e}")))?
+        .map_err_context("load_session", MetadataError::Storage)?
         .ok_or_else(|| MetadataError::NotFound(session_id.to_string()))
 }

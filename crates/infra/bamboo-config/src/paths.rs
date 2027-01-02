@@ -1,7 +1,13 @@
+use bamboo_domain::ResultContext;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-static BAMBOO_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+struct BambooPaths {
+    data: PathBuf,
+    settings: Option<PathBuf>,
+}
+
+static BAMBOO_DATA_DIR: OnceLock<BambooPaths> = OnceLock::new();
 
 /// Convert a filesystem path to a user-facing string.
 ///
@@ -49,7 +55,29 @@ pub fn resolve_bamboo_dir() -> PathBuf {
 /// read a consistent data dir even if the environment changes later.
 pub fn init_bamboo_dir(dir: PathBuf) {
     // First call wins; subsequent calls are ignored to keep the value stable.
-    let _ = BAMBOO_DATA_DIR.set(dir);
+    let _ = BAMBOO_DATA_DIR.set(BambooPaths {
+        data: dir,
+        settings: None,
+    });
+}
+
+/// Bind both roots together before an isolated process starts its first Host.
+/// Refuse an existing binding so no session helpers use a previous Host's data.
+pub fn init_isolated_dirs(data: PathBuf, settings: PathBuf) -> std::io::Result<()> {
+    BAMBOO_DATA_DIR
+        .set(BambooPaths {
+            data,
+            settings: Some(settings),
+        })
+        .map_err(|_| std::io::Error::other("Bamboo paths already bound"))
+}
+
+/// Settings and their credential key stay in the original configured home.
+pub fn settings_dir() -> PathBuf {
+    BAMBOO_DATA_DIR
+        .get()
+        .and_then(|paths| paths.settings.clone())
+        .unwrap_or_else(bamboo_dir)
 }
 
 /// Get Bamboo data directory (stabilized for the lifetime of the process).
@@ -58,7 +86,7 @@ pub fn bamboo_dir() -> PathBuf {
     // Otherwise, fall back to resolving from the current environment/home.
     BAMBOO_DATA_DIR
         .get()
-        .cloned()
+        .map(|paths| paths.data.clone())
         .unwrap_or_else(resolve_bamboo_dir)
 }
 
@@ -89,7 +117,7 @@ pub fn config_json_path() -> PathBuf {
 
 /// Get keyword_masking.json path
 pub fn keyword_masking_json_path() -> PathBuf {
-    bamboo_dir().join("keyword_masking.json")
+    settings_dir().join("keyword_masking.json")
 }
 
 /// Get workflows directory
@@ -193,12 +221,12 @@ pub fn is_safe_workflow_name(name: &str) -> bool {
 
 /// Get anthropic-model-mapping.json path
 pub fn anthropic_model_mapping_path() -> PathBuf {
-    bamboo_dir().join("anthropic-model-mapping.json")
+    settings_dir().join("anthropic-model-mapping.json")
 }
 
 /// Get gemini-model-mapping.json path
 pub fn gemini_model_mapping_path() -> PathBuf {
-    bamboo_dir().join("gemini-model-mapping.json")
+    settings_dir().join("gemini-model-mapping.json")
 }
 
 /// Ensure bamboo directory exists
@@ -291,24 +319,23 @@ pub fn load_config_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
     if !path.exists() {
         return Err(format!("Config file not found: {}", path.display()));
     }
-    let content =
-        std::fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
-    serde_json::from_str(&content).map_err(|e| format!("Failed to parse config: {e}"))
+    let content = std::fs::read_to_string(path).error_context("Failed to read config")?;
+    serde_json::from_str(&content).error_context("Failed to parse config")
 }
 
 /// Save JSON config file
 pub fn save_config_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {e}"))?;
+        std::fs::create_dir_all(parent).error_context("Failed to create directory")?;
     }
-    let content = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    std::fs::write(path, content).map_err(|e| format!("Failed to write config: {e}"))
+    let content =
+        serde_json::to_string_pretty(value).error_context("Failed to serialize config")?;
+    std::fs::write(path, content).error_context("Failed to write config")
 }
 
 /// Get the user-level settings file path: `~/.bamboo/settings.json`
 pub fn user_settings_path() -> PathBuf {
-    bamboo_dir().join("settings.json")
+    settings_dir().join("settings.json")
 }
 
 /// Ensure project runtime directories exist and incrementally maintain the
@@ -319,11 +346,8 @@ pub fn ensure_project_runtime_dirs(project_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(project_tmp_dir(project_dir))?;
 
     let ignore_path = bamboo_dir.join(".gitignore");
-    let existing = match std::fs::read_to_string(&ignore_path) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
+    let existing = bamboo_domain::io_error::optional_io(std::fs::read_to_string(&ignore_path))?
+        .unwrap_or_default();
     let mut content = existing.clone();
     for entry in ["worktree/", "tmp/", "settings.local.json"] {
         if !existing.lines().any(|line| line.trim() == entry) {

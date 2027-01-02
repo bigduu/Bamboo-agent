@@ -11,6 +11,7 @@ use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::workspace_state;
+use bamboo_domain::poison::recover_silently;
 use bamboo_llm::ProviderRegistry;
 #[cfg(not(test))]
 use bamboo_memory::memory_store::{resolve_jiandu_data_root, BAMBOO_JIANDU_DATA_DIR_ENV};
@@ -33,6 +34,8 @@ mod account_journal_tests;
 #[derive(Clone, Copy)]
 enum HostStartup {
     Normal,
+    IsolatedAcp,
+    PersistentAcp,
     ManagedUpdate,
     #[cfg(test)]
     LegacyIngress,
@@ -43,7 +46,7 @@ enum HostStartup {
 impl HostStartup {
     fn start_inbox_reconciler(self) -> bool {
         match self {
-            Self::Normal | Self::ManagedUpdate => true,
+            Self::Normal | Self::ManagedUpdate | Self::IsolatedAcp | Self::PersistentAcp => true,
             #[cfg(test)]
             Self::LegacyIngress => false,
             #[cfg(test)]
@@ -147,6 +150,9 @@ async fn resume_children(child_adapter: &crate::tools::ChildSessionAdapter) {
 
 struct HostInputs {
     bamboo_home_dir: PathBuf,
+    // Normal hosts colocate configuration and durable state. An isolated ACP
+    // connection supplies a separate root before any session store is opened.
+    data_dir: PathBuf,
     config: Config,
     provider: Arc<dyn LLMProvider>,
     boot_provider_handle_available: bool,
@@ -165,6 +171,7 @@ impl HostInputs {
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Self {
         Self {
+            data_dir: bamboo_home_dir.clone(),
             bamboo_home_dir,
             config,
             provider,
@@ -252,6 +259,41 @@ impl AppState {
         Self::new_with_memory_store(bamboo_home_dir, memory_store).await
     }
 
+    /// Load provider, permissions and settings from the selected home while
+    /// keeping sessions, their indexes, recovery and memory connection-local.
+    /// The ACP owner must retain the temporary directory through shutdown.
+    pub async fn new_for_isolated_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &tempfile::TempDir,
+    ) -> Result<Self, AppError> {
+        Self::isolated_acp(bamboo_home_dir, runtime.path(), HostStartup::IsolatedAcp).await
+    }
+
+    /// Use a dedicated scheduler-owned runtime across ACP processes. The
+    /// caller checks its location and holds its exclusive lock through shutdown.
+    pub async fn new_for_persistent_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &std::path::Path,
+    ) -> Result<Self, AppError> {
+        Self::isolated_acp(bamboo_home_dir, runtime, HostStartup::PersistentAcp).await
+    }
+
+    async fn isolated_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &std::path::Path,
+        startup: HostStartup,
+    ) -> Result<Self, AppError> {
+        let bamboo_home_dir = std::path::absolute(bamboo_home_dir)
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        let root = runtime
+            .canonicalize()
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        bamboo_config::paths::init_isolated_dirs(root.clone(), bamboo_home_dir.clone())
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        let memory = bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu"));
+        Self::new_with_runtime_root(bamboo_home_dir, Some(root), memory, startup, None).await
+    }
+
     /// Only the owner of a one-shot CLI may overlap read-only npm discovery
     /// with local startup. Dropping the returned work cancels pending lookups.
     pub async fn new_for_headless(
@@ -325,8 +367,18 @@ impl AppState {
         .await
     }
 
-    async fn new_with_memory_store_and_startup(
+    fn new_with_memory_store_and_startup(
         bamboo_home_dir: PathBuf,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+        startup: HostStartup,
+        discovery: Option<&mut HeadlessDiscovery>,
+    ) -> impl std::future::Future<Output = Result<Self, AppError>> + '_ {
+        Self::new_with_runtime_root(bamboo_home_dir, None, memory_store, startup, discovery)
+    }
+
+    async fn new_with_runtime_root(
+        bamboo_home_dir: PathBuf,
+        runtime_dir: Option<PathBuf>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
         discovery: Option<&mut HeadlessDiscovery>,
@@ -337,7 +389,8 @@ impl AppState {
             .map_err(|error| AppError::InternalError(error.into()))?;
         // Ensure all helpers that rely on `core::paths::bamboo_dir()` see the same
         // directory as the server runtime.
-        bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
+        let data_dir = runtime_dir.unwrap_or_else(|| bamboo_home_dir.clone());
+        bamboo_config::paths::init_bamboo_dir(data_dir.clone());
 
         // Complete the recoverable legacy split before any runtime component
         // reads configuration, then keep this facade as the process authority.
@@ -417,6 +470,7 @@ impl AppState {
 
         HostInputs {
             bamboo_home_dir,
+            data_dir,
             config,
             provider,
             boot_provider_handle_available,
@@ -566,7 +620,7 @@ impl AppState {
         };
         let storage_started = std::time::Instant::now();
         let (session_store, storage) =
-            init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+            init_storage_with_root_child_budget(&inputs.data_dir, root_child_budget).await?;
         tracing::debug!(target: "bamboo.team_timing", phase = "host_storage",
             elapsed_us = storage_started.elapsed().as_micros() as u64, "Session storage ready");
         Self::start_assembly(StorageReady {
@@ -596,6 +650,7 @@ impl AppState {
         } = ready;
         let HostInputs {
             bamboo_home_dir,
+            data_dir,
             config,
             provider,
             boot_provider_handle_available,
@@ -605,7 +660,6 @@ impl AppState {
             memory_store,
             startup,
         } = *inputs;
-        let data_dir = bamboo_home_dir.clone();
         let session_create_operations =
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =
@@ -661,11 +715,27 @@ impl AppState {
         // Only existing explicit process/remote configuration enables the legacy
         // mailbox bus; a stale broker.json or fabric directory does not opt in.
         let mut config = config;
-        let embedded_broker = maybe_embed_broker(&mut config, &data_dir).await;
+        // An isolated connection must never take over another Host's
+        // receivers or reconcile its live deployment records on startup.
+        let isolated = matches!(
+            startup,
+            HostStartup::IsolatedAcp | HostStartup::PersistentAcp
+        );
+        // Reopening a scheduler-owned store must not launch a prior turn or
+        // child before the client explicitly resumes and submits new input.
+        // Retain the live adapters for work created during this connection.
+        let recover_work = !matches!(startup, HostStartup::PersistentAcp);
+        let embedded_broker = if isolated {
+            config.subagents_mut().broker = None;
+            config.connect.platforms.clear();
+            None
+        } else {
+            maybe_embed_broker(&mut config, &data_dir).await
+        };
 
         let config = Arc::new(RwLock::new(config));
         let memory_store = memory_store
-            .with_plugin_home(bamboo_home_dir.clone(), config.clone())
+            .with_plugin_home(data_dir.clone(), config.clone())
             .with_plugin_authority(config_facade.clone());
         let tickets = Arc::new(
             super::ticket_application::TicketApplication::open(
@@ -677,8 +747,10 @@ impl AppState {
         );
         // Native completion can outlive a Host exit at Ticket HEAD publication.
         // Recover its durable result before any startup path can admit work.
-        if let Err(error) = tickets.reconcile_completed_native_results().await {
-            tracing::warn!(%error, "failed to reconcile completed native Ticket results on startup");
+        if recover_work {
+            if let Err(error) = tickets.reconcile_completed_native_results().await {
+                tracing::warn!(%error, "failed to reconcile completed native Ticket results on startup");
+            }
         }
 
         // Build one coherent configured-default/root provider pair. The process
@@ -743,7 +815,7 @@ impl AppState {
         // Both consumers need the configured paths and neither depends on
         // the other's store. Join them before starting metrics recovery.
         let (skill_manager, metrics_service) = tokio::join!(
-            init_skill_manager(&data_dir),
+            init_skill_manager(&bamboo_home_dir),
             init_metrics_service(&data_dir),
         );
         let metrics_service = metrics_service?;
@@ -793,13 +865,10 @@ impl AppState {
                 &provider_registry,
             )
         {
-            config_application
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_applied(
-                    super::config_application::ConfigConsumer::ProviderRuntime,
-                    &boot_application_inputs,
-                );
+            recover_silently(config_application.write()).record_applied(
+                super::config_application::ConfigConsumer::ProviderRuntime,
+                &boot_application_inputs,
+            );
         }
         drop(config_snapshot);
 
@@ -898,12 +967,21 @@ impl AppState {
                 .with_actor_directory(session_store.clone()),
         );
         let discussions = crate::discussions::Discussions::new(
-            &bamboo_home_dir,
+            &data_dir,
             storage.clone(),
             session_inbox.clone(),
             session_activation_router.clone(),
         );
         let official_plugins = Arc::new(crate::handlers::agent::plugin::OfficialPlugins::default());
+        let directory = Arc::new(
+            super::running_session_directory::ProjectRunningSessionDirectory {
+                storage: storage.clone(),
+                messenger: session_messenger.clone(),
+                router: session_activation_router.clone(),
+                runners: agent_runners.clone(),
+                scheduler: Default::default(),
+            },
+        );
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -912,7 +990,7 @@ impl AppState {
             session_repo.clone(),
             session_store.clone(),
             storage.clone(),
-            bamboo_home_dir.clone(),
+            data_dir.clone(),
             notification_service.clone(),
             session_event_senders.clone(),
             session_watchers.clone(),
@@ -925,8 +1003,7 @@ impl AppState {
                 .clone()
                 .with_interactive_activation(official_plugins.clone()),
             session_messenger.clone(),
-            agent_runners.clone(),
-            session_activation_router.clone(),
+            directory.clone(),
             Some(root_creator.caller_port()),
             tickets.managed_work_service(),
             diagnostics.clone(),
@@ -1255,6 +1332,10 @@ impl AppState {
                 ),
             )),
         );
+        directory
+            .scheduler
+            .set(Arc::downgrade(&spawn_scheduler))
+            .expect("running directory is assembled once");
         child_completion_coordinator
             .set_spawn_scheduler(&spawn_scheduler)
             .await;
@@ -1275,6 +1356,15 @@ impl AppState {
             config.clone(),
             provider_registry.clone(),
         );
+        // A scheduler owns dispatch for the private store. Stop the internal
+        // ticker before its initial due-work scan without shutting down MCP.
+        let schedule_shutdown = if recover_work {
+            mcp_proxy_shutdown.clone()
+        } else {
+            let disabled = tokio_util::sync::CancellationToken::new();
+            disabled.cancel();
+            disabled
+        };
         let schedule_manager = Arc::new(super::ScheduleManager::new_with_shutdown(
             crate::schedule_app::ScheduleContext {
                 schedule_store: schedule_store.clone(),
@@ -1295,7 +1385,7 @@ impl AppState {
                 notification_relay: notification_relay_deps.clone(),
                 resolve_run_config: schedule_runtime.resolve_run_config,
             },
-            mcp_proxy_shutdown.clone(),
+            schedule_shutdown,
             Some((
                 child_completion_coordinator.clone(),
                 config.clone(),
@@ -1303,43 +1393,45 @@ impl AppState {
             )),
         ));
 
-        let ledger_store = account_sink.ledger_store(data_dir.clone());
-        let dream = bamboo_engine::auto_dream::AutoDreamContext {
-            session_store: session_store.clone(),
-            storage: storage.clone(),
-            memory: memory_store.clone(),
-            provider: provider_handle.clone(),
-            config: config.clone(),
-            provider_registry: provider_registry.clone(),
-        };
-        bamboo_engine::auto_dream::spawn_auto_dream_task_with_notices(
-            dream.clone(),
-            Some(project_context_resolver.as_ref().clone()),
-            memory_maintenance_admission.clone(),
-            ledger_store.clone(),
-            notification_relay_deps.dream_notifier(),
-        );
+        if recover_work {
+            let ledger_store = account_sink.ledger_store(data_dir.clone());
+            let dream = bamboo_engine::auto_dream::AutoDreamContext {
+                session_store: session_store.clone(),
+                storage: storage.clone(),
+                memory: memory_store.clone(),
+                provider: provider_handle.clone(),
+                config: config.clone(),
+                provider_registry: provider_registry.clone(),
+            };
+            bamboo_engine::auto_dream::spawn_auto_dream_task_with_notices(
+                dream.clone(),
+                Some(project_context_resolver.as_ref().clone()),
+                memory_maintenance_admission.clone(),
+                ledger_store.clone(),
+                notification_relay_deps.dream_notifier(),
+            );
 
-        // Background memory "gardener": opt-in blob remediation + near-duplicate
-        // consolidation. No-op cost unless `memory.gardener_enabled` /
-        // `memory.dedup_gardener_enabled` is set; an empty prefilter makes zero LLM calls.
-        bamboo_engine::gardener::spawn_guarded_gardener_task(
-            dream.clone(),
-            project_context_resolver.clone(),
-            memory_maintenance_admission.clone(),
-        );
+            // Background memory "gardener": opt-in blob remediation + near-duplicate
+            // consolidation. No-op cost unless `memory.gardener_enabled` /
+            // `memory.dedup_gardener_enabled` is set; an empty prefilter makes zero LLM calls.
+            bamboo_engine::gardener::spawn_guarded_gardener_task(
+                dream.clone(),
+                project_context_resolver.clone(),
+                memory_maintenance_admission.clone(),
+            );
 
-        // Background ledger gardener: expiry + record↔schedule reconciliation
-        // are deterministic and free; distillation uses the background model
-        // and no-ops without one. The bridge handle is already bound above.
-        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
-            bamboo_engine::ledger_gardener::LedgerGardenerContext {
-                dream,
-                schedule_bridge: Some(ledger_schedule_bridge.clone()),
-            },
-            memory_maintenance_admission,
-            ledger_store,
-        );
+            // Background ledger gardener: expiry + record↔schedule reconciliation
+            // are deterministic and free; distillation uses the background model
+            // and no-ops without one. The bridge handle is already bound above.
+            bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
+                bamboo_engine::ledger_gardener::LedgerGardenerContext {
+                    dream,
+                    schedule_bridge: Some(ledger_schedule_bridge.clone()),
+                },
+                memory_maintenance_admission,
+                ledger_store,
+            );
+        }
 
         let config_for_resolver = config.clone();
         let subagent_model_resolver: OptionalSubagentModelResolver = {
@@ -1394,7 +1486,7 @@ impl AppState {
                 }),
             );
         }
-        if !config_snapshot.cluster_fabric.nodes.is_empty() {
+        if !isolated && !config_snapshot.cluster_fabric.nodes.is_empty() {
             if let Err(error) = fabric_deployer.reconcile_stale_nodes_on_boot().await {
                 tracing::warn!(
                     error = %error,
@@ -1409,7 +1501,9 @@ impl AppState {
             fabric_deployer.clone(),
             mcp_proxy_shutdown.clone(),
         );
-        cluster_runtime.start_services(&config_snapshot).await;
+        if !isolated {
+            cluster_runtime.start_services(&config_snapshot).await;
+        }
         let cluster_runtime = Arc::new(tokio::sync::Mutex::new(cluster_runtime));
 
         let browser = Arc::new(startup.browser_manager(data_dir.join("browser-profiles")));
@@ -1595,7 +1689,9 @@ impl AppState {
         // A Child checkpoint is the durable outbox. The first paced pass
         // begins immediately and retries stable parent Inbox delivery and
         // terminal fanout after process restart.
-        parent_question_coordinator.spawn();
+        if recover_work {
+            parent_question_coordinator.spawn();
+        }
 
         let observer_subscriptions = Arc::new(
             super::observer_subscriptions::ObserverSubscriptionCoordinator::new(
@@ -1606,7 +1702,7 @@ impl AppState {
                 spawn_scheduler.supports_native_ticket_budget(),
             ),
         );
-        if startup.start_inbox_reconciler() {
+        if recover_work && startup.start_inbox_reconciler() {
             discussions.start_polling(mcp_proxy_shutdown.clone());
             personal_followups.listen(&account_sink);
             tickets.spawn_project_scans(proactive_shutdown.clone());
@@ -1674,13 +1770,10 @@ impl AppState {
             .map_err(|error| anyhow::anyhow!(error))?,
         );
         // Connect starts from the boot platform snapshot before config watching begins.
-        config_application
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_applied(
-                super::config_application::ConfigConsumer::ConnectManager,
-                &boot_application_inputs,
-            );
+        recover_silently(config_application.write()).record_applied(
+            super::config_application::ConfigConsumer::ConnectManager,
+            &boot_application_inputs,
+        );
         // Dedicated adapter shared by Guardian, Workflow and native Work.
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
@@ -1704,14 +1797,18 @@ impl AppState {
                 .as_ref()
                 .map(|facade| facade.registry().model_limits.clone()),
         );
-        tickets.spawn_ready_worker(mcp_proxy_shutdown.clone());
+        if recover_work {
+            tickets.spawn_ready_worker(mcp_proxy_shutdown.clone());
+        }
         // Wire the spawner into the completion coordinator too, so a resumed run
         // can re-spawn a guardian to re-review a fix after a reject verdict.
         child_completion_coordinator
             .set_guardian_spawner(guardian_spawner.clone())
             .await;
 
-        bamboo_domain::future::boxed_for_debug(|| resume_children(&child_adapter)).await;
+        if recover_work {
+            bamboo_domain::future::boxed_for_debug(|| resume_children(&child_adapter)).await;
+        }
 
         // The completion coordinator doubles as the bash self-resume hook
         // (issue #84 Phase 2b): it polls the live shell registry and resumes a
@@ -1724,7 +1821,10 @@ impl AppState {
         // backstops every lost child→parent wake (panicked child task, dead
         // spawn scheduler, clobbered resume, expired wait lease, ...). Spawned
         // AFTER `set_root_tools` above so a boot-time parent resume can spawn.
-        child_completion_coordinator.spawn_child_wait_watchdog_until(mcp_proxy_shutdown.clone());
+        if recover_work {
+            child_completion_coordinator
+                .spawn_child_wait_watchdog_until(mcp_proxy_shutdown.clone());
+        }
 
         // `ServiceManager` (issue #479 / epic #477 prereq): supervises
         // long-running "service" plugins. Always constructed — fully inert
@@ -1746,8 +1846,11 @@ impl AppState {
         let boot_reconcile_services_handle = {
             let service_manager = service_manager.clone();
             let tool_event_router = tool_event_router.clone();
-            let app_data_dir = bamboo_home_dir.clone();
+            let app_data_dir = data_dir.clone();
             tokio::spawn(async move {
+                if !recover_work {
+                    return;
+                }
                 crate::plugin_installer::boot_reconcile_services(
                     &app_data_dir,
                     &service_manager,
@@ -1757,8 +1860,7 @@ impl AppState {
             })
         };
 
-        let local_chats =
-            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+        let local_chats = crate::handlers::agent::local_chat::LocalChats::new(&data_dir).await;
 
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
@@ -1790,7 +1892,7 @@ impl AppState {
             browser,
             local_chats,
             child_adapter,
-            app_data_dir: bamboo_home_dir,
+            app_data_dir: data_dir,
             discussions,
             official_plugins,
             memory_store,

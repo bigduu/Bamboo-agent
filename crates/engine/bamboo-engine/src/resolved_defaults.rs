@@ -70,12 +70,10 @@ pub fn resolve_default_run_config(
         None => (None, None, None),
     };
     let model = target.as_ref().map(|target| target.model.clone());
-    let provider_name = Some(
-        target
-            .as_ref()
-            .map(|target| target.provider.clone())
-            .unwrap_or_else(|| config_snapshot.effective_default_provider().to_string()),
-    );
+    let provider_name = Some(target.as_ref().map_or_else(
+        || config_snapshot.effective_default_provider().to_string(),
+        |target| target.provider.clone(),
+    ));
     let provider_type = provider_name.as_deref().and_then(|name| {
         crate::model_config_helper::resolve_provider_type(config_snapshot, name, provider_registry)
     });

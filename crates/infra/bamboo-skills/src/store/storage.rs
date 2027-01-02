@@ -1,3 +1,6 @@
+use bamboo_domain::io_error::invalid_data;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -29,10 +32,7 @@ fn open_file_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "workflow resource is not a regular file",
-            ));
+            return Err(invalid_data("workflow resource is not a regular file"));
         }
         Ok(file)
     }
@@ -45,27 +45,20 @@ fn open_file_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
             .attributes(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "workflow resource is not a regular file",
-            ));
+            return Err(invalid_data("workflow resource is not a regular file"));
         }
         Ok(file)
     }
     #[cfg(not(any(unix, windows)))]
     {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
+            return Err(bamboo_domain::io_error::permission_denied(
                 "workflow file is a symbolic link",
             ));
         }
         let file = std::fs::OpenOptions::new().read(true).open(path)?;
         if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "workflow resource is not a regular file",
-            ));
+            return Err(invalid_data("workflow resource is not a regular file"));
         }
         Ok(file)
     }
@@ -80,10 +73,7 @@ fn open_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)?;
         if !directory.metadata()?.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "workflow clone target is not a directory",
-            ));
+            return Err(invalid_data("workflow clone target is not a directory"));
         }
         Ok(directory)
     }
@@ -99,8 +89,7 @@ fn open_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
             .open(path)?;
         let metadata = directory.metadata()?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "workflow clone target is not a real directory",
             ));
         }
@@ -110,8 +99,7 @@ fn open_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     {
         let before = std::fs::symlink_metadata(path)?;
         if before.file_type().is_symlink() || !before.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "workflow clone target is not a real directory",
             ));
         }
@@ -217,9 +205,7 @@ pub(crate) async fn open_skill_file_no_follow(path: &Path) -> std::io::Result<to
     let owned = path.to_path_buf();
     let file = tokio::task::spawn_blocking(move || open_file_no_follow(&owned))
         .await
-        .map_err(|error| {
-            std::io::Error::other(format!("workflow file open task failed: {error}"))
-        })??;
+        .map_err_context("workflow file open task failed", std::io::Error::other)??;
     Ok(tokio::fs::File::from_std(file))
 }
 
@@ -297,6 +283,24 @@ pub struct SkillDiscoveryDir {
     pub dir: PathBuf,
     pub source: SkillDirectorySource,
     pub mode: Option<String>,
+}
+
+impl SkillDiscoveryDir {
+    fn failure(&self, skill_file: PathBuf, error: String) -> FailedSkillRecord {
+        // Discovery only yields paths formed by joining a directory with SKILL.md.
+        let skill_root = skill_file.parent().unwrap_or(&self.dir).to_path_buf();
+        FailedSkillRecord {
+            skill_id: skill_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            skill_root,
+            skill_file,
+            source: self.source,
+            mode: self.mode.clone(),
+            error,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -388,19 +392,18 @@ async fn find_skill_files(dir: &Path, max_candidates: usize) -> Vec<PathBuf> {
         let is_real_dir = entry
             .file_type()
             .await
-            .map(|kind| kind.is_dir() && !kind.is_symlink())
-            .unwrap_or(false);
+            .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink());
         if is_real_dir {
             // Check if this directory contains SKILL.md
             let skill_file = path.join("SKILL.md");
             match fs::try_exists(&skill_file).await {
                 Ok(true) => {
-                    let is_regular_file = fs::symlink_metadata(&skill_file)
-                        .await
-                        .map(|metadata| {
-                            metadata.file_type().is_file() && !metadata.file_type().is_symlink()
-                        })
-                        .unwrap_or(false);
+                    let is_regular_file =
+                        fs::symlink_metadata(&skill_file)
+                            .await
+                            .is_ok_and(|metadata| {
+                                metadata.file_type().is_file() && !metadata.file_type().is_symlink()
+                            });
                     if is_regular_file {
                         skill_files.push(skill_file);
                         if skill_files.len() > max_candidates {
@@ -465,11 +468,12 @@ pub async fn load_skills_from_discovery_dirs_detailed_with_limits(
     max_skill_file_bytes: usize,
     max_skill_candidates: usize,
 ) -> SkillResult<SkillLoadReport> {
-    load_captured_records(
+    load_publication_records(
         discovery_dirs,
         max_skill_file_bytes,
         max_skill_candidates,
         None,
+        &super::refresh::Reusable::new(),
     )
     .await
     .map(|(report, _, _)| report)
@@ -499,26 +503,6 @@ pub(crate) async fn verify_authored_header(
     #[cfg(not(unix))]
     let _ = (root, opened);
     Ok(())
-}
-
-pub(crate) async fn load_captured_records(
-    discovery_dirs: &[SkillDiscoveryDir],
-    max_skill_file_bytes: usize,
-    max_skill_candidates: usize,
-    pool: Option<std::sync::Arc<crate::progressive::source::SourcePool>>,
-) -> SkillResult<(
-    SkillLoadReport,
-    crate::progressive::source::CapturedSources,
-    AuthoredHeaders,
-)> {
-    load_publication_records(
-        discovery_dirs,
-        max_skill_file_bytes,
-        max_skill_candidates,
-        pool,
-        &super::refresh::Reusable::new(),
-    )
-    .await
 }
 
 pub(crate) async fn load_publication_records(
@@ -582,21 +566,10 @@ pub(crate) async fn load_publication_records(
         skill_files.sort();
         for skill_file in skill_files {
             if !clone_marker_allows_publication(&skill_file).await {
-                let skill_root = skill_file
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default();
-                report.failed.push(FailedSkillRecord {
-                    skill_id: skill_root
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_string),
-                    skill_root,
+                report.failed.push(discovery.failure(
                     skill_file,
-                    source: discovery.source,
-                    mode: discovery.mode.clone(),
-                    error: "Workflow clone publication is incomplete".to_string(),
-                });
+                    "Workflow clone publication is incomplete".to_string(),
+                ));
                 continue;
             }
             let key =
@@ -608,21 +581,15 @@ pub(crate) async fn load_publication_records(
             }
             // The existing deterministic Workflow adapter is not a progressive
             // Instruction source. Keep its input path and sidecar tolerance.
+            let skill_root = skill_file.parent().unwrap_or(&discovery.dir);
             let workflow_marker = pool.is_some()
-                && fs::try_exists(
-                    skill_file
-                        .parent()
-                        .unwrap_or(&discovery.dir)
-                        .join("workflow.yaml"),
-                )
-                .await
-                .unwrap_or(false);
+                && fs::try_exists(skill_root.join("workflow.yaml"))
+                    .await
+                    .unwrap_or(false);
             let mut captured = if let Some(pool) = pool.as_ref().filter(|_| !workflow_marker) {
                 let pool = pool.clone();
                 let source_root = discovery.dir.clone();
-                let bundle = skill_file
-                    .parent()
-                    .unwrap_or(&discovery.dir)
+                let bundle = skill_root
                     .strip_prefix(&discovery.dir)
                     .map_err(|_| SkillError::Storage("Skill outside discovery source".into()))?
                     .to_path_buf();
@@ -632,17 +599,12 @@ pub(crate) async fn load_publication_records(
                     pool.capture(&source_root, &bundle, source, mode, max_skill_file_bytes)
                 })
                 .await
-                .map_err(|error| SkillError::Storage(error.to_string()))?
+                .map_err_text(SkillError::Storage)?
                 {
                     Ok(captured) => Some(captured),
                     Err(error) => {
                         tracing::debug!(%error, "Skill source capture rejected");
-                        let skill_root =
-                            skill_file.parent().unwrap_or(&discovery.dir).to_path_buf();
-                        // Bamboo-sidecar-only orchestration also owns the old
-                        // Workflow input path. An ambient lookup may classify
-                        // that compatibility record, never admit an Instruction.
-                        if crate::catalog::load_bundle_metadata(&skill_root)
+                        if crate::catalog::load_bundle_metadata(skill_root)
                             .await
                             .is_ok_and(|metadata| {
                                 metadata.kind == crate::WorkflowKind::Orchestration
@@ -654,17 +616,10 @@ pub(crate) async fn load_publication_records(
                             // publication with its previous catalog still intact.
                             return Err(error.into());
                         } else {
-                            report.failed.push(FailedSkillRecord {
-                                skill_id: skill_root
-                                    .file_name()
-                                    .and_then(|value| value.to_str())
-                                    .map(str::to_string),
-                                skill_root,
+                            report.failed.push(discovery.failure(
                                 skill_file,
-                                source: discovery.source,
-                                mode: discovery.mode.clone(),
-                                error: "SKILL.md: failed to capture coherent source".into(),
-                            });
+                                "SKILL.md: failed to capture coherent source".into(),
+                            ));
                             continue;
                         }
                     }
@@ -682,21 +637,9 @@ pub(crate) async fn load_publication_records(
                         (bytes, (cfg!(unix) && workflow_marker).then_some(metadata))
                     }
                     Err(error) => {
-                        let skill_root = skill_file
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| discovery.dir.clone());
-                        report.failed.push(FailedSkillRecord {
-                            skill_id: skill_root
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_string),
-                            skill_root,
-                            skill_file,
-                            source: discovery.source,
-                            mode: discovery.mode.clone(),
-                            error: error.to_string(),
-                        });
+                        report
+                            .failed
+                            .push(discovery.failure(skill_file, error.to_string()));
                         continue;
                     }
                 }
@@ -710,66 +653,8 @@ pub(crate) async fn load_publication_records(
             } else {
                 parse_markdown_skill
             };
-            match String::from_utf8(bytes) {
-                Ok(content) => match parse(&skill_file, &content) {
-                    Ok(skill) => {
-                        if let Some(captured) = captured {
-                            captures.insert(
-                                CandidateKey::new(
-                                    skill_file.clone(),
-                                    discovery.source,
-                                    discovery.mode.clone(),
-                                ),
-                                std::sync::Arc::new(captured),
-                            );
-                        }
-                        let skill_root = skill_file
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| discovery.dir.clone());
-                        if skill.metadata.as_ref().is_some_and(|metadata| {
-                            metadata
-                                .get("workflow_definition_authoring")
-                                .and_then(serde_json::Value::as_u64)
-                                == Some(1)
-                        }) {
-                            if let Some(metadata) = opened_header {
-                                authored_headers.insert(skill_root.clone(), metadata);
-                            }
-                        }
-                        report.loaded.push(LoadedSkillRecord {
-                            skill,
-                            skill_root,
-                            source: discovery.source,
-                            mode: discovery.mode.clone(),
-                            skill_file,
-                        });
-                    }
-                    Err(error) => {
-                        let error_fingerprint = error.to_string();
-                        let key = ("parse-skill-file", &skill_file);
-                        if STATIC_WARNINGS.insert_if_new(&key, &error_fingerprint) {
-                            warn!("Failed to parse skill file {:?}: {}", skill_file, error);
-                        } else {
-                            debug!("Failed to parse skill file {:?}: {}", skill_file, error);
-                        }
-                        let skill_root = skill_file
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| discovery.dir.clone());
-                        report.failed.push(FailedSkillRecord {
-                            skill_id: skill_root
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_string),
-                            skill_root,
-                            skill_file,
-                            source: discovery.source,
-                            mode: discovery.mode.clone(),
-                            error: public_skill_error(&error),
-                        });
-                    }
-                },
+            let content = match String::from_utf8(bytes) {
+                Ok(content) => content,
                 Err(error) => {
                     let error_fingerprint = error.to_string();
                     let key = ("decode-skill-file", &skill_file);
@@ -778,26 +663,48 @@ pub(crate) async fn load_publication_records(
                     } else {
                         debug!("Failed to read skill file {:?}: {}", skill_file, error);
                     }
-                    let skill_root = skill_file
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| discovery.dir.clone());
-                    report.failed.push(FailedSkillRecord {
-                        skill_id: skill_root
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .map(str::to_string),
-                        skill_root,
-                        skill_file,
-                        source: discovery.source,
-                        mode: discovery.mode.clone(),
-                        error: error.to_string(),
-                    });
+                    report
+                        .failed
+                        .push(discovery.failure(skill_file, error_fingerprint));
+                    continue;
+                }
+            };
+            let skill = match parse(&skill_file, &content) {
+                Ok(skill) => skill,
+                Err(error) => {
+                    let error_fingerprint = error.to_string();
+                    let key = ("parse-skill-file", &skill_file);
+                    if STATIC_WARNINGS.insert_if_new(&key, &error_fingerprint) {
+                        warn!("Failed to parse skill file {:?}: {}", skill_file, error);
+                    } else {
+                        debug!("Failed to parse skill file {:?}: {}", skill_file, error);
+                    }
+                    report
+                        .failed
+                        .push(discovery.failure(skill_file, public_skill_error(&error)));
+                    continue;
+                }
+            };
+            if let Some(captured) = captured {
+                captures.insert(key, std::sync::Arc::new(captured));
+            }
+            let skill_root = skill_root.to_path_buf();
+            if skill.metadata.as_ref().is_some_and(|metadata| {
+                metadata.u64_field("workflow_definition_authoring") == Some(1)
+            }) {
+                if let Some(metadata) = opened_header {
+                    authored_headers.insert(skill_root.clone(), metadata);
                 }
             }
+            report.loaded.push(LoadedSkillRecord {
+                skill,
+                skill_root,
+                source: discovery.source,
+                mode: discovery.mode.clone(),
+                skill_file,
+            });
         }
     }
-
     info!(
         "Loaded {} skill records from discovery dirs ({} invalid)",
         report.loaded.len(),
@@ -817,10 +724,9 @@ pub(crate) async fn add_linked_library_records(
     max_candidates: usize,
 ) -> SkillResult<()> {
     use crate::progressive::source::{CandidateKey, SourceBudgetExhausted};
-    let mut entries = match fs::read_dir(installed).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+    let Some(mut entries) = bamboo_domain::io_error::optional_io(fs::read_dir(installed).await)?
+    else {
+        return Ok(());
     };
     let mut candidates = Vec::new();
     let remaining =
@@ -846,7 +752,7 @@ pub(crate) async fn add_linked_library_records(
             pool.capture_linked(&install, Path::new(&candidate), &root, max_bytes)
         })
         .await
-        .map_err(|error| SkillError::Storage(error.to_string()))?;
+        .map_err_text(SkillError::Storage)?;
         let mut capture = match result {
             Ok(capture) => capture,
             Err(error) if SourceBudgetExhausted::from_io(&error).is_some() => {

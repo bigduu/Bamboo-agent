@@ -6,16 +6,13 @@ use crate::app_state::AppState;
 use crate::error::json_error;
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
-    latest_response_occurrence, ResponseOccurrence, SessionCallerReference,
+    latest_response_occurrence, ResponseOccurrence, ResultContext, SessionCallerReference,
     ONCE_RESPONSE_HANDOFF_KEY,
 };
 use bamboo_engine::session_app::{
     execute::has_pending_clarification_resume,
     repository::SessionAccess,
-    respond::{
-        PlanModeTransition, PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
-        PERMISSION_REEXECUTE_METADATA_KEY,
-    },
+    respond::{PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY},
     resume::{
         reserve_committed_response_handoff, reserve_response_resume_handoff, ResponseResumeHandoff,
     },
@@ -296,12 +293,11 @@ async fn submit_response_inner(
                     .session_repo
                     .bind_supervisor_approval_response_writer(owner, Arc::clone(approval))
                     .map(|bound| Some(Arc::new(bound) as Arc<dyn SessionAccess>))
-                    .map_err(|error| error.to_string()),
+                    .stringify_err(),
                 None => Err("delegated permission response requires its Root writer".into()),
             }
         } else {
-            SessionAccess::bind_response_writer(state.as_ref(), owner)
-                .map_err(|error| error.to_string())
+            SessionAccess::bind_response_writer(state.as_ref(), owner).stringify_err()
         };
     let bound_access = match bound_access {
         Ok(access) => access,
@@ -455,36 +451,8 @@ async fn submit_response_inner(
         );
     }
 
-    if let Some(event) = plan_mode_transition
-        .as_ref()
-        .map(|transition| match transition {
-            PlanModeTransition::Entered {
-                reason,
-                pre_permission_mode,
-                entered_at,
-                status,
-                plan_file_path,
-            } => AgentEvent::PlanModeEntered {
-                session_id: session_id.clone(),
-                reason: reason.clone(),
-                pre_permission_mode: pre_permission_mode.clone(),
-                entered_at: *entered_at,
-                status: *status,
-                plan_file_path: plan_file_path.clone(),
-            },
-            PlanModeTransition::Exited {
-                approved,
-                restored_mode,
-                plan,
-            } => AgentEvent::PlanModeExited {
-                session_id: session_id.clone(),
-                approved: *approved,
-                restored_mode: restored_mode.clone(),
-                plan: plan.clone(),
-            },
-        })
-    {
-        handoff.publish_event(event);
+    if let Some(transition) = plan_mode_transition {
+        handoff.publish_event(transition.into_event(&session_id));
     }
 
     tracing::info!(
@@ -568,10 +536,7 @@ fn needs_once_response_handoff(
     receipt: &PermissionDecisionReceipt,
 ) -> bool {
     let decision = &receipt.decision;
-    let marker = session
-        .metadata
-        .get(ONCE_RESPONSE_HANDOFF_KEY)
-        .and_then(|raw| serde_json::from_str::<ResponseOccurrence>(raw).ok());
+    let marker = session.metadata_json::<ResponseOccurrence>(ONCE_RESPONSE_HANDOFF_KEY);
     let Some(occurrence) = marker else {
         return false;
     };

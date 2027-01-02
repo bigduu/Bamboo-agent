@@ -1,10 +1,7 @@
 use actix_web::{web, HttpResponse};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
-use crate::handlers::settings::credential_action::{
-    credential_status_view, CredentialAction, CredentialStatusView,
-};
+use crate::handlers::settings::credential_action::{indexed_credentials, CredentialAction};
 use crate::{app_state::AppState, error::AppError};
 
 #[derive(Debug, Deserialize)]
@@ -47,40 +44,17 @@ struct BarkMutationData {
     credential_change: Option<CredentialAction>,
 }
 
-fn channel_status_from_snapshot(
-    reference: Option<bamboo_config::CredentialRef>,
-    expected_configured: bool,
-    statuses: &BTreeMap<bamboo_config::CredentialRef, bamboo_config::CredentialStatus>,
-    health: &bamboo_config::CredentialStoreHealth,
-) -> CredentialStatusView {
-    let status = reference
-        .as_ref()
-        .and_then(|reference| statuses.get(reference));
-    credential_status_view(reference.as_ref(), expected_configured, status, health)
-}
-
 fn notification_response(
     section: bamboo_config::SectionEnvelope<serde_json::Value>,
     config: &bamboo_config::Config,
     statuses: Vec<bamboo_config::CredentialStatus>,
     credential_health: bamboo_config::CredentialStoreHealth,
 ) -> serde_json::Value {
-    let statuses = statuses
-        .into_iter()
-        .map(|status| (status.credential_ref.clone(), status))
-        .collect::<BTreeMap<_, _>>();
-    let ntfy = channel_status_from_snapshot(
-        config.notifications.ntfy.credential_ref.clone(),
-        config.notifications.ntfy.configured,
-        &statuses,
-        &credential_health,
-    );
-    let bark = channel_status_from_snapshot(
-        config.notifications.bark.credential_ref.clone(),
-        config.notifications.bark.configured,
-        &statuses,
-        &credential_health,
-    );
+    let view = indexed_credentials(&statuses, &credential_health);
+    let ntfy = &config.notifications.ntfy;
+    let bark = &config.notifications.bark;
+    let ntfy = view(ntfy.credential_ref.as_ref(), ntfy.configured);
+    let bark = view(bark.credential_ref.as_ref(), bark.configured);
     serde_json::json!({
         "revision": section.revision,
         "status": section.status,
@@ -88,7 +62,7 @@ fn notification_response(
         "source_path": section.source_path,
         "loaded_at": section.loaded_at,
         "last_error": section.last_error,
-        "section": section.clone(),
+        "section": section,
         "credential_revision": credential_health.revision,
         "credential_status": credential_health.status,
         "credential_source": credential_health.source,
@@ -251,26 +225,16 @@ mod tests {
             source: bamboo_config::CredentialSource::Migrated,
             updated_at: None,
         };
-        let snapshot = BTreeMap::from([(reference.clone(), status)]);
+        let snapshot = [status];
         let health = bamboo_config::CredentialStoreHealth::committed(1);
-        let configured = serde_json::to_value(channel_status_from_snapshot(
-            Some(reference.clone()),
-            true,
-            &snapshot,
-            &health,
-        ))
-        .unwrap();
+        let view = indexed_credentials(&snapshot, &health);
+        let configured = serde_json::to_value(view(Some(&reference), true)).unwrap();
         assert_eq!(configured["configured"], true);
         assert_eq!(configured["state"], "configured");
         assert_eq!(configured["source"], "migrated");
 
-        let incoherent = serde_json::to_value(channel_status_from_snapshot(
-            Some(reference),
-            true,
-            &BTreeMap::new(),
-            &health,
-        ))
-        .unwrap();
+        let missing = indexed_credentials(&[], &health);
+        let incoherent = serde_json::to_value(missing(Some(&reference), true)).unwrap();
         assert_eq!(incoherent["configured"], false);
         assert_eq!(incoherent["state"], "error");
         assert!(incoherent.get("source").is_none());

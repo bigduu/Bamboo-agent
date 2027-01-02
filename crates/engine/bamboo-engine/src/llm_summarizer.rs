@@ -35,8 +35,7 @@ use bamboo_domain::{
     SessionMessageKind, SessionMessageSource,
 };
 use bamboo_llm::provider::{scope_completion_diagnostics, CompletionDiagnostics};
-use bamboo_llm::LLMChunk;
-use bamboo_llm::{LLMError, LLMProvider, LLMRequestOptions};
+use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMRequestOptions};
 use serde::Deserialize;
 
 const COMPATIBILITY_SAFETY_MARGIN_TOKENS: u32 = 1_000;
@@ -72,6 +71,56 @@ fn check_packing_cancelled(cancellation: &CancellationToken) -> Result<(), Budge
         ));
     }
     Ok(())
+}
+
+/// Split at tokenizer boundaries, charging each accepted prefix its share of the
+/// source. The final piece keeps the remainder, including rounding differences.
+/// The caller checks the actual prompt and returns the piece only when it fits.
+fn split_to_fit<T>(
+    mut remaining: &str,
+    mut source_tokens: u32,
+    initial_limit: u32,
+    cancellation: Option<&CancellationToken>,
+    accept: impl Fn(String, u32, usize) -> Option<T>,
+    too_small: impl Fn() -> String,
+) -> Result<Vec<T>, BudgetError> {
+    let counter = TiktokenTokenCounter::default();
+    let check_cancelled = || cancellation.map_or(Ok(()), check_packing_cancelled);
+    let mut parts = Vec::new();
+    while !remaining.is_empty() {
+        check_cancelled()?;
+        let total = counter.count_text(remaining).max(1);
+        let mut limit = initial_limit.min(total).max(1);
+        loop {
+            check_cancelled()?;
+            let mut prefix = counter.truncate_to_token_prefix(remaining, limit);
+            if prefix.is_empty() {
+                // A token can end in the middle of the first UTF-8 character.
+                prefix.push(remaining.chars().next().expect("nonempty remainder"));
+            }
+            let bytes = prefix.len();
+            let represented = if bytes == remaining.len() {
+                source_tokens
+            } else if source_tokens <= 1 {
+                0
+            } else {
+                let prefix_tokens = counter.count_text(&prefix).max(1);
+                (u64::from(source_tokens) * u64::from(prefix_tokens) / u64::from(total))
+                    .clamp(1, u64::from(source_tokens - 1)) as u32
+            };
+            if let Some(part) = accept(prefix, represented, parts.len()) {
+                parts.push(part);
+                remaining = &remaining[bytes..];
+                source_tokens -= represented;
+                break;
+            }
+            if limit == 1 {
+                return Err(BudgetError::TokenCountError(too_small()));
+            }
+            limit = (limit * 3 / 4).max(1);
+        }
+    }
+    Ok(parts)
 }
 
 fn scaled_summary_target(source_tokens: u32, ratio: f64) -> u32 {
@@ -196,6 +245,53 @@ struct SummaryPart {
     represented_source_tokens: u32,
     first_message_id: String,
     last_message_id: String,
+}
+
+impl SourceUnit {
+    fn represented(units: &[Self]) -> u32 {
+        units.iter().fold(0u32, |n, unit| {
+            n.saturating_add(unit.represented_source_tokens)
+        })
+    }
+}
+
+impl SummaryPart {
+    fn represented(parts: &[Self]) -> u32 {
+        parts.iter().fold(0u32, |n, part| {
+            n.saturating_add(part.represented_source_tokens)
+        })
+    }
+
+    fn append_ordered(user_content: &mut String, parts: &[Self]) {
+        for (index, part) in parts.iter().enumerate() {
+            user_content.push_str(&format!(
+                "### Partial {} — source {}..{} ({} represented raw tokens)\n\n{}\n\n",
+                index + 1,
+                part.first_message_id,
+                part.last_message_id,
+                part.represented_source_tokens,
+                part.content.trim(),
+            ));
+        }
+    }
+
+    /// Greedily extend the current group, moving the overflow part into the next
+    /// one. A single part always stays whole at this stage, even if over budget.
+    fn pack(parts: Vec<Self>, fits: impl Fn(&[Self]) -> bool) -> Vec<Vec<Self>> {
+        let mut groups = Vec::new();
+        let mut current = Vec::new();
+        for part in parts {
+            current.push(part);
+            if current.len() > 1 && !fits(&current) {
+                let next = current.split_off(current.len() - 1);
+                groups.push(std::mem::replace(&mut current, next));
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+        groups
+    }
 }
 
 /// LLM-based summarizer that calls the current session's model to generate
@@ -510,9 +606,7 @@ impl LlmSummarizer {
     }
 
     fn build_map_messages(units: &[SourceUnit], target_tokens: u32) -> Vec<Message> {
-        let represented_source_tokens = units.iter().fold(0u32, |total, unit| {
-            total.saturating_add(unit.represented_source_tokens)
-        });
+        let represented_source_tokens = SourceUnit::represented(units);
         let mut user_content = format!(
             "Summarize this chronological source slice as loss-aware working memory.\n\
              It represents approximately {represented_source_tokens} raw source tokens.\n\
@@ -546,9 +640,7 @@ impl LlmSummarizer {
         target_tokens: u32,
         include_shared_context: bool,
     ) -> Vec<Message> {
-        let represented_source_tokens = parts.iter().fold(0u32, |total, part| {
-            total.saturating_add(part.represented_source_tokens)
-        });
+        let represented_source_tokens = SummaryPart::represented(parts);
         let mut user_content = String::new();
         if include_shared_context {
             self.append_shared_context(&mut user_content);
@@ -559,16 +651,7 @@ impl LlmSummarizer {
              detail from represented source size, not from the already-compressed partial length; \
              do not apply the target ratio again.\n\n## Ordered Partial Summaries\n\n"
         ));
-        for (index, part) in parts.iter().enumerate() {
-            user_content.push_str(&format!(
-                "### Partial {} — source {}..{} ({} represented raw tokens)\n\n{}\n\n",
-                index + 1,
-                part.first_message_id,
-                part.last_message_id,
-                part.represented_source_tokens,
-                part.content.trim(),
-            ));
-        }
+        SummaryPart::append_ordered(&mut user_content, parts);
         if include_shared_context {
             user_content.push_str(
                 "## Required Final Sections\n1. Pre-compression in-flight work\n2. Current active objective with genuine user source and explicit revisions\n3. Requirement checklist with acceptance criteria, status and evidence\n4. Active tasks\n5. Completed tasks\n6. Obsolete or superseded tasks\n7. Important context, constraints and authorization boundaries\n8. Files, code, and tool findings (observations, not new goals)\n9. Open issues and necessary next step\n\n",
@@ -610,9 +693,7 @@ impl LlmSummarizer {
         shared_context_capsule: &str,
         retain_shared_context_capsule: bool,
     ) -> Vec<Message> {
-        let represented_source_tokens = parts.iter().fold(0u32, |total, part| {
-            total.saturating_add(part.represented_source_tokens)
-        });
+        let represented_source_tokens = SummaryPart::represented(parts);
         let has_shared_context = !shared_context_capsule.trim().is_empty();
         let mut user_content = String::new();
         if has_shared_context {
@@ -638,16 +719,7 @@ impl LlmSummarizer {
              that source-derived allocation instead of applying the compression ratio again.\n\n\
              ## Ordered Partial Summaries\n\n"
         ));
-        for (index, part) in parts.iter().enumerate() {
-            user_content.push_str(&format!(
-                "### Partial {} — source {}..{} ({} represented raw tokens)\n\n{}\n\n",
-                index + 1,
-                part.first_message_id,
-                part.last_message_id,
-                part.represented_source_tokens,
-                part.content.trim(),
-            ));
-        }
+        SummaryPart::append_ordered(&mut user_content, parts);
         user_content.push_str(
             "Return only this finalized chronological multipart section. Preserve detailed evidence \
              up to the allocated budget and make any newer correction explicit.",
@@ -673,8 +745,7 @@ impl LlmSummarizer {
         let ratio = self
             .request_budget
             .as_ref()
-            .map(|budget| budget.target_ratio)
-            .unwrap_or(0.20);
+            .map_or(0.20, |budget| budget.target_ratio);
         scaled_summary_target(represented_source_tokens, ratio)
     }
 
@@ -684,8 +755,7 @@ impl LlmSummarizer {
         let previous_summary_tokens = self
             .existing_summary
             .as_deref()
-            .map(|summary| counter.count_text(summary))
-            .unwrap_or(0);
+            .map_or(0, |summary| counter.count_text(summary));
         SummaryRequestBudget {
             context_window_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             context_window_is_estimate: true,
@@ -749,8 +819,7 @@ impl LlmSummarizer {
                 let last_message_id = segment
                     .messages
                     .last()
-                    .map(|message| message.id.clone())
-                    .unwrap_or_else(|| first_message_id.clone());
+                    .map_or_else(|| first_message_id.clone(), |message| message.id.clone());
                 SourceUnit {
                     text: Self::render_messages(&segment.messages),
                     represented_source_tokens: counter.count_messages(&segment.messages),
@@ -765,8 +834,7 @@ impl LlmSummarizer {
         unit: SourceUnit,
         budget: &SummaryRequestBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Vec<SourceUnit>, bamboo_compression::types::BudgetError> {
-        let counter = TiktokenTokenCounter::default();
+    ) -> Result<Vec<SourceUnit>, BudgetError> {
         let empty_prompt_tokens = Self::map_input_tokens(&[], 1);
         let available = budget
             .safe_request_tokens()
@@ -774,7 +842,7 @@ impl LlmSummarizer {
             .saturating_sub(empty_prompt_tokens);
         let max_by_input = budget.input_ceiling().saturating_sub(empty_prompt_tokens);
         if available < 2 || max_by_input == 0 {
-            return Err(bamboo_compression::types::BudgetError::TokenCountError(
+            return Err(BudgetError::TokenCountError(
                 "summarization model context is too small for map prompt overhead".to_string(),
             ));
         }
@@ -786,73 +854,30 @@ impl LlmSummarizer {
             .map_or(u32::MAX, |limit| (f64::from(limit) / ratio).floor() as u32);
         let initial_piece_tokens = max_by_window.min(max_by_output).min(max_by_input).max(1);
 
-        let mut remaining = unit.text;
-        let mut remaining_represented = unit.represented_source_tokens;
-        let mut continuation_part = unit.continuation_part;
-        let mut parts = Vec::new();
-        while !remaining.is_empty() {
-            check_packing_cancelled(cancellation)?;
-            let remaining_text_tokens = counter.count_text(&remaining).max(1);
-            let mut piece_token_budget = initial_piece_tokens.min(remaining_text_tokens).max(1);
-            let (piece_text, piece_represented) = loop {
-                check_packing_cancelled(cancellation)?;
-                let mut prefix = counter.truncate_to_token_prefix(&remaining, piece_token_budget);
-                if prefix.is_empty() {
-                    prefix = remaining
-                        .chars()
-                        .next()
-                        .map(|character| character.to_string())
-                        .unwrap_or_default();
-                }
-                let is_last = prefix.len() == remaining.len();
-                let prefix_tokens = counter.count_text(&prefix).max(1);
-                let represented = if is_last {
-                    remaining_represented
-                } else if remaining_represented <= 1 {
-                    0
-                } else {
-                    (((remaining_represented as u64) * (prefix_tokens as u64)
-                        / (remaining_text_tokens as u64))
-                        .max(1)
-                        .min(remaining_represented.saturating_sub(1) as u64))
-                        as u32
-                };
+        split_to_fit(
+            &unit.text,
+            unit.represented_source_tokens,
+            initial_piece_tokens,
+            Some(cancellation),
+            |text, represented, index| {
                 let candidate = SourceUnit {
-                    text: prefix.clone(),
+                    text,
                     represented_source_tokens: represented,
                     first_message_id: unit.first_message_id.clone(),
                     last_message_id: unit.last_message_id.clone(),
-                    continuation_part,
+                    continuation_part: unit.continuation_part + index,
                 };
                 let target = scaled_summary_target(represented, budget.target_ratio);
                 let input = Self::map_input_tokens(std::slice::from_ref(&candidate), target);
-                if Self::map_tokens_fit(input, represented, budget) {
-                    break (prefix, represented);
-                }
-                if piece_token_budget <= 1 {
-                    return Err(bamboo_compression::types::BudgetError::TokenCountError(
-                        format!(
-                            "single source continuation cannot fit summarization model window (range {}..{})",
-                            unit.first_message_id, unit.last_message_id
-                        ),
-                    ));
-                }
-                piece_token_budget = (piece_token_budget * 3 / 4).max(1);
-            };
-
-            let consumed_bytes = piece_text.len();
-            parts.push(SourceUnit {
-                text: piece_text,
-                represented_source_tokens: piece_represented,
-                first_message_id: unit.first_message_id.clone(),
-                last_message_id: unit.last_message_id.clone(),
-                continuation_part,
-            });
-            remaining = remaining[consumed_bytes..].to_string();
-            remaining_represented = remaining_represented.saturating_sub(piece_represented);
-            continuation_part += 1;
-        }
-        Ok(parts)
+                Self::map_tokens_fit(input, represented, budget).then_some(candidate)
+            },
+            || {
+                format!(
+                "single source continuation cannot fit summarization model window (range {}..{})",
+                unit.first_message_id, unit.last_message_id
+            )
+            },
+        )
     }
 
     fn pack_source_chunks(
@@ -927,9 +952,7 @@ impl LlmSummarizer {
             // can tokenize differently at joins and in the budget headings.
             let fits = |end| {
                 let units = &bounded_units[start..end];
-                let represented = units.iter().fold(0u32, |total, unit| {
-                    total.saturating_add(unit.represented_source_tokens)
-                });
+                let represented = SourceUnit::represented(units);
                 let target = scaled_summary_target(represented, budget.target_ratio);
                 Self::map_tokens_fit(Self::map_input_tokens(units, target), represented, budget)
             };
@@ -963,183 +986,46 @@ impl LlmSummarizer {
         Ok(chunks)
     }
 
-    fn pack_reduction_groups(
-        &self,
-        parts: &[SummaryPart],
-        budget: &SummaryRequestBudget,
-    ) -> Vec<Vec<SummaryPart>> {
-        let mut groups = Vec::new();
-        let mut current = Vec::<SummaryPart>::new();
-        for part in parts {
-            let mut candidate = current.clone();
-            candidate.push(part.clone());
-            let represented = candidate.iter().fold(0u32, |total, item| {
-                total.saturating_add(item.represented_source_tokens)
-            });
-            let target_tokens = self.target_for_source(represented);
-            if self.request_fits(
-                &self.build_reduce_messages(&candidate, target_tokens, false),
-                target_tokens,
-                budget,
-            ) {
-                current = candidate;
-            } else {
-                if !current.is_empty() {
-                    groups.push(std::mem::take(&mut current));
-                }
-                current.push(part.clone());
-            }
-        }
-        if !current.is_empty() {
-            groups.push(current);
-        }
-        groups
-    }
-
     fn pack_multipart_final_groups(
         &self,
-        parts: &[SummaryPart],
+        parts: Vec<SummaryPart>,
         shared_context_capsule: &str,
         retain_shared_context_capsule: bool,
         budget: &SummaryRequestBudget,
-    ) -> Result<Vec<Vec<SummaryPart>>, bamboo_compression::types::BudgetError> {
-        let mut bounded_parts = Vec::new();
+    ) -> Result<Vec<Vec<SummaryPart>>, BudgetError> {
+        let fits = |candidate: &[SummaryPart]| {
+            let target = self.target_for_source(SummaryPart::represented(candidate));
+            let prompt = self.build_multipart_finalize_messages(
+                candidate,
+                target,
+                shared_context_capsule,
+                retain_shared_context_capsule,
+            );
+            self.request_fits(&prompt, target, budget)
+        };
+        let mut bounded = Vec::with_capacity(parts.len());
         for part in parts {
-            let target_tokens = self.target_for_source(part.represented_source_tokens);
-            if self.request_fits(
-                &self.build_multipart_finalize_messages(
-                    std::slice::from_ref(part),
-                    target_tokens,
-                    shared_context_capsule,
-                    retain_shared_context_capsule,
-                ),
-                target_tokens,
-                budget,
-            ) {
-                bounded_parts.push(part.clone());
+            if fits(std::slice::from_ref(&part)) {
+                bounded.push(part);
             } else {
-                bounded_parts.extend(self.split_oversized_multipart_part(
-                    part.clone(),
-                    shared_context_capsule,
-                    retain_shared_context_capsule,
-                    budget,
+                bounded.extend(split_to_fit(
+                    &part.content, part.represented_source_tokens, u32::MAX, None,
+                    |content, represented_source_tokens, _| {
+                        let candidate = SummaryPart {
+                            lineage: None, content, represented_source_tokens,
+                            first_message_id: part.first_message_id.clone(),
+                            last_message_id: part.last_message_id.clone(),
+                        };
+                        fits(std::slice::from_ref(&candidate)).then_some(candidate)
+                    },
+                    || format!(
+                        "shared-context capsule and multipart source range {}..{} cannot fit the summarization request ceiling",
+                        part.first_message_id, part.last_message_id
+                    ),
                 )?);
             }
         }
-
-        let mut groups = Vec::new();
-        let mut current = Vec::<SummaryPart>::new();
-        for part in &bounded_parts {
-            let mut candidate = current.clone();
-            candidate.push(part.clone());
-            let represented = candidate.iter().fold(0u32, |total, item| {
-                total.saturating_add(item.represented_source_tokens)
-            });
-            let target_tokens = self.target_for_source(represented);
-            if self.request_fits(
-                &self.build_multipart_finalize_messages(
-                    &candidate,
-                    target_tokens,
-                    shared_context_capsule,
-                    retain_shared_context_capsule,
-                ),
-                target_tokens,
-                budget,
-            ) {
-                current = candidate;
-                continue;
-            }
-
-            if !current.is_empty() {
-                groups.push(std::mem::take(&mut current));
-            }
-            current.push(part.clone());
-        }
-        if !current.is_empty() {
-            groups.push(current);
-        }
-        Ok(groups)
-    }
-
-    fn split_oversized_multipart_part(
-        &self,
-        part: SummaryPart,
-        shared_context_capsule: &str,
-        retain_shared_context_capsule: bool,
-        budget: &SummaryRequestBudget,
-    ) -> Result<Vec<SummaryPart>, bamboo_compression::types::BudgetError> {
-        let counter = TiktokenTokenCounter::default();
-        let mut remaining = part.content;
-        let mut remaining_represented = part.represented_source_tokens;
-        let mut split_parts = Vec::new();
-        while !remaining.is_empty() {
-            let remaining_text_tokens = counter.count_text(&remaining).max(1);
-            let mut piece_token_budget = remaining_text_tokens;
-            let (piece_text, piece_represented) = loop {
-                let mut prefix = counter.truncate_to_token_prefix(&remaining, piece_token_budget);
-                if prefix.is_empty() {
-                    prefix = remaining
-                        .chars()
-                        .next()
-                        .map(|character| character.to_string())
-                        .unwrap_or_default();
-                }
-                let is_last = prefix.len() == remaining.len();
-                let prefix_tokens = counter.count_text(&prefix).max(1);
-                let represented = if is_last {
-                    remaining_represented
-                } else if remaining_represented <= 1 {
-                    0
-                } else {
-                    (((remaining_represented as u64) * (prefix_tokens as u64)
-                        / (remaining_text_tokens as u64))
-                        .max(1)
-                        .min(remaining_represented.saturating_sub(1) as u64))
-                        as u32
-                };
-                let candidate = SummaryPart {
-                    lineage: None,
-                    content: prefix.clone(),
-                    represented_source_tokens: represented,
-                    first_message_id: part.first_message_id.clone(),
-                    last_message_id: part.last_message_id.clone(),
-                };
-                let target_tokens = self.target_for_source(represented);
-                if self.request_fits(
-                    &self.build_multipart_finalize_messages(
-                        std::slice::from_ref(&candidate),
-                        target_tokens,
-                        shared_context_capsule,
-                        retain_shared_context_capsule,
-                    ),
-                    target_tokens,
-                    budget,
-                ) {
-                    break (prefix, represented);
-                }
-                if piece_token_budget <= 1 {
-                    return Err(bamboo_compression::types::BudgetError::TokenCountError(
-                        format!(
-                            "shared-context capsule and multipart source range {}..{} cannot fit the summarization request ceiling",
-                            part.first_message_id, part.last_message_id
-                        ),
-                    ));
-                }
-                piece_token_budget = (piece_token_budget * 3 / 4).max(1);
-            };
-
-            let consumed_bytes = piece_text.len();
-            split_parts.push(SummaryPart {
-                lineage: None,
-                content: piece_text,
-                represented_source_tokens: piece_represented,
-                first_message_id: part.first_message_id.clone(),
-                last_message_id: part.last_message_id.clone(),
-            });
-            remaining = remaining[consumed_bytes..].to_string();
-            remaining_represented = remaining_represented.saturating_sub(piece_represented);
-        }
-        Ok(split_parts)
+        Ok(SummaryPart::pack(bounded, fits))
     }
 
     async fn execute_bounded_request(
@@ -1149,7 +1035,7 @@ impl LlmSummarizer {
         stage_count: usize,
         messages: &[Message],
         budget: &SummaryRequestBudget,
-    ) -> Result<String, bamboo_compression::types::BudgetError> {
+    ) -> Result<String, BudgetError> {
         let counter = TiktokenTokenCounter::default();
         let input_tokens = counter.count_messages(messages);
         let input_limit = budget.input_ceiling();
@@ -1158,7 +1044,7 @@ impl LlmSummarizer {
         // limit must also accommodate any reasoning performed during generation.
         let max_output_tokens = budget.output_ceiling_for_input(input_tokens);
         if max_output_tokens == 0 {
-            return Err(bamboo_compression::types::BudgetError::TokenCountError(
+            return Err(BudgetError::TokenCountError(
                 format!(
                     "bounded summarization invariant failed for {stage}: input={input_tokens}, input_limit={input_limit}, output={max_output_tokens}, safety={}, safe_limit={safe_request_tokens}",
                     budget.safety_margin_tokens,
@@ -1206,22 +1092,20 @@ impl LlmSummarizer {
             .await
             .map_err(|error| {
                 if error.is_missing_messages_output_limit() {
-                    return bamboo_compression::types::BudgetError::SummaryOutputLimitMissing {
+                    return BudgetError::SummaryOutputLimitMissing {
                         model: self.model.clone(),
                     };
                 }
-                bamboo_compression::types::BudgetError::SummaryGenerationError(format!(
+                BudgetError::SummaryGenerationError(format!(
                     "{stage} stage {stage_index}/{stage_count} failed: {error}"
                 ))
             })?;
         if content.trim().is_empty() {
-            return Err(
-                bamboo_compression::types::BudgetError::EmptySummaryResponse {
-                    stage: stage.to_string(),
-                    stage_index,
-                    stage_count,
-                },
-            );
+            return Err(BudgetError::EmptySummaryResponse {
+                stage: stage.to_string(),
+                stage_index,
+                stage_count,
+            });
         }
         if matches!(
             finish_reason,
@@ -1231,13 +1115,11 @@ impl LlmSummarizer {
                 | "MAX_TOKENS"
                 | "model_context_window_exceeded"
         ) {
-            return Err(
-                bamboo_compression::types::BudgetError::IncompleteSummaryResponse {
-                    stage: stage.to_string(),
-                    stage_index,
-                    stage_count,
-                },
-            );
+            return Err(BudgetError::IncompleteSummaryResponse {
+                stage: stage.to_string(),
+                stage_index,
+                stage_count,
+            });
         }
         Ok(content)
     }
@@ -1247,7 +1129,7 @@ impl LlmSummarizer {
         shared_context: &str,
         target_tokens: u32,
         budget: &SummaryRequestBudget,
-    ) -> Result<(String, u32, u32), bamboo_compression::types::BudgetError> {
+    ) -> Result<(String, u32, u32), BudgetError> {
         let counter = TiktokenTokenCounter::default();
         let shared_tokens = counter.count_text(shared_context).max(1);
         let capsule_target = target_tokens.max(1).min(shared_tokens);
@@ -1285,7 +1167,7 @@ impl LlmSummarizer {
         let report = Box::pin(capsule_summarizer.summarize_with_report(&capsule_messages)).await?;
         let content = counter.truncate_to_token_prefix(report.content.trim(), capsule_target);
         if content.trim().is_empty() {
-            return Err(bamboo_compression::types::BudgetError::TokenCountError(
+            return Err(BudgetError::TokenCountError(
                 "bounded shared-context capsule is empty".to_string(),
             ));
         }
@@ -1303,8 +1185,7 @@ impl LlmSummarizer {
         sections.extend(
             parts
                 .iter()
-                .map(|part| part.content.trim())
-                .filter(|content| !content.is_empty())
+                .filter_map(|part| bamboo_domain::trim_nonempty(&part.content))
                 .map(String::from),
         );
         sections.join("\n\n")
@@ -1312,13 +1193,11 @@ impl LlmSummarizer {
 
     async fn finalize_multipart_summary(
         &self,
-        parts: &[SummaryPart],
+        parts: Vec<SummaryPart>,
         budget: &SummaryRequestBudget,
-    ) -> Result<(String, u32, u32), bamboo_compression::types::BudgetError> {
+    ) -> Result<(String, u32, u32), BudgetError> {
         let shared_context = self.render_shared_context();
-        let represented_new_source = parts.iter().fold(0u32, |total, part| {
-            total.saturating_add(part.represented_source_tokens)
-        });
+        let represented_new_source = SummaryPart::represented(&parts);
         let new_source_target = self.target_for_source(represented_new_source);
         let retained_capsule_target = budget
             .target_summary_tokens
@@ -1352,9 +1231,7 @@ impl LlmSummarizer {
         let group_count = groups.len();
         let mut finalized = Vec::with_capacity(group_count);
         for (group_index, group) in groups.into_iter().enumerate() {
-            let represented = group.iter().fold(0u32, |total, part| {
-                total.saturating_add(part.represented_source_tokens)
-            });
+            let represented = SummaryPart::represented(&group);
             let target_tokens = self.target_for_source(represented);
             let prompt = self.build_multipart_finalize_messages(
                 &group,
@@ -1401,7 +1278,7 @@ impl LlmSummarizer {
         &self,
         messages: &[Message],
         budget: &SummaryRequestBudget,
-    ) -> Result<SummarizationReport, bamboo_compression::types::BudgetError> {
+    ) -> Result<SummarizationReport, BudgetError> {
         let final_target = budget.target_summary_tokens.max(1);
         let history = self.history_maps(messages, budget, None).await?;
         self.reduce_history(history, final_target, budget).await
@@ -1494,9 +1371,7 @@ impl LlmSummarizer {
         let persisted = loaded.as_ref();
         let chunks_ref = &chunks;
         let map_input = |chunk: &[SourceUnit]| {
-            let represented = chunk.iter().fold(0u32, |total, unit| {
-                total.saturating_add(unit.represented_source_tokens)
-            });
+            let represented = SourceUnit::represented(chunk);
             let prompt = Self::build_map_messages(chunk, self.target_for_source(represented));
             let key = parts::Retry::prompt_key(&prompt);
             (represented, prompt, key)
@@ -1556,14 +1431,14 @@ impl LlmSummarizer {
                 }
                 (content, 1u32)
             };
-            let first_message_id = chunk
-                .first()
-                .map(|unit| unit.first_message_id.clone())
-                .unwrap_or_else(|| format!("chunk-{index}"));
-            let last_message_id = chunk
-                .last()
-                .map(|unit| unit.last_message_id.clone())
-                .unwrap_or_else(|| first_message_id.clone());
+            let first_message_id = chunk.first().map_or_else(
+                || format!("chunk-{index}"),
+                |unit| unit.first_message_id.clone(),
+            );
+            let last_message_id = chunk.last().map_or_else(
+                || first_message_id.clone(),
+                |unit| unit.last_message_id.clone(),
+            );
             if idle.is_none() && index < MAX_RECEIPTS {
                 self.map_receipts.lock().push((
                     index,
@@ -1656,6 +1531,22 @@ impl LlmSummarizer {
             .fold_ready(parts, loaded.as_ref(), budget, None)
             .await?;
         let counter = TiktokenTokenCounter::default();
+        let report = |content: String, map_calls, reduce_calls, reason: &str| {
+            let actual_summary_tokens = counter.count_text(&content);
+            let underfilled =
+                actual_summary_tokens.saturating_mul(5) < final_target.saturating_mul(4);
+            SummarizationReport {
+                content,
+                represented_source_tokens,
+                target_summary_tokens: final_target,
+                actual_summary_tokens,
+                map_calls,
+                reduce_calls,
+                fallback_used: false,
+                budget_clamped: underfilled,
+                budget_clamp_reason: underfilled.then(|| reason.to_string()),
+            }
+        };
         let mut reduce_calls = 0u32;
         let mut depth = 0usize;
         loop {
@@ -1664,29 +1555,25 @@ impl LlmSummarizer {
                 let content = self
                     .execute_bounded_request("final_reduce", 1, 1, &final_prompt, budget)
                     .await?;
-                reduce_calls = reduce_calls.saturating_add(1);
-                let actual_summary_tokens = counter.count_text(&content);
-                let underfilled =
-                    actual_summary_tokens.saturating_mul(5) < final_target.saturating_mul(4);
-                return Ok(SummarizationReport {
+                return Ok(report(
                     content,
-                    represented_source_tokens,
-                    target_summary_tokens: final_target,
-                    actual_summary_tokens,
                     map_calls,
-                    reduce_calls,
-                    fallback_used: false,
-                    budget_clamped: underfilled,
-                    budget_clamp_reason: underfilled
-                        .then(|| "model_returned_below_80_percent_of_target".to_string()),
-                });
+                    reduce_calls.saturating_add(1),
+                    "model_returned_below_80_percent_of_target",
+                ));
             }
 
             if parts.len() <= 1 || depth >= 8 {
                 break;
             }
-            let groups = self.pack_reduction_groups(&parts, budget);
-            if groups.len() >= parts.len() {
+            let previous_count = parts.len();
+            let groups = SummaryPart::pack(parts, |candidate| {
+                let target = self.target_for_source(SummaryPart::represented(candidate));
+                let prompt = self.build_reduce_messages(candidate, target, false);
+                self.request_fits(&prompt, target, budget)
+            });
+            if groups.len() == previous_count {
+                parts = groups.into_iter().flatten().collect();
                 break;
             }
             let mut reduced = Vec::with_capacity(groups.len());
@@ -1717,34 +1604,28 @@ impl LlmSummarizer {
         // limit. Finalize bounded sections under one shared-context capsule,
         // then compose them instead of applying another global 20% pass (which
         // would collapse to ~4%).
+        let part_count = parts.len();
         let (content, multipart_map_calls, multipart_reduce_calls) =
-            self.finalize_multipart_summary(&parts, budget).await?;
+            self.finalize_multipart_summary(parts, budget).await?;
         map_calls = map_calls.saturating_add(multipart_map_calls);
         reduce_calls = reduce_calls.saturating_add(multipart_reduce_calls);
-        let actual_summary_tokens = counter.count_text(&content);
-        let underfilled = actual_summary_tokens.saturating_mul(5) < final_target.saturating_mul(4);
+        let report = report(
+            content,
+            map_calls,
+            reduce_calls,
+            "multipart_summary_below_80_percent_of_target",
+        );
         tracing::info!(
             logical_pass_id = self.logical_pass_id.as_deref().unwrap_or("untracked"),
             logical_phase = self.logical_phase.as_deref().unwrap_or("unspecified"),
-            part_count = parts.len(),
+            part_count,
             multipart_map_calls,
             multipart_reduce_calls,
-            actual_summary_tokens,
+            actual_summary_tokens = report.actual_summary_tokens,
             target_summary_tokens = final_target,
             "Final single-response reduce did not fit; composed instruction-aware bounded multipart summary"
         );
-        Ok(SummarizationReport {
-            content,
-            represented_source_tokens,
-            target_summary_tokens: final_target,
-            actual_summary_tokens,
-            map_calls,
-            reduce_calls,
-            fallback_used: false,
-            budget_clamped: underfilled,
-            budget_clamp_reason: underfilled
-                .then(|| "multipart_summary_below_80_percent_of_target".to_string()),
-        })
+        Ok(report)
     }
 
     async fn heuristic_report(
@@ -1752,7 +1633,7 @@ impl LlmSummarizer {
         messages: &[Message],
         target_summary_tokens: u32,
         reason: &str,
-    ) -> Result<SummarizationReport, bamboo_compression::types::BudgetError> {
+    ) -> Result<SummarizationReport, BudgetError> {
         let counter = TiktokenTokenCounter::default();
         let heuristic = HeuristicSummarizer::new().summarize(messages).await?;
         let content = counter.truncate_to_token_prefix(&heuristic, target_summary_tokens.max(1));
@@ -1772,7 +1653,7 @@ impl LlmSummarizer {
     pub async fn summarize_with_report(
         &self,
         messages: &[Message],
-    ) -> Result<SummarizationReport, bamboo_compression::types::BudgetError> {
+    ) -> Result<SummarizationReport, BudgetError> {
         if messages.is_empty() {
             return Ok(SummarizationReport {
                 content: "No conversation history to summarize.".to_string(),
@@ -1883,10 +1764,7 @@ impl std::fmt::Debug for LlmSummarizer {
 
 #[async_trait]
 impl Summarizer for LlmSummarizer {
-    async fn summarize(
-        &self,
-        messages: &[Message],
-    ) -> Result<String, bamboo_compression::types::BudgetError> {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, BudgetError> {
         tracing::info!(
             "LlmSummarizer: summarizing {} messages using model '{}' (existing_summary={})",
             messages.len(),
@@ -1907,10 +1785,10 @@ impl Summarizer for LlmSummarizer {
     }
 
     fn estimate_summary_tokens(&self, message_count: usize) -> u32 {
-        self.request_budget
-            .as_ref()
-            .map(|budget| budget.target_summary_tokens)
-            .unwrap_or_else(|| (message_count * 80).min(2000) as u32)
+        self.request_budget.as_ref().map_or_else(
+            || (message_count * 80).min(2000) as u32,
+            |budget| budget.target_summary_tokens,
+        )
     }
 }
 
@@ -2000,6 +1878,25 @@ mod tests {
                 Ok::<LLMChunk, LLMError>(LLMChunk::Done),
             ])))
         }
+    }
+
+    #[test]
+    fn packing_keeps_oversized_singletons_and_moves_each_body_once_in_order() {
+        let parts = [2, 3, u32::MAX, 4, 1, 2].map(|represented_source_tokens| SummaryPart {
+            represented_source_tokens,
+            ..test_summary_part()
+        });
+        let buffers = parts.each_ref().map(|part| part.content.as_ptr());
+        let groups = SummaryPart::pack(parts.into(), |group| SummaryPart::represented(group) <= 5);
+        assert_eq!(
+            groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 1, 2, 1]
+        );
+        assert!(groups
+            .iter()
+            .flatten()
+            .map(|part| part.content.as_ptr())
+            .eq(buffers));
     }
 
     fn test_summary_part() -> SummaryPart {
@@ -3591,7 +3488,7 @@ mod tests {
         ));
 
         let groups = summarizer
-            .pack_multipart_final_groups(std::slice::from_ref(&part), &capsule, true, &budget)
+            .pack_multipart_final_groups(vec![part.clone()], &capsule, true, &budget)
             .expect("every finite terminal partial should split into bounded reduce sections");
         assert!(groups.len() > 1);
         assert_eq!(

@@ -1,6 +1,6 @@
 //! Explicit background reviews. Polling reveals only liveness; the history
 //! read revalidates the snapshot before resolving any quotation.
-use super::{conflict, digest, not_found, revision, verified, AppState, Session, SessionKind};
+use super::{conflict, digest, not_found, revision, verified, AppState, Session};
 use actix_web::{web, HttpResponse, Result};
 use bamboo_engine::{
     model_config_helper::try_resolve_task_summary_model,
@@ -224,8 +224,7 @@ pub async fn start_summary_review(
     else {
         return Ok(not_found());
     };
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
+    if !session.has_ordinary_root_authority()
         || !verified(&session)
         || revision(&session)? != body.revision
     {
@@ -265,9 +264,7 @@ pub async fn summary_review_status(
     let running = jobs
         .get(&id)
         .is_some_and(|job| job.attempt == attempt && job.running());
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({"session_id":id,"attempt":attempt,"running":running}))
+    crate::handlers::no_store_json(json!({"session_id":id,"attempt":attempt,"running":running}))
 }
 
 pub async fn cancel_summary_review(

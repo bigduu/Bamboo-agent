@@ -1,5 +1,8 @@
 //! Session management endpoints (V2 index-backed).
 
+use crate::app_state::{AgentStatus, AppState};
+use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+
 pub(crate) mod content_search;
 pub(crate) mod file_preview;
 mod handlers;
@@ -21,7 +24,6 @@ pub use handlers::{
     running_sessions_snapshot, select_root_mode, start_summary_review, summary_review_status,
     update_compaction_history,
 };
-pub(super) use handlers::{owner_authorized, process_busy};
 pub use types::{
     ActivateDiscoverableToolsRequest, CleanupRequest, CopySessionResponse, CreateSessionRequest,
     CreateSessionResponse, DiscoverableToolsResponse, GetSessionResponse, ListSessionsResponse,
@@ -30,11 +32,54 @@ pub use types::{
     SessionSummary, SessionSystemPromptResponse,
 };
 
-pub(super) fn session_not_found(session_id: &str) -> actix_web::HttpResponse {
-    actix_web::HttpResponse::NotFound().json(serde_json::json!({
-        "error": crate::error::error_value("Session not found"),
-        "session_id": session_id,
-    }))
+pub(super) async fn process_busy(state: &AppState, id: &str) -> bool {
+    if crate::handlers::agent::events::execute_startup_is_in_flight(state, id) {
+        return true;
+    }
+    let runner = state.agent_runners.read().await.get(id).cloned();
+    match runner {
+        Some(runner) => {
+            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
+                || runner.root_reset_admission_reserved()
+                || state
+                    .session_activation_router
+                    .owns_run(id, &runner.run_id)
+                    .await
+        }
+        None => false,
+    }
+}
+
+pub(super) async fn owner_authorized(state: &web::Data<AppState>, request: &HttpRequest) -> bool {
+    // Worker middleware may remove the original header after verifying it.
+    // Its retained run context must never become Host-owner access on loopback.
+    if request
+        .extensions()
+        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
+        .is_some()
+    {
+        return false;
+    }
+    crate::handlers::agent::actor_snapshot::host_owner_authorized(state, request).await
+}
+
+pub(super) async fn owner_denial(
+    state: &web::Data<AppState>,
+    request: &HttpRequest,
+) -> Option<HttpResponse> {
+    (!owner_authorized(state, request).await).then(|| {
+        crate::error::json_error(
+            StatusCode::UNAUTHORIZED,
+            "Host owner authentication required",
+        )
+    })
+}
+
+pub(super) fn session_not_found(session_id: &str) -> HttpResponse {
+    HttpResponse::NotFound().json(crate::error::session_error_body(
+        "Session not found",
+        session_id,
+    ))
 }
 
 #[cfg(test)]

@@ -39,10 +39,7 @@ pub(crate) fn projection(
 /// Explicit review request only. Replace every identifier, omit examples
 /// and results, and never emit an incomplete outline or executable workflow.
 pub fn review_outline(session: &Session) -> Option<Value> {
-    let list = session
-        .task_list
-        .as_ref()
-        .filter(|l| l.session_id == session.id)?;
+    let list = session.own_task_list()?;
     if !(1..=LIMIT).contains(&list.items.len()) || !list.items.iter().all(visible) {
         return None;
     }

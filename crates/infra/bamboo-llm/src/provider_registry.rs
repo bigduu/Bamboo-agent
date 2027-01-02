@@ -448,8 +448,7 @@ impl ProviderRegistry {
             .map(|(provider, ids)| {
                 let ids = ids
                     .into_iter()
-                    .map(|id| id.trim().to_string())
-                    .filter(|id| !id.is_empty())
+                    .filter_map(|id| bamboo_domain::trim_nonempty_owned(&id))
                     .collect::<std::collections::BTreeSet<_>>();
                 (provider, ids.into_iter().collect())
             })
@@ -609,10 +608,7 @@ impl ProviderRegistry {
         target: &bamboo_domain::ProviderModelRef,
     ) -> Result<Option<Arc<dyn LLMProvider>>, LLMError> {
         if config.defaults.is_some()
-            || target.provider.trim().is_empty()
-            || target.provider.trim() != target.provider
-            || target.model.trim().is_empty()
-            || target.model.trim() != target.model
+            || !target.has_canonical_names()
             || config
                 .memory()
                 .as_ref()
@@ -701,11 +697,7 @@ impl ProviderRegistry {
         direct: &Arc<dyn LLMProvider>,
         explicitly_injected: bool,
     ) -> Result<bool, LLMError> {
-        if target.provider.trim().is_empty()
-            || target.provider.trim() != target.provider
-            || target.model.trim().is_empty()
-            || target.model.trim() != target.model
-        {
+        if !target.has_canonical_names() {
             return Err(LLMError::Api(
                 "Background provider and model must be non-empty and normalized".into(),
             ));

@@ -289,9 +289,7 @@ pub async fn team(
             );
         }
     }
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({"contributions":contributions}))
+    crate::handlers::no_store_json(serde_json::json!({"contributions":contributions}))
 }
 
 #[cfg(test)]

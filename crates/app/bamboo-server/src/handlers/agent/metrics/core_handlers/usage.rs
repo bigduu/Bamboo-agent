@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use actix_web::{web, HttpResponse, Responder};
@@ -85,8 +86,7 @@ fn session_matches_range(
 fn parse_skill_id(arguments: &str) -> Option<String> {
     let parsed = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
     parsed
-        .get("skill_id")
-        .and_then(serde_json::Value::as_str)
+        .str_field("skill_id")
         .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
@@ -219,8 +219,7 @@ pub async fn usage_breakdown(
         .map(|(server_id, count)| McpServerUsageItem {
             unique_tools: mcp_server_tool_sets
                 .get(&server_id)
-                .map(|items| items.len() as u64)
-                .unwrap_or(0),
+                .map_or(0, |items| items.len() as u64),
             server_id,
             count,
         })

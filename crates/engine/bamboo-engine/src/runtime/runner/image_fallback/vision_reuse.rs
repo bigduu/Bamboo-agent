@@ -45,9 +45,7 @@ impl VisionDescriptionReuse {
     /// A described image is only a request-scoped optimization; a poisoned lock
     /// must not fail an otherwise valid round.
     fn entries(&self) -> MutexGuard<'_, HashMap<VisionDescriptionKey, String>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        bamboo_domain::poison::recover_silently(self.entries.lock())
     }
 
     /// Drop every retained description. Callers must do this whenever

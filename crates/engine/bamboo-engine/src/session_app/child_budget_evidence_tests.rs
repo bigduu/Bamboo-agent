@@ -117,7 +117,12 @@ mod budget_evidence {
         let mut envelope = child_completion_envelope(
             completion,
             Utc::now(),
-            completion.source.as_ref().unwrap().result(child, parent),
+            completion
+                .source
+                .as_ref()
+                .unwrap()
+                .result(child, parent)
+                .as_deref(),
             &presentation,
         );
         envelope.correlation_id = Some("child_completion_after_run:fenced".into());

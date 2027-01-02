@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read};
@@ -27,7 +28,7 @@ struct Listening {
 pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
     let log_dir = home.join("logs");
     let (startup, log_dir, stderr_path, stderr) = tokio::task::spawn_blocking(move || {
-        let startup = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let startup = tempfile::tempdir().stringify_err()?;
         fs::create_dir_all(&log_dir).map_err(|error| {
             format!("Cannot create log directory {}: {error}", log_dir.display())
         })?;
@@ -45,10 +46,10 @@ pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
         Ok::<_, String>((startup, log_dir, stderr_path, stderr))
     })
     .await
-    .map_err(|error| error.to_string())??;
+    .stringify_err()??;
     let ready_file = startup.path().join("listening.json");
 
-    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    let mut command = Command::new(std::env::current_exe().stringify_err()?);
     command
         .args(["serve", "--data-dir"])
         .arg(home)
@@ -79,15 +80,15 @@ pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
 
     // The explicit password only travels on the child's private input pipe.
     // Its command line and process environment never carry that value.
-    let bootstrap = serde_json::to_vec(&args.password).map_err(|error| error.to_string())?;
+    let bootstrap = serde_json::to_vec(&args.password).stringify_err()?;
     if bootstrap.len() as u64 > MAX_BOOTSTRAP_BYTES {
         return Err("Background startup parameters exceed the size limit.".into());
     }
-    let cancelled = listen_for_cancellation()
-        .map_err(|error| format!("Cannot watch for a startup interruption: {error}"))?;
+    let cancelled =
+        listen_for_cancellation().error_context("Cannot watch for a startup interruption")?;
     let mut child = tokio::process::Command::from(command)
         .spawn()
-        .map_err(|error| format!("Cannot launch Bamboo: {error}"))?;
+        .error_context("Cannot launch Bamboo")?;
     let started = tokio::select! {
         biased;
         () = cancelled => Err("Startup cancelled".to_string()),
@@ -101,7 +102,7 @@ pub(super) async fn launch(home: &Path, args: ServeArgs) -> Result<(), String> {
                 "Startup timed out after {} seconds",
                 STARTUP_TIMEOUT.as_secs()
             ))
-            .and_then(|result| result.map_err(|error| error.to_string())),
+            .and_then(|result| result.stringify_err()),
     };
     let ready = match started {
         Ok(ready) => ready,

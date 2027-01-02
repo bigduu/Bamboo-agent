@@ -3,8 +3,7 @@
 use std::io;
 
 use bamboo_domain::{
-    ActorDirectoryEntry, ProjectId, ScopedLoopControlBinding, Session, SessionKind,
-    AGENT_RUNTIME_STATE_VERSION,
+    ActorDirectoryEntry, ProjectId, ScopedLoopControlBinding, Session, AGENT_RUNTIME_STATE_VERSION,
 };
 use chrono::{DateTime, Utc};
 
@@ -36,7 +35,7 @@ pub(super) enum ScopedNativeTransportInertReason {
 /// - Validate full Main and strict Main/Runtime overlay identity.
 /// - Normalize the serializer's legacy empty Root root_session_id on the local
 ///   decoded copies, as RootActorWriteProof does (never persist this helper).
-/// - Run actor_directory::validate_census_witnesses on BOTH Main and Runtime
+/// - Run actor_directory::read_actor_pair on BOTH Main and Runtime
 ///   with those SAME current record/marker bytes. Do not ensure/repair/init.
 /// - `canonical` is their legitimate runtime overlay, `entry` is decoded from
 ///   exactly those record bytes. Missing/corrupt bytes fail before this call.
@@ -72,10 +71,9 @@ pub(super) fn scoped_native_transport_disposition(
         .map_err(|_| invalid("invalid current native Project"))?;
     if canonical.id != binding.target_session_id
         || canonical.created_at != binding.target_created_at
-        || canonical.kind != SessionKind::Root
+        || !canonical.has_ordinary_root_authority()
         || canonical.parent_session_id.is_some()
         || canonical.spawn_depth != 0
-        || !canonical.authority_identity.is_ordinary()
         || !entry.actor.matches_session(canonical)
         || entry.actor.project_id.as_deref() != project.as_ref().map(ProjectId::as_str)
     {
@@ -108,9 +106,7 @@ pub(super) fn scoped_native_transport_disposition(
     // Root AgentRuntimeState.run_id usually contains the logical Session id,
     // not the Actor/Router run id. Do not compare it to binding.owner_run_id.
     if canonical
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|runtime| runtime.execution_id.as_deref())
+        .runtime_execution_id()
         .is_some_and(|execution| execution != binding.execution_id)
     {
         return Ok(Inert(PipelineExecutionSuperseded));

@@ -240,10 +240,8 @@ pub(crate) fn ordinary_root_writer(
     session: &Session,
 ) -> Option<bamboo_domain::RootActorRuntimeWrite> {
     use bamboo_agent_core::tools::ToolExecutionSessionFlags;
-    use bamboo_domain::SessionKind;
 
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
+    if !session.has_ordinary_root_authority()
         || session.id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
         || session.root_session_id != session.id
         || session.parent_session_id.is_some()

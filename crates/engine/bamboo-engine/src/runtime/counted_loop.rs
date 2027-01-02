@@ -5,6 +5,7 @@
 //! state is inspectable but is never automatically replayed by a new activation.
 
 use bamboo_agent_core::{AgentError, Message, Session};
+use bamboo_domain::JsonFields;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -416,9 +417,7 @@ pub(crate) fn encode_next_state(state: &LoopState) -> Result<String, AgentError>
 
 pub(crate) fn stage_state(session: &mut Session, state: LoopState) -> Result<String, AgentError> {
     let encoded = encode_next_state(&state)?;
-    session
-        .metadata
-        .insert(LOOP_STATE_METADATA_KEY.into(), encoded.clone());
+    session.set_raw_metadata(LOOP_STATE_METADATA_KEY, encoded.clone());
     Ok(encoded)
 }
 
@@ -466,15 +465,9 @@ fn has_pending_repeat(session: &Session, state: &LoopState) -> bool {
         message.role == bamboo_agent_core::Role::User
             && counted(message)
             && message.metadata.as_ref().is_some_and(|meta| {
-                meta.get("loop_generation")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(state.generation.as_str())
-                    && meta
-                        .get("objective_revision")
-                        .and_then(serde_json::Value::as_u64)
-                        == Some(state.objective_revision)
-                    && meta.get("iteration").and_then(serde_json::Value::as_u64)
-                        == Some(u64::from(state.iterations_started))
+                meta.str_field("loop_generation") == Some(state.generation.as_str())
+                    && meta.u64_field("objective_revision") == Some(state.objective_revision)
+                    && meta.u64_field("iteration") == Some(u64::from(state.iterations_started))
             })
     });
     pending.is_some_and(|position| {
@@ -644,8 +637,8 @@ pub(crate) async fn admit_registered(
     checkpoint_state(&mut staged, Some(persistence), state.clone()).await?;
     // Reflect only this generation's outcome, preserving caller-owned input
     // and unrelated runtime/wait state. Every adapter returns before saving it.
-    session.metadata.insert(
-        LOOP_STATE_METADATA_KEY.into(),
+    session.set_raw_metadata(
+        LOOP_STATE_METADATA_KEY,
         staged.metadata[LOOP_STATE_METADATA_KEY].clone(),
     );
     fail_interrupted_runtime(session, &state);
@@ -911,10 +904,7 @@ pub(crate) async fn before_round(
     }
     if state.rounds_started == state.max_total_rounds {
         state.status = LoopStatus::BudgetExhausted;
-        session.metadata.insert(
-            "runtime.completion_reason".into(),
-            "counted_loop_round_limit".into(),
-        );
+        session.set_raw_metadata("runtime.completion_reason", "counted_loop_round_limit");
         checkpoint(session, config, state).await?;
         return Ok(false);
     }
@@ -964,9 +954,7 @@ pub(crate) async fn before_round(
                 // objective/counters through a later generic error save.
                 *session = staged;
             } else {
-                session
-                    .metadata
-                    .insert(LOOP_STATE_METADATA_KEY.into(), admitted_state);
+                session.set_raw_metadata(LOOP_STATE_METADATA_KEY, admitted_state);
             }
             return Err(error);
         }
@@ -989,17 +977,12 @@ pub(crate) async fn exhaust_budget(
 ) -> Result<(), AgentError> {
     let Some(mut state) = active_state(session, config)? else {
         if config.loop_control.is_some() {
-            session
-                .metadata
-                .insert("runtime.completion_reason".into(), "budget_exceeded".into());
+            session.set_raw_metadata("runtime.completion_reason", "budget_exceeded");
         }
         return Ok(());
     };
     state.status = LoopStatus::BudgetExhausted;
-    session.metadata.insert(
-        "runtime.completion_reason".into(),
-        "counted_loop_budget_exhausted".into(),
-    );
+    session.set_raw_metadata("runtime.completion_reason", "counted_loop_budget_exhausted");
     checkpoint(session, config, state).await
 }
 
@@ -1066,9 +1049,9 @@ pub(crate) async fn terminal(
             .is_some_and(|c| c.pending_objective.is_some())
     {
         state.status = LoopStatus::BudgetExhausted;
-        session.metadata.insert(
-            "runtime.completion_reason".into(),
-            "loop_objective_unapplied_budget".into(),
+        session.set_raw_metadata(
+            "runtime.completion_reason",
+            "loop_objective_unapplied_budget",
         );
         Ok(TerminalDecision::Stop)
     } else if state.reached_target() {

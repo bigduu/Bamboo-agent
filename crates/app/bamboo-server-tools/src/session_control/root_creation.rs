@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolError, ToolResult};
 use bamboo_domain::{
-    ProjectId, RootThinkingMode, SessionCallerReference, Storage, SupervisorReference,
+    ProjectId, ResultContext, RootThinkingMode, SessionCallerReference, Storage,
+    SupervisorReference,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,14 +30,77 @@ pub struct SupervisedRootCreateRequest {
         deserialize_with = "RootThinkingMode::deserialize_selection"
     )]
     pub thinking_mode: Option<RootThinkingMode>,
+    /// Only Goal::prepare can opt a tool request into automatic dispatch.
+    /// Serialize the selector for operation identity, never accept it on request.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub ready_from: Option<bamboo_domain::GoalTaskSource>,
+}
+
+/// One independent Manager per objective, even when every objective belongs
+/// to the same Project. Destination selection is explicit on this route.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Goal {
+    scope: GoalScope,
+    #[serde(default, deserialize_with = "super::deserialize_present")]
+    ready_from: Option<bamboo_domain::GoalTaskSource>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GoalScope {
+    Standalone,
+    Project,
+}
+
+impl Goal {
+    pub(super) fn prepare(
+        self,
+        request: &mut SupervisedRootCreateRequest,
+    ) -> Result<(), ToolError> {
+        request.validate()?;
+        match (self.scope, request.project_id.is_some()) {
+            (GoalScope::Standalone,false) | (GoalScope::Project,true) => {},
+            _ => return Err(ToolError::InvalidArguments(
+                "goal.scope=project requires a verified project_id and workspace_path from scope. For intentionally unassigned work use goal.scope=standalone and omit both fields. Never infer a Project.".into()
+            )),
+        }
+        // Keep this input stable across retries. The Host fingerprints these
+        // bytes and checks the original caller, workspace and subscription.
+        use bamboo_orchestration::managed_session::goal;
+        let instruction = if let Some(source) = self.ready_from {
+            request.ready_from = Some(source);
+            request.thinking_mode.get_or_insert(RootThinkingMode::Ultra);
+            goal::READY_INSTRUCTION
+        } else {
+            goal::INSTRUCTION
+        };
+        request.message.insert_str(0, instruction);
+        request.notify_on_material_event = true;
+        request.validate()
+    }
 }
 
 impl SupervisedRootCreateRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
-        if self.project_id.is_some() != self.workspace_path.is_some() {
-            return Err(ToolError::invalid_arguments("provide both project_id and workspace_path for Project work, or omit both for a standalone Session"));
+        if let Some(source) = &self.ready_from {
+            if self.thinking_mode != Some(RootThinkingMode::Ultra)
+                || !self.notify_on_material_event
+                || !self
+                    .message
+                    .starts_with(bamboo_orchestration::managed_session::goal::READY_INSTRUCTION)
+            {
+                return Err(ToolError::InvalidArguments(
+                    "goal.ready_from requires an Ultra Manager with material notifications".into(),
+                ));
+            }
+            source
+                .validate()
+                .map_err(|error| ToolError::InvalidArguments(error.into()))?;
         }
-        if self.operation_id.is_nil()
+        ToolError::invalid_if(self.project_id.is_some() != self.workspace_path.is_some(), "provide both project_id and workspace_path for Project work, or omit both for a standalone Session")?;
+        ToolError::invalid_if(
+            self.operation_id.is_nil()
             || self
                 .workspace_path
                 .as_ref()
@@ -45,10 +109,9 @@ impl SupervisedRootCreateRequest {
             || self.message.len() > bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES
             || self.title.as_ref().is_some_and(|title| {
                 title.trim().is_empty() || title.chars().count() > 256 || title.len() > 1024
-            })
-        {
-            return Err(ToolError::invalid_arguments("create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)"));
-        }
+            }),
+            "create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)",
+        )?;
         Ok(())
     }
 }
@@ -126,18 +189,15 @@ impl SupervisorRootCreateAdapter {
             .storage
             .load_execution_admission_snapshot(&caller.session_id)
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("Session Root authority read failed: {error}"))
-            })?
+            .map_err_context("Session Root authority read failed", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("Session Root caller is unavailable"))?;
         canonical
             .check_execution_compatibility()
             .map_err(ToolError::execution)?;
-        if !caller.matches_session(&canonical) {
-            return Err(ToolError::execution(
-                "Session Root caller lifetime or authority changed",
-            ));
-        }
+        ToolError::fail_if(
+            !caller.matches_session(&canonical),
+            "Session Root caller lifetime or authority changed",
+        )?;
         let incarnation_id = canonical.supervisor_incarnation_id().ok_or_else(|| {
             ToolError::execution("session_root_scope_unavailable: this Host has no Root creation grant adapter for the caller")
         })?;
@@ -184,6 +244,102 @@ pub(super) fn request_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_requires_an_explicit_destination_and_reuses_one_operation() {
+        use super::super::SessionControlArgs;
+        let request = json!({"operation_id":uuid::Uuid::new_v4(),"expected_state_revision":4,"message":"Review compatibility"});
+        let prepare = |goal: Value,
+                       request: Value|
+         -> Result<SupervisedRootCreateRequest, String> {
+            let SessionControlArgs::Create { mut request, goal } =
+                serde_json::from_value(json!({"action":"create","request":request,"goal":goal}))
+                    .map_err(|e| e.to_string())?
+            else {
+                unreachable!()
+            };
+            goal.unwrap()
+                .prepare(&mut request)
+                .map_err(|e| e.to_string())?;
+            Ok(request)
+        };
+        let assigned = json!({"scope":"project"});
+        let independent = json!({"scope":"standalone"});
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"scope":"auto"}),
+            assigned.clone(),
+        ] {
+            assert!(prepare(invalid, request.clone()).is_err());
+        }
+        let selector = json!({"task_version": 3, "targets":["G"]});
+        let snapshot = json!({"scope":"standalone","ready_from":selector});
+        let ready = prepare(snapshot.clone(), request.clone()).unwrap();
+        assert_eq!(ready.thinking_mode, Some(RootThinkingMode::Ultra));
+        assert!(ready.notify_on_material_event && !ready.message.contains("task_version"));
+        assert_eq!(
+            serde_json::to_value(&ready).unwrap()["ready_from"],
+            selector
+        );
+        let mut checked = snapshot.clone();
+        checked["ready_from"]["verify_results"] = json!(true);
+        let enabled = prepare(checked.clone(), request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&enabled).unwrap()["ready_from"],
+            checked["ready_from"]
+        );
+        assert_eq!(ready.message, enabled.message);
+        checked["ready_from"]["verify_results"] = json!(false);
+        let disabled = prepare(checked, request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["ready_from"],
+            selector
+        );
+        for bad in [
+            json!(null),
+            json!({"task_version":3,"targets":["G"],"verify_results":"true"}),
+            json!({"task_version":3,"targets":["G"],"verify_results":null}),
+            json!({"task_version":0,"targets":["G"]}),
+            json!({"task_version":3,"targets":[]}),
+            json!({"task_version":3,"targets":["G","G"]}),
+            json!({"task_version":3,"targets":["G"],"session_id":"foreign"}),
+        ] {
+            assert!(prepare(
+                json!({"scope":"standalone","ready_from":bad}),
+                request.clone()
+            )
+            .is_err());
+        }
+        let mut direct = request.clone();
+        direct["ready_from"] = selector;
+        assert!(serde_json::from_value::<SupervisedRootCreateRequest>(direct).is_err());
+        let mut standard = request.clone();
+        standard["thinking_mode"] = json!("standard");
+        assert!(prepare(snapshot, standard).is_err());
+        let first = prepare(independent.clone(), request.clone()).unwrap();
+        assert!(first.notify_on_material_event && first.project_id.is_none());
+        assert!(first.message.contains("SubAgent intent=wait"));
+        assert!(first.message.contains("Never repeat an uncertain write"));
+        assert!(
+            first.message.contains("Task graph") && first.message.ends_with("Review compatibility")
+        );
+        let retry = prepare(independent.clone(), request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        let mut explicit = request;
+        explicit["project_id"] = json!("only-project");
+        assert!(prepare(assigned.clone(), explicit.clone()).is_err());
+        explicit["workspace_path"] = json!("/verified");
+        assert!(prepare(independent, explicit.clone()).is_err());
+        let bound = prepare(assigned.clone(), explicit.clone()).unwrap();
+        assert_eq!(bound.project_id.unwrap().as_str(), "only-project");
+        assert_eq!(bound.workspace_path.as_deref(), Some("/verified"));
+        explicit["message"] = json!("x".repeat(16384));
+        assert!(prepare(assigned, explicit).is_err());
+    }
 
     #[test]
     fn standalone_location_is_optional_and_bound_requests_keep_their_wire_encoding() {

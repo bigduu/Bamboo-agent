@@ -74,7 +74,7 @@ pub(super) async fn reconcile(
         .await
         .ok()
         .flatten()
-        .filter(|s| s.id == session.id && s.created_at == session.created_at)
+        .filter(|s| s.same_birth(session))
         .ok_or(UNVERIFIED)?;
     let current = state_bridge::read_runtime_state(&durable);
     if conflict(&durable, current.as_ref()) {
@@ -122,7 +122,7 @@ pub(super) async fn reconcile(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{loop_state::RoundExecutionState, per_call::*, policy::ToolPolicyGuard};
+    use super::super::{per_call::*, policy::ToolPolicyGuard, RoundExecutionState};
     use super::*;
     use bamboo_agent_core::{
         storage::Storage,
@@ -276,8 +276,8 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(result.success, success, "{}", result.result);
-            assert_eq!(round.waiting_for_children, ordinary);
-            assert_eq!(round.condition_wait.is_some(), target.is_none());
+            assert_eq!(round.result.waiting_for_children, ordinary);
+            assert_eq!(round.result.condition_wait.is_some(), target.is_none());
             if target.is_none() {
                 assert!(state.waiting_for_children.is_none());
             }

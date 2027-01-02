@@ -31,27 +31,20 @@ pub const GUARDIAN_STATE_METADATA_KEY: &str = "guardian.state";
 /// cannot grow the persisted blob without limit. The newest findings are kept.
 const MAX_FINDINGS: usize = 50;
 
-/// Lifecycle phase of the current guardian review pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GuardianPhase {
-    /// No review is outstanding for the current terminal point.
-    None,
-    /// A guardian child has been spawned and a verdict is awaited.
-    Pending,
-    /// A verdict has been recorded for the current terminal point.
-    Reviewed,
+bamboo_domain::wire_enum! {
+    /// Lifecycle phase of the current guardian review pass.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GuardianPhase {
+        /// No review is outstanding for the current terminal point.
+        None => "none",
+        /// A guardian child has been spawned and a verdict is awaited.
+        Pending => "pending",
+        /// A verdict has been recorded for the current terminal point.
+        Reviewed => "reviewed",
+    }
 }
 
 impl GuardianPhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Pending => "pending",
-            Self::Reviewed => "reviewed",
-        }
-    }
-
     /// Whether a guardian child is currently in flight.
     pub fn is_pending(self) -> bool {
         matches!(self, Self::Pending)
@@ -211,9 +204,7 @@ pub fn write_guardian_state(session: &mut Session, mut state: GuardianState) {
     state.updated_at = Utc::now().to_rfc3339();
     match serde_json::to_string(&state) {
         Ok(json) => {
-            session
-                .metadata
-                .insert(GUARDIAN_STATE_METADATA_KEY.to_string(), json);
+            session.set_raw_metadata(GUARDIAN_STATE_METADATA_KEY, json);
         }
         Err(error) => {
             // Serializing a plain data struct effectively never fails, but if it
@@ -246,9 +237,7 @@ pub fn write_guardian_config(
     config: &crate::runtime::config::GuardianConfig,
 ) {
     if let Ok(json) = serde_json::to_string(config) {
-        session
-            .metadata
-            .insert(GUARDIAN_CONFIG_METADATA_KEY.to_string(), json);
+        session.set_raw_metadata(GUARDIAN_CONFIG_METADATA_KEY, json);
     }
 }
 

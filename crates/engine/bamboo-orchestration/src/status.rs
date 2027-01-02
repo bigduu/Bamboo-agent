@@ -130,11 +130,10 @@ pub fn wait_state(session: &Session, now: DateTime<Utc>) -> Option<Value> {
         } else {
             "process"
         };
-        let ids = wait
-            .conditions
-            .as_ref()
-            .map(|w| w.conditions.iter().map(|c| c.target.clone()).collect())
-            .unwrap_or_else(|| wait.bash_ids.clone());
+        let ids = wait.conditions.as_ref().map_or_else(
+            || wait.bash_ids.clone(),
+            |w| w.conditions.iter().map(|c| c.target.clone()).collect(),
+        );
         (
             kind,
             ids,
@@ -199,39 +198,36 @@ pub fn assess_targets(
     binding: Binding,
     bindings: &[Binding],
 ) -> DeliveryAssessment {
-    let read = |key| {
-        session
-            .metadata
-            .get(key)
-            .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
-    };
+    let read = |key| session.metadata_json::<WaitReceipt>(key);
     let mut delivery = read(DELIVERY);
     let targets = crate::delivery_targets::checked(session, now, bindings);
-    let tasks = session
-        .task_list
-        .as_ref()
-        .filter(|l| l.session_id == session.id);
+    let tasks = session.own_task_list();
     let graph = tasks.map(|list| bamboo_domain::TaskGraph::new(&list.items));
     // An observed process can prove execution while the owning Task
     // still has declared acceptance criteria outstanding.
-    let open = legacy_open(session, binding)
-        || targets.as_ref().is_none_or(|entries| {
-            entries.iter().any(|r| {
-                if !r.satisfied {
-                    return true;
-                }
-                let Some(id) = r.request.delivery_task.as_deref() else {
-                    return true;
-                };
-                let Some(item) = tasks.and_then(|l| l.items.iter().find(|t| t.id == id)) else {
-                    return true;
-                };
-                let state = graph.as_ref().and_then(|g| g.state(id));
-                state.is_none_or(|s| {
-                    !s.completed && (s.group || !item.completion_criteria.is_empty())
-                })
-            })
-        });
+    // Inspect every target so a separate open check cannot hide an unfinished
+    // task. A task can own several of the (at most 16) delivery targets.
+    let mut pending_tasks = Vec::new();
+    let mut open = legacy_open(session, binding) || targets.is_none();
+    for receipt in targets.iter().flatten() {
+        let (true, Some(id)) = (receipt.satisfied, receipt.request.delivery_task.as_deref()) else {
+            open = true;
+            continue;
+        };
+        let item = tasks.and_then(|list| list.items.iter().find(|task| task.id == id));
+        let state = graph.as_ref().and_then(|graph| graph.state(id));
+        let Some((item, state)) = item.zip(state) else {
+            open = true;
+            continue;
+        };
+        if !state.completed
+            && (state.group || !item.completion_criteria.is_empty())
+            && !pending_tasks.contains(&id)
+        {
+            pending_tasks.push(id);
+        }
+    }
+    open |= !pending_tasks.is_empty();
     if let Some(receipt) = delivery
         .as_mut()
         .filter(|r| r.request.repository.is_some() && binding != Binding::Current)
@@ -264,10 +260,7 @@ pub fn assess_targets(
     } else {
         "untracked"
     };
-    let progress = session
-        .metadata
-        .get(PROGRESS)
-        .and_then(|v| serde_json::from_str::<Value>(v).ok());
+    let progress = session.metadata_json::<Value>(PROGRESS);
     let ready = tasks
         .zip(graph.as_ref())
         .and_then(|(list, graph)| crate::parent_work::select_with_graph(&list.items, graph));
@@ -334,6 +327,9 @@ pub fn assess_targets(
     let mut view = json!({"session_id":session.id,"created_at":session.created_at,"observed_at":now,
         "delivery_targets":targets,"delivery_status":state,"delivery":delivery,"last_wait":read(LAST_WAIT),"wait":wait,"progress":progress,
         "ready":ready.map(|r|r.ready_task_ids).unwrap_or_default(),"blocked":blocked,"next_action":next});
+    if !pending_tasks.is_empty() {
+        view["pending_delivery_tasks"] = json!(pending_tasks);
+    }
     if let Some(plan) = process {
         view["process_v1"] = plan;
     }

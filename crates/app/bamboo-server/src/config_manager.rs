@@ -18,6 +18,8 @@
 //!   `/v1/bamboo/config/provider-settings` and provider-instance APIs (plus
 //!   explicit reload/apply actions).
 
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use serde_json::{Map, Value};
 
 use crate::error::AppError;
@@ -56,83 +58,13 @@ pub(crate) fn map_config_write_error(error: anyhow::Error) -> AppError {
     credential_error.map_or_else(|| AppError::InternalError(error), AppError::from)
 }
 
-fn encrypt_provider_api_key(key: &str, context: &str) -> Result<Option<String>, AppError> {
-    let key = key.trim();
-    if key.is_empty() {
-        return Ok(None);
-    }
-    bamboo_config::encryption::encrypt(key)
-        .map(Some)
-        .map_err(|error| map_config_write_error(error.context(context.to_owned())))
-}
-
 pub fn sync_provider_api_keys_encrypted_for_patch(
     config: &mut Config,
     intents: &ProviderApiKeyIntents,
 ) -> Result<(), AppError> {
-    for name in intents.providers.iter() {
-        match name.as_str() {
-            "openai" => {
-                if let Some(openai) = config.providers_mut().openai.as_mut() {
-                    // Never encrypt/persist an env-sourced key — mirrors
-                    // refresh_provider_api_keys_encrypted's guard (#253). Without
-                    // it, an explicit `api_key: ""` clear of an env-sourced provider
-                    // (which preserve_env_sourced_provider_keys refills with the env
-                    // secret + api_key_from_env=true) would bake that plaintext
-                    // secret into config.json here. An explicit NEW key resets
-                    // api_key_from_env=false, so a real override still persists. #373.
-                    if !openai.api_key_from_env {
-                        openai.api_key_encrypted = encrypt_provider_api_key(
-                            &openai.api_key,
-                            "Failed to encrypt OpenAI api_key",
-                        )?;
-                    }
-                }
-            }
-            "anthropic" => {
-                if let Some(anthropic) = config.providers_mut().anthropic.as_mut() {
-                    // Skip env-sourced keys (see openai above). #373.
-                    if !anthropic.api_key_from_env {
-                        anthropic.api_key_encrypted = encrypt_provider_api_key(
-                            &anthropic.api_key,
-                            "Failed to encrypt Anthropic api_key",
-                        )?;
-                    }
-                }
-            }
-            "gemini" => {
-                if let Some(gemini) = config.providers_mut().gemini.as_mut() {
-                    // Skip env-sourced keys (see openai above). #373.
-                    if !gemini.api_key_from_env {
-                        gemini.api_key_encrypted = encrypt_provider_api_key(
-                            &gemini.api_key,
-                            "Failed to encrypt Gemini api_key",
-                        )?;
-                    }
-                }
-            }
-            "bodhi" => {
-                if let Some(bodhi) = config.providers_mut().bodhi.as_mut() {
-                    bodhi.api_key_encrypted = encrypt_provider_api_key(
-                        &bodhi.api_key,
-                        "Failed to encrypt Bodhi api_key",
-                    )?;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for instance_id in intents.provider_instances.iter() {
-        if let Some(instance) = config.provider_instances.get_mut(instance_id) {
-            instance.api_key_encrypted = encrypt_provider_api_key(
-                &instance.api_key,
-                "Failed to encrypt provider instance api_key",
-            )?;
-        }
-    }
-
-    Ok(())
+    config
+        .sync_provider_api_keys_encrypted_for_patch(intents)
+        .map_err(map_config_write_error)
 }
 
 pub fn assert_json_object(value: Value) -> Result<Map<String, Value>, AppError> {
@@ -146,16 +78,14 @@ pub fn assert_json_object(value: Value) -> Result<Map<String, Value>, AppError> 
 /// Never merge private masking terms into a general configuration request.
 pub fn root_config_patch(value: Value) -> Result<Map<String, Value>, AppError> {
     let patch_obj = assert_json_object(value)?;
-    if patch_obj.contains_key("keyword_masking") {
-        return Err(AppError::bad_request(
-            "Use the owner-only masking or model-policy endpoint",
-        ));
-    }
-    if patch_obj.contains_key("env_vars") {
-        return Err(AppError::bad_request(
-            "env_vars must be changed through the dedicated revisioned env-vars API",
-        ));
-    }
+    AppError::bad_request_if(
+        patch_obj.contains_key("keyword_masking"),
+        "Use the owner-only masking or model-policy endpoint",
+    )?;
+    AppError::bad_request_if(
+        patch_obj.contains_key("env_vars"),
+        "env_vars must be changed through the dedicated revisioned env-vars API",
+    )?;
     Ok(patch_obj)
 }
 
@@ -206,11 +136,10 @@ pub fn build_merged_config(
         current
             .plugin_trust
             .prepare_update(policy)
-            .map_err(|error| AppError::BadRequest(format!("Invalid publisher policy: {error}")))?;
+            .map_err_context("Invalid publisher policy", AppError::BadRequest)?;
     }
     if patch_obj
-        .get("provider_instances")
-        .and_then(Value::as_object)
+        .object_field("provider_instances")
         .is_some_and(|entries| {
             entries.values().any(|entry| {
                 entry
@@ -244,14 +173,12 @@ pub fn build_merged_config(
     }
 
     let mut new_config: Config = serde_json::from_value(merged)
-        .map_err(|e| AppError::BadRequest(format!("Invalid configuration JSON: {e}")))?;
-    if new_config.providers().extra.contains_key("copilot")
-        && !current.providers().extra.contains_key("copilot")
-    {
-        return Err(AppError::bad_request(
-            "GitHub Copilot provider is no longer supported",
-        ));
-    }
+        .map_err_context("Invalid configuration JSON", AppError::BadRequest)?;
+    AppError::bad_request_if(
+        new_config.providers().extra.contains_key("copilot")
+            && !current.providers().extra.contains_key("copilot"),
+        "GitHub Copilot provider is no longer supported",
+    )?;
     for (id, instance) in &new_config.provider_instances {
         if current.is_retired_provider_alias(id) {
             return Err(AppError::BadRequest(format!(
@@ -279,11 +206,10 @@ pub fn build_merged_config(
         .default_provider_instance
         .as_deref()
         .unwrap_or(&new_config.provider);
-    if new_config.is_retired_provider_alias(saved_default) {
-        return Err(AppError::bad_request(
-            "The default provider instance was retired; select a configured provider",
-        ));
-    }
+    AppError::bad_request_if(
+        new_config.is_retired_provider_alias(saved_default),
+        "The default provider instance was retired; select a configured provider",
+    )?;
     // An explicit `api_key: ""` clear must drop the round-tripped ciphertext
     // BEFORE hydration — otherwise hydration refills the plaintext from it and
     // the subsequent sync/save re-encrypts, silently undoing the clear (#516).
@@ -314,10 +240,6 @@ pub fn build_merged_config(
     // key would vanish from config.json on the next persist. Carry unpatched
     // keys forward from the live config. #515/#516.
     preserve_unpatched_provider_secrets(&mut new_config, current, &api_key_intents);
-    // Explicit instance preserve path for #633: carry untouched instance
-    // plaintext keys (including instances created before first persist) from
-    // current to merged when the merge consumed the merge-time plaintext.
-    new_config.preserve_provider_instance_plaintext_keys(current, &api_key_intents);
     new_config.normalize_tool_settings();
     new_config.normalize_skill_settings();
     new_config.normalize_plugin_trust_settings();

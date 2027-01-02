@@ -2,8 +2,9 @@
 //! result contract. This module deliberately operates only on supplied JSON;
 //! rendering a tool result must never read a path or invoke source control.
 
+use crate::text::styled_line;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use serde_json::Value;
 
 use crate::text;
@@ -86,10 +87,7 @@ pub(crate) struct RenderedDiffRow {
 
 impl RenderedDiffRow {
     pub(crate) fn styled_line(&self, indent: &str) -> Line<'static> {
-        Line::from(Span::styled(
-            format!("{indent}{}", self.text),
-            self.kind.style(),
-        ))
+        styled_line(format!("{indent}{}", self.text), self.kind.style())
     }
 }
 
@@ -284,8 +282,7 @@ impl FileChangeView {
         let diagnostic = self
             .diagnostic
             .as_ref()
-            .map(DiagnosticStatus::label)
-            .unwrap_or_else(|| "diagnostics none".to_string());
+            .map_or_else(|| "diagnostics none".to_string(), DiagnosticStatus::label);
         let truncation = if self.truncated { "TRUNCATED · " } else { "" };
         let line_endings = if self.old_trailing_newline == self.new_trailing_newline {
             format!("trailing newline {}", yes_no(self.new_trailing_newline))
@@ -310,16 +307,16 @@ impl FileChangeView {
         );
 
         vec![
-            Line::from(Span::styled(format!("{indent}{primary}"), state.style())),
-            Line::from(Span::styled(format!("{indent}{stats}"), colors::subtle())),
-            Line::from(Span::styled(
+            styled_line(format!("{indent}{primary}"), state.style()),
+            styled_line(format!("{indent}{stats}"), colors::subtle()),
+            styled_line(
                 format!("{indent}{meta}"),
                 Style::default().fg(if self.truncated {
                     colors::warning()
                 } else {
                     colors::subtle()
                 }),
-            )),
+            ),
         ]
     }
 

@@ -1,6 +1,7 @@
 //! In-process Host scope publication, never another Session persistence layer.
 //! No installation happens at startup or as a consequence of Project/link data.
 
+use bamboo_domain::io_error::{invalid_input, permission_denied};
 use bamboo_domain::{
     HostSessionScopeBinding, HostSessionScopeIssuer, HostSessionScopeToken, SessionCallerReference,
 };
@@ -10,7 +11,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 const MAX_HOST_SCOPE_CALLERS: usize = 256;
 
 fn denied(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
+    permission_denied(message)
 }
 fn conflict() -> io::Error {
     denied("host_session_scope_revision_conflict")
@@ -75,10 +76,7 @@ impl HostSessionScopePublication {
         {
             return Err(conflict());
         }
-        let token = self
-            .issuer
-            .issue(binding)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let token = self.issuer.issue(binding).map_err(invalid_input)?;
         self.publication.revision = token.binding().revision;
         self.publication.token = Some(token.clone());
         Ok(token)

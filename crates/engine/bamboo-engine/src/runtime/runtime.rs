@@ -6,6 +6,7 @@
 //! the three duplicated `AgentLoopConfig` construction sites in the server
 //! layer (HTTP handler, spawn scheduler, schedule manager).
 
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ use crate::runtime::config::{
 use crate::runtime::hooks::HookRunner;
 use crate::runtime::model_roster::{ModelRoster, RoleModel};
 use crate::runtime::runner::run_agent_loop_with_config;
-use bamboo_domain::{RuntimeSessionPersistence, SessionInboxPort};
+use bamboo_domain::{ResultContext, RuntimeSessionPersistence, SessionInboxPort};
 
 use crate::session_activation::SessionActivationRouter;
 use crate::session_messaging::SessionMessenger;
@@ -462,11 +463,43 @@ pub struct ExecuteRequest {
 /// defaults every optional field to `None` (matching the runtime's spawn
 /// defaults), and exposes fluent setters for the rest.
 ///
-/// It lives in `bamboo-engine` so both the in-crate server layer (e.g. the
-/// schedule manager) and the root `bamboo_agent` SDK facade (which re-exports
-/// it) construct requests through one shared builder — no forked assembly.
+/// Server startup and the SDK share defaults and model selection. Only
+/// the host supplies internal capabilities such as guardian and shell hooks.
 pub struct ExecuteRequestBuilder {
     request: ExecuteRequest,
+}
+
+macro_rules! request_options {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty),+ $(,)?) => {
+        $(
+            $(#[$doc])*
+            pub fn $field(mut self, v: $ty) -> Self {
+                self.request.$field = Some(v);
+                self
+            }
+        )+
+    };
+}
+
+// Updating a role's name must preserve its provider, and vice versa.
+macro_rules! model_role {
+    ($role:ident, #[$name_doc:meta] $name:ident, #[$provider_doc:meta] $provider:ident) => {
+        #[$name_doc]
+        pub fn $name(mut self, v: impl Into<String>) -> Self {
+            self.request.model_roster.$role.get_or_insert_default().name = Some(v.into());
+            self
+        }
+
+        #[$provider_doc]
+        pub fn $provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
+            self.request
+                .model_roster
+                .$role
+                .get_or_insert_default()
+                .provider_override = Some(v);
+            self
+        }
+    };
 }
 
 impl ExecuteRequestBuilder {
@@ -516,25 +549,40 @@ impl ExecuteRequestBuilder {
         }
     }
 
-    /// Install a trusted, per-run private LocalPlan port.
-    pub fn ticket_worker_plan(
-        mut self,
-        plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
-    ) -> Self {
-        self.request.ticket_worker_plan = Some(plan);
-        self
-    }
-
-    /// Override the tool executor for this execution.
-    pub fn tools(mut self, v: Arc<dyn ToolExecutor>) -> Self {
-        self.request.tools = Some(v);
-        self
-    }
-
-    /// Override the LLM provider for this execution.
-    pub fn provider_override(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.request.provider_override = Some(v);
-        self
+    request_options! {
+        /// Install a trusted, per-run private LocalPlan port.
+        ticket_worker_plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
+        /// Override the tool executor for this execution.
+        tools: Arc<dyn ToolExecutor>,
+        /// Override the LLM provider for this execution.
+        provider_override: Arc<dyn LLMProvider>,
+        /// Set the reasoning effort.
+        reasoning_effort: ReasoningEffort,
+        /// Set the per-round auxiliary-model resolver.
+        auxiliary_model_resolver: Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync>,
+        /// Set the per-round resolver for the live disabled tool/skill sets (#136).
+        disabled_filter_resolver: DisabledFilterResolver,
+        /// Set the disabled tool names (merged with config defaults at runtime).
+        disabled_tools: BTreeSet<String>,
+        /// Set the disabled skill ids.
+        disabled_skill_ids: BTreeSet<String>,
+        /// Set the explicitly selected skill ids.
+        selected_skill_ids: Vec<String>,
+        /// Set the image fallback configuration.
+        image_fallback: ImageFallbackConfig,
+        /// Set the Bamboo application data directory.
+        app_data_dir: std::path::PathBuf,
+        /// Set the per-run resource guardrail override (issue #221). TIGHTEN-ONLY:
+        /// per field, the effective limit is the minimum of `v` and the
+        /// config-level default — this can never loosen the operator's ceiling;
+        /// see [`bamboo_config::RunBudgetConfig::merged_with_override`].
+        run_budget: bamboo_config::RunBudgetConfig,
+        /// Repeat the submitted prompt with explicit iteration and total-round bounds.
+        /// This is live-only; lifecycle/model management is a separate application seam.
+        counted_loop: super::counted_loop::CountedLoopConfig,
+        /// Authorize live self start/status/update/stop within explicit host ceilings.
+        /// This starts no loop and grants no Session ownership.
+        loop_control: super::loop_control::LoopControlConfig,
     }
 
     /// Seed the full model selection from a [`ModelRoster`].
@@ -573,99 +621,28 @@ impl ExecuteRequestBuilder {
         self
     }
 
-    /// Override the fast-model name.
-    pub fn fast_model(mut self, v: impl Into<String>) -> Self {
-        self.request.model_roster.fast.get_or_insert_default().name = Some(v.into());
-        self
+    model_role! {
+        fast,
+        /// Override the fast-model name.
+        fast_model,
+        /// Override the provider used for fast-model calls.
+        fast_model_provider
     }
 
-    /// Override the provider used for fast-model calls.
-    pub fn fast_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.request
-            .model_roster
-            .fast
-            .get_or_insert_default()
-            .provider_override = Some(v);
-        self
+    model_role! {
+        background,
+        /// Override the background-model name.
+        background_model,
+        /// Override the provider used for background/memory model calls.
+        background_model_provider
     }
 
-    /// Override the background-model name.
-    pub fn background_model(mut self, v: impl Into<String>) -> Self {
-        self.request
-            .model_roster
-            .background
-            .get_or_insert_default()
-            .name = Some(v.into());
-        self
-    }
-
-    /// Override the provider used for background/memory model calls.
-    pub fn background_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.request
-            .model_roster
-            .background
-            .get_or_insert_default()
-            .provider_override = Some(v);
-        self
-    }
-
-    /// Override the summarization-model name.
-    pub fn summarization_model(mut self, v: impl Into<String>) -> Self {
-        self.request
-            .model_roster
-            .summarization
-            .get_or_insert_default()
-            .name = Some(v.into());
-        self
-    }
-
-    /// Override the provider used for summarization/compression calls.
-    pub fn summarization_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.request
-            .model_roster
-            .summarization
-            .get_or_insert_default()
-            .provider_override = Some(v);
-        self
-    }
-
-    /// Set the reasoning effort.
-    pub fn reasoning_effort(mut self, v: ReasoningEffort) -> Self {
-        self.request.reasoning_effort = Some(v);
-        self
-    }
-
-    /// Set the per-round auxiliary-model resolver.
-    pub fn auxiliary_model_resolver(
-        mut self,
-        v: Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync>,
-    ) -> Self {
-        self.request.auxiliary_model_resolver = Some(v);
-        self
-    }
-
-    /// Set the per-round resolver for the live disabled tool/skill sets (#136).
-    pub fn disabled_filter_resolver(mut self, v: DisabledFilterResolver) -> Self {
-        self.request.disabled_filter_resolver = Some(v);
-        self
-    }
-
-    /// Set the disabled tool names (merged with config defaults at runtime).
-    pub fn disabled_tools(mut self, v: BTreeSet<String>) -> Self {
-        self.request.disabled_tools = Some(v);
-        self
-    }
-
-    /// Set the disabled skill ids.
-    pub fn disabled_skill_ids(mut self, v: BTreeSet<String>) -> Self {
-        self.request.disabled_skill_ids = Some(v);
-        self
-    }
-
-    /// Set the explicitly selected skill ids.
-    pub fn selected_skill_ids(mut self, v: Vec<String>) -> Self {
-        self.request.selected_skill_ids = Some(v);
-        self
+    model_role! {
+        summarization,
+        /// Override the summarization-model name.
+        summarization_model,
+        /// Override the provider used for summarization/compression calls.
+        summarization_model_provider
     }
 
     /// Set the skill-selection mode.
@@ -674,84 +651,7 @@ impl ExecuteRequestBuilder {
         self
     }
 
-    /// Set the image fallback configuration.
-    pub fn image_fallback(mut self, v: ImageFallbackConfig) -> Self {
-        self.request.image_fallback = Some(v);
-        self
-    }
-
-    /// Set the internal `gold_config` feature flag.
-    ///
-    /// `gold_config` is an internal feature flag (not part of the public SDK
-    /// surface), so this setter is crate-visible only. Public SDK callers always
-    /// leave it `None`; the in-crate spawn paths thread a resolved value through
-    /// here. Defaults to `None`.
-    pub(crate) fn gold_config(mut self, v: Option<GoldConfig>) -> Self {
-        self.request.gold_config = v;
-        self
-    }
-
-    /// Set the internal `guardian_config` feature flag (crate-visible, like
-    /// [`Self::gold_config`]). Public SDK callers leave it `None`.
-    pub(crate) fn guardian_config(mut self, v: Option<GuardianConfig>) -> Self {
-        self.request.guardian_config = v;
-        self
-    }
-
-    /// Set the late-bound guardian reviewer spawner (crate-visible; wired by the
-    /// server's spawn path so the runner can create the reviewer child).
-    pub(crate) fn guardian_spawner(mut self, v: Option<Arc<dyn GuardianSpawner>>) -> Self {
-        self.request.guardian_spawner = v;
-        self
-    }
-
-    /// Set the late-bound bash self-resume hook (crate-visible; wired by the
-    /// server so a session suspended on background bash is always resumed).
-    pub(crate) fn bash_resume_hook(mut self, v: Option<Arc<dyn BashResumeHook>>) -> Self {
-        self.request.bash_resume_hook = v;
-        self
-    }
-
-    /// Set the late-bound bash completion sink (crate-visible; wired by the
-    /// server so a completed background shell's result is pushed into the loop).
-    pub(crate) fn bash_completion_sink(mut self, v: Option<Arc<dyn BashCompletionSink>>) -> Self {
-        self.request.bash_completion_sink = v;
-        self
-    }
-
-    /// Set the Bamboo application data directory.
-    pub fn app_data_dir(mut self, v: std::path::PathBuf) -> Self {
-        self.request.app_data_dir = Some(v);
-        self
-    }
-
-    /// Set the per-run resource guardrail override (issue #221). TIGHTEN-ONLY:
-    /// per field, the effective limit is the minimum of `v` and the
-    /// config-level default — this can never loosen the operator's ceiling;
-    /// see [`bamboo_config::RunBudgetConfig::merged_with_override`].
-    pub fn run_budget(mut self, v: bamboo_config::RunBudgetConfig) -> Self {
-        self.request.run_budget = Some(v);
-        self
-    }
-
-    /// Repeat the submitted prompt with explicit iteration and total-round bounds.
-    /// This is live-only; lifecycle/model management is a separate application seam.
-    pub fn counted_loop(mut self, config: super::counted_loop::CountedLoopConfig) -> Self {
-        self.request.counted_loop = Some(config);
-        self
-    }
-
-    /// Authorize live self start/status/update/stop within explicit host ceilings.
-    /// This starts no loop and grants no Session ownership.
-    pub fn loop_control(mut self, config: super::loop_control::LoopControlConfig) -> Self {
-        self.request.loop_control = Some(config);
-        self
-    }
-
     /// Materialize the underlying [`ExecuteRequest`].
-    ///
-    /// `gold_config` is an internal feature flag with only a crate-visible
-    /// setter ([`Self::gold_config`]); public SDK callers leave it `None`.
     pub fn build(self) -> ExecuteRequest {
         self.request
     }
@@ -850,9 +750,8 @@ impl AgentRuntime {
         let _workspace_finish = WorkspaceFinish(self.workspace_execution_host.clone());
         session
             .check_execution_compatibility()
-            .map_err(|error| bamboo_agent_core::AgentError::Tool(error.to_string()))?;
-        if session.kind == bamboo_domain::SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            .map_err_text(bamboo_agent_core::AgentError::Tool)?;
+        if session.has_ordinary_root_authority()
             && !crate::ticket_runtime::is_managed_work_root(session)
         {
             if let Some(router) = &self.activation_router {
@@ -865,7 +764,7 @@ impl AgentRuntime {
                     router
                         .observe_unowned_ordinary_root()
                         .await
-                        .map_err(|error| bamboo_agent_core::AgentError::Tool(error.to_string()))?;
+                        .map_err_text(bamboo_agent_core::AgentError::Tool)?;
                 }
             }
         }
@@ -903,7 +802,7 @@ impl AgentRuntime {
         let runtime = if let Some(inherited) = existing.as_ref() {
             inherited
                 .validate_session(session)
-                .map_err(|error| bamboo_agent_core::AgentError::LLM(error.to_string()))?;
+                .map_err_text(bamboo_agent_core::AgentError::LLM)?;
             self
         } else if !self.inherited_child_wait_captured {
             let mut runtime = self.clone();
@@ -911,7 +810,7 @@ impl AgentRuntime {
                 runtime.persistence = self
                     .persistence
                     .bind_inherited_child_wait(inherited)
-                    .map_err(|error| bamboo_agent_core::AgentError::LLM(error.to_string()))?;
+                    .map_err_text(bamboo_agent_core::AgentError::LLM)?;
             }
             runtime.inherited_child_wait_captured = true;
             captured = runtime;
@@ -1019,23 +918,25 @@ impl AgentRuntime {
 
         // Explicit SDK role overrides retain their supplied client/name seam.
         // Unset roles use the same strict live defaults as Host consumers.
-        let explicit_roles = [
-            model_roster.fast.is_some(),
-            model_roster.background.is_some(),
-            model_roster.summarization.is_some(),
-        ];
-        let fast_model = model_roster.fast_model();
-        let fast_model_provider = model_roster.fast_model_provider();
-        let background_model = model_roster.background_model();
-        let background_model_provider = model_roster.background_model_provider();
-        let summarization_model = model_roster.summarization_model();
-        let summarization_model_provider = model_roster.summarization_model_provider();
         let ModelRoster {
             model,
             provider_name,
             provider_type,
-            ..
+            fast,
+            background,
+            summarization,
         } = model_roster;
+        let resolve_role = |role: Option<RoleModel>, fallback: fn(&Config) -> Option<String>| {
+            let explicit = role.is_some();
+            let mut role = role.unwrap_or_default();
+            role.name = role.name.or_else(|| fallback(&config));
+            (role, explicit)
+        };
+        let (fast, explicit_fast) = resolve_role(fast, Config::get_fast_model);
+        let (background, explicit_background) =
+            resolve_role(background, Config::get_memory_background_model);
+        let (summarization, explicit_summary) =
+            resolve_role(summarization, Config::get_task_summary_model);
         let auxiliary_model_resolver = select_auxiliary_model_resolver(
             self.auxiliary_model_resolver_factory.as_ref(),
             provider_name.as_deref(),
@@ -1056,36 +957,23 @@ impl AgentRuntime {
                 registry,
                 active_provider.clone(),
             );
-            let overrides = AuxiliaryModelConfig {
-                fast_model_name: fast_model.clone().or_else(|| config.get_fast_model()),
-                fast_model_provider: fast_model_provider.clone(),
-                background_model_name: background_model
-                    .clone()
-                    .or_else(|| config.get_memory_background_model()),
-                background_model_provider: background_model_provider.clone(),
-                summarization_model_name: summarization_model
-                    .clone()
-                    .or_else(|| config.get_task_summary_model()),
-                summarization_model_provider: summarization_model_provider.clone(),
-                ..Default::default()
-            };
+            let fast = explicit_fast.then(|| fast.clone());
+            let background = explicit_background.then(|| background.clone());
+            let summarization = explicit_summary.then(|| summarization.clone());
             let resolver: Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync> =
                 Arc::new(move || {
                     let mut current = resolve();
-                    if explicit_roles[0] {
-                        current.fast_model_name = overrides.fast_model_name.clone();
-                        current.fast_model_provider = overrides.fast_model_provider.clone();
+                    if let Some(role) = &fast {
+                        current.fast_model_name = role.name.clone();
+                        current.fast_model_provider = role.provider_override.clone();
                     }
-                    if explicit_roles[1] {
-                        current.background_model_name = overrides.background_model_name.clone();
-                        current.background_model_provider =
-                            overrides.background_model_provider.clone();
+                    if let Some(role) = &background {
+                        current.background_model_name = role.name.clone();
+                        current.background_model_provider = role.provider_override.clone();
                     }
-                    if explicit_roles[2] {
-                        current.summarization_model_name =
-                            overrides.summarization_model_name.clone();
-                        current.summarization_model_provider =
-                            overrides.summarization_model_provider.clone();
+                    if let Some(role) = &summarization {
+                        current.summarization_model_name = role.name.clone();
+                        current.summarization_model_provider = role.provider_override.clone();
                         current.summarization_route_digest = None;
                         current.summarization_model_error = None;
                     }
@@ -1187,17 +1075,15 @@ impl AgentRuntime {
             attachment_reader: Some(self.attachment_reader.clone()),
             metrics_collector: Some(self.metrics_collector.clone()),
             model_name: model,
-            fast_model_name: fast_model.or_else(|| config.get_fast_model()),
-            fast_model_provider,
+            fast_model_name: fast.name,
+            fast_model_provider: fast.provider_override,
             auxiliary_evaluation_max_concurrency:
                 crate::runtime::config::normalize_auxiliary_evaluation_max_concurrency(
                     config
                         .extra
-                        .get("auxiliary_evaluation_max_concurrency")
-                        .and_then(serde_json::Value::as_u64),
+                        .u64_field("auxiliary_evaluation_max_concurrency"),
                 ),
-            background_model_name: background_model
-                .or_else(|| config.get_memory_background_model()),
+            background_model_name: background.name,
             planning_model_name: config
                 .defaults
                 .as_ref()
@@ -1212,8 +1098,7 @@ impl AgentRuntime {
             summary_target_ratio: config
                 .memory()
                 .as_ref()
-                .map(|memory| memory.summary_target_ratio)
-                .unwrap_or(0.20),
+                .map_or(0.20, |memory| memory.summary_target_ratio),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
             segment_warmups: if config.features.background_summary_segments
@@ -1229,12 +1114,10 @@ impl AgentRuntime {
             summary_safe_window_percent: config
                 .memory()
                 .as_ref()
-                .map(|memory| memory.summary_safe_window_percent)
-                .unwrap_or(80),
-            summarization_model_name: summarization_model
-                .or_else(|| config.get_task_summary_model()),
-            background_model_provider,
-            summarization_model_provider,
+                .map_or(80, |memory| memory.summary_safe_window_percent),
+            summarization_model_name: summarization.name,
+            background_model_provider: background.provider_override,
+            summarization_model_provider: summarization.provider_override,
             provider_name: Some(active_provider.clone()),
             provider_type,
             reasoning_effort,
@@ -1275,8 +1158,10 @@ impl AgentRuntime {
             capability_observations: Default::default(),
             team_observer: self.team_observer.get().cloned(),
             prior_team: Vec::new(),
+            active_workers: None,
             native_exec_guidance: false,
             compact_read_context: false,
+            tool_projection_usage: (0, 0),
             team_recheck: None,
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
@@ -1412,7 +1297,7 @@ impl AgentRuntime {
                 .get_or_insert_with(Default::default)
                 .run_id = plan.run_id().to_owned();
             plan.bind_session(session)
-                .map_err(|e| bamboo_agent_core::AgentError::LLM(e.to_string()))?;
+                .map_err_text(bamboo_agent_core::AgentError::LLM)?;
             if let Some(resolver) = loop_config.project_context_resolver.as_deref() {
                 loop_config.project_context_resolver =
                     Some(Arc::new(resolver.for_work_execution(plan.clone())));

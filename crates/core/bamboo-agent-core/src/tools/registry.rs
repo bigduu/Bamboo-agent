@@ -49,6 +49,23 @@ use crate::tools::tool_runtime::{ToolClass, ToolCtx, ToolOutcome};
 use crate::tools::ToolResult;
 use crate::tools::{ToolError, ToolSchema};
 
+/// Declare the fixed parts of a tool's catalog entry together. Leave
+/// argument-dependent classification and per-host metadata on the tool.
+#[macro_export]
+macro_rules! static_tool_metadata {
+    ($name:expr, $description:expr $(, $classification:expr)? $(,)?) => {
+        fn name(&self) -> &str { $name }
+
+        fn description(&self) -> &str { $description }
+
+        $(
+            fn classify(&self, _args: &::serde_json::Value) -> $crate::ToolClass {
+                $classification
+            }
+        )?
+    };
+}
+
 /// Trait for implementing executable tools.
 ///
 /// All tools must implement this trait to be registered with the tool registry.

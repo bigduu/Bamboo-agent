@@ -9,9 +9,8 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
 
 /// Minimum result length (chars) before compression kicks in.
 const MIN_COMPRESS_LEN: usize = 8_000;
@@ -35,33 +34,13 @@ static READ_LINE_NUM_RE: LazyLock<Regex> =
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    let cleaned = filters::collapse_blank_lines(raw_result);
-    let collapsed = collapse_long_comment_blocks(&cleaned);
-    let (capped, was_capped) = filters::cap_lines(&collapsed, MAX_LINES);
-
-    let was_compressed =
-        was_capped || collapsed.len() < cleaned.len() || cleaned.len() < raw_result.len();
-
-    if !was_compressed {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    CompressionResult {
-        compressed: capped,
-        was_compressed: true,
-    }
+pub(crate) fn compress(raw: &str) -> CompressionResult {
+    super::compress_text(
+        raw,
+        MIN_COMPRESS_LEN,
+        MAX_LINES,
+        &[filters::collapse_blank_lines, collapse_long_comment_blocks],
+    )
 }
 
 // ── Comment Block Collapsing ─────────────────────────────────────────────────
@@ -69,92 +48,49 @@ pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionRe
 /// Collapse long comment blocks (>MAX_COMMENT_BLOCK consecutive lines) into
 /// a summary line: `  ... (lines 42-78: 37 comment lines collapsed)`
 fn collapse_long_comment_blocks(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
     let mut result = String::with_capacity(text.len());
-    let mut comment_start: Option<usize> = None;
-    let mut i = 0;
+    let mut comments = Vec::new();
 
-    while i < lines.len() {
-        if is_comment_line(lines[i]) {
-            if comment_start.is_none() {
-                comment_start = Some(i);
-            }
-            i += 1;
-            continue;
-        }
-
-        // End of a comment block
-        if let Some(start) = comment_start {
-            let block_len = i - start;
-            if block_len > MAX_COMMENT_BLOCK {
-                // Keep first 3 and last 2 lines of the block
-                for line in &lines[start..start + 3] {
-                    result.push_str(line);
-                    result.push('\n');
-                }
-                let range_hint = format_line_range(lines[start], lines[i - 1]);
-                result.push_str(&format!(
-                    "  ... ({}: {} comment lines collapsed)\n",
-                    range_hint,
-                    block_len - 5
-                ));
-                for line in &lines[i - 2..i] {
-                    result.push_str(line);
-                    result.push('\n');
-                }
-            } else {
-                for line in &lines[start..i] {
-                    result.push_str(line);
-                    result.push('\n');
-                }
-            }
-            comment_start = None;
-        }
-
-        result.push_str(lines[i]);
-        result.push('\n');
-        i += 1;
-    }
-
-    // Handle trailing comment block
-    if let Some(start) = comment_start {
-        let block_len = lines.len() - start;
-        if block_len > MAX_COMMENT_BLOCK {
-            for line in &lines[start..start + 3] {
-                result.push_str(line);
-                result.push('\n');
-            }
-            let range_hint = format_line_range(lines[start], lines[lines.len() - 1]);
-            result.push_str(&format!(
-                "  ... ({}: {} comment lines collapsed)\n",
-                range_hint,
-                block_len - 5
-            ));
-            for line in &lines[lines.len() - 2..] {
-                result.push_str(line);
-                result.push('\n');
-            }
+    for line in text.lines() {
+        if is_comment_line(line) {
+            comments.push(line);
         } else {
-            for line in &lines[start..] {
-                result.push_str(line);
-                result.push('\n');
-            }
+            append_comments(&mut result, &comments);
+            comments.clear();
+            result.push_str(line);
+            result.push('\n');
         }
     }
-
+    append_comments(&mut result, &comments);
     result
 }
 
+fn append_comments(result: &mut String, lines: &[&str]) {
+    let mut remaining = lines;
+    if lines.len() > MAX_COMMENT_BLOCK {
+        for line in &lines[..3] {
+            result.push_str(line);
+            result.push('\n');
+        }
+        let range = format_line_range(lines[0], lines[lines.len() - 1]);
+        result.push_str(&format!(
+            "  ... ({range}: {} comment lines collapsed)\n",
+            lines.len() - 5
+        ));
+        remaining = &lines[lines.len() - 2..];
+    }
+    for line in remaining {
+        result.push_str(line);
+        result.push('\n');
+    }
+}
+
 fn format_line_range(first_line: &str, last_line: &str) -> String {
-    let first_num = READ_LINE_NUM_RE
-        .captures(first_line)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string());
-    let last_num = READ_LINE_NUM_RE
-        .captures(last_line)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string());
-    match (first_num, last_num) {
+    fn number(line: &str) -> Option<&str> {
+        Some(READ_LINE_NUM_RE.captures(line)?.get(1)?.as_str())
+    }
+
+    match (number(first_line), number(last_line)) {
         (Some(f), Some(l)) if f == l => format!("line {}", f),
         (Some(f), Some(l)) => format!("lines {}-{}", f, l),
         (Some(f), None) => format!("line {}", f),
@@ -182,7 +118,7 @@ mod tests {
         for count in [5, 30] {
             let comments: String = (0..count).map(|i| format!("// comment {i}\n")).collect();
             let code = format!("fn main() {{\n{comments}\n\n\n\nlet x = 1;\n");
-            let result = compress(&pad(&code), CompressionTier::Standard);
+            let result = compress(&pad(&code));
             assert!(result.was_compressed);
             assert!(result.compressed.starts_with("fn main() {\n// comment 0\n"));
             assert!(result
@@ -204,7 +140,7 @@ mod tests {
             .map(|i| format!("let field_{i} = \"{}\";\n", "a".repeat(80)))
             .collect();
         assert!(input.len() > MIN_COMPRESS_LEN);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(!result.was_compressed);
         assert_eq!(result.compressed, input);
     }
@@ -216,7 +152,7 @@ mod tests {
                 .map(|i| format!("{i:>4} | // comment {i}\n"))
                 .collect();
             let code = format!("   1 | fn main() {{\n{comments}{:>4} | }}\n", count + 2);
-            let result = compress(&pad(&code), CompressionTier::Standard);
+            let result = compress(&pad(&code));
             if count == MAX_COMMENT_BLOCK {
                 assert_eq!(result.compressed, code);
             } else {
@@ -243,7 +179,7 @@ mod tests {
         }
         input.push_str("  40 | }\n");
         let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
+        let result = compress(&padded);
         assert!(result.was_compressed);
         // Both blocks should be collapsed
         assert!(result.compressed.contains("lines 2-19"));
@@ -266,7 +202,7 @@ mod tests {
         }
         input.push_str("  25 | }\n");
         let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
+        let result = compress(&padded);
         assert!(result
             .compressed
             .contains("lines 2-24: 18 comment lines collapsed"));

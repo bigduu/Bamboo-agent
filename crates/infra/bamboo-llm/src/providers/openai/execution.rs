@@ -14,6 +14,7 @@ use crate::providers::common::{
     },
     request_overrides::{self, ENDPOINT_CHAT_COMPLETIONS, ENDPOINT_RESPONSES},
 };
+use bamboo_domain::JsonFields;
 use bamboo_domain::{CapabilityLoadingMode, ProviderFamily, ReasoningEffort};
 use serde_json::{json, Value};
 
@@ -38,8 +39,7 @@ impl Endpoint {
             Some(value) => value
                 .as_str()
                 .and_then(ReasoningEffort::parse)
-                .map(ReasoningEffort::as_str)
-                .unwrap_or("invalid"),
+                .map_or("invalid", ReasoningEffort::as_str),
         }
     }
 
@@ -115,8 +115,7 @@ impl Inference<'_, OpenAIProvider> {
             ResponsesInputSource::Generic => "generic",
         };
         let prompt_cache_affinity_hint = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
+            .str_field("prompt_cache_key")
             .is_some_and(|value| !value.trim().is_empty());
         tracing::info!(target: super::LOG_TARGET,
             "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",

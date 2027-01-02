@@ -85,9 +85,7 @@ impl FreshSyncWitness {
             return false;
         };
         self.session_id == reservation.session_id()
-            && self.owner.fence == owner.fence
-            && self.owner.created_at == owner.created_at
-            && self.owner.conversation_generation == owner.conversation_generation
+            && self.owner == owner
             && owner.fence.run_id == reservation.run_id()
     }
 

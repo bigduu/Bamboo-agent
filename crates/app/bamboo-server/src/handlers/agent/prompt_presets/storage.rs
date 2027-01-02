@@ -57,24 +57,6 @@ pub(crate) async fn save_store(path: &Path, store: &PromptPresetStore) -> Result
 
 pub(super) use bamboo_engine::prompt_defaults::read_global_default_system_prompt_template as read_default_prompt_content;
 
-pub(super) fn normalize_name(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-pub(super) fn normalize_content(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 pub(super) fn normalize_optional_description(value: Option<&str>) -> Option<String> {
     value.and_then(bamboo_domain::trim_nonempty_owned)
 }
@@ -135,30 +117,24 @@ pub(crate) fn ensure_unique_preset_id(base_id: &str, existing: &HashSet<String>)
 
 pub(super) fn sanitize_store(store: &mut PromptPresetStore) {
     let mut seen = HashSet::new();
-    store.prompts.retain(|preset| {
-        if preset.id == DEFAULT_PRESET_ID || !validate_preset_id(&preset.id) {
+    store.prompts.retain_mut(|preset| {
+        if preset.id == DEFAULT_PRESET_ID
+            || !validate_preset_id(&preset.id)
+            || seen.contains(&preset.id)
+        {
             return false;
         }
-        if seen.contains(&preset.id) {
+        let Some(name) = bamboo_domain::trim_nonempty_owned(&preset.name) else {
             return false;
-        }
-        if normalize_name(&preset.name).is_none() || normalize_content(&preset.content).is_none() {
+        };
+        let Some(content) = bamboo_domain::trim_nonempty_owned(&preset.content) else {
             return false;
-        }
-
-        seen.insert(preset.id.clone());
-        true
-    });
-
-    for preset in &mut store.prompts {
-        if let Some(name) = normalize_name(&preset.name) {
-            preset.name = name;
-        }
-        if let Some(content) = normalize_content(&preset.content) {
-            preset.content = content;
-        }
+        };
+        preset.name = name;
+        preset.content = content;
         preset.description = normalize_optional_description(preset.description.as_deref());
-    }
+        seen.insert(preset.id.clone())
+    });
 }
 
 pub(super) fn to_custom_item(preset: &StoredPromptPreset) -> super::types::PromptPresetItem {

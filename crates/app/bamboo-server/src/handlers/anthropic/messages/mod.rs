@@ -55,38 +55,26 @@ pub struct CompletionActivationBody {
 
 impl FromRequest for MessagesHttpRequest {
     type Error = actix_web::Error;
-    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
+    type Future = activation::RequestFuture<Self>;
     fn from_request(http: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
         if activation::completion_requested(http) {
-            let parsed = web::Json::<CompletionActivationBody>::from_request(http, payload);
-            Box::pin(async move {
-                let body = parsed.await.map_err(|error| {
-                    if error.as_response_error().status_code() != StatusCode::BAD_REQUEST {
-                        return error;
-                    }
-                    actix_web::error::InternalError::from_response(error, selected::invalid_body())
-                        .into()
-                })?;
-                Ok(Self::Completion(body.into_inner()))
-            })
+            activation::json(
+                http,
+                payload,
+                Self::Completion,
+                Some(selected::invalid_body),
+            )
         } else if activation::requested(http) {
-            let parsed = web::Json::<ReceiptActivationBody>::from_request(http, payload);
-            Box::pin(async move {
-                let body = parsed.await.map_err(|error| {
-                    if error.as_response_error().status_code() != StatusCode::BAD_REQUEST {
-                        return error;
-                    }
-                    actix_web::error::InternalError::from_response(error,
-                        activation::error(StatusCode::BAD_REQUEST,
-                            "unsupported_bamboo_activation_body",
-                            "Receipt activation allows only model=bamboo-agent, empty messages/tools and optional stream:false; null and other fields are rejected"))
-                        .into()
-                })?;
-                Ok(Self::Activation(body.into_inner()))
-            })
+            activation::json(
+                http,
+                payload,
+                Self::Activation,
+                Some(|| {
+                    activation::invalid_body("Receipt activation allows only model=bamboo-agent, empty messages/tools and optional stream:false; null and other fields are rejected")
+                }),
+            )
         } else {
-            let parsed = web::Json::<AnthropicMessagesRequest>::from_request(http, payload);
-            Box::pin(async move { Ok(Self::Forward(parsed.await?.into_inner())) })
+            activation::json(http, payload, Self::Forward, None)
         }
     }
 }
@@ -103,8 +91,7 @@ pub async fn messages(
                 || body.stream
                 || !body.tools.is_empty()
             {
-                return Ok(activation::error(StatusCode::BAD_REQUEST,
-                    "unsupported_bamboo_activation_body",
+                return Ok(activation::invalid_body(
                     "Receipt activation requires model=bamboo-agent, empty messages/tools and optional stream:false"));
             }
             return Ok(activation::activate(app_state, http).await);

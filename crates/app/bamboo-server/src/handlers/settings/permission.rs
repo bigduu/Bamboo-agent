@@ -67,8 +67,7 @@ pub async fn update_permission_ask_rules(
     let mut rules: Vec<String> = req
         .rules
         .into_iter()
-        .map(|rule| rule.trim().to_string())
-        .filter(|rule| !rule.is_empty())
+        .filter_map(|rule| bamboo_domain::trim_nonempty_owned(&rule))
         .collect();
     let mut seen = std::collections::HashSet::new();
     rules.retain(|rule| seen.insert(rule.clone()));
@@ -225,7 +224,7 @@ pub async fn update_supervisor_approval_handoff(
     request: HttpRequest,
     payload: web::Json<UpdateSupervisorApprovalHandoff>,
 ) -> Result<HttpResponse, AppError> {
-    super::super::agent::tickets::user(&state, &request)
+    crate::handlers::owner_access::require_owner(&state, &request)
         .await
         .map_err(|error| AppError::Forbidden(error.to_string()))?;
     if !state.spawn_scheduler.supports_native_ticket_budget() {

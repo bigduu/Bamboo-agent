@@ -1,5 +1,6 @@
 //! Validate host-selected project and section references on decode.
 
+use bamboo_domain::io_error::invalid_input;
 use std::{fmt, io};
 
 use bamboo_domain::ProjectId;
@@ -203,33 +204,26 @@ pub enum ProjectMemoryRead {
 }
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+    invalid_input(message)
 }
 
 fn validate_memory_id(memory_id: &str) -> io::Result<&str> {
     let trimmed = memory_id.trim();
     if trimmed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "memory id cannot be empty",
-        ));
+        return Err(invalid_input("memory id cannot be empty"));
     }
     if trimmed.len() > MAX_MEMORY_ID_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "memory id too long (max {} bytes, got {})",
-                MAX_MEMORY_ID_LEN,
-                trimmed.len()
-            ),
-        ));
+        return Err(invalid_input(format!(
+            "memory id too long (max {} bytes, got {})",
+            MAX_MEMORY_ID_LEN,
+            trimmed.len()
+        )));
     }
     if !trimmed
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "memory id must contain only ASCII alphanumeric, dash, or underscore characters",
         ));
     }

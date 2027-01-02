@@ -97,7 +97,7 @@ impl<'a> MessagesPrompt<'a> {
         #[cfg(feature = "litellm-wire-types")]
         if use_litellm_controls {
             let content = self.prepare(litellm::thinking_replay_enabled(model, effort));
-            let request = litellm::messages_request(content, model, max_tokens, true, effort)?;
+            let request = litellm::messages_request(content, model, max_tokens, effort)?;
             return Ok(serde_json::to_value(request)?);
         }
         Ok(self.body(model, max_tokens, true, effort))

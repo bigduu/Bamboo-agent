@@ -1,42 +1,11 @@
 //! Owner-requested compatible-session migration; no provider or model tool.
 use super::operation_error;
-use crate::app_state::{AgentStatus, AppState};
-use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+use crate::{
+    app_state::AppState,
+    handlers::agent::sessions::{owner_authorized, process_busy},
+};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_storage::v2::{SessionVersionMigrationDecision, SessionVersionMigrationRequest};
-
-pub(in crate::handlers::agent) async fn process_busy(state: &AppState, id: &str) -> bool {
-    if crate::handlers::agent::events::execute_startup_is_in_flight(state, id) {
-        return true;
-    }
-    let runner = state.agent_runners.read().await.get(id).cloned();
-    match runner {
-        Some(runner) => {
-            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
-                || runner.root_reset_admission_reserved()
-                || state
-                    .session_activation_router
-                    .owns_run(id, &runner.run_id)
-                    .await
-        }
-        None => false,
-    }
-}
-
-pub(in crate::handlers::agent) async fn owner_authorized(
-    state: &web::Data<AppState>,
-    request: &HttpRequest,
-) -> bool {
-    // Worker middleware may remove the original header after verifying it.
-    // Its retained run context must never become Host-owner access on loopback.
-    if request
-        .extensions()
-        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
-        .is_some()
-    {
-        return false;
-    }
-    crate::handlers::agent::actor_snapshot::host_owner_authorized(state, request).await
-}
 
 pub async fn inspect_session_version_migration(
     state: web::Data<AppState>,
@@ -67,9 +36,7 @@ pub async fn inspect_session_version_migration(
                         message: "Wait for the current execution owner to retire.".into(),
                     });
             }
-            HttpResponse::Ok()
-                .insert_header(("Cache-Control", "no-store"))
-                .json(observation)
+            crate::handlers::no_store_json(observation)
         }
         Ok(None) => operation_error(
             StatusCode::NOT_FOUND,
@@ -131,7 +98,7 @@ pub async fn migrate_session_version(
         Ok::<_, std::io::Error>(decision)
     });
     match owner.await {
-        Ok(Ok(SessionVersionMigrationDecision::Committed(receipt))) => HttpResponse::Ok().insert_header(("Cache-Control", "no-store")).json(receipt),
+        Ok(Ok(SessionVersionMigrationDecision::Committed(receipt))) => crate::handlers::no_store_json(receipt),
         Ok(Ok(SessionVersionMigrationDecision::Blocked(blockers))) => HttpResponse::Conflict().json(serde_json::json!({"error":{"type":"api_error","code":"session_version_migration_blocked","message":"Resolve the reported blockers before migration."},"blockers":blockers})),
         Ok(Ok(SessionVersionMigrationDecision::PreconditionFailed)) => operation_error(StatusCode::PRECONDITION_FAILED, "session_version_migration_precondition_failed", "The Session changed; read readiness before creating a new intent."),
         Ok(Ok(SessionVersionMigrationDecision::OperationConflict)) => operation_error(StatusCode::CONFLICT, "session_version_migration_operation_conflict", "This operation ID or Session lifetime already belongs to another migration intent."),
@@ -146,7 +113,7 @@ pub async fn migrate_session_version(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{test, App};
+    use actix_web::{test, App, HttpMessage};
     use bamboo_domain::{Message, Session};
     use serde_json::{json, Value};
 

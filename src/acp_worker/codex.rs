@@ -1,6 +1,7 @@
 //! Codex Worker settings and per-activation credential confinement.
 use super::*;
 use async_trait::async_trait;
+use bamboo_domain::ResultContext;
 use bamboo_subagent::codex_discovery::{discover_codex_app_server, CodexCliDiscovery};
 use bamboo_subagent::executor::ChildExecutor;
 use std::{io::Write, path::Path};
@@ -81,33 +82,8 @@ impl CodexAuthConfig {
                 CODEX_PROVIDER_ENV,
             )
         };
-        let mut provider = toml::Table::new();
-        provider.insert(
-            "name".to_string(),
-            toml::Value::String(format!("Bamboo {provider_id}")),
-        );
-        provider.insert(
-            "base_url".to_string(),
-            toml::Value::String(base_url.to_string()),
-        );
-        provider.insert(
-            "env_key".to_string(),
-            toml::Value::String(env_key.to_string()),
-        );
-        provider.insert(
-            "wire_api".to_string(),
-            toml::Value::String(self.wire_api.clone()),
-        );
-        let mut providers = toml::Table::new();
-        providers.insert(provider_id.to_string(), toml::Value::Table(provider));
-        let mut root = toml::Table::new();
-        root.insert(
-            "model_provider".to_string(),
-            toml::Value::String(provider_id.to_string()),
-        );
-        root.insert("model_providers".to_string(), toml::Value::Table(providers));
-        toml::to_string(&toml::Value::Table(root))
-            .map_err(|error| format!("serialize isolated Codex config.toml: {error}"))
+        self.provider_toml(provider_id, base_url, ("env_key", env_key.into()))
+            .error_context("serialize isolated Codex config.toml")
     }
 
     /// Provider tokens are minted per activation and read by the Bamboo
@@ -126,42 +102,40 @@ impl CodexAuthConfig {
             .ok_or_else(|| "Codex auth mode 'bamboo' requires a provider base URL".to_string())?;
         let mut auth = toml::Table::new();
         auth.insert(
-            "command".to_string(),
-            toml::Value::String(token_helper.to_string_lossy().into_owned()),
+            "command".into(),
+            token_helper.to_string_lossy().into_owned().into(),
         );
         auth.insert(
-            "args".to_string(),
+            "args".into(),
             toml::Value::Array(vec![
-                toml::Value::String("codex-provider-token".to_string()),
-                toml::Value::String(token_path.to_string_lossy().into_owned()),
+                "codex-provider-token".into(),
+                token_path.to_string_lossy().into_owned().into(),
             ]),
         );
-        auth.insert("timeout_ms".to_string(), toml::Value::Integer(5_000));
-        auth.insert("refresh_interval_ms".to_string(), toml::Value::Integer(1));
+        auth.insert("timeout_ms".into(), 5_000.into());
+        auth.insert("refresh_interval_ms".into(), 1.into());
+        self.provider_toml("bamboo", base_url, ("auth", auth.into()))
+            .error_context("serialize isolated Codex app-server config.toml")
+    }
+
+    fn provider_toml(
+        &self,
+        id: &str,
+        base_url: &str,
+        (auth_key, auth): (&str, toml::Value),
+    ) -> Result<String, toml::ser::Error> {
         let mut provider = toml::Table::new();
-        provider.insert(
-            "name".to_string(),
-            toml::Value::String("Bamboo bamboo".to_string()),
-        );
-        provider.insert(
-            "base_url".to_string(),
-            toml::Value::String(base_url.clone()),
-        );
-        provider.insert(
-            "wire_api".to_string(),
-            toml::Value::String(self.wire_api.clone()),
-        );
-        provider.insert("auth".to_string(), toml::Value::Table(auth));
+        provider.insert("name".into(), format!("Bamboo {id}").into());
+        provider.insert("base_url".into(), base_url.into());
+        provider.insert(auth_key.into(), auth);
+        provider.insert("wire_api".into(), self.wire_api.clone().into());
+
         let mut providers = toml::Table::new();
-        providers.insert("bamboo".to_string(), toml::Value::Table(provider));
+        providers.insert(id.into(), provider.into());
         let mut root = toml::Table::new();
-        root.insert(
-            "model_provider".to_string(),
-            toml::Value::String("bamboo".to_string()),
-        );
-        root.insert("model_providers".to_string(), toml::Value::Table(providers));
-        toml::to_string(&toml::Value::Table(root))
-            .map_err(|error| format!("serialize isolated Codex app-server config.toml: {error}"))
+        root.insert("model_provider".into(), id.into());
+        root.insert("model_providers".into(), providers.into());
+        toml::to_string(&root)
     }
 
     pub(crate) fn provider_key(&self) -> Option<&str> {
@@ -175,8 +149,8 @@ impl CodexAuthConfig {
 pub fn read_codex_provider_token(path: &Path) -> Result<String, String> {
     #[cfg(not(unix))]
     {
-        let metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| format!("inspect Codex provider token: {error}"))?;
+        let metadata =
+            std::fs::symlink_metadata(path).error_context("inspect Codex provider token")?;
         if metadata.file_type().is_symlink() {
             return Err("Codex provider token path must not be a symlink".to_string());
         }
@@ -191,10 +165,10 @@ pub fn read_codex_provider_token(path: &Path) -> Result<String, String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|error| format!("open Codex provider token: {error}"))?;
+        .error_context("open Codex provider token")?;
     let metadata = file
         .metadata()
-        .map_err(|error| format!("inspect Codex provider token: {error}"))?;
+        .error_context("inspect Codex provider token")?;
     if !metadata.is_file() {
         return Err("Codex provider token path must be a regular file".to_string());
     }
@@ -209,7 +183,7 @@ pub fn read_codex_provider_token(path: &Path) -> Result<String, String> {
     }
     let mut token = String::new();
     std::io::Read::read_to_string(&mut file, &mut token)
-        .map_err(|error| format!("read Codex provider token: {error}"))?;
+        .error_context("read Codex provider token")?;
     let token = token.trim();
     if token.is_empty() {
         return Err("Codex provider token file is empty".to_string());
@@ -579,34 +553,19 @@ pub fn resolve_codex_app_server_permission_config(
             ))
         }
     }
-    let sandbox = sandbox.map(CodexSandbox::parse).transpose()?;
-    let profile_read_only = permission_profile
-        .as_deref()
-        .is_some_and(profile_is_read_only);
-    if network_access
-        && (sandbox == Some(CodexSandbox::ReadOnly) || (sandbox.is_none() && profile_read_only))
-    {
-        return Err(
-            "Codex network access requires an effective workspace-write sandbox".to_string(),
-        );
-    }
-    Ok(CodexPermissionConfig {
+    // The relay enforces on-request. Reuse sandbox, network and provisioning
+    // checks without feeding the interactive policy to the exec parser.
+    let mut config = resolve_codex_permission_config(
         sandbox,
-        approval_policy: Some(CodexApprovalPolicy::OnRequest),
+        None,
         network_access,
         allow_danger_bypass,
         permission_profile,
-        provisioned_permission: bamboo_domain::resolve_permission_mode(
-            if provisioned_bypass {
-                bamboo_domain::SessionPermissionMode::Bypass
-            } else {
-                bamboo_domain::SessionPermissionMode::Default
-            },
-            bamboo_domain::PermissionMode::Default,
-        ),
-        provisioned_session_id: None,
+        provisioned_bypass,
         workspace_owned,
-    })
+    )?;
+    config.approval_policy = Some(CodexApprovalPolicy::OnRequest);
+    Ok(config)
 }
 
 impl CodexPermissionConfig {
@@ -654,7 +613,7 @@ impl CodexPermissionConfig {
             serde_json::from_value::<bamboo_tools::permission::SerializablePermissionConfig>(
                 context.policy.clone(),
             )
-            .map_err(|error| format!("decode Codex permission policy: {error}"))?;
+            .error_context("decode Codex permission policy")?;
         Ok(ResolvedCodexPermission {
             resolution,
             policy_revision: context.revision,

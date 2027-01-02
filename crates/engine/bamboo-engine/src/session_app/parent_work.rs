@@ -4,7 +4,7 @@ use super::child_completion_recovery::{inbox_envelope, ordinary_child_result_can
 use crate::session_app::child_session::{owned_tree, result_projection, ChildSessionPort};
 use bamboo_domain::{
     ChildWaitPolicy, Role, Session, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource,
+    SessionMessageKind,
 };
 use bamboo_orchestration::parent_work::{
     decide_parent_wait, select_parent_work, ParentWaitDecision,
@@ -21,9 +21,7 @@ pub(crate) const PARENT_READY_IDS: &str = "subagent_parent_ready_ids";
 
 pub(crate) fn ready_ids(parent: &Session) -> Vec<String> {
     parent
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == parent.id)
+        .own_task_list()
         .and_then(|list| select_parent_work(&list.items))
         .map(|work| work.ready_task_ids)
         .unwrap_or_default()
@@ -183,9 +181,7 @@ fn newly_ready(parent: &Session) -> bool {
         return false;
     };
     if parent
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|r| r.waiting_for_children.as_ref())
+        .child_wait()
         .is_some_and(|wait| receipt.created_at < wait.registered_at)
     {
         return false;
@@ -216,11 +212,7 @@ fn sibling_outcomes(
     active: &[String],
     include_handled: bool,
 ) -> Vec<(String, chrono::DateTime<chrono::Utc>, String)> {
-    let Some(wait) = parent
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|state| state.waiting_for_children.as_ref())
-    else {
+    let Some(wait) = parent.child_wait() else {
         return vec![];
     };
     if wait.wait_for != ChildWaitPolicy::All
@@ -296,7 +288,7 @@ pub(crate) fn admitted_outcome(
     }
     let envelope = inbox_envelope(message)?;
     (envelope.kind == SessionMessageKind::ChildOutcome
-                && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
+                && envelope.source.is_runtime("child_completion_coordinator")
                 && envelope.target_session_id == parent.id
                 && matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome) if outcome.status == "completed" || super::is_error_like(&outcome.status))
                 && bamboo_domain::is_matching_session_message(message, &envelope)).then_some(envelope)
@@ -403,18 +395,14 @@ pub async fn parent_work_before_wait(
 ) -> Option<Value> {
     let candidates = terminal_siblings(parent, active);
     let plan_event = newly_ready(parent)
-        && parent
-            .agent_runtime_state
-            .as_ref()
-            .and_then(|state| state.waiting_for_children.as_ref())
-            .is_some_and(|wait| {
-                wait.wait_for == ChildWaitPolicy::All
-                    && !active.is_empty()
-                    && active.iter().all(|id| {
-                        wait.child_session_ids.contains(id)
-                            && !wait.provisional_deliveries.contains_key(id)
-                    })
-            })
+        && parent.child_wait().is_some_and(|wait| {
+            wait.wait_for == ChildWaitPolicy::All
+                && !active.is_empty()
+                && active.iter().all(|id| {
+                    wait.child_session_ids.contains(id)
+                        && !wait.provisional_deliveries.contains_key(id)
+                })
+        })
         && bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id).is_none();
     let mut work =
         if bamboo_agent_core::tools::context::forwarded_parent_outcomes(&parent.id).is_some() {
@@ -560,8 +548,7 @@ mod tests {
             source: None,
         };
         let presentation = runtime_resume_message(&completion, 1, Some("done"));
-        let envelope =
-            child_completion_envelope(&completion, now, Some("done".into()), &presentation);
+        let envelope = child_completion_envelope(&completion, now, Some("done"), &presentation);
         parent.add_message(envelope.to_provider_message().unwrap());
         parent.session_inbox_admission_mut().record(envelope.id, 1);
         parent

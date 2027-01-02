@@ -1,6 +1,7 @@
 //! Native Shell owns the workspace layout and controls. Bamboo keeps the
 //! application state, keyboard routing, and terminal-native transcript widgets.
 
+use crate::text::styled_line;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use nsh_platform_tui::{
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
 use tokio::sync::{mpsc, watch, Notify};
@@ -600,10 +601,10 @@ pub(super) fn panel(frame: &mut Frame, area: Rect, title: &str, palette: ThemePa
     frame.render_widget(block, area);
     if !title.is_empty() && palette.surface() != Color::Reset {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
+            Paragraph::new(styled_line(
                 title,
                 Style::default().add_modifier(Modifier::BOLD),
-            )))
+            ))
             .style(surface_style(palette)),
             Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
         );

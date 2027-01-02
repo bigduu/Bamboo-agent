@@ -2,6 +2,7 @@ use crate::local_task_resources::{
     InitialHandoff, InitialWait, LocalTaskResources, ManagedBashChild, ResourceTask,
 };
 use bamboo_agent_core::{AgentEvent, BashCompletionInfo, BashCompletionSink};
+use bamboo_domain::ResultContext;
 use bamboo_infrastructure::process::{
     build_command_environment, decode_process_line_lossy, hide_window_for_tokio_command,
     preferred_bash_shell, trace_windows_command, CommandEnvironmentDiagnostics,
@@ -41,7 +42,6 @@ const COMPLETION_TAIL_MAX_BYTES: usize = 4096;
 /// buffer, child not draining) cannot pin the stdin mutex — and thus block any
 /// queued writer — indefinitely. A timeout surfaces a clear error instead.
 const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-type PolledCapture = (Arc<PolledShellState>, Arc<Mutex<Option<ChildStdin>>>);
 
 #[derive(Debug)]
 pub struct ShellSession {
@@ -77,6 +77,82 @@ pub struct ShellSession {
 }
 
 impl ShellSession {
+    fn new(
+        id: String,
+        command: &str,
+        session_id: Option<String>,
+        environment: CommandEnvironmentDiagnostics,
+        stdin: Option<ChildStdin>,
+    ) -> Self {
+        Self {
+            id,
+            command: command.to_string(),
+            session_id,
+            environment,
+            polled: None,
+            resource_owner_id: None,
+            initial_handoff: None,
+            initial_cancelled: Arc::new(AtomicBool::new(false)),
+            kill_notify: Arc::new(Notify::new()),
+            stdin: Arc::new(Mutex::new(stdin)),
+            output: Arc::new(Mutex::new(Vec::new())),
+            base_index: Arc::new(Mutex::new(0)),
+            running: Arc::new(AtomicBool::new(true)),
+            exit_code: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn pump(
+        &self,
+        name: &'static str,
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    ) -> Result<ResourceTask<()>, String> {
+        match self.polled.clone() {
+            Some(state) => ResourceTask::spawn(pump_polled_stream(reader, state)),
+            None => ResourceTask::spawn(pump_stream_lines(
+                name,
+                reader,
+                self.output.clone(),
+                self.base_index.clone(),
+            )),
+        }
+        .stringify_err()
+    }
+
+    fn register(
+        self,
+        child: ManagedBashChild,
+        (stdout, stderr): (
+            impl tokio::io::AsyncRead + Unpin + Send + 'static,
+            impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        ),
+        event_tx: Option<mpsc::Sender<AgentEvent>>,
+        completion: Option<Arc<dyn BashCompletionSink>>,
+        scratch: Option<tempfile::TempDir>,
+        private_owner: Option<LocalTaskResources>,
+    ) -> Result<Arc<Self>, String> {
+        let pumps = vec![self.pump("stdout", stdout)?, self.pump("stderr", stderr)?];
+        // Publish the cache entry before a fast completion can remove it.
+        let session = Arc::new(self);
+        sessions().insert(session.id.clone(), session.clone());
+        if let Err(error) = spawn_completion_poll(
+            &session,
+            child,
+            event_tx,
+            completion,
+            pumps,
+            scratch,
+            private_owner,
+        ) {
+            sessions().remove(&session.id);
+            return Err(error);
+        }
+        if session.polled.is_some() {
+            super::exec_command::ExecCommandScope::register(&session);
+        }
+        Ok(session)
+    }
+
     pub(crate) async fn wait_for_polled_output(&self, yield_time_ms: u64) {
         let deadline = Instant::now() + Duration::from_millis(yield_time_ms);
         let wait = self
@@ -152,7 +228,7 @@ impl ShellSession {
         }
         self.running.store(false, Ordering::Relaxed);
         if let Some(owner) = &self.initial_handoff {
-            owner.start_kill().map_err(|error| error.to_string())?;
+            owner.start_kill().stringify_err()?;
         }
         self.kill_notify.notify_one();
         Ok(())
@@ -176,9 +252,9 @@ impl ShellSession {
     }
 
     pub(crate) fn deliver_initial(&self) -> Result<Option<std::process::ExitStatus>, String> {
-        self.initial_handoff.as_ref().map_or(Ok(None), |owner| {
-            owner.deliver().map_err(|error| error.to_string())
-        })
+        self.initial_handoff
+            .as_ref()
+            .map_or(Ok(None), |owner| owner.deliver().stringify_err())
     }
 
     /// Write `data` to the shell's retained stdin pipe (issue #89). When
@@ -457,119 +533,48 @@ async fn spawn_background_with_capture(
         None
     };
 
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let base_index = Arc::new(Mutex::new(0usize));
-    let running = Arc::new(AtomicBool::new(true));
-    let exit_code = Arc::new(Mutex::new(None));
-    let kill_notify = Arc::new(Notify::new());
-    let initial_cancelled = Arc::new(AtomicBool::new(false));
-
-    let session = Arc::new(ShellSession {
-        id: shell_id.clone(),
-        command: command.to_string(),
-        session_id,
-        environment,
-        polled: polled.clone(),
-        resource_owner_id: LocalTaskResources::current().map(|scope| scope.identity().owner_id),
-        initial_handoff,
-        initial_cancelled: initial_cancelled.clone(),
-        kill_notify: kill_notify.clone(),
-        stdin: Arc::new(Mutex::new(stdin_handle)),
-        output: output.clone(),
-        base_index: base_index.clone(),
-        running: running.clone(),
-        exit_code: exit_code.clone(),
-    });
-
-    let stdout_pump = {
-        let output = output.clone();
-        let base_index = base_index.clone();
-        let polled = polled.clone();
-        ResourceTask::spawn(async move {
-            if let Some(state) = polled {
-                pump_polled_stream(stdout, state).await;
-            } else {
-                pump_stream_lines("stdout", stdout, output, base_index).await;
-            }
-        })
-        .map_err(|error| error.to_string())?
-    };
-
-    let stderr_pump = {
-        let output = output.clone();
-        let base_index = base_index.clone();
-        let polled = polled.clone();
-        ResourceTask::spawn(async move {
-            if let Some(state) = polled {
-                pump_polled_stream(stderr, state).await;
-            } else {
-                pump_stream_lines("stderr", stderr, output, base_index).await;
-            }
-        })
-        .map_err(|error| error.to_string())?
-    };
-
-    // Publish the cache entry before a fast completion can remove it.
-    sessions().insert(shell_id.clone(), session.clone());
-    if let Err(error) = spawn_completion_poll(
+    let mut session = ShellSession::new(shell_id, command, session_id, environment, stdin_handle);
+    session.polled = polled;
+    session.initial_handoff = initial_handoff;
+    session.resource_owner_id =
+        LocalTaskResources::current().map(|scope| scope.identity().owner_id);
+    session.register(
         child,
-        kill_notify,
-        shell_id.clone(),
-        command.to_string(),
-        running,
-        exit_code,
-        output.clone(),
-        session.session_id.clone(),
+        (stdout, stderr),
         event_tx,
         bash_completion_sink,
-        vec![stdout_pump, stderr_pump],
-        polled.map(|state| (state, session.stdin.clone())),
-        initial_cancelled,
         scratch,
         private_owner,
-    ) {
-        sessions().remove(&shell_id);
-        return Err(error);
-    }
-    if session.polled.is_some() {
-        super::exec_command::ExecCommandScope::register(&session);
-    }
-    Ok(session)
+    )
 }
 
-/// Shared completion-poll task. Polls the child until it exits, then sets the
-/// exit code/running flags, emits a `BashCompleted` event (when a sender is
-/// wired), pushes a loop-facing completion into the owning session via
-/// `bash_completion_sink` (when wired and the shell is session-tagged), and GCs
-/// the shell from the registry after the TTL. Used by both [`spawn_background`]
-/// and [`adopt_running_child`] so the poll/emit logic is never duplicated
-/// (issue #84, phase 2d + Phase 2b follow-up).
-#[allow(clippy::too_many_arguments)]
+/// Reap the child, report completion and retire its registry entry.
 fn spawn_completion_poll(
+    session: &ShellSession,
     mut child: ManagedBashChild,
-    kill_notify: Arc<Notify>,
-    shell_id: String,
-    command: String,
-    running: Arc<AtomicBool>,
-    exit_code: Arc<Mutex<Option<i32>>>,
-    output: Arc<Mutex<Vec<String>>>,
-    session_id: Option<String>,
     event_tx: Option<mpsc::Sender<AgentEvent>>,
     bash_completion_sink: Option<Arc<dyn BashCompletionSink>>,
     // Stdout/stderr pump task handles. Awaited (bounded) before reading the
     // completion tail so it reflects the fully-drained output — observing exit
     // can race the pumps that are still flushing the final lines.
     pump_handles: Vec<ResourceTask<()>>,
-    polled: Option<PolledCapture>,
-    initial_cancelled: Arc<AtomicBool>,
     scratch: Option<tempfile::TempDir>,
     private_owner: Option<LocalTaskResources>,
 ) -> Result<(), String> {
-    let session_id_for_gc = shell_id.clone();
-    let bash_id_for_event = shell_id.clone();
-    let bash_id_for_sink = shell_id;
-    let command_for_event = command.clone();
-    let command_for_sink = command;
+    // Keep only completion state alive. Holding the entire session here
+    // would keep interactive stdin open even after removal from the registry.
+    let shell_id = session.id.clone();
+    let command = session.command.clone();
+    let session_id = session.session_id.clone();
+    let kill_notify = session.kill_notify.clone();
+    let running = session.running.clone();
+    let exit_code = session.exit_code.clone();
+    let output = session.output.clone();
+    let initial_cancelled = session.initial_cancelled.clone();
+    let polled = session
+        .polled
+        .clone()
+        .map(|state| (state, session.stdin.clone()));
     let owned = LocalTaskResources::current().is_some();
     ResourceTask::spawn(async move {
         // Event-driven exit detection: await the process directly (`child.wait()`
@@ -704,8 +709,8 @@ fn spawn_completion_poll(
         // `warn!` if the channel stays full or closed.
         if let Some(tx) = &event_tx {
             let event = AgentEvent::BashCompleted {
-                bash_id: bash_id_for_event,
-                command: command_for_event,
+                bash_id: shell_id.clone(),
+                command: command.clone(),
                 exit_code: exit_code_value,
                 status: status_str.to_string(),
             };
@@ -714,7 +719,7 @@ fn spawn_completion_poll(
                 .is_err()
             {
                 warn!(
-                    bash_id = %session_id_for_gc,
+                    bash_id = %shell_id,
                     "BashCompleted signal dropped (event channel saturated or closed after 500ms)"
                 );
             }
@@ -745,8 +750,8 @@ fn spawn_completion_poll(
             let output_tail = output_tail(&output).await;
             sink.on_bash_completed(BashCompletionInfo {
                 session_id,
-                bash_id: bash_id_for_sink,
-                command: command_for_sink,
+                bash_id: shell_id.clone(),
+                command,
                 exit_code: exit_code_value,
                 status: status_str.to_string(),
                 output_tail,
@@ -757,28 +762,27 @@ fn spawn_completion_poll(
             let cancelled = initial_cancelled.load(Ordering::Acquire);
             if cancelled && status_str != "error" {
                 // Notification is not proof; discard only after real cleanup.
-                let _ = remove_shell(&session_id_for_gc);
+                let _ = remove_shell(&shell_id);
             } else {
                 if cancelled {
                     // Never include command text or captured output here.
-                    warn!(bash_id = %session_id_for_gc, "Initial exec cleanup failed; terminal error retained for write_stdin until the existing cache TTL");
+                    warn!(bash_id = %shell_id, "Initial exec cleanup failed; terminal error retained for write_stdin until the existing cache TTL");
                 }
                 // Failed initial cleanup uses the same bounded terminal cache
                 // as a delivered result, retaining only its display/result key.
                 tokio::spawn(async move {
                     sleep(Duration::from_secs(COMPLETED_SESSION_TTL_SECS)).await;
-                    let _ = remove_shell(&session_id_for_gc);
+                    let _ = remove_shell(&shell_id);
                 });
             }
         } else if owned {
             // Resource finalization must not wait for a display-cache TTL.
-            let _ = remove_shell(&session_id_for_gc);
+            let _ = remove_shell(&shell_id);
         } else {
             sleep(Duration::from_secs(COMPLETED_SESSION_TTL_SECS)).await;
-            let _ = remove_shell(&session_id_for_gc);
+            let _ = remove_shell(&shell_id);
         }
-    })
-    .map_err(|error| error.to_string())?;
+    }).stringify_err()?;
     Ok(())
 }
 
@@ -880,84 +884,26 @@ pub(crate) async fn adopt_managed_child(
     event_tx: Option<mpsc::Sender<AgentEvent>>,
     bash_completion_sink: Option<Arc<dyn BashCompletionSink>>,
 ) -> Result<Arc<ShellSession>, String> {
-    let shell_id = uuid::Uuid::new_v4().to_string();
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let base_index = Arc::new(Mutex::new(0usize));
-    let running = Arc::new(AtomicBool::new(true));
-    let exit_code = Arc::new(Mutex::new(None));
-    let kill_notify = Arc::new(Notify::new());
-
-    // Seed the output buffer with already-captured lines so they are not lost
-    // across the foreground→background hand-off. Lines captured by the
-    // foreground phase are pushed here; the pump tasks below will append any
-    // subsequent output produced after promotion.
-    for line in seeded_stdout_lines.iter().chain(seeded_stderr_lines.iter()) {
-        push_line(&output, &base_index, line.clone()).await;
-    }
-
-    let session = Arc::new(ShellSession {
-        id: shell_id.clone(),
-        command: command.to_string(),
+    // Foreground commands have null stdin. Seed output before continuing
+    // with the original readers, including their unconsumed buffered bytes.
+    let session = ShellSession::new(
+        uuid::Uuid::new_v4().to_string(),
+        command,
         session_id,
         environment,
-        polled: None,
-        resource_owner_id: None,
-        initial_handoff: None,
-        initial_cancelled: Arc::new(AtomicBool::new(false)),
-        kill_notify: kill_notify.clone(),
-        // The foreground streamer always spawns with Stdio::null() (bash.rs), so
-        // a promoted shell has no stdin pipe — None preserves EOF-on-read.
-        stdin: Arc::new(Mutex::new(None)),
-        output: output.clone(),
-        base_index: base_index.clone(),
-        running: running.clone(),
-        exit_code: exit_code.clone(),
-    });
-
-    // Spawn pump tasks to continue draining the handed-over readers. The
-    // readers may still hold buffered data from the foreground phase — wrapping
-    // them in a new BufReader (as pump_stream_lines does) reads through that
-    // buffer first, so no data is lost or double-counted.
-    let stdout_pump = {
-        let output = output.clone();
-        let base_index = base_index.clone();
-        ResourceTask::spawn(async move {
-            pump_stream_lines("stdout", stdout_reader, output, base_index).await;
-        })
-        .map_err(|error| error.to_string())?
-    };
-    let stderr_pump = {
-        let output = output.clone();
-        let base_index = base_index.clone();
-        ResourceTask::spawn(async move {
-            pump_stream_lines("stderr", stderr_reader, output, base_index).await;
-        })
-        .map_err(|error| error.to_string())?
-    };
-
-    // Publish the cache entry before a fast completion can remove it.
-    sessions().insert(shell_id.clone(), session.clone());
-    if let Err(error) = spawn_completion_poll(
+        None,
+    );
+    for line in seeded_stdout_lines.into_iter().chain(seeded_stderr_lines) {
+        push_line(&session.output, &session.base_index, line).await;
+    }
+    session.register(
         child,
-        kill_notify,
-        shell_id.clone(),
-        command.to_string(),
-        running,
-        exit_code,
-        output.clone(),
-        session.session_id.clone(),
+        (stdout_reader, stderr_reader),
         event_tx,
         bash_completion_sink,
-        vec![stdout_pump, stderr_pump],
-        None,
-        session.initial_cancelled.clone(),
         None,
         None,
-    ) {
-        sessions().remove(&shell_id);
-        return Err(error);
-    }
-    Ok(session)
+    )
 }
 
 pub fn get_shell(id: &str) -> Option<Arc<ShellSession>> {
@@ -1015,4 +961,63 @@ pub fn running_shells_for_session(session_id: &str) -> Vec<String> {
         })
         .map(|entry| entry.id.clone())
         .collect()
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn adopted_child_keeps_seeded_and_unread_output_once() {
+    struct Capture(mpsc::UnboundedSender<BashCompletionInfo>);
+    impl BashCompletionSink for Capture {
+        fn on_bash_completed(&self, info: BashCompletionInfo) {
+            self.0.send(info).unwrap();
+        }
+    }
+
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf 'first\\nsecond\\nlast'; printf 'warning\\n' >&2",
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut first = String::new();
+    let mut warning = String::new();
+    stdout.read_line(&mut first).await.unwrap();
+    stderr.read_line(&mut warning).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let shell = adopt_running_child(
+        child,
+        stdout,
+        stderr,
+        vec![first.trim_end().to_string()],
+        vec![warning.trim_end().to_string()],
+        "probe",
+        Some("owner".into()),
+        CommandEnvironmentDiagnostics::evaluation_launcher("/bin/sh"),
+        None,
+        Some(Arc::new(Capture(tx))),
+    )
+    .await
+    .unwrap();
+
+    let info = timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let cached = remove_shell(&shell.id).unwrap();
+    assert_eq!(info.bash_id, shell.id);
+    assert_eq!(info.session_id, "owner");
+    assert_eq!(info.output_tail, "first\nwarning\nsecond\nlast");
+    assert_eq!(cached.exit_code().await, Some(0));
+    assert!(!cached.stdin_is_open().await);
+    let (lines, cursor, dropped) = cached.read_output_since(0, None).await;
+    assert_eq!(lines, ["first", "warning", "second", "last"]);
+    assert_eq!((cursor, dropped), (4, 0));
 }

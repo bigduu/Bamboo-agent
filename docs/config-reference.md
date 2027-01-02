@@ -503,8 +503,27 @@ on `127.0.0.1` or `[::1]` with an explicit port and a root, `/v1` or
 `/v1beta` path. Use the label `Magpie` (case insensitive) or the default
 port `3425`. A credential-free `GET /api/hello` must identify Magpie within
 two seconds on each eligible call. Automatic attribution uses a direct
-connection without redirects. Other configurations can use the explicit
-`{session_affinity}` header override above.
+connection without redirects. For a different gateway that
+accepts the same header, opt in only on the intended Provider instance.
+Under **Advanced settings**, add the following request override and save.
+If you already use overrides, merge just the header into `common.headers`.
+Preserve any existing session header or more specific endpoint rules.
+
+```json
+{
+  "common": {
+    "headers": {
+      "X-Magpie-Session": { "type": "format", "template": "{session_affinity}" }
+    }
+  }
+}
+```
+
+The selected endpoint can now link requests from the same session, even
+when their opening messages change. Two children with identical openings
+still get separate keys. This does not establish prompt continuity or a
+cache hit. Remove that header and save to withdraw the explicit override.
+The local Magpie behavior described above still applies.
 
 In Magpie, filter session usage by **Bamboo**. This works with conversation
 recording disabled. When [gateway conversation recording](https://github.com/yetone/magpie/blob/v0.1.6774/docs/subsystems/gateway-sessions.md#local-gateway-conversation-recording)
@@ -1082,7 +1101,7 @@ check the receipt and the Child's actual capabilities before relying on it.
 
 In an ordinary Standard session, handle quick checks locally unless the user
 requests delegation. Reuse a suitable member for related work. Named local
-profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
+profiles such as `explorer`, `reviewer` and `implementer` are leaf roles by default. Use
 `explorer` for a self-contained read-only investigation. If the investigation
 itself needs a team, start a default Worker with `SubAgent` and `intent=chat`.
 An existing leaf cannot become a coordinator through a follow-up.
@@ -1093,6 +1112,55 @@ an existing conversation alone does not allow a new assignment.
 Explicitly authorize the scope and budget for further delegation in `message`.
 The Worker still needs permission and access to `SubAgent`. With the Root at
 depth 0, `subagents.max_spawn_depth` must be at least 2 for a grandchild.
+
+### Bounded delegation for a named member
+
+To let one local member request a separate inspection, install a project or
+global profile such as `agents/coordinator.md` under the corresponding Bamboo
+data directory. Select one built-in role with `delegate_to_builtin`. The values
+are `explorer` and `reviewer`. Omitting the field keeps the member a leaf.
+
+```markdown
+---
+schema_version: 1
+name: coordinator
+description: Coordinate a bounded review
+delegate_to_builtin: reviewer
+tools:
+  allow: [Read, Glob]
+  deny: [Bash]
+---
+Review the assigned change. Delegate only the independent check authorized
+in the assignment. Report evidence and any gaps to the parent.
+```
+
+Start a fresh local chat with `SubAgent` and `role: "coordinator"`. Give it
+the task, explicit delegation scope and a budget. When `SubAgent.create`
+is callable, this member can issue the following two calls in sequence,
+copying the first receipt's `actor_id` into the second call.
+
+```json
+{"intent":"chat","role":"reviewer","message":"Review the error handling in client.rs. Return any missing checks and line numbers."}
+```
+
+```json
+{"intent":"wait","target":"<actor_id>"}
+```
+
+This port only starts a new inspection and waits for a direct Child. The Host
+keeps the same project and worktree and enforces permissions, depth and
+capacity. It rejects new inspections if the coordinator profile changes
+or a profile shadows the requested built-in. The inspector's native tools
+are limited to the intersection of the two profiles and Host policy, with
+only `Read`, `Glob` and `ViewImage` eligible. It cannot run a shell, edit
+files or delegate again. Each member retains its own
+[peer messaging permissions](guides/SESSION_MESSAGING.md).
+
+The setting applies to new local in-process member chats. It does not
+upgrade existing sessions, explicit context packets, Workflows, Tickets
+or external workers. Plan mode, enforced read-only mode and disabled tools
+still take precedence. Listing `SubAgent` in the profile's native tools
+is invalid.
 
 ### Opening a local member chat
 

@@ -125,9 +125,7 @@ pub fn enroll(manager: &mut Session, result: &str) -> Vec<String> {
         changed = true;
     }
     if changed {
-        manager
-            .metadata
-            .insert(WATCHES.into(), json!(watches).to_string());
+        manager.set_raw_metadata(WATCHES, json!(watches).to_string());
     }
     overflow
 }
@@ -174,9 +172,7 @@ fn checkpoint(manager: &mut Session, observed: impl Fn(&Watch) -> Option<Session
         }
     }
     if changed {
-        manager
-            .metadata
-            .insert(WATCHES.into(), json!(watches).to_string());
+        manager.set_raw_metadata(WATCHES, json!(watches).to_string());
     }
 }
 
@@ -195,7 +191,7 @@ impl Watch {
         )
     }
 
-    fn terminal_id(&self) -> SessionMessageId {
+    pub(in crate::managed_session) fn terminal_id(&self) -> SessionMessageId {
         self.notice_id(WorkerAction::ReviewResult, None)
     }
 

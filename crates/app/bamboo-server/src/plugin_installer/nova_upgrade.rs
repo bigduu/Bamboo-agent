@@ -5,16 +5,13 @@ use super::{
     OfficialRelease, PluginError, PluginManifest, PluginResult, RegisteredCapabilities,
     ServerPluginInstaller,
 };
+use bamboo_plugin::error::NovaMigrationBlock;
 
 const LEGACY_SERVER: &str = "nova-chrome-devtools";
 
 pub(super) fn retires_sidecar(old: &InstalledPlugin, incoming: &PluginManifest) -> bool {
     incoming.id == "nova"
-        && old
-            .registered
-            .mcp_server_ids
-            .iter()
-            .any(|id| id == LEGACY_SERVER)
+        && NovaRegistration::has_sidecar(old)
         && !incoming
             .provides
             .mcp_servers
@@ -34,25 +31,34 @@ impl ServerPluginInstaller {
         if self.automatic || !retires_sidecar(old, incoming) {
             return Ok(None);
         }
-        let release = self.official.as_ref().ok_or_else(unverified)?;
+        let release = self
+            .official
+            .as_ref()
+            .ok_or(NovaMigrationBlock::OfficialSourceRequired)?;
         let registration =
             crate::handlers::agent::plugin::nova_registration(&self.state, old, &incoming.version)
                 .await
-                .ok_or_else(unverified)?;
+                .ok_or(NovaMigrationBlock::UnverifiedRegistration)?;
+        self.check_nova_defaults(&registration).await?;
+        let mut installer = self.bind_official(release);
+        installer.nova_registration = Some(registration);
+        Ok(Some(installer))
+    }
+
+    pub(crate) async fn check_nova_defaults(
+        &self,
+        registration: &NovaRegistration,
+    ) -> PluginResult<()> {
         if !OfficialRelease::nova_servers_match(
             &self.state.config.read().await.mcp.servers,
             &registration.servers,
         ) {
-            return Err(PluginError::Registration(changed().into()));
+            return Err(NovaMigrationBlock::ModifiedServers.into());
         }
         if !self.nova_defaults_match(&registration.prompts).await? {
-            return Err(PluginError::Registration(
-                "Nova desktop prompt differs from the reviewed default".into(),
-            ));
+            return Err(NovaMigrationBlock::ModifiedPreset.into());
         }
-        let mut installer = self.bind_official(release);
-        installer.nova_registration = Some(registration);
-        Ok(Some(installer))
+        Ok(())
     }
 
     /// The only admissible change in ownership is dropping the old sidecar.
@@ -89,10 +95,7 @@ impl ServerPluginInstaller {
                     servers.insert(index.min(servers.len()), old.clone());
                     Ok(())
                 },
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::None,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
-                },
+                ConfigUpdateEffects::TRY_MCP,
             )
             .await;
         if let Err(error) = result {
@@ -102,6 +105,14 @@ impl ServerPluginInstaller {
 }
 
 impl NovaRegistration {
+    pub(crate) fn has_sidecar(entry: &InstalledPlugin) -> bool {
+        entry
+            .registered
+            .mcp_server_ids
+            .iter()
+            .any(|id| id == LEGACY_SERVER)
+    }
+
     pub(super) fn reconcile_servers(
         &self,
         live: &mut Vec<McpServerConfig>,

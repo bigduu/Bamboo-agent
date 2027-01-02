@@ -1,3 +1,4 @@
+use crate::handlers::no_store_json;
 use actix_web::body::MessageBody;
 use actix_web::dev::{HttpServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::middleware::DefaultHeaders;
@@ -72,22 +73,16 @@ struct ReadQuery {
     after: Option<u64>,
 }
 
-fn private_json(body: impl serde::Serialize) -> HttpResponse {
-    HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(body)
-}
-
 async fn list(state: web::Data<AppState>) -> Result<HttpResponse> {
-    Ok(private_json(state.discussions.summaries().await?))
+    Ok(no_store_json(state.discussions.summaries().await?))
 }
 
 async fn activity(state: web::Data<AppState>) -> Result<HttpResponse> {
-    Ok(private_json(state.discussions.activity().await?))
+    Ok(no_store_json(state.discussions.activity().await?))
 }
 
 async fn archived(state: web::Data<AppState>) -> Result<HttpResponse> {
-    Ok(private_json(super::management::archives(&state).await?))
+    Ok(no_store_json(super::management::archives(&state).await?))
 }
 
 async fn manage(
@@ -95,7 +90,7 @@ async fn manage(
     id: web::Path<Uuid>,
     change: web::Json<super::management::Change>,
 ) -> Result<HttpResponse> {
-    Ok(private_json(
+    Ok(no_store_json(
         super::management::change(&state, id.into_inner(), change.into_inner()).await?,
     ))
 }
@@ -106,7 +101,7 @@ async fn create(state: web::Data<AppState>, request: web::Json<Create>) -> Resul
         .discussions
         .create(request.operation_id, request.title, request.settings)
         .await?;
-    Ok(private_json(binding))
+    Ok(no_store_json(binding))
 }
 
 async fn add_member(
@@ -118,7 +113,7 @@ async fn add_member(
         .discussions
         .add_member(id.into_inner(), request.into_inner())
         .await?;
-    Ok(private_json(summary))
+    Ok(no_store_json(summary))
 }
 
 async fn update_member(
@@ -132,7 +127,7 @@ async fn update_member(
         .discussions
         .update_member(id, member_id, request.role, request.auto_participate)
         .await?;
-    Ok(private_json(summary))
+    Ok(no_store_json(summary))
 }
 
 async fn remove_member(
@@ -140,7 +135,7 @@ async fn remove_member(
     path: web::Path<(Uuid, Uuid)>,
 ) -> Result<HttpResponse> {
     let (id, member_id) = path.into_inner();
-    Ok(private_json(
+    Ok(no_store_json(
         state.discussions.remove_member(id, member_id).await?,
     ))
 }
@@ -151,7 +146,7 @@ async fn read(
     query: web::Query<ReadQuery>,
 ) -> Result<HttpResponse> {
     let binding = state.discussions.binding(id.into_inner()).await?;
-    Ok(private_json(
+    Ok(no_store_json(
         state.discussions.view(&binding, query.after).await?,
     ))
 }
@@ -162,7 +157,7 @@ async fn post(
     request: web::Json<Post>,
 ) -> Result<HttpResponse> {
     let binding = state.discussions.binding(id.into_inner()).await?;
-    Ok(private_json(
+    Ok(no_store_json(
         state
             .discussions
             .publish(&binding, AuthorKind::Human, request.into_inner())
@@ -247,11 +242,11 @@ async fn create_invite(
         .discussions
         .invite_guest(id.into_inner(), form.permissions, None)
         .await?;
-    Ok(private_json(OwnerInvitation { invitation, origin }))
+    Ok(no_store_json(OwnerInvitation { invitation, origin }))
 }
 
 async fn guest_roster(state: web::Data<AppState>, id: web::Path<Uuid>) -> Result<HttpResponse> {
-    Ok(private_json(
+    Ok(no_store_json(
         state.discussions.guest_roster(id.into_inner()).await?,
     ))
 }
@@ -262,7 +257,7 @@ async fn edit_guest(
     form: web::Json<EditGuest>,
 ) -> Result<HttpResponse> {
     let (group, guest) = id.into_inner();
-    Ok(private_json(
+    Ok(no_store_json(
         state
             .discussions
             .edit_guest(group, guest, form.into_inner())
@@ -320,7 +315,7 @@ async fn guest_membership(
     id: web::Path<Uuid>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    Ok(private_json(
+    Ok(no_store_json(
         state
             .discussions
             .guest_membership(id.into_inner(), guest_token(&req)?)
@@ -334,7 +329,7 @@ async fn guest_read(
     query: web::Query<ReadQuery>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    Ok(private_json(
+    Ok(no_store_json(
         state
             .discussions
             .guest_view(id.into_inner(), guest_token(&req)?, query.after)
@@ -348,7 +343,7 @@ async fn guest_post(
     form: web::Json<Post>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    Ok(private_json(
+    Ok(no_store_json(
         state
             .discussions
             .guest_post(id.into_inner(), guest_token(&req)?, form.into_inner())

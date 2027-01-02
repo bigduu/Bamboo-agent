@@ -4,27 +4,24 @@
 //! - All tests pass → single-line summary: "✅ 42 tests passed (1.23s)"
 //! - Some tests fail → keep FAILED lines + failure details, drop "... ok" lines
 
-use regex::Regex;
-use std::sync::LazyLock;
+use super::filters;
+use super::CompressionResult;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
-
-type TestCompressorFn = fn(&str, &str, i64) -> Option<(String, String)>;
+type TestCompressorFn = fn(&BashOutput<'_>, &str) -> Option<Streams>;
 
 #[cfg(test)]
 use super::bash::MIN_COMPRESS_LEN;
-use super::bash::{self, BashOutput};
+use super::bash::{self, BashOutput, Streams};
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
-    bash::compress(raw_result, bash::unchanged, compress_json)
+pub(crate) fn compress(raw_result: &str) -> CompressionResult {
+    bash::compress(raw_result, CompressionResult::unchanged, compress_json)
 }
 
 fn compress_json(output: BashOutput<'_>) -> CompressionResult {
     let exit_code = output.exit_code();
+    let combined = output.combined();
     let handlers: &[TestCompressorFn] = &[
         try_compress_cargo_test,
         try_compress_pytest,
@@ -35,7 +32,7 @@ fn compress_json(output: BashOutput<'_>) -> CompressionResult {
 
     let streams = handlers
         .iter()
-        .find_map(|handler| handler(&output.stdout, &output.stderr, exit_code));
+        .find_map(|handler| handler(&output, &combined));
     let streams = match streams {
         Some(pair) => pair,
         None => {
@@ -47,7 +44,7 @@ fn compress_json(output: BashOutput<'_>) -> CompressionResult {
                 && stdout.len() == output.original("stdout").len()
                 && stderr.len() == output.original("stderr").len()
             {
-                return bash::unchanged(output.raw);
+                return CompressionResult::unchanged(output.raw);
             }
             (stdout, stderr)
         }
@@ -71,94 +68,72 @@ struct CargoTestSummary {
     time_str: String,
 }
 
-/// Matches: `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s`
-static CARGO_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;(?:.*finished in\s+(\S+)|[^\n]*)"
-).expect("cargo summary regex")
-});
+regex_patterns! {
+    /// Matches: `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s`
+    CARGO_SUMMARY_RE =
+        r"test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored;(?:.*finished in\s+(\S+)|[^\n]*)",
+        "cargo summary regex";
 
-/// Matches: `test some::module::name ... ok`
-static TEST_LINE_OK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test\s+\S+\s+\.\.\.\s+ok$").expect("test ok regex"));
+    /// Matches: `test some::module::name ... ok`
+    TEST_LINE_OK_RE = r"^test\s+\S+\s+\.\.\.\s+ok$", "test ok regex";
 
-/// Captures test name from: `test some::module::name ... ok`
-static TEST_NAME_OK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^test\s+(\S+)\s+\.\.\.\s+ok$").expect("test name capture regex")
-});
+    /// Captures test name from: `test some::module::name ... ok`
+    TEST_NAME_OK_RE = r"(?m)^test\s+(\S+)\s+\.\.\.\s+ok$", "test name capture regex";
 
-/// Matches: `running N tests` or `running N test`
-static RUNNING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^running \d+ tests?$").expect("running regex"));
+    /// Matches: `running N tests` or `running N test`
+    RUNNING_RE = r"^running \d+ tests?$", "running regex";
 
-// ── pytest ──
+    // ── pytest ──
 
-/// Matches pytest summary: `= 5 passed in 1.23s =` or `= 3 failed, 2 passed in 2.5s =`
-/// or `= 1 failed, 3 passed, 1 warning in 0.8s =`
-static PYTEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^=+\s+(.+?)\s+in\s+(\S+)\s+=+\s*$").expect("pytest summary regex")
-});
+    /// Matches pytest summary: `= 5 passed in 1.23s =` or `= 3 failed, 2 passed in 2.5s =`
+    /// or `= 1 failed, 3 passed, 1 warning in 0.8s =`
+    PYTEST_SUMMARY_RE = r"(?m)^=+\s+(.+?)\s+in\s+(\S+)\s+=+\s*$", "pytest summary regex";
 
-/// Matches pytest short test results: `PASSED`, `FAILED`, `ERROR`, `SKIPPED`
-static PYTEST_COUNTS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d+)\s+(passed|failed|error|skipped|warnings?|deselected|xfailed|xpassed)")
-        .expect("pytest counts regex")
-});
+    /// Matches pytest short test results: `PASSED`, `FAILED`, `ERROR`, `SKIPPED`
+    PYTEST_COUNTS_RE = r"(\d+)\s+(passed|failed|error|skipped|warnings?|deselected|xfailed|xpassed)",
+        "pytest counts regex";
 
-/// Matches pytest FAILURES section header
-static PYTEST_FAILURE_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^_+\s+(.+?)\s+_+\s*$").expect("pytest failure header regex"));
+    /// Matches pytest FAILURES section header
+    PYTEST_FAILURE_HEADER_RE = r"(?m)^_+\s+(.+?)\s+_+\s*$", "pytest failure header regex";
 
-// ── Jest / Vitest ──
+    // ── Jest / Vitest ──
 
-/// Matches Jest summary: `Tests:       3 failed, 42 passed, 45 total`
-static JEST_TESTS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^Tests:\s+(.+?total)\s*$").expect("jest tests regex"));
+    /// Matches Jest summary: `Tests:       3 failed, 42 passed, 45 total`
+    JEST_TESTS_RE = r"(?m)^Tests:\s+(.+?total)\s*$", "jest tests regex";
 
-/// Matches Jest suite summary: `Test Suites: 1 failed, 4 passed, 5 total`
-static JEST_SUITES_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^Test Suites:\s+(.+?total)\s*$").expect("jest suites regex"));
+    /// Matches Jest suite summary: `Test Suites: 1 failed, 4 passed, 5 total`
+    JEST_SUITES_RE = r"(?m)^Test Suites:\s+(.+?total)\s*$", "jest suites regex";
 
-/// Matches Jest time: `Time:        4.567 s`
-static JEST_TIME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^Time:\s+(.+)").expect("jest time regex"));
+    /// Matches Jest time: `Time:        4.567 s`
+    JEST_TIME_RE = r"(?m)^Time:\s+(.+)", "jest time regex";
 
-/// Matches Jest PASS/FAIL: `PASS src/foo.test.ts` or `FAIL src/bar.test.ts`
-static JEST_RESULT_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^(PASS|FAIL)\s+(.+)").expect("jest result line regex"));
+    /// Matches Jest PASS/FAIL: `PASS src/foo.test.ts` or `FAIL src/bar.test.ts`
+    JEST_RESULT_LINE_RE = r"(?m)^(PASS|FAIL)\s+(.+)", "jest result line regex";
 
-/// Matches Jest inline counts: `N failed` / `N passed` in summary
-static JEST_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d+)\s+(failed|passed|skipped|pending|todo)").expect("jest count regex")
-});
+    /// Matches Jest inline counts: `N failed` / `N passed` in summary
+    JEST_COUNT_RE = r"(\d+)\s+(failed|passed|skipped|pending|todo)", "jest count regex";
 
-// ── Go test ──
+    // ── Go test ──
 
-/// Matches Go test result: `ok      github.com/foo/bar     0.123s`
-static GO_TEST_OK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^ok\s+\S+\s+(\S+)").expect("go test ok regex"));
+    /// Matches Go test result: `ok      github.com/foo/bar     0.123s`
+    GO_TEST_OK_RE = r"(?m)^ok\s+\S+\s+(\S+)", "go test ok regex";
 
-/// Matches Go test failure: `FAIL    github.com/foo/bar     0.456s`
-static GO_TEST_FAIL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^FAIL\s+\S+\s+(\S+)").expect("go test fail regex"));
+    /// Matches Go test failure: `FAIL    github.com/foo/bar     0.456s`
+    GO_TEST_FAIL_RE = r"(?m)^FAIL\s+\S+\s+(\S+)", "go test fail regex";
 
-/// Matches Go individual test: `--- PASS: TestFoo (0.00s)` or `--- FAIL: TestBar (0.01s)`
-static GO_TEST_LINE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^--- (PASS|FAIL|SKIP): (\S+)").expect("go test line regex"));
+    /// Matches Go individual test: `--- PASS: TestFoo (0.00s)` or `--- FAIL: TestBar (0.01s)`
+    GO_TEST_LINE_RE = r"(?m)^--- (PASS|FAIL|SKIP): (\S+)", "go test line regex";
 
-/// Matches Go test pass line: `=== RUN   TestFoo`
-static GO_RUN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^=== RUN\s+\S+").expect("go run regex"));
+    /// Matches Go test pass line: `=== RUN   TestFoo`
+    GO_RUN_RE = r"(?m)^=== RUN\s+\S+", "go run regex";
 
-// ── Maven Surefire / JUnit ──
+    // ── Maven Surefire / JUnit ──
 
-/// Matches Surefire summary: `Tests run: 42, Failures: 0, Errors: 0, Skipped: 2`
-static SUREFIRE_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    /// Matches Surefire summary: `Tests run: 42, Failures: 0, Errors: 0, Skipped: 2`
+    SUREFIRE_SUMMARY_RE =
         r"(?m)Tests run:\s+(\d+),\s+Failures:\s+(\d+),\s+Errors:\s+(\d+),\s+Skipped:\s+(\d+)",
-    )
-    .expect("surefire summary regex")
-});
+        "surefire summary regex";
+}
 
 /// Parse all `test result:` summary lines from the output (handles workspace
 /// builds with multiple test binaries).
@@ -181,10 +156,9 @@ fn parse_cargo_summaries(text: &str) -> Vec<CargoTestSummary> {
 
 /// Attempt to compress cargo test output. Returns `Some((new_stdout, new_stderr))`
 /// if this looks like cargo test output, `None` otherwise.
-fn try_compress_cargo_test(stdout: &str, stderr: &str, exit_code: i64) -> Option<(String, String)> {
+fn try_compress_cargo_test(output: &BashOutput<'_>, combined: &str) -> Option<Streams> {
     // Check that this actually looks like cargo test output
-    let combined = format!("{}\n{}", stdout, stderr);
-    let summaries = parse_cargo_summaries(&combined);
+    let summaries = parse_cargo_summaries(combined);
     if summaries.is_empty() {
         return None;
     }
@@ -196,7 +170,7 @@ fn try_compress_cargo_test(stdout: &str, stderr: &str, exit_code: i64) -> Option
     // Grab the last time string (overall time)
     let time_str = summaries.last().map(|s| s.time_str.as_str()).unwrap_or("");
 
-    if total_failed == 0 && exit_code == 0 {
+    if total_failed == 0 && output.exit_code() == 0 {
         // ✅ All pass → extreme compression
         let mut summary = format!("✅ {} tests passed", total_passed);
         if total_ignored > 0 {
@@ -208,7 +182,7 @@ fn try_compress_cargo_test(stdout: &str, stderr: &str, exit_code: i64) -> Option
 
         // Append test names (comma-separated, capped at 200 chars)
         let names: Vec<&str> = TEST_NAME_OK_RE
-            .captures_iter(&combined)
+            .captures_iter(combined)
             .filter_map(|c| c.get(1).map(|m| m.as_str()))
             .collect();
         if !names.is_empty() {
@@ -230,16 +204,16 @@ fn try_compress_cargo_test(stdout: &str, stderr: &str, exit_code: i64) -> Option
         }
 
         // Keep only meaningful compiler warnings from stderr (drop test progress noise)
-        let compressed_stderr = compress_stderr_warnings(stderr);
+        let compressed_stderr = compress_stderr_warnings(&output.stderr);
 
         return Some((summary, compressed_stderr));
     }
 
     // ❌ Failures → keep failure details, drop "... ok" lines
-    let compressed_stdout = compress_failing_test_output(stdout);
+    let compressed_stdout = compress_failing_test_output(&output.stdout);
 
     // stderr often has compilation output; keep warnings/errors, cap the rest
-    let compressed_stderr = compress_stderr_warnings(stderr);
+    let compressed_stderr = compress_stderr_warnings(&output.stderr);
 
     Some((compressed_stdout, compressed_stderr))
 }
@@ -312,35 +286,30 @@ fn compress_failing_test_output(stdout: &str) -> String {
 
 // ── pytest Handler ──────────────────────────────────────────────────────────
 
-fn try_compress_pytest(stdout: &str, stderr: &str, exit_code: i64) -> Option<(String, String)> {
-    let combined = format!("{}\n{}", stdout, stderr);
+fn test_counts(pattern: &regex::Regex, summary: &str) -> [u32; 4] {
+    let mut counts = [0; 4];
+    for cap in pattern.captures_iter(summary) {
+        let slot = match &cap[2] {
+            "passed" => 0,
+            "failed" => 1,
+            "error" => 2,
+            "skipped" => 3,
+            _ => continue,
+        };
+        counts[slot] = cap[1].parse().unwrap_or_default();
+    }
+    counts
+}
 
+fn try_compress_pytest(output: &BashOutput<'_>, combined: &str) -> Option<Streams> {
     // Detect pytest output by its distinctive summary line
-    let summary_cap = PYTEST_SUMMARY_RE.captures(&combined)?;
+    let summary_cap = PYTEST_SUMMARY_RE.captures(combined)?;
     let summary_text = summary_cap.get(1)?.as_str();
     let time_str = summary_cap.get(2)?.as_str();
 
     // Parse counts from summary: "3 failed, 2 passed" etc.
-    let mut passed: u32 = 0;
-    let mut failed: u32 = 0;
-    let mut errors: u32 = 0;
-    let mut skipped: u32 = 0;
-
-    for cap in PYTEST_COUNTS_RE.captures_iter(summary_text) {
-        let count: u32 = cap
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        match cap.get(2).map(|m| m.as_str()) {
-            Some("passed") => passed = count,
-            Some("failed") => failed = count,
-            Some("error") => errors = count,
-            Some("skipped") => skipped = count,
-            _ => {}
-        }
-    }
-
-    if failed == 0 && errors == 0 && exit_code == 0 {
+    let [passed, failed, errors, skipped] = test_counts(&PYTEST_COUNTS_RE, summary_text);
+    if failed == 0 && errors == 0 && output.exit_code() == 0 {
         // All pass → one-line summary
         let mut summary = format!("✅ pytest: {} passed", passed);
         if skipped > 0 {
@@ -395,47 +364,33 @@ fn try_compress_pytest(stdout: &str, stderr: &str, exit_code: i64) -> Option<(St
         }
     }
 
-    let compressed_stderr = compress_stderr_warnings(stderr);
+    let compressed_stderr = compress_stderr_warnings(&output.stderr);
     Some((result, compressed_stderr))
 }
 
 // ── Jest / Vitest Handler ───────────────────────────────────────────────────
 
-fn try_compress_jest(stdout: &str, stderr: &str, exit_code: i64) -> Option<(String, String)> {
+fn try_compress_jest(output: &BashOutput<'_>, combined: &str) -> Option<Streams> {
     // Jest can output to either stdout or stderr depending on runner/config
-    let combined = format!("{}\n{}", stdout, stderr);
 
     // Detect Jest/Vitest by its summary format
-    let tests_line = JEST_TESTS_RE.captures(&combined)?;
+    let tests_line = JEST_TESTS_RE.captures(combined)?;
     let tests_text = tests_line.get(1)?.as_str();
     let time_str = JEST_TIME_RE
-        .captures(&combined)
+        .captures(combined)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .unwrap_or_default();
 
     // Parse counts from "3 failed, 42 passed, 45 total"
-    let mut passed: u32 = 0;
-    let mut failed: u32 = 0;
-    for cap in JEST_COUNT_RE.captures_iter(tests_text) {
-        let count: u32 = cap
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        match cap.get(2).map(|m| m.as_str()) {
-            Some("passed") => passed = count,
-            Some("failed") => failed = count,
-            _ => {}
-        }
-    }
-
+    let [passed, failed, ..] = test_counts(&JEST_COUNT_RE, tests_text);
     // Also check Test Suites line
     let suites_info = JEST_SUITES_RE
-        .captures(&combined)
+        .captures(combined)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string());
 
-    if failed == 0 && exit_code == 0 {
+    if failed == 0 && output.exit_code() == 0 {
         let mut summary = format!("✅ jest: {} passed", passed);
         if let Some(suites) = &suites_info {
             summary.push_str(&format!(" (suites: {})", suites));
@@ -493,34 +448,27 @@ fn try_compress_jest(stdout: &str, stderr: &str, exit_code: i64) -> Option<(Stri
 
 // ── Go test Handler ─────────────────────────────────────────────────────────
 
-fn try_compress_go_test(stdout: &str, stderr: &str, exit_code: i64) -> Option<(String, String)> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_compress_go_test(output: &BashOutput<'_>, combined: &str) -> Option<Streams> {
     // Detect Go test by its result lines
-    let ok_count = GO_TEST_OK_RE.captures_iter(&combined).count();
-    let fail_count = GO_TEST_FAIL_RE.captures_iter(&combined).count();
-
-    if ok_count == 0 && fail_count == 0 {
-        // Also check for individual test lines
-        if !GO_TEST_LINE_RE.is_match(&combined) && !GO_RUN_RE.is_match(&combined) {
-            return None;
+    let ok_count = GO_TEST_OK_RE.captures_iter(combined).count();
+    if ok_count == 0
+        && !GO_TEST_FAIL_RE.is_match(combined)
+        && !GO_TEST_LINE_RE.is_match(combined)
+        && !GO_RUN_RE.is_match(combined)
+    {
+        return None;
+    }
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for test in GO_TEST_LINE_RE.captures_iter(combined) {
+        match &test[1] {
+            "PASS" => passed += 1,
+            "FAIL" => failed += 1,
+            _ => {}
         }
     }
 
-    let pass_lines: Vec<String> = GO_TEST_LINE_RE
-        .captures_iter(&combined)
-        .filter(|c| c.get(1).map(|m| m.as_str()) == Some("PASS"))
-        .map(|c| c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default())
-        .collect();
-
-    let fail_lines: Vec<String> = GO_TEST_LINE_RE
-        .captures_iter(&combined)
-        .filter(|c| c.get(1).map(|m| m.as_str()) == Some("FAIL"))
-        .map(|c| c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default())
-        .collect();
-
-    if fail_lines.is_empty() && exit_code == 0 {
-        let mut summary = format!("✅ go test: {} passed", pass_lines.len());
+    if failed == 0 && output.exit_code() == 0 {
+        let mut summary = format!("✅ go test: {} passed", passed);
         if ok_count > 0 {
             summary.push_str(&format!(" ({} packages ok)", ok_count));
         }
@@ -531,8 +479,7 @@ fn try_compress_go_test(stdout: &str, stderr: &str, exit_code: i64) -> Option<(S
     let mut result = String::new();
     result.push_str(&format!(
         "❌ go test: {} failed, {} passed\n\n",
-        fail_lines.len(),
-        pass_lines.len()
+        failed, passed
     ));
 
     // Keep content around FAIL lines
@@ -580,36 +527,33 @@ fn try_compress_go_test(stdout: &str, stderr: &str, exit_code: i64) -> Option<(S
         }
     }
 
-    let compressed_stderr = compress_stderr_warnings(stderr);
+    let compressed_stderr = compress_stderr_warnings(&output.stderr);
     Some((result, compressed_stderr))
 }
 
 // ── Maven Surefire Handler ──────────────────────────────────────────────────
 
-fn try_compress_surefire(stdout: &str, stderr: &str, _exit_code: i64) -> Option<(String, String)> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
-    // Detect Surefire output by its summary line
-    let summaries: Vec<(u32, u32, u32, u32)> = SUREFIRE_SUMMARY_RE
-        .captures_iter(&combined)
+pub(super) fn surefire_totals(text: &str) -> Option<[u32; 4]> {
+    SUREFIRE_SUMMARY_RE
+        .captures_iter(text)
         .filter_map(|c| {
-            Some((
-                c.get(1)?.as_str().parse().ok()?,
-                c.get(2)?.as_str().parse().ok()?,
-                c.get(3)?.as_str().parse().ok()?,
-                c.get(4)?.as_str().parse().ok()?,
-            ))
+            Some([
+                c[1].parse::<u32>().ok()?,
+                c[2].parse().ok()?,
+                c[3].parse().ok()?,
+                c[4].parse().ok()?,
+            ])
         })
-        .collect();
+        .reduce(|mut totals, counts| {
+            for (total, n) in totals.iter_mut().zip(counts) {
+                *total += n;
+            }
+            totals
+        })
+}
 
-    if summaries.is_empty() {
-        return None;
-    }
-
-    let total_run: u32 = summaries.iter().map(|s| s.0).sum();
-    let total_fail: u32 = summaries.iter().map(|s| s.1).sum();
-    let total_err: u32 = summaries.iter().map(|s| s.2).sum();
-    let total_skip: u32 = summaries.iter().map(|s| s.3).sum();
+fn try_compress_surefire(output: &BashOutput<'_>, combined: &str) -> Option<Streams> {
+    let [total_run, total_fail, total_err, total_skip] = surefire_totals(combined)?;
     let total_pass = total_run.saturating_sub(total_fail + total_err + total_skip);
 
     if total_fail == 0 && total_err == 0 {
@@ -655,7 +599,7 @@ fn try_compress_surefire(stdout: &str, stderr: &str, _exit_code: i64) -> Option<
         }
     }
 
-    let compressed_stderr = compress_stderr_warnings(stderr);
+    let compressed_stderr = compress_stderr_warnings(&output.stderr);
     Some((result, compressed_stderr))
 }
 
@@ -735,7 +679,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
 
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ 3 tests passed"));
@@ -761,7 +705,7 @@ test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; fini
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
 
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ 3 tests passed"));
@@ -792,7 +736,7 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
 
         assert!(result.was_compressed);
         // Should keep FAILED lines and failure details
@@ -826,7 +770,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
 
         assert!(result.was_compressed);
         // Should aggregate: 2 + 3 = 5 passed
@@ -838,7 +782,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // Output that doesn't look like cargo test at all — exceeds DEFAULT_MAX_LINES
         let big_stdout = "some random output\n".repeat(500);
         let input = make_bash_json("cargo test", &big_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
 
         assert!(result.was_compressed);
         assert!(result.compressed.contains(&format!(
@@ -850,7 +794,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     #[test]
     fn invalid_json_passthrough() {
         let input = "not valid json at all but long enough to trigger ".repeat(50);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(!result.was_compressed);
         assert_eq!(result.compressed, input);
     }
@@ -949,7 +893,7 @@ tests/test_utils.py::test_join PASSED
 ========================= 15 passed in 1.23s ==========================
 ");
         let input = make_bash_json("pytest", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 15 passed"));
         assert!(result.compressed.contains("1.23s"));
@@ -981,7 +925,7 @@ FAILED tests/test_auth.py::test_token
 ========================= 1 failed, 2 passed in 0.45s =========================
 ");
         let input = make_bash_json("pytest", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ pytest: 1 failed, 2 passed"));
         assert!(result.compressed.contains("0.45s"));
@@ -996,7 +940,7 @@ FAILED tests/test_auth.py::test_token
 ========================= 8 passed, 3 skipped in 2.10s ==========================
 ");
         let input = make_bash_json("pytest -v", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 8 passed, 3 skipped"));
     }
@@ -1016,7 +960,7 @@ Snapshots:   0 total
 Time:        4.567 s
 ");
         let input = make_bash_json("npx jest", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ jest: 25 passed"));
         assert!(result.compressed.contains("4.567 s"));
@@ -1040,7 +984,7 @@ Snapshots:   0 total
 Time:        5.123 s
 ");
         let input = make_bash_json("npm test", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ jest: 1 failed, 24 passed"));
         // Should keep failure details
@@ -1065,7 +1009,7 @@ ok      github.com/foo/mathlib      0.023s
 ok      github.com/foo/utils        0.015s
 ");
         let input = make_bash_json("go test ./...", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ go test: 4 passed"));
         assert!(result.compressed.contains("2 packages ok"));
@@ -1083,7 +1027,7 @@ FAIL    github.com/foo/mathlib      0.034s
 ok      github.com/foo/utils        0.015s
 ");
         let input = make_bash_json("go test ./...", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ go test: 1 failed, 1 passed"));
         // Should keep failure details
@@ -1110,7 +1054,7 @@ ok      github.com/foo/utils        0.015s
 Tests run: 23, Failures: 0, Errors: 0, Skipped: 2
 ");
         let input = make_bash_json("mvn test", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ surefire:"));
         // Sum: 15+8+23 run, but we should get aggregated totals
@@ -1135,7 +1079,7 @@ Tests in error:
 [INFO] BUILD FAILURE
 ");
         let input = make_bash_json("mvn test", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ surefire:"));
         assert!(result.compressed.contains("2 failures"));
@@ -1155,7 +1099,7 @@ Tests in error:
                 .collect();
             let stdout = format!("running {ignored} tests\n{tests}\ntest result: ok. 0 passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.00s\n");
             let input = make_bash_json("cargo test", &pad(&stdout), "", 0);
-            let result = compress(&input, CompressionTier::Standard);
+            let result = compress(&input);
             assert!(result.was_compressed);
             let json: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
             assert_eq!(json["stdout"], format!("✅ {summary} (0.00s)"));
@@ -1175,7 +1119,7 @@ Tests in error:
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("50 tests passed"));
         // Should have test names but truncated due to 200-char limit
@@ -1195,7 +1139,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 101);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("FAILED"));
     }
@@ -1218,7 +1162,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
         let input = make_bash_json("cargo test", &full_stdout, "", 101);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         // Should show aggregated: 3 passed, 1 failed
         assert!(result.compressed.contains("FAILED"));
@@ -1231,7 +1175,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 ========================= 5 passed in 0.12s ==========================
 ");
         let input = make_bash_json("pytest", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 5 passed"));
     }
@@ -1245,7 +1189,7 @@ Snapshots:   0 total
 Time:        0.001 s
 ");
         let input = make_bash_json("npx jest", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("0 passed"));
     }
@@ -1262,7 +1206,7 @@ Time:        0.001 s
 FAIL    github.com/example/pkg
 ");
         let input = make_bash_json("go test ./...", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("2 failed"));
         assert!(result.compressed.contains("0 passed"));

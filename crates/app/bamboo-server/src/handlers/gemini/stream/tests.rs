@@ -1,8 +1,7 @@
 use bamboo_agent_core::tools::ToolCall;
 
-use super::sse::{
-    done_chunk_bytes, parse_tool_call_arguments, token_chunk_bytes, tool_call_chunk_bytes,
-};
+use super::super::response::parse_tool_call_arguments;
+use super::sse::{done_chunk_bytes, token_chunk_bytes, tool_call_chunk_bytes};
 
 fn decode_sse_json(bytes: bytes::Bytes) -> serde_json::Value {
     let payload = std::str::from_utf8(&bytes).expect("sse bytes should be utf8");

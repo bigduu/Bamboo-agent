@@ -105,85 +105,37 @@ fn render_overlays(f: &mut Frame, app: &App, anchor: Option<Rect>, inline_approv
     // confirmation is already open. Draw from lowest to highest input
     // precedence so the modal that owns the keyboard is always the visible
     // frontmost modal (the reverse of `App::handle_key`'s routing order).
-    if app.terminal_settings.is_some() {
-        workspace::render_settings(f, app, anchor.unwrap_or_else(|| f.area()));
-    }
-    if app.config_editor.is_some() {
-        config::render_editor(f, app);
-    }
-
-    if app.permission_editor.is_some() {
-        permissions::render_editor(f, app);
-    }
-
-    if app.permission_rule_confirm.is_some() {
-        permissions::render_rule_confirm(f, app);
-    }
-
+    // Each renderer checks its own state, including dialogs opened by a background event.
+    workspace::render_settings(f, app, anchor.unwrap_or_else(|| f.area()));
+    config::render_editor(f, app);
+    permissions::render_editor(f, app);
+    permissions::render_rule_confirm(f, app);
     code_fences::render(f, app);
     schedules::render_runs(f, app);
     schedule_sessions::render(f, app);
 
-    if app.schedule_form.is_some() {
-        layout::render_schedule_form(f, app);
+    layout::render_schedule_form(f, app);
+    layout::render_schedule_cadence(f, app);
+    layout::render_schedule_prompt(f, app);
+    layout::render_schedule_rename(f, app);
+    layout::render_command_palette_at(f, app, anchor);
+    if let Some(anchor) = anchor {
+        layout::render_model_popover(f, app, anchor);
+    } else {
+        layout::render_model_picker(f, app);
     }
-    if app.schedule_cadence.is_some() {
-        layout::render_schedule_cadence(f, app);
+    layout::render_session_picker(f, app);
+    subagents::render(f, app);
+    task_plan::render(f, app);
+    layout::render_delete_confirm(f, app);
+    permissions::render_mode_confirm(f, app);
+    permissions::render_delete_confirm(f, app);
+    if let Some(area) = inline_approval {
+        layout::render_inline_approval(f, app, area);
+    } else {
+        layout::render_question(f, app);
     }
-    if app.schedule_prompt.is_some() {
-        layout::render_schedule_prompt(f, app);
-    }
-    if app.schedule_rename.is_some() {
-        layout::render_schedule_rename(f, app);
-    }
-
-    if app.command_palette.is_some() {
-        layout::render_command_palette_at(f, app, anchor);
-    }
-
-    if app.model_picker.is_some() {
-        if let Some(anchor) = anchor {
-            layout::render_model_popover(f, app, anchor);
-        } else {
-            layout::render_model_picker(f, app);
-        }
-    }
-
-    if app.session_picker.is_some() {
-        layout::render_session_picker(f, app);
-    }
-
-    if app.subagent_tree.is_some() {
-        subagents::render(f, app);
-    }
-
-    if app.task_plan.is_some() {
-        task_plan::render(f, app);
-    }
-
-    if app.pending_delete.is_some() || app.pending_schedule_delete.is_some() {
-        layout::render_delete_confirm(f, app);
-    }
-
-    if app.permission_mode_confirm.is_some() {
-        permissions::render_mode_confirm(f, app);
-    }
-
-    if app.permission_delete.is_some() {
-        permissions::render_delete_confirm(f, app);
-    }
-
-    if app.pending_question.is_some() {
-        if let Some(area) = inline_approval {
-            layout::render_inline_approval(f, app, area);
-        } else {
-            layout::render_question(f, app);
-        }
-    }
-
-    if app.serve_offer.is_some() {
-        layout::render_serve_offer(f, app);
-    }
+    layout::render_serve_offer(f, app);
 
     // The full-value log is deliberately last: Ctrl+L remains available over
     // every modal so clipped session/model/error text can always be inspected

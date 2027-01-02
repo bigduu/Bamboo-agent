@@ -100,18 +100,12 @@ pub fn intervention(worker: &Session, live: Activity, now: DateTime<Utc>) -> Opt
         _ => {}
     }
     if worker
-        .metadata
-        .get(crate::conditions::PROGRESS)
-        .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+        .metadata_json::<serde_json::Value>(crate::conditions::PROGRESS)
         .is_some_and(|v| v["stalled"] == true)
     {
         return Some(CheckProgress);
     }
-    if let Some(list) = worker
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == worker.id)
-    {
+    if let Some(list) = worker.own_task_list() {
         if !list
             .items
             .iter()

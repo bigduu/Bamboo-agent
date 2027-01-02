@@ -130,9 +130,7 @@ impl Snapshot {
             .filter(|a| {
                 // Keep supervisor review if the consumer cannot be resolved.
                 self.tickets.get(&a.work_id).is_none_or(|work| {
-                    work.active_assignment.as_ref() == Some(&a.id)
-                        || (work.generation == a.generation
-                            && work.contract_revision == a.contract_revision)
+                    work.active_assignment.as_ref() == Some(&a.id) || a.matches_work_revision(work)
                 })
             })
             .map(|a| a.work_id.as_str())
@@ -160,10 +158,7 @@ impl Snapshot {
         let (attempt, evidence) = if let Some(id) = &work.active_assignment {
             (
                 self.assignments.get(id).filter(|a| {
-                    a.id == *id
-                        && a.work_id == work_id
-                        && a.contract_revision == work.contract_revision
-                        && a.generation == work.generation
+                    a.id == *id && a.work_id == work_id && a.matches_work_revision(work)
                 }),
                 None,
             )
@@ -241,12 +236,10 @@ impl Snapshot {
 }
 
 impl Submission {
+    pub(crate) fn matches_work_revision(&self, work: &Ticket) -> bool {
+        self.generation == work.generation && self.contract_revision == work.contract_revision
+    }
     pub(crate) fn effects_settled(&self) -> bool {
-        !self.effects.values().any(|effect| {
-            matches!(
-                effect.state,
-                crate::EffectState::Started | crate::EffectState::OutcomeUnknown
-            )
-        })
+        !self.effects.values().any(crate::Effect::is_unresolved)
     }
 }

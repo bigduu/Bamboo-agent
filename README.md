@@ -109,6 +109,16 @@ For the sample project above the answer was `python3 -m unittest discover -s tes
 
 To try the local transport before connecting a model, run `bamboo -p "ping" --echo`. This check makes no model call. [CLI guide](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [Custom model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
+### Give a teammate optional background
+
+Ask Bamboo to give a new local Worker or built-in Explorer a short task and attach a reference table as a shared brief. Keep required instructions in the task. For example, ask “Check the totals. Attach the discount table as optional background and consult it only for discounted items.”
+
+In an ordinary Root conversation, a new `SubAgent` chat can include `"shared_brief":{"title":"Discounts","text":"A 10%, B 20%"}`. The member sees the title and byte count. It can call `read_assignment_brief({})` for that text alone. The title and text limits are 80 and 4,096 UTF-8 bytes. Sharing a brief grants no history access or extra permissions.
+
+The original tool call stays in the owner's conversation. The member may read the brief more than once during the initial assignment. Each successful read adds the text to the member's normal tool history. A new user or inbox message, a changed assignment, or loss of the original call prevents further reads. Earlier results remain subject to normal history retention.
+
+After a permission pause, Bamboo checks the original message, caller, argument bytes and current approval before restoring that one assignment. If the checkpoint is missing, send a fresh task with the required instructions in the message. Tool start and approval parameter previews hide the brief. The original history, successful reads and explicitly enabled [raw Responses debug files](./docs/config-reference.md) can contain the text. Share only material the member may see.
+
 ### Work interactively
 
 Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamboo offers to start it. Press `Ctrl+P` to find a session, `Ctrl+O` to choose a model and reasoning effort, or `F1` for [keybindings](./docs/tui-keybindings.md).
@@ -119,7 +129,7 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 
 | What you need | How to do it |
 | --- | --- |
-| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches and check a specific member’s report after a clarification. |
+| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. Send one complete message to start a member. Use the returned `actor_id` as `target` to continue with that member. |
 | Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on your work while each session keeps its own history. |
 | Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
 
@@ -130,12 +140,15 @@ Bind a scheduled role to a [named cluster](./docs/config-reference.md#restrict-a
 
 ### Keep a task moving
 
+- **Divide longer investigations.** With Agent Team guidance enabled, give each independent check a goal and the evidence you need. Bamboo can suggest splitting a long investigation while keeping a single batch of reads local. The coordinator checks the results and handles gaps. [See an example](./docs/guides/API.md#continue-in-the-same-session).
 - **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery). [Adaptive retention](./docs/guides/GETTING_STARTED.md#try-adaptive-retrieval-windows) keeps extra evidence while it fits below the compression trigger.
+- **Trace model retries.** Set `RUST_LOG=bamboo_llm::request=info` and group log entries by `logical_request_id`. HTTP retries increment `attempt` within a `provider_call_id`. Recovery calls keep the logical ID and report their stage and reason. `reasoning_effort` describes the request, while `service_tier` comes from the provider's reply. Missing or unknown values do not prove a downgrade.
 - **Track commitments.** Confirm a suggested [Ledger todo](./docs/guides/API.md#ledger-todos), change its due date, snooze a reminder or mark it done. Use [schedules](./docs/config-reference.md#schedules-schedulesjson) for recurring tasks and [workflows](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md) for repeatable steps.
 - **Remember decisions.** Ask [Jiandu](#local-memory) to save or retrieve a project decision across sessions. Project memory requires a project binding. Automatic recall is optional.
 
 ### Tools and permissions
 
+- **Member delegation.** A [named coordinator](./docs/config-reference.md#bounded-delegation-for-a-named-member) can assign inspections to a built-in explorer or reviewer and wait for its result. Existing named members keep their current permissions.
 - **Workspace.** Read and edit files, search code, inspect images and run commands. [Permission modes](./docs/config-reference.md#permissions) govern what runs unattended. Model providers and remote tools may receive task context.
 - **Web and desktop.** Use the browser tool for web pages. With a supported browser backend, pass `"instance":"isolated"` on each call for a [separate headless browser](./browser-runtime/README.md#isolated-browser). For native windows, explicitly connect the [Nova desktop service](#desktop-startup-with-nova). On macOS, prepare Nova.app and grant the required OS permissions separately.
 - **Extensions.** Connect [MCP servers](./docs/config-reference.md#mcp-servers), package team instructions as [Skills](./docs/skills-and-project-instructions.md) and automate steps with [hooks](./docs/lifecycle-hooks.md).
@@ -155,6 +168,7 @@ When `bamboo serve` asks for tool approval, open the waiting session to answer. 
 | --- | --- |
 | Start a chat over HTTP and stream events | Run `bamboo serve`. See the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) and [API and SSE reference](./docs/guides/API.md). Builds with a frontend also serve browser chat at [localhost:9562](http://127.0.0.1:9562). |
 | Connect an ACP editor or evaluation harness | Run `bamboo acp` for [ACP v1 over stdio](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor). |
+| Keep scheduled ACP jobs out of personal history | Use [`bamboo acp --isolated`](./docs/guides/GETTING_STARTED.md#isolate-an-acp-job) for temporary storage or [`bamboo acp --session-dir "$job_dir"`](./docs/guides/GETTING_STARTED.md#resume-a-private-acp-session-after-restart) to resume after restart. Both use your provider settings. |
 | Embed the runtime in a Rust process | Start with the [Rust SDK example](./examples/sdk_quickstart.rs). |
 | Connect to a running server | Use the [Python, JavaScript, TypeScript, Go or Java clients](./sdk/). Subscribe to [Ledger changes](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
 | Receive messages and trace requests | Connect Telegram or Feishu with [Magpie](./docs/guides/CONNECT.md). Trace requests with [OpenTelemetry](./docs/guides/OPENTELEMETRY.md). |
@@ -189,6 +203,14 @@ The on-demand build sent the first task earlier in all 12 pairs, with a median p
 [All 24 launches](./docs/benchmarks/deepseek-2026-12-27/comparison.csv) · [Method and reproduction](./docs/testing/test-groups.md#default-cli-startup-comparison) · [First-use checks](./docs/testing/test-groups.md#first-use-of-each-plugin)
 
 ### When to delegate
+
+When another session already holds a fact, [ask it directly](./docs/guides/SESSION_MESSAGING.md#send-and-reply).
+For a question or answer consisting only of ASCII identifiers, a `scope=current_user`
+`send` or `reply` can set `message_fields` to the requested count (1–16).
+For example, `"message":"build-42 linux_x64","message_fields":2` checks for
+two identifiers made of letters, digits, underscores or hyphens, separated by one space.
+Omit the check for prose or other formats. A mismatch rejects that attempt before
+delivery. Each sender chooses independently. The check verifies shape only.
 
 On ten small ledger and table-join inputs, a two-worker team got one more answer right and took longer. Start with one session for work this small.
 

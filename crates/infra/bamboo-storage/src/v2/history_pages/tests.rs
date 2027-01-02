@@ -79,7 +79,7 @@ async fn indexed_pages_match_visible_ordinals_and_only_cache_the_selected_bytes(
             .unwrap();
         assert_page(&page, &expected);
     }
-    let path = store.session_json_path(id).await?.unwrap();
+    let path = store.session_json_path(id).await.unwrap();
     let version = file_version(&path).await.unwrap();
     if !version.can_cache_main() {
         assert!(INDEX.get(&(path, version)).is_none());
@@ -126,7 +126,7 @@ async fn staged_page_rejects_an_in_place_change_even_with_an_identical_file_stam
     let store = SessionStoreV2::new(home.path().to_owned()).await?;
     let source = fixture();
     store.save_session(&source).await?;
-    let path = store.session_json_path(&source.id).await?.unwrap();
+    let path = store.session_json_path(&source.id).await.unwrap();
     let (_, version, staged) = stage_page(path.clone(), 20, 5).await?.unwrap();
     let (_, _, peer) = stage_page(path.clone(), 20, 5).await?.unwrap();
     assert!(Arc::ptr_eq(&staged.index, &peer.index));
@@ -170,7 +170,7 @@ async fn old_pages_recheck_runtime_replacement_archive_and_lifetime() -> io::Res
     let mut source = fixture();
     store.save_session(&source).await?;
     let id = source.id.clone();
-    let path = store.session_json_path(&id).await?.unwrap();
+    let path = store.session_json_path(&id).await.unwrap();
     let read = || store.load_session_history_before(&id, 20, 5);
     let original = read().await?.unwrap();
     let mut control = store.load_runtime_control_plane(&id).await?.unwrap();
@@ -202,7 +202,7 @@ async fn old_pages_recheck_runtime_replacement_archive_and_lifetime() -> io::Res
     super::super::durable_atomic_write(&path, &replaced).await?;
     assert_page(&read().await?.unwrap(), &fresh);
 
-    let side = store.runtime_json_path(&id).await?.unwrap();
+    let side = store.runtime_json_path(&id).await.unwrap();
     let runtime = tokio::fs::read(&side).await?;
     tokio::fs::write(&side, b"bad runtime").await?;
     let err = read()
@@ -227,7 +227,7 @@ async fn concurrent_readers_never_mix_occurrences_from_two_main_files() -> io::R
         source.add_message(Message::user("old"));
     }
     store.save_session(&source).await?;
-    let path = store.session_json_path(&source.id).await?.unwrap();
+    let path = store.session_json_path(&source.id).await.unwrap();
     let original = super::super::compact_main::serialize_main(&source)?;
     for msg in &mut source.messages {
         msg.content = "new".into();
@@ -273,7 +273,7 @@ async fn a_malformed_message_outside_the_page_still_invalidates_main() -> io::Re
     let store = SessionStoreV2::new(home.path().to_owned()).await?;
     let source = fixture();
     store.save_session(&source).await?;
-    let path = store.session_json_path(&source.id).await?.unwrap();
+    let path = store.session_json_path(&source.id).await.unwrap();
     let page = store
         .load_session_history_before(&source.id, 20, 5)
         .await?

@@ -30,16 +30,29 @@ fn error(reason: &str) -> ToolError {
     ToolError::InvalidArguments(format!("Cannot revise Task plan: {reason}"))
 }
 
+fn text_problem(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        Some("must not be blank".into())
+    } else if text.len() > 512 {
+        Some(format!(
+            "uses {} UTF-8 bytes. Shorten it to at most 512 bytes.",
+            text.len()
+        ))
+    } else {
+        None
+    }
+}
+
 impl Revision {
     pub(super) fn apply(self, existing: Option<&TaskList>) -> Result<TaskList, ToolError> {
         let mut plan = existing
             .ok_or_else(|| error("create a plan first"))?
             .clone();
-        if self.reason.trim().is_empty()
-            || self.reason.len() > 512
-            || !(1..=32).contains(&self.changes.len())
-        {
-            return Err(error("provide a short reason and 1 to 32 changes"));
+        if let Some(problem) = text_problem(&self.reason) {
+            return Err(error(&format!("replan.reason {problem}")));
+        }
+        if !(1..=32).contains(&self.changes.len()) {
+            return Err(error("replan.changes must contain 1 to 32 changes"));
         }
         let mut seen = HashSet::new();
         for (index, change) in self.changes.into_iter().enumerate() {
@@ -48,19 +61,29 @@ impl Revision {
                 || id.trim() != id
                 || id.len() > 64
                 || id.chars().any(char::is_control)
-                || !seen.insert(id.clone())
-                || change
-                    .dependencies
-                    .as_ref()
-                    .is_some_and(|deps| deps.len() > 64)
-                || change
-                    .approach
-                    .as_ref()
-                    .is_some_and(|s| s.trim().is_empty() || s.len() > 512)
             {
-                return Err(error(
-                    "invalid or duplicate step, or too many prerequisites",
-                ));
+                return Err(error(&format!(
+                    "replan.changes[{index}].id must be nonempty and at most 64 UTF-8 bytes, with no surrounding whitespace or control characters"
+                )));
+            }
+            if !seen.insert(id.clone()) {
+                return Err(error(&format!(
+                    "replan.changes[{index}].id is a duplicate. Combine edits to the same step in one change."
+                )));
+            }
+            if change
+                .dependencies
+                .as_ref()
+                .is_some_and(|deps| deps.len() > 64)
+            {
+                return Err(error(&format!(
+                    "replan.changes[{index}].dependsOn accepts at most 64 prerequisites"
+                )));
+            }
+            if let Some(problem) = change.approach.as_deref().and_then(text_problem) {
+                return Err(error(&format!(
+                    "replan.changes[{index}].approach (legacy alias replan.changes[{index}].activeForm) {problem}"
+                )));
             }
             let item = if let Some(item) = plan.items.iter_mut().find(|t| t.id == id) {
                 if !matches!(
@@ -89,11 +112,16 @@ impl Revision {
                     && change.parent.is_none()
                     && change.dependencies.is_none()
                 {
-                    return Err(error("specify at least one change"));
+                    return Err(error(&format!(
+                        "replan.changes[{index}] must specify at least one edit, such as approach"
+                    )));
                 }
                 item
             } else {
-                let description = normalize_required_text(change.content, "new step content")?;
+                let description = normalize_required_text(
+                    change.content,
+                    &format!("replan.changes[{index}].content for a new step"),
+                )?;
                 plan.items.push(TaskItem {
                     id,
                     description,
@@ -117,7 +145,7 @@ impl Revision {
                 }
             }
             if let Some(parent) = change.parent {
-                item.parent_id = normalize_optional_text(Some(parent));
+                item.parent_id = trim_optional_string(Some(parent));
             }
             if let Some(priority) = change.priority {
                 item.priority = priority;
@@ -295,6 +323,83 @@ mod tests {
         assert_eq!(next.items[2].blockers, plan.items[2].blockers);
         assert_eq!(next.items[2].completion_criteria, ["reviewed"]);
         assert!(plan.items[2].active_form.is_none());
+    }
+
+    fn editable_plan() -> TaskList {
+        TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"first","status":"pending"},
+                {"id":"b","content":"second","status":"pending"}
+            ]}),
+            "s",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replan_distinguishes_reason_and_change_count_errors() {
+        let plan = editable_plan();
+        for (reason, count, hint) in [
+            (" ", 1, "replan.reason must not be blank"),
+            (&"x".repeat(513), 1, "replan.reason uses 513 UTF-8 bytes"),
+            ("retry", 0, "replan.changes must contain 1 to 32"),
+            ("retry", 33, "replan.changes must contain 1 to 32"),
+        ] {
+            let changes = vec![json!({"id":"a","content":"test"}); count];
+            let message = TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":reason,"changes":changes}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+
+    #[test]
+    fn replan_identifies_the_invalid_change_and_its_limit() {
+        let plan = editable_plan();
+        let revise = |change| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":"try again","changes":[
+                    {"id":"a","approach":"check source"},change
+                ]}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        for (change, field, hint) in [
+            (
+                json!({"id":"b","approach":"改".repeat(171)}),
+                ".approach",
+                "513 UTF-8 bytes",
+            ),
+            (json!({"id":"b","activeForm":" "}), ".activeForm", "blank"),
+            (json!({"id":"a","approach":"retry"}), ".id", "duplicate"),
+            (json!({"id":" b"}), ".id", "whitespace"),
+            (
+                json!({"id":"b","dependsOn":vec!["a";65]}),
+                ".dependsOn",
+                "64",
+            ),
+            (json!({"id":"b"}), "", "at least one"),
+            (json!({"id":"new"}), ".content", "non-empty"),
+        ] {
+            let message = revise(change).unwrap_err().to_string();
+            assert!(
+                message.contains(&format!("replan.changes[1]{field}")),
+                "{message}"
+            );
+            assert!(message.contains(hint), "{message}");
+            assert!(!message.contains("改"));
+        }
+        let next = revise(json!({"id":"b","approach":"改".repeat(170)+"ab"})).unwrap();
+        assert_eq!(next.items[1].active_form.as_deref().unwrap().len(), 512);
+        assert_eq!(next.items[1].description, "second");
+        assert!(plan.items[0].active_form.is_none());
     }
 
     #[test]

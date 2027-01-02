@@ -1,5 +1,6 @@
 //! Exact adopted Project source through the configured native Jiandu root.
 use super::{Error, Principal, Result, TicketApplication};
+use bamboo_domain::ResultContext;
 use bamboo_memory::memory_store::{MemoryStore, ProjectMemoryRead};
 use bamboo_tickets::{Health, InspectOptions, TicketKind};
 use std::collections::BTreeSet;
@@ -28,11 +29,10 @@ impl TicketApplication {
             return Err(Error::denied("invalid memory source selector"));
         }
         let (service, authority) = self.authority(Principal::Runtime).await?;
-        if service.health() != Health::Writable {
-            return Err(Error::unavailable(
-                "current Work source authority unavailable",
-            ));
-        }
+        Error::unavailable_if(
+            service.health() != Health::Writable,
+            "current Work source authority unavailable",
+        )?;
         let (commit, snapshot) = service.published()?;
         service.work_inspect_sections(
             &authority,
@@ -72,11 +72,12 @@ impl TicketApplication {
         let read = memory
             .read_project_source_read_only(project, memory_id, version)
             .await
-            .map_err(|error| {
-                Error::AuthorityUnavailable(format!("Jiandu source read unavailable: {error}"))
-            })?;
+            .map_err_context(
+                "Jiandu source read unavailable",
+                Error::AuthorityUnavailable,
+            )?;
         let (current, _) = self.authority(Principal::Runtime).await?;
-        if current.health() != Health::Writable || current.published()?.0 != commit {
+        if current.health() != Health::Writable || current.published_commit()? != commit {
             return Err(Error::RevisionConflict);
         }
         self.validate_project_context(project, Some(context), false)?;

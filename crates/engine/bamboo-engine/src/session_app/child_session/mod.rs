@@ -23,6 +23,8 @@ mod opening;
 pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
+pub mod root_dispatch_schema;
+pub mod shared_brief;
 mod shared_workspace;
 pub(crate) mod team_review;
 mod terminal_wait;
@@ -31,12 +33,44 @@ pub mod ticket_creator;
 #[cfg(test)]
 mod tests;
 
+/// Compare a first-turn brief with the Host's assignment, independent of
+/// its presentation. A user row, title or prefix alone is not an assignment.
+pub(crate) fn matches_opening(child: &Session, input: &bamboo_domain::Message) -> bool {
+    match bamboo_domain::ChildContextBinding::from_session(child) {
+        Ok(Some(binding)) => {
+            // from_session validates the unique rendered row and the binding.
+            child.parent_session_id.as_ref() == Some(&binding.payload.parent_session_id)
+                && child.parent_created_at == Some(binding.payload.parent_created_at)
+                && input.content == binding.payload.required_assignment
+        }
+        Ok(None) => {
+            input.metadata.is_none()
+                && child
+                    .metadata
+                    .get("assignment_prompt")
+                    .and_then(|raw| opening::reconstruct(child, raw))
+                    .is_some_and(|text| text == input.content)
+        }
+        Err(_) => false,
+    }
+}
+
+fn parent_project_id(
+    parent: &Session,
+) -> Result<Option<bamboo_domain::ProjectId>, ChildSessionError> {
+    crate::project_context::ProjectContextResolver::checked_project_id(parent, |raw, message| {
+        ChildSessionError::InvalidArguments(format!(
+            "parent session carries an invalid Project identity '{raw}': {message}"
+        ))
+    })
+}
+
 pub use actions::{
     apply_child_draft_message, apply_child_session_update, assemble_session_tree,
-    build_session_tree_action, cancel_child_action, create_child_action,
-    create_idle_child_draft_action, create_shared_child_action, create_ticket_child_action,
-    delete_child_action, deliver_stopped_child_steering, get_child_action,
-    rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
+    build_session_tree_action, cancel_child_action, create_briefed_child_action,
+    create_child_action, create_idle_child_draft_action, create_shared_child_action,
+    create_ticket_child_action, delete_child_action, deliver_stopped_child_steering,
+    get_child_action, rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
     send_message_to_child_action, send_message_to_child_action_with_gate, update_child_action,
     update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };
@@ -83,9 +117,9 @@ impl ResidentIdleAssignment {
         }
         child.workspace = Some(self.workspace.clone());
         child.set_workspace_path_meta(&self.workspace);
-        child.metadata.insert(
-            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.into(),
-            self.workspace_source.as_str().into(),
+        child.set_raw_metadata(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
+            self.workspace_source.as_str(),
         );
         child
             .agent_runtime_state
@@ -314,6 +348,12 @@ pub trait ChildSessionPort: Send + Sync {
         ))
     }
 
+    /// Paired Workers may support required packets but cannot consult this
+    /// Host's assignment checkpoint. Only the in-process backend owns this port.
+    async fn supports_assignment_brief(&self, _child: &Session) -> bool {
+        false
+    }
+
     /// Resolve a planner workspace from a freshly loaded durable parent, then
     /// apply this port's existing Project/confinement validation. Selection is
     /// explicit input, durable workspace metadata, or the current Project
@@ -324,26 +364,12 @@ pub trait ChildSessionPort: Send + Sync {
         parent: &Session,
         explicit_workspace: Option<&str>,
     ) -> Result<(String, crate::project_context::WorkspaceSource), ChildSessionError> {
-        use crate::project_context::{
-            ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
-            WORKSPACE_SOURCE_METADATA_KEY,
-        };
-        let project_id = match ProjectContextResolver::session_project_identity(parent) {
-            SessionProjectIdentity::Assigned(project_id) => Some(project_id),
-            SessionProjectIdentity::Unassigned => None,
-            SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ChildSessionError::InvalidArguments(format!(
-                    "parent session carries an invalid Project identity '{raw}': {message}"
-                )));
-            }
-        };
+        use crate::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
+        let project_id = parent_project_id(parent)?;
         let explicit_workspace = explicit_workspace.and_then(bamboo_domain::trim_nonempty);
         let (requested, source) = if let Some(path) = explicit_workspace {
             (path.to_owned(), WorkspaceSource::Explicit)
-        } else if parent
-            .metadata
-            .get(WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str)
+        } else if parent.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY)
             == Some(WorkspaceSource::ProjectDefault.as_str())
         {
             // A default-derived cached path cannot pin an older Project path.
@@ -426,6 +452,15 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Read-only observation of a current peer revision. Never activates a Worker.
+    async fn latest_peer_finding(
+        &self,
+        _worker: &Session,
+        _since: chrono::DateTime<chrono::Utc>,
+    ) -> Option<crate::session_cache::BoardFinding> {
+        None
+    }
+
     /// Optional ranking hints scoped to this Parent's team. No note bodies.
     async fn worker_contributions(
         &self,
@@ -678,8 +713,8 @@ pub trait ChildSessionPort: Send + Sync {
                 .map(|snapshot| snapshot.resolution);
         child.workspace = Some(workspace.to_string());
         child.set_workspace_path_meta(workspace);
-        child.metadata.insert(
-            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+        child.set_raw_metadata(
+            crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
             workspace_source.as_str().to_string(),
         );
         let runtime = child
@@ -798,9 +833,7 @@ pub trait ChildSessionPort: Send + Sync {
         let current = self.load_parent_session(&parent.id).await?;
         let waiting = current.created_at == parent.created_at
             && current
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|state| state.waiting_for_children.as_ref())
+                .child_wait()
                 .is_some_and(|wait| wait.child_session_ids.iter().any(|id| id == child_id));
         Ok(bamboo_domain::ChildDeliveryWaitOutcome::for_untracked_wait(
             waiting, update,

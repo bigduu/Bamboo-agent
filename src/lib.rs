@@ -69,6 +69,7 @@ pub mod actor_cli;
 /// CLI: a thin HTTP client over a running `bamboo serve` for operators (health
 /// probe, session list/inspect/stop/respond, schedule management).
 pub mod admin_cli;
+mod cli_approval;
 
 /// The `bamboo -p` headless server mode: full AppState, one-shot, resumable.
 pub mod headless;

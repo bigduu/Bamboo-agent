@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use bamboo_agent_core::tools::result_handler::format_log_preview;
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutPhase};
 use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
+use bamboo_domain::StreamActivity;
 use bamboo_llm::{LLMChunk, LLMStream};
 
 use super::chunk_handling::handle_chunk_result;
@@ -24,8 +25,37 @@ fn timeout_duration(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
-fn classify_semantic_progress(chunk: &LLMChunk) -> bool {
-    chunk.is_semantic_progress()
+// Keep the category and the timestamp together. A replacement request can
+// restart the transport clock before its first chunk arrives.
+struct Transport {
+    at: tokio::time::Instant,
+    activity: Option<StreamActivity>,
+}
+
+fn observed_activity(chunk: &LLMChunk, semantic: bool, answer_progress: bool) -> StreamActivity {
+    if semantic {
+        return StreamActivity::Semantic;
+    }
+    if answer_progress {
+        // The response filter can coalesce withheld text with another observation.
+        return StreamActivity::Unknown;
+    }
+    match chunk {
+        LLMChunk::TransportActivity => StreamActivity::TransportMarker,
+        LLMChunk::Token(_)
+        | LLMChunk::ReasoningToken(_)
+        | LLMChunk::ToolCalls(_)
+        | LLMChunk::ToolCallsIndexed(_) => StreamActivity::EmptyDelta,
+        LLMChunk::CacheUsage { .. }
+        | LLMChunk::ProviderUsage { .. }
+        | LLMChunk::ProviderUsageReplace(_)
+        | LLMChunk::UsageSummary { .. } => StreamActivity::Usage,
+        LLMChunk::ResponsesEvent { .. }
+        | LLMChunk::ProviderTranscriptItem(_)
+        | LLMChunk::ResponseId(_)
+        | LLMChunk::ReasoningSignature(_)
+        | LLMChunk::Done => StreamActivity::Protocol,
+    }
 }
 
 /// A private watchdog expiry is not a generic turn retry. Preserve the
@@ -56,26 +86,25 @@ fn timeout_error(
     phase: StreamTimeoutPhase,
     deadline: Duration,
     now: tokio::time::Instant,
-    last_transport_at: tokio::time::Instant,
+    transport: &Transport,
     last_semantic_at: Option<tokio::time::Instant>,
 ) -> AgentError {
-    timeout_context.timeout_error(
-        session_id,
+    let mut timeout = timeout_context.timeout(
         phase,
         deadline,
-        now.saturating_duration_since(last_transport_at),
+        now.saturating_duration_since(transport.at),
         last_semantic_at.map(|last_semantic| now.saturating_duration_since(last_semantic)),
-    )
+    );
+    if let Some(activity) = transport.activity {
+        timeout = timeout.with_last_activity(activity);
+    }
+    super::report_timeout(session_id, timeout)
 }
 
 fn preview_for_log(tool_name: &str, value: &str, max_chars: usize) -> String {
-    let canonical = bamboo_domain::canonical_tool_name(tool_name);
-    if canonical.eq_ignore_ascii_case("browser")
-        || canonical.eq_ignore_ascii_case("browser_eval")
-        || canonical.eq_ignore_ascii_case("session_message")
-    {
-        // This stream finalizer runs before executor-level argument repair.
-        // Malformed browser and peer calls can contain private input or messages.
+    // Streaming may end before the executor can recognize or repair JSON.
+    // Decide from the tool identity even when the payload cannot be parsed.
+    if bamboo_tools::executor::private_tool_arguments(tool_name) {
         return "[redacted]".to_string();
     }
     format_log_preview(value, max_chars)
@@ -110,7 +139,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
     update: Option<&StreamUpdateControl>,
     mut reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
-    let mut state = StreamAccumulationState::new();
+    let mut state = StreamAccumulationState::default();
     let mut calls_changed = false;
     let mut staging = timeout_context.stage_initial_reasoning;
     let mut barrier = "not_staged";
@@ -121,7 +150,10 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
     let mut started_at = timeout_context
         .request_started_at
         .unwrap_or(stream_started_at);
-    let mut last_transport_at = stream_started_at;
+    let mut transport = Transport {
+        at: stream_started_at,
+        activity: None,
+    };
     let mut last_semantic_at = None;
     let mut pauses = update.map(|control| control.paused.subscribe());
     let discarded = async {
@@ -139,7 +171,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
             .map_or(Duration::ZERO, |clock| *clock.borrow_and_update());
         let establishing = activity.as_ref().is_some_and(|clock| *clock.borrow() > 0);
         let transport_timeout = timeout_duration(policy.transport_idle_timeout_secs);
-        let transport_deadline = last_transport_at + transport_timeout;
+        let transport_deadline = transport.at + transport_timeout;
         let (semantic_phase, semantic_origin, semantic_timeout) = match last_semantic_at {
             Some(last_semantic) => (
                 StreamTimeoutPhase::SemanticIdle,
@@ -194,7 +226,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                 }
             } => {
                 started_at = tokio::time::Instant::now() - paused;
-                last_transport_at = started_at;
+                transport = Transport { at: started_at, activity: None };
                 continue;
             },
             _ = tokio::time::sleep_until(next_deadline + paused), if !establishing => {
@@ -216,7 +248,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                 };
                 let error = timeout_error(
                     timeout_context, session_id, phase, deadline, now,
-                    last_transport_at, last_semantic_at,
+                    &transport, last_semantic_at,
                 );
                 return Err(timed_out(state, timeout_context, staging, error));
             }
@@ -247,11 +279,15 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
         if staging && answer_progress {
             barrier = "answer";
             staging = false;
-            flush = !state.reasoning().is_empty();
+            flush = !state.output.reasoning_content.is_empty();
         } else if staging {
             match &chunk_result {
                 Ok(LLMChunk::ReasoningToken(token))
-                    if state.reasoning().len().saturating_add(token.len())
+                    if state
+                        .output
+                        .reasoning_content
+                        .len()
+                        .saturating_add(token.len())
                         <= MAX_STAGED_REASONING_BYTES =>
                 {
                     if !token.is_empty()
@@ -288,7 +324,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                         _ => "protocol_event",
                     };
                     staging = false;
-                    flush = !state.reasoning().is_empty();
+                    flush = !state.output.reasoning_content.is_empty();
                 }
             }
         } else if matches!(&chunk_result, Err(error) if error.is_stream_disconnect(timeout_context.stream_diagnostics.as_ref()))
@@ -298,7 +334,11 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
 
         if let Ok(chunk) = &chunk_result {
             let now = tokio::time::Instant::now() - paused;
-            last_transport_at = now;
+            let semantic = chunk.is_semantic_progress();
+            transport = Transport {
+                at: now,
+                activity: Some(observed_activity(chunk, semantic, answer_progress)),
+            };
             // A replacement can return headers and its first frame in the
             // same poll. That frame wins the select above, including a ping.
             let replaced = activity.as_mut().is_some_and(|clock| {
@@ -307,7 +347,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
             if replaced {
                 started_at = now;
             }
-            if answer_progress || classify_semantic_progress(chunk) {
+            if answer_progress || semantic {
                 last_semantic_at = Some(now);
             } else if !replaced
                 && now >= semantic_deadline
@@ -328,7 +368,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                     semantic_phase,
                     semantic_timeout,
                     now,
-                    last_transport_at,
+                    &transport,
                     last_semantic_at,
                 );
                 return Err(timed_out(state, timeout_context, still_private, error));
@@ -349,7 +389,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                     }).await;
                 }
                 if let Some(tx) = event_tx.filter(|_| flush) {
-                    let mut rest = state.reasoning();
+                    let mut rest = state.output.reasoning_content.as_str();
                     while !rest.is_empty() {
                         let (chunk, next) = rest.split_at(rest.floor_char_boundary(8192.min(rest.len())));
                         if tx.send(AgentEvent::ReasoningToken {content: chunk.to_owned()}).await.is_err() {

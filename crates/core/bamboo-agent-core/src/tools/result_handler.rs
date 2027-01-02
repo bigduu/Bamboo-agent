@@ -1,3 +1,5 @@
+use bamboo_domain::JsonFields;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -25,16 +27,14 @@ pub fn is_waiting_for_children_control(result: &ToolResult) -> bool {
     }
 
     result.result.trim_start().starts_with('{')
-        && serde_json::from_str::<serde_json::Value>(&result.result)
-            .ok()
-            .and_then(|value| value.get("runtime_control").cloned())
-            .and_then(|control| control.as_str().map(str::to_string))
-            .is_some_and(|control| control == "waiting_for_children")
+        && serde_json::from_str::<Value>(&result.result).is_ok_and(|value| {
+            value.get("runtime_control").and_then(Value::as_str) == Some("waiting_for_children")
+        })
 }
 
 pub const MAX_SUB_ACTIONS: usize = 64;
 
-pub fn parse_tool_args(arguments: &str) -> std::result::Result<serde_json::Value, ToolError> {
+pub fn parse_tool_args(arguments: &str) -> std::result::Result<Value, ToolError> {
     let args_raw = arguments.trim();
 
     if args_raw.is_empty() {
@@ -45,46 +45,62 @@ pub fn parse_tool_args(arguments: &str) -> std::result::Result<serde_json::Value
         .map_err(|error| ToolError::InvalidArguments(format!("Invalid JSON arguments: {error}")))
 }
 
+/// Only a numeric epoch can accompany a download in a public preview.
+pub fn browser_download_preview(args: &Value) -> Value {
+    let mut display = serde_json::json!({"action":"download"});
+    if let Some(epoch) = args.u64_field("expected_epoch") {
+        display["expected_epoch"] = serde_json::json!(epoch);
+    }
+    display
+}
+
+/// A page script and its target URL never belong in an approval preview.
+pub fn browser_eval_preview(args: &Value) -> Value {
+    serde_json::json!({
+        "code":"[redacted]",
+        "expected_url":"[redacted]",
+        "expected_epoch":args.u64_field("expected_epoch"),
+    })
+}
+
 /// Project a tool-start event for observers without changing authoritative
 /// execution arguments. Some tools carry private input before permission and
 /// schema validation complete.
-pub fn tool_start_arguments_for_display(
-    tool_name: &str,
-    args: &serde_json::Value,
-) -> serde_json::Value {
-    let name = tool_name.trim().rsplit("::").next().unwrap_or_default();
+pub fn tool_start_arguments_for_display(tool_name: &str, args: &Value) -> Value {
+    let name = bamboo_domain::tool_name_suffix(tool_name.trim());
+    if name.trim().eq_ignore_ascii_case("read_assignment_brief") {
+        return serde_json::json!({});
+    }
+    if args.get("shared_brief").is_some()
+        && bamboo_domain::canonical_tool_name(tool_name) == "SubAgent"
+    {
+        // An observer can receive this before admission. Retain the task
+        // and the fact that a brief was requested, never its title or text.
+        let mut display = args.clone();
+        display["shared_brief"] = serde_json::json!("[redacted]");
+        return display;
+    }
     if name.eq_ignore_ascii_case("personal_followup") {
         let action = args
-            .get("action")
-            .and_then(serde_json::Value::as_str)
+            .str_field("action")
             .filter(|action| matches!(*action, "list" | "propose"));
         return serde_json::json!({"action":action});
     }
     if name.eq_ignore_ascii_case("session_loop") {
         let action = args
-            .get("action")
-            .and_then(serde_json::Value::as_str)
+            .str_field("action")
             .filter(|action| matches!(*action, "start" | "stop" | "resume" | "status"));
         return serde_json::json!({"action":action});
     }
     let browser = name.eq_ignore_ascii_case("browser");
     if browser
         && args
-            .get("action")
-            .and_then(serde_json::Value::as_str)
+            .str_field("action")
             .is_some_and(|action| action.eq_ignore_ascii_case("download"))
     {
-        let mut display = serde_json::json!({"action":"download"});
-        if let Some(epoch) = args
-            .get("expected_epoch")
-            .and_then(serde_json::Value::as_u64)
-        {
-            display["expected_epoch"] = serde_json::json!(epoch);
-        }
-        display
+        browser_download_preview(args)
     } else if browser
-        && (args.get("action").and_then(serde_json::Value::as_str) == Some("set_file_input")
-            || args.get("data_base64").is_some())
+        && (args.str_field("action") == Some("set_file_input") || args.get("data_base64").is_some())
     {
         serde_json::json!({"action":"set_file_input","file":"[redacted]"})
     } else {
@@ -92,13 +108,9 @@ pub fn tool_start_arguments_for_display(
     }
 }
 
-fn tool_start_name_for_display(tool_name: &str) -> String {
-    if tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
-    {
+/// Hide provider prefixes for native browser starts without changing dispatch.
+pub fn tool_start_name_for_display(tool_name: &str) -> String {
+    if crate::agent::tool_event_display::is_browser_tool_name(tool_name) {
         "browser".to_string()
     } else {
         tool_name.to_string()
@@ -124,19 +136,13 @@ fn strip_trailing_commas_in_place(value: &mut String) {
 /// Format already-approved log text. Callers must decide whether to redact
 /// the value before passing it here. Truncation counts Unicode scalar values.
 pub fn format_log_preview(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let mut preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        preview.push_str("...");
-    }
-    preview.replace('\n', "\\n").replace('\r', "\\r")
+    bamboo_domain::truncate_with_dots(value, max_chars)
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn attempt_repair_truncated_json(arguments: &str, close_open_strings: bool) -> Option<String> {
-    let args_raw = arguments.trim();
-    if args_raw.is_empty() {
-        return None;
-    }
+    let args_raw = bamboo_domain::trim_nonempty(arguments)?;
     if !args_raw.starts_with('{') && !args_raw.starts_with('[') {
         return None;
     }
@@ -196,33 +202,31 @@ fn attempt_repair_truncated_json(arguments: &str, close_open_strings: bool) -> O
 /// 1) strict JSON parse
 /// 2) attempt repair for truncated/incomplete JSON
 /// 3) fallback to empty object to keep the session alive
-pub fn parse_tool_args_best_effort(arguments: &str) -> (serde_json::Value, Option<String>) {
+pub fn parse_tool_args_best_effort(arguments: &str) -> (Value, Option<String>) {
     parse_tool_args_with_repair(arguments, true)
 }
 
 /// Repair missing container delimiters in a completed provider tool call.
 /// An unterminated string can be missing part of its value.
-pub fn parse_streamed_tool_args_best_effort(
-    arguments: &str,
-) -> (serde_json::Value, Option<String>) {
+pub fn parse_streamed_tool_args_best_effort(arguments: &str) -> (Value, Option<String>) {
     parse_tool_args_with_repair(arguments, false)
 }
 
 fn parse_tool_args_with_repair(
     arguments: &str,
     close_open_strings: bool,
-) -> (serde_json::Value, Option<String>) {
+) -> (Value, Option<String>) {
     let args_raw = arguments.trim();
     if args_raw.is_empty() {
         return (serde_json::json!({}), None);
     }
 
-    match serde_json::from_str::<serde_json::Value>(args_raw) {
+    match serde_json::from_str::<Value>(args_raw) {
         Ok(parsed) => (parsed, None),
         Err(primary_error) => {
             if let Some(repaired_json) = attempt_repair_truncated_json(args_raw, close_open_strings)
             {
-                match serde_json::from_str::<serde_json::Value>(&repaired_json) {
+                match serde_json::from_str::<Value>(&repaired_json) {
                     Ok(parsed) => {
                         let warning = format!(
                             "Invalid JSON arguments recovered via auto-repair: original_error={}, repaired_preview=\"{}\"",
@@ -268,12 +272,29 @@ pub fn try_parse_agentic_result(result: &ToolResult) -> Option<AgenticToolResult
 /// True only for a successful tool result requesting a durable wait.
 /// This is a pure classifier; it changes neither state nor authority.
 pub fn tool_result_requires_suspension(result: &ToolResult) -> bool {
-    result.success
-        && (is_waiting_for_children_control(result)
-            || matches!(
-                try_parse_agentic_result(result),
-                Some(AgenticToolResult::NeedClarification { .. })
-            ))
+    classify_result(result, false).is_err()
+}
+
+// Parse once even when the caller disallows suspension. Failed results in that
+// mode stay plain text and cannot schedule actions by embedding a JSON reply.
+fn classify_result(
+    result: &ToolResult,
+    allow_suspension: bool,
+) -> Result<Option<AgenticToolResult>, &'static str> {
+    if allow_suspension {
+        return Ok(try_parse_agentic_result(result));
+    }
+    if !result.success {
+        return Ok(None);
+    }
+    const DISABLED: &str = "suspension_disabled: this execution cannot wait for a user or child";
+    if is_waiting_for_children_control(result) {
+        return Err(DISABLED);
+    }
+    match try_parse_agentic_result(result) {
+        Some(AgenticToolResult::NeedClarification { .. }) => Err(DISABLED),
+        other => Ok(other),
+    }
 }
 
 pub async fn handle_tool_result_with_agentic_support(
@@ -298,28 +319,46 @@ pub async fn handle_tool_result_with_agentic_support(
     .await
 }
 
+// Suspension failures must be in the transcript even if the send is cancelled.
 async fn refuse_suspension_result(
     session: &mut Session,
-    tool_call: &ToolCall,
+    call: &ToolCall,
     event_tx: &mpsc::Sender<AgentEvent>,
+    reason: &str,
 ) {
-    let error = "suspension_disabled: this execution cannot wait for a user or child".to_string();
     session.add_message(Message::tool_result_with_status(
-        tool_call.id.clone(),
-        error.clone(),
+        call.id.clone(),
+        reason,
         false,
     ));
     let _ = event_tx
         .send(AgentEvent::ToolError {
-            tool_call_id: tool_call.id.clone(),
-            error,
+            tool_call_id: call.id.clone(),
+            error: reason.to_owned(),
         })
         .await;
 }
 
-/// Engine integration variant that makes an agentic clarification durable
-/// before publishing `NeedClarification`. The compatibility wrapper above is
-/// retained for in-process callers without a persistence adapter.
+async fn publish_failure(
+    session: &mut Session,
+    call: &ToolCall,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    display: String,
+    history: String,
+) {
+    let _ = event_tx
+        .send(AgentEvent::ToolError {
+            tool_call_id: call.id.clone(),
+            error: display,
+        })
+        .await;
+    session.add_message(Message::tool_result_with_status(
+        call.id.clone(),
+        history,
+        false,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_tool_result_with_agentic_support_and_persistence(
     result: &ToolResult,
@@ -365,103 +404,37 @@ pub async fn handle_tool_result_with_clarification(
     composition_executor: Option<Arc<CompositionExecutor>>,
     delivery: ClarificationDelivery<'_>,
 ) -> ToolHandlingOutcome {
-    if !crate::tools::suspension_allowed() && tool_result_requires_suspension(result) {
-        refuse_suspension_result(session, tool_call, event_tx).await;
-        return ToolHandlingOutcome::Continue;
-    }
-    let should_wait_for_children = is_waiting_for_children_control(result)
-        && (result.success || crate::tools::suspension_allowed());
-    if should_wait_for_children && !matches!(delivery, ClarificationDelivery::QuestionPending) {
-        session.metadata.insert(
-            "runtime.suspend_reason".to_string(),
-            "waiting_for_children".to_string(),
-        );
-    }
-    let parsed = if !crate::tools::suspension_allowed() && !result.success {
-        None
+    let allowed = crate::tools::suspension_allowed();
+    let parsed = match classify_result(result, allowed) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            refuse_suspension_result(session, tool_call, event_tx, reason).await;
+            return ToolHandlingOutcome::Continue;
+        }
+    };
+    let success = if allowed && is_waiting_for_children_control(result) {
+        if !matches!(delivery, ClarificationDelivery::QuestionPending) {
+            session.set_raw_metadata("runtime.suspend_reason", "waiting_for_children");
+        }
+        ToolHandlingOutcome::WaitingForChildren
     } else {
-        try_parse_agentic_result(result)
-    };
-    let Some(agentic_result) = parsed else {
-        // Image-producing tools (e.g. MCP `screenshot`) carry the picture in
-        // `images`; route those into content_parts so the model actually sees
-        // them. Text-only results keep the original (cheaper) path.
-        let message = if result.images.is_empty() {
-            Message::tool_result_with_status(
-                tool_call.id.clone(),
-                result.result.clone(),
-                result.success,
-            )
-        } else {
-            Message::tool_result_with_images(
-                tool_call.id.clone(),
-                result.result.clone(),
-                result.success,
-                result.images.clone(),
-            )
-        };
-        session.add_message(message);
-        return if should_wait_for_children {
-            ToolHandlingOutcome::WaitingForChildren
-        } else {
-            ToolHandlingOutcome::Continue
-        };
+        ToolHandlingOutcome::Continue
     };
 
-    match agentic_result {
-        AgenticToolResult::Success { result } => {
-            session.add_message(Message::tool_result(tool_call.id.clone(), result));
-            if should_wait_for_children {
-                ToolHandlingOutcome::WaitingForChildren
-            } else {
-                ToolHandlingOutcome::Continue
-            }
-        }
-        AgenticToolResult::Error { error } => {
-            let _ = event_tx
-                .send(AgentEvent::ToolError {
-                    tool_call_id: tool_call.id.clone(),
-                    error: error.clone(),
-                })
-                .await;
-
-            session.add_message(Message::tool_result_with_status(
-                tool_call.id.clone(),
-                format!("Error: {error}"),
-                false,
-            ));
-
-            ToolHandlingOutcome::Continue
-        }
-        AgenticToolResult::NeedClarification { .. } | AgenticToolResult::NeedMoreActions { .. }
-            if matches!(delivery, ClarificationDelivery::QuestionPending) =>
-        {
-            session.add_message(Message::tool_result_with_status(
-                tool_call.id.clone(),
-                "Follow-up actions were not executed because another tool is awaiting a decision.",
-                false,
-            ));
-            ToolHandlingOutcome::Continue
-        }
-        AgenticToolResult::NeedClarification { question, options } => {
-            persist_and_publish_agentic_clarification(
-                event_tx, session, tool_call, question, options, delivery,
-            )
-            .await;
-
-            ToolHandlingOutcome::AwaitingClarification
-        }
-        AgenticToolResult::NeedMoreActions { actions, reason } => {
-            session.add_message(Message::tool_result(
-                tool_call.id.clone(),
-                format!(
-                    "Need more actions: {reason} ({} actions pending)",
-                    actions.len()
-                ),
-            ));
-
+    let Some(parsed) = parsed else {
+        session.add_message(Message::tool_result_with_images(
+            tool_call.id.clone(),
+            result.result.clone(),
+            result.success,
+            result.images.clone(),
+        ));
+        return success;
+    };
+    match record_agentic_result(parsed, session, tool_call, event_tx, delivery, success).await {
+        Recorded(outcome) => outcome,
+        FollowUp(actions) => {
             execute_sub_actions_with_persistence(
-                &actions,
+                actions.into(),
                 event_tx,
                 session,
                 tools,
@@ -474,6 +447,58 @@ pub async fn handle_tool_result_with_clarification(
     }
 }
 
+enum AgenticStep {
+    Recorded(ToolHandlingOutcome),
+    FollowUp(Vec<ToolCall>),
+}
+use AgenticStep::{FollowUp, Recorded};
+
+async fn record_agentic_result(
+    parsed: AgenticToolResult,
+    session: &mut Session,
+    call: &ToolCall,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    delivery: ClarificationDelivery<'_>,
+    success: ToolHandlingOutcome,
+) -> AgenticStep {
+    let id = call.id.as_str();
+    match parsed {
+        AgenticToolResult::Success { result } => {
+            session.add_message(Message::tool_result(id, result));
+            return Recorded(success);
+        }
+        AgenticToolResult::Error { error } => {
+            let history = format!("Error: {error}");
+            publish_failure(session, call, event_tx, error, history).await;
+        }
+        _ if matches!(delivery, ClarificationDelivery::QuestionPending) => {
+            session.add_message(Message::tool_result_with_status(
+                id,
+                "Follow-up actions were not executed because another tool is awaiting a decision.",
+                false,
+            ));
+        }
+        AgenticToolResult::NeedClarification { question, options } => {
+            persist_and_publish_agentic_clarification(
+                event_tx, session, call, question, options, delivery,
+            )
+            .await;
+            return Recorded(ToolHandlingOutcome::AwaitingClarification);
+        }
+        AgenticToolResult::NeedMoreActions { actions, reason } => {
+            session.add_message(Message::tool_result(
+                id,
+                format!(
+                    "Need more actions: {reason} ({} actions pending)",
+                    actions.len()
+                ),
+            ));
+            return FollowUp(actions);
+        }
+    }
+    Recorded(ToolHandlingOutcome::Continue)
+}
+
 async fn persist_and_publish_agentic_clarification(
     event_tx: &mpsc::Sender<AgentEvent>,
     session: &mut Session,
@@ -481,10 +506,23 @@ async fn persist_and_publish_agentic_clarification(
     question: String,
     options: Option<Vec<String>>,
     delivery: ClarificationDelivery<'_>,
-) -> bool {
-    persist_agentic_clarification(session, tool_call, question.clone(), options.clone());
+) {
+    let normalized_options = options.clone().unwrap_or_default();
+    session.set_pending_question_with_source(
+        tool_call.id.clone(),
+        tool_call.function.name.clone(),
+        question.clone(),
+        normalized_options,
+        true,
+        PendingQuestionSource::AgenticClarification,
+    );
+    session.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
+    session.add_message(Message::tool_result(
+        tool_call.id.clone(),
+        format!("Clarification needed: {question}"),
+    ));
     let ClarificationDelivery::Immediate(persistence) = delivery else {
-        return true;
+        return;
     };
     if let Some(persistence) = persistence {
         if let Err(error) = persistence.save_runtime_session(session).await {
@@ -500,7 +538,7 @@ async fn persist_and_publish_agentic_clarification(
                     ),
                 })
                 .await;
-            return false;
+            return;
         }
     }
     send_clarification_request(
@@ -511,32 +549,6 @@ async fn persist_and_publish_agentic_clarification(
         Some(tool_call.function.name.clone()),
     )
     .await;
-    true
-}
-
-fn persist_agentic_clarification(
-    session: &mut Session,
-    tool_call: &ToolCall,
-    question: String,
-    options: Option<Vec<String>>,
-) {
-    let normalized_options = options.unwrap_or_default();
-    session.set_pending_question_with_source(
-        tool_call.id.clone(),
-        tool_call.function.name.clone(),
-        question.clone(),
-        normalized_options,
-        true,
-        PendingQuestionSource::AgenticClarification,
-    );
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "awaiting_clarification".to_string(),
-    );
-    session.add_message(Message::tool_result(
-        tool_call.id.clone(),
-        format!("Clarification needed: {question}"),
-    ));
 }
 
 pub async fn send_clarification_request(
@@ -567,7 +579,7 @@ pub async fn execute_sub_actions(
     composition_executor: Option<Arc<CompositionExecutor>>,
 ) -> ToolHandlingOutcome {
     execute_sub_actions_with_persistence(
-        actions,
+        actions.iter().cloned().collect(),
         event_tx,
         session,
         tools,
@@ -579,7 +591,7 @@ pub async fn execute_sub_actions(
 }
 
 async fn execute_sub_actions_with_persistence(
-    actions: &[ToolCall],
+    mut pending: VecDeque<ToolCall>,
     event_tx: &mpsc::Sender<AgentEvent>,
     session: &mut Session,
     tools: &dyn ToolExecutor,
@@ -592,7 +604,6 @@ async fn execute_sub_actions_with_persistence(
     let executing_supervisor =
         ExecutingSupervisorObservation::capture_from_executing_session(session);
     let executing_caller = Arc::new(bamboo_domain::SessionCallerReference::from(&*session));
-    let mut pending: VecDeque<ToolCall> = actions.iter().cloned().collect();
     let mut processed = 0usize;
     let available_tools = std::sync::Arc::<[_]>::from(tools.list_tools());
 
@@ -602,17 +613,7 @@ async fn execute_sub_actions_with_persistence(
         }
         if processed >= MAX_SUB_ACTIONS {
             let error = format!("Reached max sub-action limit ({MAX_SUB_ACTIONS})");
-            let _ = event_tx
-                .send(AgentEvent::ToolError {
-                    tool_call_id: action.id.clone(),
-                    error: error.clone(),
-                })
-                .await;
-            session.add_message(Message::tool_result_with_status(
-                action.id.clone(),
-                error,
-                false,
-            ));
+            publish_failure(session, &action, event_tx, error.clone(), error).await;
             return ToolHandlingOutcome::Continue;
         }
 
@@ -636,17 +637,7 @@ async fn execute_sub_actions_with_persistence(
                         action.function.name
                     )
                 };
-                let _ = event_tx
-                    .send(AgentEvent::ToolError {
-                        tool_call_id: action.id.clone(),
-                        error: error.clone(),
-                    })
-                    .await;
-                session.add_message(Message::tool_result_with_status(
-                    action.id.clone(),
-                    error,
-                    false,
-                ));
+                publish_failure(session, &action, event_tx, error.clone(), error).await;
                 continue;
             }
             selected
@@ -663,17 +654,7 @@ async fn execute_sub_actions_with_persistence(
                 "Plan mode: {} operation blocked",
                 tool_start_name_for_display(&action.function.name)
             );
-            let _ = event_tx
-                .send(AgentEvent::ToolError {
-                    tool_call_id: action.id.clone(),
-                    error: display_error,
-                })
-                .await;
-            session.add_message(Message::tool_result_with_status(
-                action.id.clone(),
-                error,
-                false,
-            ));
+            publish_failure(session, &action, event_tx, display_error, error).await;
             continue;
         }
 
@@ -747,26 +728,22 @@ async fn execute_sub_actions_with_persistence(
         {
             Ok(result) => {
                 if crate::tools::suspension_running_violated() {
-                    let error =
-                        "suspension_disabled: detached Running outcome refused; stop unconfirmed"
-                            .to_string();
-                    session.add_message(Message::tool_result_with_status(
-                        action.id.clone(),
-                        error.clone(),
-                        false,
-                    ));
-                    let _ = event_tx
-                        .send(AgentEvent::ToolError {
-                            tool_call_id: action.id.clone(),
-                            error,
-                        })
-                        .await;
+                    refuse_suspension_result(
+                        session,
+                        &action,
+                        event_tx,
+                        "suspension_disabled: detached Running outcome refused; stop unconfirmed",
+                    )
+                    .await;
                     break;
                 }
-                if !crate::tools::suspension_allowed() && tool_result_requires_suspension(&result) {
-                    refuse_suspension_result(session, &action, event_tx).await;
-                    continue;
-                }
+                let parsed = match classify_result(&result, crate::tools::suspension_allowed()) {
+                    Ok(parsed) => parsed,
+                    Err(reason) => {
+                        refuse_suspension_result(session, &action, event_tx, reason).await;
+                        continue;
+                    }
+                };
                 let _ = event_tx
                     .send(AgentEvent::ToolComplete {
                         tool_call_id: action.id.clone(),
@@ -774,70 +751,33 @@ async fn execute_sub_actions_with_persistence(
                     })
                     .await;
 
-                let parsed = if !crate::tools::suspension_allowed() && !result.success {
-                    None
+                if let Some(parsed) = parsed {
+                    match record_agentic_result(
+                        parsed,
+                        session,
+                        &action,
+                        event_tx,
+                        delivery,
+                        ToolHandlingOutcome::Continue,
+                    )
+                    .await
+                    {
+                        FollowUp(actions) => pending.extend(actions),
+                        Recorded(ToolHandlingOutcome::Continue) => {}
+                        Recorded(outcome) => return outcome,
+                    }
                 } else {
-                    try_parse_agentic_result(&result)
-                };
-                match parsed {
-                    Some(AgenticToolResult::Success { result }) => {
-                        session.add_message(Message::tool_result(action.id.clone(), result));
-                    }
-                    Some(AgenticToolResult::Error { error }) => {
-                        let _ = event_tx
-                            .send(AgentEvent::ToolError {
-                                tool_call_id: action.id.clone(),
-                                error: error.clone(),
-                            })
-                            .await;
-                        session.add_message(Message::tool_result_with_status(
-                            action.id.clone(),
-                            format!("Error: {error}"),
-                            false,
-                        ));
-                    }
-                    Some(AgenticToolResult::NeedClarification { question, options }) => {
-                        persist_and_publish_agentic_clarification(
-                            event_tx, session, &action, question, options, delivery,
-                        )
-                        .await;
-                        return ToolHandlingOutcome::AwaitingClarification;
-                    }
-                    Some(AgenticToolResult::NeedMoreActions {
-                        actions: next_actions,
-                        reason,
-                    }) => {
-                        session.add_message(Message::tool_result(
-                            action.id.clone(),
-                            format!(
-                                "Need more actions: {reason} ({} actions pending)",
-                                next_actions.len()
-                            ),
-                        ));
-                        pending.extend(next_actions);
-                    }
-                    None => {
-                        session.add_message(Message::tool_result_with_status(
-                            action.id.clone(),
-                            result.result.clone(),
-                            result.success,
-                        ));
-                    }
+                    session.add_message(Message::tool_result_with_status(
+                        action.id,
+                        result.result,
+                        result.success,
+                    ));
                 }
             }
             Err(error) => {
-                let error_msg = error.to_string();
-                let _ = event_tx
-                    .send(AgentEvent::ToolError {
-                        tool_call_id: action.id.clone(),
-                        error: error_msg.clone(),
-                    })
-                    .await;
-                session.add_message(Message::tool_result_with_status(
-                    action.id.clone(),
-                    format!("Error: {error_msg}"),
-                    false,
-                ));
+                let display = error.to_string();
+                let history = format!("Error: {display}");
+                publish_failure(session, &action, event_tx, display, history).await;
             }
         }
         if crate::tools::suspension_running_violated() {
@@ -865,6 +805,31 @@ mod tests {
         assert_eq!(format_log_preview("a", 0), "...");
         assert_eq!(format_log_preview("文🙂", 2), "文🙂");
         assert_eq!(format_log_preview("文🙂\n\rZ", 4), "文🙂\\n\\r...");
+    }
+
+    #[test]
+    fn shared_brief_is_hidden_only_in_start_event_copies() {
+        let input = serde_json::json!({
+            "message":"check only",
+            "shared_brief":{"title":"sensitive-title","text":"sensitive-body"}
+        });
+        for name in ["SubAgent", "default::sub_agent", "SubSession", "teamAgent"] {
+            assert_eq!(
+                tool_start_arguments_for_display(name, &input),
+                serde_json::json!({"message":"check only","shared_brief":"[redacted]"})
+            );
+            let plain = serde_json::json!({"message":"ordinary"});
+            assert_eq!(tool_start_arguments_for_display(name, &plain), plain);
+        }
+        assert_eq!(input["shared_brief"]["text"], "sensitive-body");
+        assert_eq!(
+            tool_start_arguments_for_display("mcp__fixture__SubAgent", &input),
+            input
+        );
+        assert_eq!(
+            tool_start_arguments_for_display("read_assignment_brief", &input),
+            serde_json::json!({})
+        );
     }
 
     #[test]

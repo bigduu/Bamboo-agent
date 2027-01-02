@@ -41,14 +41,6 @@ enum CollectorCommand {
     },
 }
 
-impl CollectorCommand {
-    fn ordinary(mutation: MetricsMutation) -> Self {
-        Self::Mutation(MetricsWrite::Ordinary(mutation))
-    }
-}
-
-// Shared only by external collector clones. The scheduler itself holds no
-// owner reference, so dropping the last clone cancels its timer without a cycle.
 struct PruneScheduler {
     task: tokio::task::JoinHandle<()>,
 }
@@ -264,19 +256,23 @@ impl MetricsCollector {
         })?
     }
 
+    fn record(&self, mutation: MetricsMutation) {
+        let _ = self
+            .tx
+            .send(CollectorCommand::Mutation(MetricsWrite::Ordinary(mutation)));
+    }
+
     pub fn session_started(
         &self,
         session_id: impl Into<String>,
         model: impl Into<String>,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::SessionStarted {
-                session_id: session_id.into(),
-                model: model.into(),
-                started_at,
-            },
-        ));
+        self.record(MetricsMutation::SessionStarted {
+            session_id: session_id.into(),
+            model: model.into(),
+            started_at,
+        });
     }
 
     pub fn session_message_count(
@@ -285,19 +281,15 @@ impl MetricsCollector {
         message_count: u32,
         updated_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::SessionMessageCount {
-                session_id: session_id.into(),
-                message_count,
-                updated_at,
-            },
-        ));
+        self.record(MetricsMutation::SessionMessageCount {
+            session_id: session_id.into(),
+            message_count,
+            updated_at,
+        });
     }
 
     pub fn model_call_prefix_cache(&self, usage: ModelCallPrefixCacheUsage) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::ModelCallPrefixCache(usage),
-        ));
+        self.record(MetricsMutation::ModelCallPrefixCache(usage));
     }
 
     pub fn session_completed(
@@ -306,13 +298,11 @@ impl MetricsCollector {
         status: SessionStatus,
         completed_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::SessionCompleted {
-                session_id: session_id.into(),
-                status,
-                completed_at,
-            },
-        ));
+        self.record(MetricsMutation::SessionCompleted {
+            session_id: session_id.into(),
+            status,
+            completed_at,
+        });
     }
 
     pub fn round_started(
@@ -322,14 +312,12 @@ impl MetricsCollector {
         model: impl Into<String>,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self
-            .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::RoundStarted {
-                round_id: round_id.into(),
-                session_id: session_id.into(),
-                model: model.into(),
-                started_at,
-            }));
+        self.record(MetricsMutation::RoundStarted {
+            round_id: round_id.into(),
+            session_id: session_id.into(),
+            model: model.into(),
+            started_at,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -343,17 +331,15 @@ impl MetricsCollector {
         prompt_cached_tool_tokens_saved: u32,
         error: Option<String>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::RoundCompleted {
-                round_id: round_id.into(),
-                completed_at,
-                status,
-                usage,
-                prompt_cached_tool_outputs,
-                prompt_cached_tool_tokens_saved,
-                error,
-            },
-        ));
+        self.record(MetricsMutation::RoundCompleted {
+            round_id: round_id.into(),
+            completed_at,
+            status,
+            usage,
+            prompt_cached_tool_outputs,
+            prompt_cached_tool_tokens_saved,
+            error,
+        });
     }
 
     /// Best-effort counters per accepted request, independent of the legacy
@@ -448,6 +434,20 @@ impl MetricsCollector {
         let _ = self.tx.send(CollectorCommand::Mutation(write));
     }
 
+    /// Record a decision separately from the executor's start/completion stream.
+    pub fn record_tool_decision(
+        &self,
+        round_id: &str,
+        tool_call_id: &str,
+        decision: crate::types::ToolDecision,
+    ) {
+        self.record(MetricsMutation::ToolDecision {
+            round_id: round_id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            decision,
+        });
+    }
+
     pub fn forward_started(
         &self,
         forward_id: impl Into<String>,
@@ -456,15 +456,37 @@ impl MetricsCollector {
         is_stream: bool,
         started_at: DateTime<Utc>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::ForwardStarted {
-                forward_id: forward_id.into(),
-                endpoint: endpoint.into(),
-                model: model.into(),
-                is_stream,
-                started_at,
-            },
-        ));
+        self.record(MetricsMutation::ForwardStarted {
+            forward_id: forward_id.into(),
+            endpoint: endpoint.into(),
+            model: model.into(),
+            is_stream,
+            started_at,
+        });
+    }
+
+    /// Common completions from vendor adapters. HTTP passthrough and rich usage
+    /// reports still supply their precise status and details directly.
+    pub fn forward_succeeded(&self, forward_id: impl Into<String>, usage: TokenUsage) {
+        self.forward_completed(
+            forward_id,
+            Utc::now(),
+            Some(200),
+            crate::types::ForwardStatus::Success,
+            Some(usage),
+            None,
+        );
+    }
+
+    pub fn forward_failed(&self, forward_id: impl Into<String>, message: String) {
+        self.forward_completed(
+            forward_id,
+            Utc::now(),
+            None,
+            crate::types::ForwardStatus::Error,
+            None,
+            Some(message),
+        );
     }
 
     pub fn forward_completed(
@@ -498,26 +520,22 @@ impl MetricsCollector {
         token_details: Option<ForwardTokenDetails>,
         error: Option<String>,
     ) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::ForwardCompleted {
-                forward_id: forward_id.into(),
-                completed_at,
-                status_code,
-                status,
-                usage,
-                token_details,
-                error,
-            },
-        ));
+        self.record(MetricsMutation::ForwardCompleted {
+            forward_id: forward_id.into(),
+            completed_at,
+            status_code,
+            status,
+            usage,
+            token_details,
+            error,
+        });
     }
 
     pub fn execute_sync_mismatch(&self, reason: impl Into<String>, occurred_at: DateTime<Utc>) {
-        let _ = self.tx.send(CollectorCommand::ordinary(
-            MetricsMutation::ExecuteSyncMismatch {
-                reason: reason.into(),
-                occurred_at,
-            },
-        ));
+        self.record(MetricsMutation::ExecuteSyncMismatch {
+            reason: reason.into(),
+            occurred_at,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

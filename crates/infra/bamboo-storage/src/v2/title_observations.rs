@@ -4,8 +4,8 @@
 
 use super::*;
 use bamboo_domain::{
-    normalize_session_category, ActorDirectoryEntry, ActorSession, SessionAuthorityConflict,
-    SESSION_CATEGORY_METADATA_KEY,
+    normalize_session_category, ActorDirectoryEntry, ActorSession, ResultContext,
+    SessionAuthorityConflict, SESSION_CATEGORY_METADATA_KEY,
 };
 
 fn conflict(message: &str) -> io::Error {
@@ -21,7 +21,7 @@ fn normalized(session: &Session) -> Session {
 }
 
 fn value(session: &Session) -> io::Result<serde_json::Value> {
-    serde_json::to_value(normalized(session)).map_err(|e| other_io_error(e.to_string()))
+    serde_json::to_value(normalized(session)).map_err_text(Error::other)
 }
 
 /// A complete canonical comparison, not a metadata-version permission grant.
@@ -60,9 +60,7 @@ fn validate_presentation_change(
                 ));
             }
             if let Some(name) = previous_category {
-                comparison
-                    .metadata
-                    .insert(SESSION_CATEGORY_METADATA_KEY.into(), name.clone());
+                comparison.set_raw_metadata(SESSION_CATEGORY_METADATA_KEY, name.clone());
             } else {
                 comparison.metadata.remove(SESSION_CATEGORY_METADATA_KEY);
             }
@@ -205,14 +203,12 @@ impl SessionStoreV2 {
                 .map(str::parse::<ProjectId>)
                 .transpose()
                 .map_err(|_| conflict("invalid title observation Project"))?;
-            actor_directory::validate_census_witnesses(
+            let row = actor_directory::read_initialized_actor_record(
                 &record,
                 &marker,
                 &current,
                 project.as_ref(),
             )?;
-            let row: ActorDirectoryEntry = serde_json::from_slice(&record)
-                .map_err(|_| conflict("invalid title observation Actor row"))?;
             expected.ancestor_observations = self
                 .validate_actor_lineage_with_record(&expected, Some(&row.actor))
                 .await
@@ -265,8 +261,7 @@ impl SessionStoreV2 {
                     .checked_add(1)
                     .ok_or_else(|| conflict("title observation row revision overflow"))?;
                 row.validate().map_err(|e| conflict(&e.to_string()))?;
-                let bytes =
-                    serde_json::to_vec_pretty(&row).map_err(|e| other_io_error(e.to_string()))?;
+                let bytes = serde_json::to_vec_pretty(&row).map_err_text(Error::other)?;
                 writes.push((path, bytes));
             }
         }
@@ -307,10 +302,7 @@ impl SessionStoreV2 {
         expected: &Session,
         confirm_pin: bool,
     ) -> io::Result<()> {
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self.acquire_session_maintenance_lock(&expected.id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, session);
+        let guards = self.lock_shared_maintenance(&expected.id).await?;
         let expected = normalized(expected);
         let tree = self
             .acquire_actor_tree_write_guard(&expected.root_session_id)

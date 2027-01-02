@@ -1,6 +1,5 @@
-use super::{child_session, project, ChildSessionPort, Projection, Session, MAX_RESULT_BYTES};
+use super::{child_session, projection_fits, ChildSessionPort, Projection, Session};
 use bamboo_agent_core::tools::ToolCtx;
-use bamboo_compression::TokenCounter;
 use serde_json::{json, Value};
 
 pub(crate) async fn observe_terminal_wait(
@@ -34,10 +33,7 @@ pub(crate) async fn observe_terminal_wait(
     let cap = bamboo_agent_core::tools::observed_tool_output_cap(ctx).filter(|cap| *cap > 0);
     let counter = bamboo_compression::TiktokenTokenCounter::default();
     add_observations(payload, rows, |value| {
-        super::super::sub_agent::tool_result(project(Projection::Wait, value)).is_ok_and(|result| {
-            serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= MAX_RESULT_BYTES)
-                && cap.is_none_or(|limit| counter.count_text(&result.result) <= limit)
-        })
+        projection_fits(Projection::Wait, value, cap, &counter)
     });
 }
 
@@ -79,6 +75,7 @@ fn add_observations(payload: &mut Value, rows: Vec<Value>, fits: impl Fn(&Value)
 
 #[cfg(test)]
 mod tests {
+    use super::super::project;
     use super::*;
 
     #[test]

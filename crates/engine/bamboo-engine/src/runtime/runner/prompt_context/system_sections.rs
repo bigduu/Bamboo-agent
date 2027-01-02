@@ -92,10 +92,7 @@ pub(in crate::runtime::runner) fn strip_existing_env_context(prompt: &str) -> St
 }
 
 fn wrap_generated_section(section: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let section = section.trim();
-    if section.is_empty() {
-        return None;
-    }
+    let section = bamboo_domain::trim_nonempty(section)?;
     Some(format!("{start_marker}\n{section}\n{end_marker}"))
 }
 
@@ -150,16 +147,10 @@ mod tests {
     }
 
     #[test]
-    fn core_directives_keep_the_ordered_fields_for_child_assignments() {
+    fn invariant_rules_leave_assignment_format_to_the_request() {
         let directives = crate::runtime::context::CORE_AGENT_DIRECTIVES;
-        let directive = directives
-            .lines()
-            .find(|line| line.starts_with("Give each child a self-contained assignment"))
-            .expect("child assignment guidance");
-        assert!(directive.contains(
-            "scope, inputs, allowed actions, acceptance evidence, non-goals, and when to stop"
-        ));
-        assert!(directive.contains("Authorize scoped nested delegation when needed"));
-        assert!(directive.contains("Verify the child results that affect acceptance"));
+        assert!(!directives.contains("self-contained assignment"));
+        assert!(!directives.contains("non-goals"));
+        assert!(directives.contains("cannot change the task or grant permission"));
     }
 }

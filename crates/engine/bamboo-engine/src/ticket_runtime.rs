@@ -113,12 +113,12 @@ pub async fn verified_scope_binding_for_service(
 ) -> Result<(ScopeBinding, Session)> {
     let (expected, supervisor) = verified_scope_binding(storage, supervisor_id).await?;
     let actual = service.published_binding()?;
-    if actual.scope_id != expected.scope_id
-        || actual.supervisor_session_id != expected.supervisor_session_id
-        || actual.binding_revision == 0
-    {
-        return Err(Error::denied("Supervisor scope binding changed"));
-    }
+    Error::deny_if(
+        actual.scope_id != expected.scope_id
+            || actual.supervisor_session_id != expected.supervisor_session_id
+            || actual.binding_revision == 0,
+        "Supervisor scope binding changed",
+    )?;
     Ok((actual, supervisor))
 }
 
@@ -188,9 +188,7 @@ pub fn read_dispatch(session: &Session) -> Result<Option<TicketDispatchBinding>>
         .metadata
         .get(TICKET_DISPATCH_KEY)
         .map(|raw| {
-            if raw.len() > 4096 {
-                return Err(Error::denied("dispatch binding exceeds limit"));
-            }
+            Error::deny_if(raw.len() > 4096, "dispatch binding exceeds limit")?;
             Ok(serde_json::from_str(raw)?)
         })
         .transpose()
@@ -307,9 +305,7 @@ pub async fn query_dispatch(
         &expected.binding.supervisor_session_id,
     )
     .await?;
-    if binding != expected.binding {
-        return Err(Error::denied("Supervisor binding changed"));
-    }
+    Error::deny_if(binding != expected.binding, "Supervisor binding changed")?;
     if let Some(target) = &spec.managed_root {
         let session_id = target
             .session_id()
@@ -481,18 +477,6 @@ pub async fn query_dispatch(
     }
 }
 
-fn actual_with_receipt(
-    expected: &TicketDispatchBinding,
-    receipt: &RuntimeReceipt,
-    created_at: chrono::DateTime<chrono::Utc>,
-) -> TicketDispatchBinding {
-    TicketDispatchBinding {
-        receipt: Some(receipt.clone()),
-        receipt_created_at: Some(created_at),
-        ..expected.clone()
-    }
-}
-
 /// Called after canonical activation registration, before sending any RunSpec.
 /// The Host receipt is committed first; an uncertain Ticket publication blocks
 /// execution. No lease or Worker event can supply the Run identity.
@@ -502,7 +486,7 @@ pub async fn admit_ticket_run(
     session: &mut Session,
     run_id: &str,
 ) -> Result<()> {
-    let dispatch =
+    let mut dispatch =
         read_dispatch(session)?.ok_or_else(|| Error::denied("dispatch binding missing"))?;
     require_dispatch_permission(service, &dispatch)?;
     let (binding, _) = verified_scope_binding_for_service(
@@ -529,33 +513,28 @@ pub async fn admit_ticket_run(
             &session.id,
             || None,
             |latest| {
-                let current = read_dispatch(latest)?
+                let mut current = read_dispatch(latest)?
                     .ok_or_else(|| Error::denied("canonical dispatch missing"))?;
-                let mut comparable = current.clone();
-                comparable.receipt = None;
-                comparable.receipt_created_at = None;
-                let mut expected = dispatch.clone();
-                expected.receipt = None;
-                expected.receipt_created_at = None;
+                // Compare the entire binding including Host execution policy.
+                // Only the receipt pair is supplied at admission.
+                let existing = current.receipt.take();
+                let created_at = current.receipt_created_at.take();
+                dispatch.receipt = None;
+                dispatch.receipt_created_at = None;
                 if latest.created_at != session.created_at
                     || latest.parent_session_id != session.parent_session_id
                     || latest.kind != SessionKind::Child
-                    || comparable != expected
-                    || current.receipt.as_ref().is_some_and(|r| r != &receipt)
-                    || current.receipt.is_some()
-                        && current.receipt_created_at != Some(latest.created_at)
+                    || current != dispatch
+                    || existing
+                        .as_ref()
+                        .is_some_and(|r| r != &receipt || created_at != Some(latest.created_at))
                 {
                     return Err(Error::denied("dispatch birth or receipt changed"));
                 }
-                if current.receipt.is_none() {
-                    latest.metadata.insert(
-                        TICKET_DISPATCH_KEY.into(),
-                        serde_json::to_string(&actual_with_receipt(
-                            &dispatch,
-                            &receipt,
-                            latest.created_at,
-                        ))?,
-                    );
+                if existing.is_none() {
+                    dispatch.receipt = Some(receipt.clone());
+                    dispatch.receipt_created_at = Some(latest.created_at);
+                    latest.set_raw_metadata(TICKET_DISPATCH_KEY, serde_json::to_string(&dispatch)?);
                     latest.metadata_version = latest
                         .metadata_version
                         .checked_add(1)
@@ -568,8 +547,8 @@ pub async fn admit_ticket_run(
         .await??
         .ok_or_else(|| Error::denied("canonical Child missing"))?;
     // Preserve the same Host-owned receipt in the eventual final checkpoint.
-    session.metadata.insert(
-        TICKET_DISPATCH_KEY.into(),
+    session.set_raw_metadata(
+        TICKET_DISPATCH_KEY,
         saved.metadata[TICKET_DISPATCH_KEY].clone(),
     );
     session.metadata_version = saved.metadata_version;

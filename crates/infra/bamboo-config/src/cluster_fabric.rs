@@ -16,7 +16,7 @@
 //! and stays `None` until a deploy runs. This module is purely the persisted
 //! registry + its crypto.
 
-use crate::config_store::invalid_config;
+use crate::config_store::{invalid_if, RequiredConfig};
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
@@ -341,6 +341,32 @@ pub enum SshAuth {
     },
 }
 
+impl SshAuth {
+    // Patch input rejects even whitespace, while the section validator accepts
+    // blank legacy plaintext. Encrypted fields must be absent in either case.
+    pub(crate) fn contains_credentials(&self, has_text: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Self::SystemSshConfig => false,
+            Self::Password {
+                password,
+                password_encrypted,
+            } => has_text(password) || password_encrypted.is_some(),
+            Self::PrivateKey {
+                private_key,
+                private_key_encrypted,
+                passphrase,
+                passphrase_encrypted,
+                ..
+            } => {
+                has_text(private_key)
+                    || private_key_encrypted.is_some()
+                    || has_text(passphrase)
+                    || passphrase_encrypted.is_some()
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for SshAuth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -455,6 +481,75 @@ pub enum NodeStatus {
 
 // ── Crypto: mirror the env-vars AES-256-GCM at-rest pattern ────────────────
 
+// A borrowed view keeps the runtime value, legacy copy and server-owned
+// reference together. A file path is placement metadata, never key material.
+struct SshCredential<'a> {
+    plaintext: &'a mut String,
+    ciphertext: &'a mut Option<String>,
+    reference: Option<&'a CredentialRef>,
+    configured: bool,
+    canonical: fn(&str) -> ConfigStoreResult<CredentialRef>,
+}
+
+impl NodePlacement {
+    fn credentials_mut<'a>(
+        &'a mut self,
+        refs: Option<&'a ClusterNodeCredentialRefs>,
+    ) -> impl Iterator<Item = SshCredential<'a>> {
+        let fields = match self {
+            Self::Local => [None, None],
+            Self::Ssh(target) => match &mut target.auth {
+                SshAuth::SystemSshConfig => [None, None],
+                SshAuth::Password {
+                    password,
+                    password_encrypted,
+                } => [
+                    Some(SshCredential {
+                        plaintext: password,
+                        ciphertext: password_encrypted,
+                        reference: refs.and_then(|v| v.password_credential_ref.as_ref()),
+                        configured: refs.is_some_and(|v| v.password_configured),
+                        canonical: cluster_password_credential_ref,
+                    }),
+                    None,
+                ],
+                SshAuth::PrivateKey {
+                    private_key,
+                    private_key_encrypted,
+                    passphrase,
+                    passphrase_encrypted,
+                    ..
+                } => [
+                    Some(SshCredential {
+                        plaintext: private_key,
+                        ciphertext: private_key_encrypted,
+                        reference: refs.and_then(|v| v.private_key_credential_ref.as_ref()),
+                        configured: refs.is_some_and(|v| v.private_key_configured),
+                        canonical: cluster_private_key_credential_ref,
+                    }),
+                    Some(SshCredential {
+                        plaintext: passphrase,
+                        ciphertext: passphrase_encrypted,
+                        reference: refs.and_then(|v| v.passphrase_credential_ref.as_ref()),
+                        configured: refs.is_some_and(|v| v.passphrase_configured),
+                        canonical: cluster_passphrase_credential_ref,
+                    }),
+                ],
+            },
+        };
+        fields.into_iter().flatten()
+    }
+}
+
+impl ClusterFabricConfig {
+    fn credentials_mut(&mut self) -> impl Iterator<Item = SshCredential<'_>> {
+        let refs = &self.credential_refs;
+        self.nodes
+            .iter_mut()
+            .flat_map(move |node| node.placement.credentials_mut(refs.get(&node.id)))
+    }
+}
+
 impl Config {
     /// Resolve isolated SSH credentials after the legacy migration has
     /// completed. Metadata is server-owned: every reference must be the
@@ -499,214 +594,130 @@ impl Config {
         &mut self,
         credentials: Option<&crate::credential_store::CredentialDocumentLkg>,
     ) -> ConfigStoreResult<()> {
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum Field {
-            Password,
-            PrivateKey,
-            Passphrase,
+        // Clear every slot before the first fallible step. Node and field
+        // positions are stable even before validating IDs and references.
+        let mut prior_plaintext = BTreeMap::new();
+        let mut legacy_ciphertext_present = false;
+        for (index, node) in self.cluster_fabric.nodes.iter_mut().enumerate() {
+            for (slot, value) in node.placement.credentials_mut(None).enumerate() {
+                let previous = std::mem::take(value.plaintext);
+                if !previous.trim().is_empty() {
+                    prior_plaintext.insert((index, slot), previous);
+                }
+                legacy_ciphertext_present |= value
+                    .ciphertext
+                    .take()
+                    .is_some_and(|s| !s.trim().is_empty());
+            }
         }
-        let mut prior_plaintext = BTreeMap::<(usize, Field), String>::new();
-        let legacy_ciphertext_present =
-            self.cluster_fabric
-                .nodes
-                .iter()
-                .enumerate()
-                .any(|(index, node)| {
-                    let NodePlacement::Ssh(target) = &node.placement else {
-                        return false;
-                    };
-                    match &target.auth {
-                        SshAuth::SystemSshConfig => false,
-                        SshAuth::Password {
-                            password,
-                            password_encrypted,
-                        } => {
-                            if !password.trim().is_empty() {
-                                prior_plaintext.insert((index, Field::Password), password.clone());
-                            }
-                            password_encrypted
-                                .as_deref()
-                                .is_some_and(|value| !value.trim().is_empty())
-                        }
-                        SshAuth::PrivateKey {
-                            private_key,
-                            private_key_encrypted,
-                            passphrase,
-                            passphrase_encrypted,
-                            ..
-                        } => {
-                            if !private_key.trim().is_empty() {
-                                prior_plaintext
-                                    .insert((index, Field::PrivateKey), private_key.clone());
-                            }
-                            if !passphrase.trim().is_empty() {
-                                prior_plaintext
-                                    .insert((index, Field::Passphrase), passphrase.clone());
-                            }
-                            private_key_encrypted
-                                .as_deref()
-                                .is_some_and(|value| !value.trim().is_empty())
-                                || passphrase_encrypted
-                                    .as_deref()
-                                    .is_some_and(|value| !value.trim().is_empty())
-                        }
-                    }
-                });
-        self.clear_cluster_runtime_credentials();
-        if legacy_ciphertext_present {
-            return Err(invalid_config(
-                "legacy cluster credential appeared after migration",
-            ));
-        }
+        invalid_if(
+            legacy_ciphertext_present,
+            "legacy cluster credential appeared after migration",
+        )?;
 
         let mut node_ids = BTreeSet::new();
         for node in &self.cluster_fabric.nodes {
-            if node.id.trim().is_empty() {
-                return Err(invalid_config("cluster node id is empty"));
-            }
-            if !node_ids.insert(node.id.as_str()) {
-                return Err(invalid_config("cluster node ids must be unique"));
-            }
+            invalid_if(node.id.trim().is_empty(), "cluster node id is empty")?;
+            invalid_if(
+                !node_ids.insert(node.id.as_str()),
+                "cluster node ids must be unique",
+            )?;
         }
         for node_id in self.cluster_fabric.credential_refs.keys() {
-            if !node_ids.contains(node_id.as_str()) {
-                return Err(invalid_config(
-                    "cluster credential metadata references an unknown node",
-                ));
-            }
+            invalid_if(
+                !node_ids.contains(node_id.as_str()),
+                "cluster credential metadata references an unknown node",
+            )?;
         }
 
-        let mut requested = Vec::<(usize, Field, CredentialRef)>::new();
+        let mut requested = Vec::new();
         let mut seen_refs = BTreeSet::new();
         let consumer_counts = crate::credential_store::config_credential_ref_counts(self)?;
-        for (index, node) in self.cluster_fabric.nodes.iter().enumerate() {
-            let metadata = self.cluster_fabric.credential_refs.get(&node.id);
-            let empty = ClusterNodeCredentialRefs::default();
-            let metadata = metadata.unwrap_or(&empty);
-            let mut validate = |field: Field,
-                                reference: Option<&CredentialRef>,
-                                configured: bool,
-                                canonical: CredentialRef|
-             -> ConfigStoreResult<()> {
-                if configured != reference.is_some() {
-                    return Err(invalid_config(
-                        "cluster credential configured metadata is inconsistent",
-                    ));
-                }
-                let Some(reference) = reference else {
-                    return Ok(());
-                };
-                if reference != &canonical {
-                    return Err(invalid_config(
-                        "cluster credential reference is not canonical",
-                    ));
-                }
-                // The shared inventory includes this cluster metadata slot.
-                // Exactly one consumer is therefore the expected exclusive
-                // state; any additional consumer remains fail-closed.
-                if consumer_counts.get(reference).copied().unwrap_or(0) != 1
-                    || !seen_refs.insert(reference.clone())
-                {
-                    return Err(invalid_config(
-                        "cluster credential reference is shared by another config consumer",
-                    ));
-                }
-                requested.push((index, field, reference.clone()));
-                Ok(())
-            };
-
+        let fabric = &mut self.cluster_fabric;
+        let empty = ClusterNodeCredentialRefs::default();
+        for (index, node) in fabric.nodes.iter_mut().enumerate() {
+            let metadata = fabric.credential_refs.get(&node.id).unwrap_or(&empty);
             match &node.placement {
                 NodePlacement::Local => {
-                    if !metadata.is_empty() {
-                        return Err(invalid_config(
-                            "local cluster node carries SSH credential metadata",
-                        ));
-                    }
+                    invalid_if(
+                        !metadata.is_empty(),
+                        "local cluster node carries SSH credential metadata",
+                    )?;
                 }
                 NodePlacement::Ssh(target) => match &target.auth {
                     SshAuth::SystemSshConfig => {
-                        if !metadata.is_empty() {
-                            return Err(invalid_config(
-                                "system SSH node carries stored credential metadata",
-                            ));
-                        }
+                        invalid_if(
+                            !metadata.is_empty(),
+                            "system SSH node carries stored credential metadata",
+                        )?;
                     }
                     SshAuth::Password { .. } => {
-                        if metadata.private_key_credential_ref.is_some()
-                            || metadata.private_key_configured
-                            || metadata.passphrase_credential_ref.is_some()
-                            || metadata.passphrase_configured
-                        {
-                            return Err(invalid_config(
-                                "cluster credential metadata does not match password auth",
-                            ));
-                        }
-                        validate(
-                            Field::Password,
-                            metadata.password_credential_ref.as_ref(),
-                            metadata.password_configured,
-                            cluster_password_credential_ref(&node.id)?,
+                        invalid_if(
+                            metadata.private_key_credential_ref.is_some()
+                                || metadata.private_key_configured
+                                || metadata.passphrase_credential_ref.is_some()
+                                || metadata.passphrase_configured,
+                            "cluster credential metadata does not match password auth",
                         )?;
                     }
                     SshAuth::PrivateKey { .. } => {
-                        if metadata.password_credential_ref.is_some()
-                            || metadata.password_configured
-                        {
-                            return Err(invalid_config(
-                                "cluster credential metadata does not match private-key auth",
-                            ));
-                        }
-                        validate(
-                            Field::PrivateKey,
-                            metadata.private_key_credential_ref.as_ref(),
-                            metadata.private_key_configured,
-                            cluster_private_key_credential_ref(&node.id)?,
-                        )?;
-                        validate(
-                            Field::Passphrase,
-                            metadata.passphrase_credential_ref.as_ref(),
-                            metadata.passphrase_configured,
-                            cluster_passphrase_credential_ref(&node.id)?,
+                        invalid_if(
+                            metadata.password_credential_ref.is_some()
+                                || metadata.password_configured,
+                            "cluster credential metadata does not match private-key auth",
                         )?;
                     }
                 },
             }
+            for (slot, field) in node.placement.credentials_mut(Some(metadata)).enumerate() {
+                let canonical = (field.canonical)(&node.id)?;
+                let reference = field.reference;
+                invalid_if(
+                    field.configured != reference.is_some(),
+                    "cluster credential configured metadata is inconsistent",
+                )?;
+                let Some(reference) = reference else {
+                    continue;
+                };
+                invalid_if(
+                    reference != &canonical,
+                    "cluster credential reference is not canonical",
+                )?;
+                // The shared inventory includes this cluster metadata slot.
+                // Exactly one consumer is therefore the expected exclusive
+                // state; any additional consumer remains fail-closed.
+                invalid_if(
+                    consumer_counts.get(reference).copied().unwrap_or(0) != 1
+                        || !seen_refs.insert(reference),
+                    "cluster credential reference is shared by another config consumer",
+                )?;
+                requested.push(((index, slot), field.plaintext, reference));
+            }
         }
 
         let mut resolved = Vec::with_capacity(requested.len());
-        for (index, field, reference) in requested {
-            let credentials = credentials
-                .ok_or_else(|| invalid_config("referenced cluster credential is unavailable"))?;
+        for (position, target, reference) in requested {
+            let credentials =
+                credentials.required("referenced cluster credential is unavailable")?;
             let secret = credentials
-                .resolve(&reference)?
-                .ok_or_else(|| invalid_config("referenced cluster credential is unavailable"))?;
+                .resolve(reference)?
+                .required("referenced cluster credential is unavailable")?;
             let secret = secret.expose().to_string();
-            if let Some(previous) = prior_plaintext.remove(&(index, field)) {
-                if previous != secret {
-                    return Err(invalid_config(
-                        "legacy cluster credential appeared after migration",
-                    ));
-                }
+            if let Some(previous) = prior_plaintext.remove(&position) {
+                invalid_if(
+                    previous != secret,
+                    "legacy cluster credential appeared after migration",
+                )?;
             }
-            resolved.push((index, field, secret));
+            resolved.push((target, secret));
         }
-        if !prior_plaintext.is_empty() {
-            return Err(invalid_config(
-                "legacy cluster credential appeared after migration",
-            ));
-        }
-        for (index, field, secret) in resolved {
-            let NodePlacement::Ssh(target) = &mut self.cluster_fabric.nodes[index].placement else {
-                unreachable!("validated SSH credential target")
-            };
-            match (&mut target.auth, field) {
-                (SshAuth::Password { password, .. }, Field::Password) => *password = secret,
-                (SshAuth::PrivateKey { private_key, .. }, Field::PrivateKey) => {
-                    *private_key = secret
-                }
-                (SshAuth::PrivateKey { passphrase, .. }, Field::Passphrase) => *passphrase = secret,
-                _ => unreachable!("validated cluster credential field"),
-            }
+        invalid_if(
+            !prior_plaintext.is_empty(),
+            "legacy cluster credential appeared after migration",
+        )?;
+        // Do not publish even the first secret until all consumers resolve.
+        for (target, secret) in resolved {
+            *target = secret;
         }
         Ok(())
     }
@@ -714,142 +725,35 @@ impl Config {
     /// Remove legacy/cached cluster secrets from a runtime snapshot. Used both
     /// before store hydration and when migration readiness is unavailable.
     pub fn clear_cluster_runtime_credentials(&mut self) {
-        for node in &mut self.cluster_fabric.nodes {
-            let NodePlacement::Ssh(target) = &mut node.placement else {
-                continue;
-            };
-            match &mut target.auth {
-                SshAuth::SystemSshConfig => {}
-                SshAuth::Password {
-                    password,
-                    password_encrypted,
-                } => {
-                    password.clear();
-                    *password_encrypted = None;
-                }
-                SshAuth::PrivateKey {
-                    private_key,
-                    private_key_encrypted,
-                    passphrase,
-                    passphrase_encrypted,
-                    ..
-                } => {
-                    private_key.clear();
-                    *private_key_encrypted = None;
-                    passphrase.clear();
-                    *passphrase_encrypted = None;
-                }
-            }
+        for field in self.cluster_fabric.credentials_mut() {
+            field.plaintext.clear();
+            *field.ciphertext = None;
         }
     }
 
-    /// Decrypt SSH secrets into in-memory plaintext after loading config.
-    ///
-    /// Mirrors [`Config::hydrate_env_vars_from_encrypted`]: only fills a
-    /// plaintext field that is currently empty, from its `*_encrypted`
-    /// counterpart.
     pub fn hydrate_cluster_fabric_from_encrypted(&mut self) -> Result<(), LegacyCredentialError> {
-        let fabric = &mut self.cluster_fabric;
-        for node in &mut fabric.nodes {
-            let metadata = fabric.credential_refs.get(&node.id);
-            let NodePlacement::Ssh(target) = &mut node.placement else {
-                continue;
-            };
-            match &mut target.auth {
-                SshAuth::SystemSshConfig => {}
-                SshAuth::Password {
-                    password,
-                    password_encrypted,
-                } => {
-                    if metadata.is_none_or(|value| value.password_credential_ref.is_none()) {
-                        hydrate_legacy_credential(password, password_encrypted.as_deref())?;
-                    }
-                }
-                SshAuth::PrivateKey {
-                    private_key,
-                    private_key_encrypted,
-                    passphrase,
-                    passphrase_encrypted,
-                    ..
-                } => {
-                    if metadata.is_none_or(|value| value.private_key_credential_ref.is_none()) {
-                        hydrate_legacy_credential(private_key, private_key_encrypted.as_deref())?;
-                    }
-                    if metadata.is_none_or(|value| value.passphrase_credential_ref.is_none()) {
-                        hydrate_legacy_credential(passphrase, passphrase_encrypted.as_deref())?;
-                    }
-                }
+        for field in self.cluster_fabric.credentials_mut() {
+            if field.reference.is_none() {
+                hydrate_legacy_credential(field.plaintext, field.ciphertext.as_deref())?;
             }
         }
         Ok(())
     }
 
-    /// Re-encrypt SSH secrets from current in-memory plaintext before persisting.
-    ///
-    /// Mirrors [`Config::refresh_env_vars_encrypted`]: a non-empty plaintext is
-    /// (re-)encrypted; an empty plaintext leaves any existing ciphertext intact
-    /// (so a redacted round-trip where the client never re-sent the secret keeps
-    /// it). To CLEAR a secret, the caller swaps the whole `auth` variant.
     pub fn refresh_cluster_fabric_encrypted(&mut self) -> Result<()> {
-        let fabric = &mut self.cluster_fabric;
-        for node in &mut fabric.nodes {
-            let metadata = fabric.credential_refs.get(&node.id);
-            let NodePlacement::Ssh(target) = &mut node.placement else {
-                continue;
-            };
-            match &mut target.auth {
-                SshAuth::SystemSshConfig => {}
-                SshAuth::Password {
-                    password,
-                    password_encrypted,
-                } => {
-                    if metadata.is_some_and(|value| value.password_credential_ref.is_some()) {
-                        clear_shadowed_ciphertext(password_encrypted)?;
-                    } else {
-                        refresh_field(password, password_encrypted)?;
-                    }
-                }
-                SshAuth::PrivateKey {
-                    private_key,
-                    private_key_encrypted,
-                    passphrase,
-                    passphrase_encrypted,
-                    ..
-                } => {
-                    if metadata.is_some_and(|value| value.private_key_credential_ref.is_some()) {
-                        clear_shadowed_ciphertext(private_key_encrypted)?;
-                    } else {
-                        refresh_field(private_key, private_key_encrypted)?;
-                    }
-                    if metadata.is_some_and(|value| value.passphrase_credential_ref.is_some()) {
-                        clear_shadowed_ciphertext(passphrase_encrypted)?;
-                    } else {
-                        refresh_field(passphrase, passphrase_encrypted)?;
-                    }
-                }
+        for field in self.cluster_fabric.credentials_mut() {
+            if field.reference.is_some() {
+                clear_shadowed_ciphertext(field.ciphertext)?;
+            } else {
+                refresh_field(field.plaintext, field.ciphertext)?;
             }
         }
         Ok(())
     }
 
-    /// Clear plaintext SSH secrets before serialization to disk.
     pub fn sanitize_cluster_fabric_for_disk(&mut self) {
-        for node in &mut self.cluster_fabric.nodes {
-            let NodePlacement::Ssh(target) = &mut node.placement else {
-                continue;
-            };
-            match &mut target.auth {
-                SshAuth::SystemSshConfig => {}
-                SshAuth::Password { password, .. } => password.clear(),
-                SshAuth::PrivateKey {
-                    private_key,
-                    passphrase,
-                    ..
-                } => {
-                    private_key.clear();
-                    passphrase.clear();
-                }
-            }
+        for field in self.cluster_fabric.credentials_mut() {
+            field.plaintext.clear();
         }
     }
 }
@@ -1290,7 +1194,7 @@ mod tests {
         *passphrase_encrypted = Some("********debug-mask-sentinel".to_string());
 
         let recursive_debug = format!("{config:?}");
-        let values_debug = format!("{:?}", config.section_values());
+        let values_debug = format!("{:?}", *config);
         for forbidden in [
             "debug-password-plaintext",
             "debug-private-key-plaintext",

@@ -1,3 +1,4 @@
+use bamboo_domain::poison::recover_silently;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,16 +40,13 @@ impl ExecuteStartupGuard {
     /// other startup owners still active for the session.
     pub(crate) fn release(&mut self) -> usize {
         if !self.active {
-            return self
-                .startups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            return recover_silently(self.startups.lock())
                 .get(&self.session_id)
                 .copied()
                 .unwrap_or(0);
         }
         self.active = false;
-        let mut startups = self.startups.lock().unwrap_or_else(|e| e.into_inner());
+        let mut startups = recover_silently(self.startups.lock());
         if let Some(count) = startups.get_mut(&self.session_id) {
             *count -= 1;
             if *count == 0 {
@@ -68,10 +66,7 @@ impl Drop for ExecuteStartupGuard {
 }
 
 pub(crate) fn begin_execute_startup(state: &AppState, session_id: &str) -> ExecuteStartupGuard {
-    let mut startups = state
-        .execute_startups
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut startups = recover_silently(state.execute_startups.lock());
     *startups.entry(session_id.to_string()).or_default() += 1;
     drop(startups);
     ExecuteStartupGuard {
@@ -82,11 +77,7 @@ pub(crate) fn begin_execute_startup(state: &AppState, session_id: &str) -> Execu
 }
 
 pub(crate) fn execute_startup_is_in_flight(state: &AppState, session_id: &str) -> bool {
-    state
-        .execute_startups
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(session_id)
+    recover_silently(state.execute_startups.lock()).contains_key(session_id)
 }
 
 pub(crate) fn mark_pending_turn(session: &mut Session) {
@@ -202,21 +193,24 @@ pub(crate) async fn transition_startup_failure_if_owned(
     }
     // An overlapping execute may already own this same durable work id but not
     // yet have persisted the marker clear. Its live runner is authoritative.
-    if matches!(
-        state
-            .agent_runners
-            .read()
-            .await
-            .get(session_id)
-            .map(|runner| &runner.status),
-        Some(AgentStatus::Pending | AgentStatus::Running)
-    ) {
-        return false;
-    }
-    if let Some(receiver) = abandoned_receiver {
-        if !receiver.is_empty() || execute_startup_is_in_flight(state.get_ref(), session_id) {
-            return false;
+    let has_live_owner = async || {
+        if matches!(
+            state
+                .agent_runners
+                .read()
+                .await
+                .get(session_id)
+                .map(|runner| &runner.status),
+            Some(AgentStatus::Pending | AgentStatus::Running)
+        ) {
+            return true;
         }
+        abandoned_receiver.is_some_and(|receiver| {
+            !receiver.is_empty() || execute_startup_is_in_flight(state.get_ref(), session_id)
+        })
+    };
+    if has_live_owner().await {
+        return false;
     }
 
     let Ok(Some(mut session)) = state.storage.load_session(session_id).await else {
@@ -237,21 +231,8 @@ pub(crate) async fn transition_startup_failure_if_owned(
 
     // Execute registers its startup guard while holding this same persistence
     // lock. Re-read all live ownership sources immediately before the CAS.
-    if matches!(
-        state
-            .agent_runners
-            .read()
-            .await
-            .get(session_id)
-            .map(|runner| &runner.status),
-        Some(AgentStatus::Pending | AgentStatus::Running)
-    ) {
+    if has_live_owner().await {
         return false;
-    }
-    if let Some(receiver) = abandoned_receiver {
-        if !receiver.is_empty() || execute_startup_is_in_flight(state.get_ref(), session_id) {
-            return false;
-        }
     }
 
     if !mark_startup_failed_if_owned(&mut session, &expected_work_id, detail) {
@@ -588,15 +569,13 @@ fn saved_root_failure_message(
         // Older sessions can retain a Running snapshot after saving a failed
         // outcome. Require a reply after the latest User before trusting that
         // outcome, so a trailing unmarked User can still await execution.
-        None | Some(AgentStatusState::Running) => session
-            .messages
-            .iter()
-            .rposition(|message| matches!(message.role, Role::User))
-            .is_some_and(|last_user| {
+        None | Some(AgentStatusState::Running) => {
+            session.last_user_message_index().is_some_and(|last_user| {
                 session.messages[last_user + 1..]
                     .iter()
                     .any(|message| matches!(message.role, Role::Assistant))
-            }),
+            })
+        }
         _ => false,
     };
     if !replay_saved_failure {
@@ -727,8 +706,7 @@ async fn has_running_child_with_snapshot(
         .session_store
         .get_index_entry(session_id)
         .await
-        .map(|entry| entry.root_session_id)
-        .unwrap_or_else(|| session_id.to_string());
+        .map_or_else(|| session_id.to_string(), |entry| entry.root_session_id);
     // Unlocked SSE/live callers must see children that started during earlier
     // storage/index awaits. Only the WS terminal caller holding the runner
     // guard may reuse its snapshot; it must not recursively acquire that lock.

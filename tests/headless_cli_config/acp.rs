@@ -2,10 +2,25 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
+#[path = "acp_input.rs"]
+mod input;
+#[path = "acp_instructions.rs"]
+mod instructions;
+#[path = "acp_isolation.rs"]
+mod isolation;
+#[path = "acp_models.rs"]
+mod models;
+#[path = "acp_resume.rs"]
+mod resume;
+#[path = "acp_roots.rs"]
+mod roots;
+#[path = "acp_sessions.rs"]
+mod sessions;
 #[path = "tool_status.rs"]
 mod tool_status;
 
 struct Client {
+    capabilities: Value,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
 }
@@ -64,21 +79,29 @@ async fn start_client(
 ) -> (tokio::process::Child, Client) {
     let mut command = bamboo(workspace);
     gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
+    connect(
+        command
+            .args([
+                "acp",
+                "--provider",
+                "anthropic",
+                "--model",
+                MODEL,
+                "--artifacts-dir",
+            ])
+            .arg(artifacts),
+    )
+    .await
+}
+
+async fn connect(command: &mut Command) -> (tokio::process::Child, Client) {
     let mut process = command
-        .args([
-            "acp",
-            "--provider",
-            "anthropic",
-            "--model",
-            MODEL,
-            "--artifacts-dir",
-        ])
-        .arg(artifacts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut client = Client {
+        capabilities: Value::Null,
         input: process.stdin.take().unwrap(),
         output: BufReader::new(process.stdout.take().unwrap()).lines(),
     };
@@ -90,6 +113,7 @@ async fn start_client(
         )
         .await;
     assert_eq!(init["protocolVersion"], 1);
+    client.capabilities = init["agentCapabilities"].clone();
     (process, client)
 }
 
@@ -155,6 +179,7 @@ async fn prompt_results() {
     drop(client.input);
     assert!(process.wait().await.unwrap().success());
     assert!(client.output.next_line().await.unwrap().is_none());
+    assert!(workspace.join("bamboo/sessions-index.sqlite3").is_file());
     assert_eq!(replies[0]["stopReason"], "max_tokens");
     for reply in &replies[1..] {
         assert_eq!(reply["stopReason"], "end_turn");

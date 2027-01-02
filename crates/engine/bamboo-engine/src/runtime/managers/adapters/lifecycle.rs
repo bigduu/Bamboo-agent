@@ -54,7 +54,7 @@ impl LifecycleManager for DefaultLifecycleManager {
         metrics_collector: Option<&MetricsCollector>,
         session_id: &str,
         model_name: &str,
-        tools: &dyn ToolExecutor,
+        _tools: &dyn ToolExecutor,
         _llm: &dyn LLMProvider,
     ) -> Result<String, AgentError> {
         let execution_id = runtime_state.run_id.clone();
@@ -63,19 +63,19 @@ impl LifecycleManager for DefaultLifecycleManager {
             task_context,
             runtime_state,
             config,
-            tools,
             &crate::runtime::runner::round_prelude::RoundPreludeFrame {
                 execution_id: &execution_id,
                 round,
                 max_rounds,
-                debug_enabled: false, // debug logging handled at runner level, not via adapter
                 cancel_token,
                 metrics_collector,
                 session_id,
                 model_name,
             },
+            false,
         )
         .await
+        .map(|prepared| prepared.round_id)
     }
 
     async fn prepare_round_with_observation(
@@ -91,26 +91,25 @@ impl LifecycleManager for DefaultLifecycleManager {
         metrics_collector: Option<&MetricsCollector>,
         session_id: &str,
         model_name: &str,
-        tools: &dyn ToolExecutor,
+        _tools: &dyn ToolExecutor,
         _llm: &dyn LLMProvider,
     ) -> Result<crate::runtime::managers::lifecycle::ObservedRoundPreparation, AgentError> {
         let execution_id = runtime_state.run_id.clone();
-        crate::runtime::runner::round_prelude::prepare_round_with_observation(
+        crate::runtime::runner::round_prelude::prepare_round(
             session,
             task_context,
             runtime_state,
             config,
-            tools,
             &crate::runtime::runner::round_prelude::RoundPreludeFrame {
                 execution_id: &execution_id,
                 round,
                 max_rounds,
-                debug_enabled: false, // debug logging handled at runner level, not via adapter
                 cancel_token,
                 metrics_collector,
                 session_id,
                 model_name,
             },
+            true,
         )
         .await
     }

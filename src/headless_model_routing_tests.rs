@@ -5,7 +5,7 @@ use bamboo_llm::{Config, LLMProvider, ProviderRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-async fn fixture(
+pub(super) async fn fixture(
     flag: bool,
     rejection: &str,
 ) -> (

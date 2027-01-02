@@ -13,78 +13,76 @@ use serde::{Deserialize, Serialize};
 /// See [`bamboo_domain::TokenUsage`] for the canonical definition.
 pub use bamboo_domain::TokenUsage;
 
-/// Round execution status
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RoundStatus {
-    /// Round is currently running
-    Running,
-    /// Round completed successfully
-    Success,
-    /// Round ended with an error
-    Error,
-    /// Round was cancelled by user
-    Cancelled,
+bamboo_domain::wire_enum! {
+    /// Round execution status
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum RoundStatus {
+        /// Round is currently running
+        Running => "running",
+        /// Round completed successfully
+        Success => "success",
+        /// Round ended with an error
+        Error => "error",
+        /// Round was cancelled by user
+        Cancelled => "cancelled",
+    }
+    pub fn from_db;
 }
 
-impl RoundStatus {
-    pub fn as_str(self) -> &'static str {
+bamboo_domain::wire_enum! {
+    /// Session execution status
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum SessionStatus {
+        /// Session is currently active
+        Running => "running",
+        /// Session execution is paused awaiting an external response or resume trigger
+        AwaitingResponse => "awaiting_response",
+        /// Session completed successfully
+        Completed => "completed",
+        /// Session ended with an error
+        Error => "error",
+        /// Session was cancelled by user
+        Cancelled => "cancelled",
+    }
+    pub fn from_db;
+}
+
+/// A handled decision with a receipt and no executor start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDecision {
+    DiscoverySucceeded,
+    DiscoveryFailed,
+    RefusedBeforeDispatch,
+    Skipped,
+}
+
+impl ToolDecision {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Running => "running",
-            Self::Success => "success",
-            Self::Error => "error",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "running" => Some(Self::Running),
-            "success" => Some(Self::Success),
-            "error" => Some(Self::Error),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
+            Self::DiscoverySucceeded => "discovery_succeeded",
+            Self::DiscoveryFailed => "discovery_failed",
+            Self::RefusedBeforeDispatch => "refused_before_dispatch",
+            Self::Skipped => "skipped",
         }
     }
 }
 
-/// Session execution status
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionStatus {
-    /// Session is currently active
-    Running,
-    /// Session execution is paused awaiting an external response or resume trigger
-    AwaitingResponse,
-    /// Session completed successfully
-    Completed,
-    /// Session ended with an error
-    Error,
-    /// Session was cancelled by user
-    Cancelled,
+/// These decisions never contribute to the started-call count or its success rate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDecisionCounts {
+    pub successful_discoveries: u64,
+    pub failed_discoveries: u64,
+    pub refused_before_dispatch: u64,
+    pub skipped: u64,
 }
 
-impl SessionStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::AwaitingResponse => "awaiting_response",
-            Self::Completed => "completed",
-            Self::Error => "error",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "running" => Some(Self::Running),
-            "awaiting_response" => Some(Self::AwaitingResponse),
-            "completed" => Some(Self::Completed),
-            "error" => Some(Self::Error),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
+/// Counts apply only to measured rounds, attributed by round start and model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDecisionSummary {
+    #[serde(flatten)]
+    pub counts: ToolDecisionCounts,
+    pub measured_rounds: u64,
+    pub unmeasured_rounds: u64,
 }
 
 /// Metrics for a single tool call
@@ -123,6 +121,9 @@ pub struct RoundMetrics {
     pub token_usage: TokenUsage,
     /// Tool calls made during this round
     pub tool_calls: Vec<ToolCallMetrics>,
+    /// None for a round recorded before decision coverage was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_decisions: Option<ToolDecisionCounts>,
     /// Round execution status
     pub status: RoundStatus,
     /// Error message if round failed
@@ -224,54 +225,29 @@ pub struct SessionDetail {
     pub command_poll_usage: Option<SessionCommandPollUsage>,
 }
 
-/// Outcome of Bamboo's automatic compact-memory recall at the prompt boundary.
-///
-/// This describes host-side selection only. It does not claim that a provider
-/// processed the request or that the model adopted any recalled fact.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptMemoryRecallOutcome {
-    /// Automatic relevant-memory recall was disabled for this round.
-    Disabled,
-    /// Recall was enabled, but there was no user query to search with.
-    NoQuery,
-    /// Recall completed successfully and found no candidate.
-    NoMatch,
-    /// The canonical memory lookup failed.
-    LookupError,
-    /// Deterministic lexical selection was used.
-    Lexical,
-    /// Model reranking selected the final compact records.
-    Reranked,
-    /// Model reranking failed and lexical selection was used instead.
-    RerankFallback,
-}
-
-impl PromptMemoryRecallOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::NoQuery => "no_query",
-            Self::NoMatch => "no_match",
-            Self::LookupError => "lookup_error",
-            Self::Lexical => "lexical",
-            Self::Reranked => "reranked",
-            Self::RerankFallback => "rerank_fallback",
-        }
+bamboo_domain::wire_enum! {
+    /// Outcome of Bamboo's automatic compact-memory recall at the prompt boundary.
+    ///
+    /// This describes host-side selection only. It does not claim that a provider
+    /// processed the request or that the model adopted any recalled fact.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum PromptMemoryRecallOutcome {
+        /// Automatic relevant-memory recall was disabled for this round.
+        Disabled => "disabled",
+        /// Recall was enabled, but there was no user query to search with.
+        NoQuery => "no_query",
+        /// Recall completed successfully and found no candidate.
+        NoMatch => "no_match",
+        /// The canonical memory lookup failed.
+        LookupError => "lookup_error",
+        /// Deterministic lexical selection was used.
+        Lexical => "lexical",
+        /// Model reranking selected the final compact records.
+        Reranked => "reranked",
+        /// Model reranking failed and lexical selection was used instead.
+        RerankFallback => "rerank_fallback",
     }
-
-    pub fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "disabled" => Some(Self::Disabled),
-            "no_query" => Some(Self::NoQuery),
-            "no_match" => Some(Self::NoMatch),
-            "lookup_error" => Some(Self::LookupError),
-            "lexical" => Some(Self::Lexical),
-            "reranked" => Some(Self::Reranked),
-            "rerank_fallback" => Some(Self::RerankFallback),
-            _ => None,
-        }
-    }
+    pub fn from_db;
 }
 
 /// One Project-scoped compact memory included in an observed provider request.
@@ -343,9 +319,28 @@ pub struct DailyMetrics {
     pub prompt_cached_tool_outputs: u64,
 }
 
+impl DailyMetrics {
+    /// Start a day with no session, round or tool activity.
+    pub fn empty(date: NaiveDate) -> Self {
+        Self {
+            date,
+            total_sessions: 0,
+            total_rounds: 0,
+            total_token_usage: TokenUsage::default(),
+            total_tool_calls: 0,
+            prompt_cached_tool_outputs: 0,
+            model_breakdown: Default::default(),
+            tool_breakdown: Default::default(),
+        }
+    }
+}
+
 /// Overall metrics summary
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MetricsSummary {
+    /// None when the reporting backend predates decision coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_decisions: Option<ToolDecisionSummary>,
     /// Total number of sessions
     pub total_sessions: u64,
     /// Total token usage
@@ -454,35 +449,18 @@ pub struct SessionMetricsFilter {
     pub limit: Option<u32>,
 }
 
-/// Status of a forwarded request
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardStatus {
-    /// Request has been recorded but not yet completed
-    Pending,
-    /// Request succeeded
-    Success,
-    /// Request failed
-    Error,
-}
-
-impl ForwardStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Success => "success",
-            Self::Error => "error",
-        }
+bamboo_domain::wire_enum! {
+    /// Status of a forwarded request
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum ForwardStatus {
+        /// Request has been recorded but not yet completed
+        Pending => "pending",
+        /// Request succeeded
+        Success => "success",
+        /// Request failed
+        Error => "error",
     }
-
-    pub fn from_db(value: &str) -> Option<Self> {
-        match value {
-            "pending" => Some(Self::Pending),
-            "success" => Some(Self::Success),
-            "error" => Some(Self::Error),
-            _ => None,
-        }
-    }
+    pub fn from_db;
 }
 
 /// Provider token details that are not safely interchangeable with the base

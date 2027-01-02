@@ -13,6 +13,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod goal_tasks;
+pub use goal_tasks::{GoalTaskSnapshot, GoalTaskSource};
+
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
 /// A managed Ticket owns admission even after the Worker has stopped.
@@ -38,9 +41,7 @@ impl TaskRequestGuard {
             _ => None,
         };
         let runtime = session.agent_runtime_state.as_ref().or(legacy.as_ref());
-        if session.kind != super::SessionKind::Root
-            || session.parent_session_id.is_some()
-            || !session.authority_identity.is_ordinary()
+        if !session.has_ordinary_root_authority() || session.parent_session_id.is_some()
             || session.metadata.contains_key(TICKET_DISPATCH_KEY)
             // Exact activation rejects a legacy queued input, even when
             // its runner has terminated. Avoid admitting a second input.
@@ -211,6 +212,19 @@ impl SessionMessageId {
         Self(format!("stable-{}", hex::encode(digest.finalize())))
     }
 
+    /// One receipt per subscribed input. The final message is attached by
+    /// the presentation layer after the outcome identity is established.
+    pub fn supervised_root_outcome(
+        supervisor: &crate::SupervisorReference,
+        supervisor_created_at: DateTime<Utc>,
+        outcome: &serde_json::Value,
+    ) -> Self {
+        Self::stable(
+            "supervised-root-outcome:v1",
+            &serde_json::json!({"supervisor":supervisor,"supervisor_created_at":supervisor_created_at,"outcome":outcome}),
+        )
+    }
+
     /// Stable id for the bounded compatibility migration from the legacy
     /// `pending_injected_messages` array.
     pub fn legacy(session_id: &str, index: usize, value: &serde_json::Value) -> Self {
@@ -271,6 +285,18 @@ pub enum SessionMessageSource {
     User,
     Session { session_id: String },
     Runtime { subsystem: String },
+}
+
+impl SessionMessageSource {
+    /// Match only the authenticated Session variant, without copying its ID.
+    pub fn is_session(&self, id: &str) -> bool {
+        matches!(self,Self::Session{session_id} if session_id==id)
+    }
+
+    /// A Runtime namespace never matches a same-named Session.
+    pub fn is_runtime(&self, name: &str) -> bool {
+        matches!(self,Self::Runtime{subsystem} if subsystem==name)
+    }
 }
 
 /// Registered semantic kind. Adding a kind requires an explicit translation
@@ -413,19 +439,8 @@ fn validate_compact_json_size(
     value: &impl Serialize,
     limit: usize,
 ) -> Result<(), SessionMessageValidationError> {
-    struct Remaining(usize);
-    impl std::io::Write for Remaining {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "Skill request byte limit")
-            })?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Remaining(limit), value)
+    crate::json_size::measure_up_to(value, limit)
+        .map(|_| ())
         .map_err(|_| SessionMessageValidationError::KindSourceBodyMismatch)
 }
 
@@ -442,6 +457,9 @@ pub struct SessionMessageContent {
     /// checkpoint applies it. This field never selects tool authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_orchestration_prompt: Option<bool>,
+    /// Host-only, non-prompt metadata of a supervised Root first input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_tasks: Option<Box<GoalTaskSnapshot>>,
 }
 
 impl SessionMessageContent {
@@ -451,6 +469,7 @@ impl SessionMessageContent {
             parts: Vec::new(),
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
         }
     }
 
@@ -566,6 +585,24 @@ pub enum SessionMessageBody {
     RuntimeInstruction(SessionRuntimeInstruction),
 }
 
+impl SessionMessageBody {
+    fn canonical_content(&self) -> Option<&SessionMessageContent> {
+        match self {
+            Self::Content(content) => Some(content),
+            Self::RuntimeInstruction(instruction) => instruction.content.as_ref(),
+            Self::ChildOutcome(_) => None,
+        }
+    }
+
+    fn presentation(&self) -> Option<&SessionProviderMessage> {
+        match self {
+            Self::Content(_) => None,
+            Self::RuntimeInstruction(instruction) => instruction.provider_message.as_ref(),
+            Self::ChildOutcome(outcome) => outcome.provider_message.as_ref(),
+        }
+    }
+}
+
 /// Stable, dependency-light envelope persisted in each logical session inbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessageEnvelope {
@@ -648,17 +685,18 @@ impl SessionMessageEnvelope {
         mut self,
         system_prompt: String,
     ) -> Result<Self, SessionMessageValidationError> {
-        let SessionMessageBody::Content(content) = &self.body else {
-            return Err(SessionMessageValidationError::KindSourceBodyMismatch);
-        };
+        let invalid = SessionMessageValidationError::KindSourceBodyMismatch;
         if self.source != SessionMessageSource::User || self.kind != SessionMessageKind::UserInput {
-            return Err(SessionMessageValidationError::KindSourceBodyMismatch);
+            return Err(invalid);
         }
-        if content.has_chat_options() {
-            // New request data/placement must be bounded before either clone.
+        // Bound the request before cloning it into the presentation.
+        if matches!(&self.body, SessionMessageBody::Content(content) if content.has_chat_options() || content.goal_tasks.is_some())
+        {
             self.validate()?;
         }
-        let content = content.clone();
+        let SessionMessageBody::Content(content) = self.body else {
+            return Err(invalid);
+        };
         self.source = SessionMessageSource::Runtime {
             subsystem: "chat".into(),
         };
@@ -684,12 +722,7 @@ impl SessionMessageEnvelope {
         if instruction.instruction != "root_chat_turn_v1" {
             return Ok(None);
         }
-        if self.kind != SessionMessageKind::RuntimeInstruction
-            || self.source
-                != (SessionMessageSource::Runtime {
-                    subsystem: "chat".into(),
-                })
-        {
+        if self.kind != SessionMessageKind::RuntimeInstruction || !self.source.is_runtime("chat") {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
         instruction
@@ -707,11 +740,16 @@ impl SessionMessageEnvelope {
     pub fn is_guidance(&self) -> bool {
         self.source == SessionMessageSource::User
             && self.kind == SessionMessageKind::UserInput
-            && self.correlation_id.as_deref().is_some_and(|value| {
-                value == "session-guidance"
-                    || value == "session-guidance-after-run"
-                    || value.starts_with("session-guidance-after-run:")
-            })
+            && self.has_guidance_marker()
+    }
+
+    // A prompt-wrapped root changes source and kind, but keeps the marker.
+    fn has_guidance_marker(&self) -> bool {
+        self.correlation_id.as_deref().is_some_and(|value| {
+            value == "session-guidance"
+                || value == "session-guidance-after-run"
+                || value.starts_with("session-guidance-after-run:")
+        })
     }
 
     /// Only guidance explicitly intended for the next model call. Deferred
@@ -731,10 +769,7 @@ impl SessionMessageEnvelope {
         if self.source == SessionMessageSource::User && self.kind == SessionMessageKind::UserInput {
             return true;
         }
-        self.source
-            == (SessionMessageSource::Runtime {
-                subsystem: "chat".into(),
-            })
+        self.source.is_runtime("chat")
             && self.kind == SessionMessageKind::RuntimeInstruction
             && matches!(
                 &self.body,
@@ -745,8 +780,7 @@ impl SessionMessageEnvelope {
 
     pub fn is_paced_loop_iteration(&self) -> bool {
         self.kind == SessionMessageKind::RuntimeInstruction
-            && matches!(&self.source, SessionMessageSource::Runtime { subsystem }
-                if subsystem == PACED_LOOP_SUBSYSTEM)
+            && self.source.is_runtime(PACED_LOOP_SUBSYSTEM)
             && matches!(&self.body, SessionMessageBody::RuntimeInstruction(instruction)
                 if instruction.instruction == PACED_LOOP_INSTRUCTION)
     }
@@ -775,8 +809,7 @@ impl SessionMessageEnvelope {
     /// owned receipt and its target lifetime are verified separately.
     pub fn background_exec_completion_handle(&self) -> Option<&str> {
         if self.kind != SessionMessageKind::RuntimeInstruction
-            || !matches!(&self.source, SessionMessageSource::Runtime { subsystem }
-                if subsystem == "background_exec")
+            || !self.source.is_runtime("background_exec")
         {
             return None;
         }
@@ -818,8 +851,7 @@ impl SessionMessageEnvelope {
     /// eligible for the active Run's next safe reasoning boundary.
     pub fn child_outcome_waits_for_run(&self, run_id: &str) -> bool {
         self.kind == SessionMessageKind::ChildOutcome
-            && matches!(&self.source, SessionMessageSource::Runtime { subsystem }
-                if subsystem == "child_completion_coordinator")
+            && self.source.is_runtime("child_completion_coordinator")
             && self
                 .correlation_id
                 .as_deref()
@@ -849,12 +881,10 @@ impl SessionMessageEnvelope {
     /// Consult canonical human content only, never presentation or instruction
     /// data. A System prompt may have wrapped the original User turn.
     pub fn root_chat_delegation(&self) -> Result<Option<bool>, SessionMessageValidationError> {
-        let content = match &self.body {
-            SessionMessageBody::Content(content) => Some(content),
-            SessionMessageBody::RuntimeInstruction(instruction) => instruction.content.as_ref(),
-            SessionMessageBody::ChildOutcome(_) => None,
-        };
-        let selected = content.and_then(|content| content.root_orchestration_prompt);
+        let selected = self
+            .body
+            .canonical_content()
+            .and_then(|content| content.root_orchestration_prompt);
         if selected.is_some() {
             self.validate()?;
         }
@@ -862,73 +892,68 @@ impl SessionMessageEnvelope {
     }
 
     fn validate_chat_options(&self) -> Result<(), SessionMessageValidationError> {
-        let invalid = SessionMessageValidationError::KindSourceBodyMismatch;
-        // Root changes source/kind, so do not use the scheduling predicate here.
-        let guidance_marker = self.correlation_id.as_deref().is_some_and(|value| {
-            value == "session-guidance"
-                || value == "session-guidance-after-run"
-                || value.starts_with("session-guidance-after-run:")
-        });
-        match &self.body {
-            SessionMessageBody::Content(content) => {
-                if content.has_chat_options()
-                    && (self.source != SessionMessageSource::User
-                        || self.kind != SessionMessageKind::UserInput
-                        || guidance_marker)
-                {
-                    return Err(invalid);
-                }
-                if let Some(request) = &content.skill_request {
-                    request.validate()?;
-                }
+        use SessionMessageValidationError::KindSourceBodyMismatch;
+        let canonical = self.body.canonical_content();
+        let presentation = self.body.presentation().map(|message| &message.content);
+        // Only a direct, unthreaded peer input may carry a reserved Task graph.
+        if let Some(snapshot) = canonical
+            .into_iter()
+            .chain(presentation)
+            .find_map(|c| c.goal_tasks.as_deref())
+        {
+            let SessionMessageBody::Content(content) = &self.body else {
+                return Err(KindSourceBodyMismatch);
+            };
+            if self.kind != SessionMessageKind::PeerMessage
+                || self.thread_id.is_some()
+                || self.in_reply_to.is_some()
+                || self.attempt.is_some()
+                || !content.parts.is_empty()
+                || snapshot.validate().is_err()
+            {
+                return Err(KindSourceBodyMismatch);
             }
-            SessionMessageBody::ChildOutcome(outcome) => {
-                if outcome
-                    .provider_message
-                    .as_ref()
-                    .is_some_and(|message| message.content.has_chat_options())
-                {
-                    return Err(invalid);
-                }
+        }
+        if !canonical.is_some_and(SessionMessageContent::has_chat_options)
+            && !presentation.is_some_and(SessionMessageContent::has_chat_options)
+        {
+            return Ok(());
+        }
+        if self.has_guidance_marker() {
+            return Err(KindSourceBodyMismatch);
+        }
+        let canonical = canonical.ok_or(KindSourceBodyMismatch)?;
+        if self.kind == SessionMessageKind::UserInput
+            && self.source == SessionMessageSource::User
+            && matches!(self.body, SessionMessageBody::Content(_))
+        {
+            if let Some(request) = &canonical.skill_request {
+                request.validate()?;
             }
-            SessionMessageBody::RuntimeInstruction(instruction) => {
-                let canonical = instruction.content.as_ref();
-                let presentation = instruction
-                    .provider_message
-                    .as_ref()
-                    .map(|message| &message.content);
-                if !canonical.is_some_and(SessionMessageContent::has_chat_options)
-                    && !presentation.is_some_and(SessionMessageContent::has_chat_options)
-                {
-                    return Ok(());
-                }
-                if instruction.instruction != "root_chat_turn_v1"
-                    || self.kind != SessionMessageKind::RuntimeInstruction
-                    || self.source
-                        != (SessionMessageSource::Runtime {
-                            subsystem: "chat".into(),
-                        })
-                    || guidance_marker
-                {
-                    return Err(invalid);
-                }
-                let (Some(canonical), Some(presentation)) = (canonical, presentation) else {
-                    return Err(invalid);
-                };
-                // Bound both trees before PartialEq can traverse their args.
-                for request in [&canonical.skill_request, &presentation.skill_request]
-                    .into_iter()
-                    .flatten()
-                {
-                    request.validate()?;
-                }
-                if canonical.skill_request != presentation.skill_request
-                    || canonical.root_orchestration_prompt != presentation.root_orchestration_prompt
-                    || (canonical.root_orchestration_prompt.is_some() && canonical != presentation)
-                {
-                    return Err(invalid);
-                }
-            }
+            return Ok(());
+        }
+        let SessionMessageBody::RuntimeInstruction(instruction) = &self.body else {
+            return Err(KindSourceBodyMismatch);
+        };
+        if instruction.instruction != "root_chat_turn_v1"
+            || self.kind != SessionMessageKind::RuntimeInstruction
+            || !self.source.is_runtime("chat")
+        {
+            return Err(KindSourceBodyMismatch);
+        }
+        let presentation = presentation.ok_or(KindSourceBodyMismatch)?;
+        // Bound both trees before PartialEq can traverse their args.
+        for request in [&canonical.skill_request, &presentation.skill_request]
+            .into_iter()
+            .flatten()
+        {
+            request.validate()?;
+        }
+        if canonical.skill_request != presentation.skill_request
+            || canonical.root_orchestration_prompt != presentation.root_orchestration_prompt
+            || (canonical.root_orchestration_prompt.is_some() && canonical != presentation)
+        {
+            return Err(KindSourceBodyMismatch);
         }
         Ok(())
     }
@@ -966,10 +991,10 @@ impl SessionMessageEnvelope {
             _ => return Err(SessionMessageValidationError::KindSourceBodyMismatch),
         }
         match &self.source {
-            SessionMessageSource::Session { session_id } if session_id.trim().is_empty() => {
-                return Err(SessionMessageValidationError::EmptySource)
-            }
-            SessionMessageSource::Runtime { subsystem } if subsystem.trim().is_empty() => {
+            SessionMessageSource::Session { session_id: name }
+            | SessionMessageSource::Runtime { subsystem: name }
+                if name.trim().is_empty() =>
+            {
                 return Err(SessionMessageValidationError::EmptySource)
             }
             _ => {}
@@ -986,38 +1011,27 @@ impl SessionMessageEnvelope {
             SessionMessageBody::ChildOutcome(outcome) if outcome.status.trim().is_empty() => {
                 return Err(SessionMessageValidationError::EmptyChildStatus)
             }
-            SessionMessageBody::ChildOutcome(SessionChildOutcome {
-                provider_message: Some(message),
-                ..
-            })
-            | SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                provider_message: Some(message),
-                ..
-            }) if !message.content.is_semantic() => {
-                return Err(SessionMessageValidationError::EmptyProviderContent)
-            }
-            SessionMessageBody::ChildOutcome(SessionChildOutcome {
-                provider_message: Some(message),
-                ..
-            })
-            | SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                provider_message: Some(message),
-                ..
-            }) if message.metadata.contains_key("session_message") => {
-                return Err(SessionMessageValidationError::ReservedProviderMetadata)
-            }
-            SessionMessageBody::RuntimeInstruction(instruction)
-                if instruction.instruction.trim().is_empty() =>
-            {
-                return Err(SessionMessageValidationError::EmptyRuntimeInstruction)
-            }
-            SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                content: Some(content),
-                ..
-            }) if !content.is_semantic() => {
-                return Err(SessionMessageValidationError::EmptyRuntimeContent)
-            }
             _ => {}
+        }
+        if let Some(message) = self.body.presentation() {
+            if !message.content.is_semantic() {
+                return Err(SessionMessageValidationError::EmptyProviderContent);
+            }
+            if message.metadata.contains_key("session_message") {
+                return Err(SessionMessageValidationError::ReservedProviderMetadata);
+            }
+        }
+        if let SessionMessageBody::RuntimeInstruction(instruction) = &self.body {
+            if instruction.instruction.trim().is_empty() {
+                return Err(SessionMessageValidationError::EmptyRuntimeInstruction);
+            }
+            if instruction
+                .content
+                .as_ref()
+                .is_some_and(|content| !content.is_semantic())
+            {
+                return Err(SessionMessageValidationError::EmptyRuntimeContent);
+            }
         }
         if self.mcp_task_instruction().is_some() && self.mcp_task_completion().is_none() {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
@@ -1053,8 +1067,7 @@ impl SessionMessageEnvelope {
             }),
         };
         let correlation_id = if self.kind == SessionMessageKind::ChildOutcome
-            && matches!(&self.source, SessionMessageSource::Runtime { subsystem }
-                if subsystem == "child_completion_coordinator")
+            && self.source.is_runtime("child_completion_coordinator")
             && self.correlation_id.as_deref().is_some_and(|value| {
                 value.starts_with("child_completion_after_run:")
                     || value.starts_with("child_completion:")
@@ -1140,71 +1153,41 @@ impl SessionMessageEnvelope {
         if crate::is_scoped_loop_control(self) {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
-        let (text, parts, provider_metadata, never_compress) = match &self.body {
-            SessionMessageBody::Content(content) => {
-                let (text, parts) = self
-                    .threaded_peer_presentation(content)
-                    .unwrap_or_else(|| (content.text.clone(), content.parts.clone()));
-                (text, parts, serde_json::Map::new(), false)
+        let presentation = self.body.presentation();
+        let content = presentation
+            .map(|message| &message.content)
+            .or_else(|| self.body.canonical_content());
+        let (text, parts) = match (&self.body, content) {
+            (SessionMessageBody::Content(content), _) => self
+                .threaded_peer_presentation(content)
+                .unwrap_or_else(|| (content.text.clone(), content.parts.clone())),
+            (_, Some(content)) => (content.text.clone(), content.parts.clone()),
+            (SessionMessageBody::RuntimeInstruction(instruction), None) => {
+                (instruction.instruction.clone(), Vec::new())
             }
-            SessionMessageBody::ChildOutcome(outcome) => {
-                if let Some(provider_message) = &outcome.provider_message {
-                    (
-                        provider_message.content.text.clone(),
-                        provider_message.content.parts.clone(),
-                        provider_message.metadata.clone(),
-                        provider_message.never_compress,
-                    )
-                } else {
-                    let mut text = format!(
-                        "Child session `{}` finished with status `{}`.",
-                        outcome.child_session_id, outcome.status
-                    );
-                    if let Some(result) = outcome.result.as_deref().filter(|v| !v.trim().is_empty())
-                    {
-                        text.push_str("\n\nResult:\n");
-                        text.push_str(result);
-                    }
-                    if let Some(error) = outcome.error.as_deref().filter(|v| !v.trim().is_empty()) {
-                        text.push_str("\n\nError:\n");
-                        text.push_str(error);
-                    }
-                    (text, Vec::new(), serde_json::Map::new(), false)
+            (SessionMessageBody::ChildOutcome(outcome), None) => {
+                let mut text = format!(
+                    "Child session `{}` finished with status `{}`.",
+                    outcome.child_session_id, outcome.status
+                );
+                if let Some(result) = outcome.result.as_deref().filter(|v| !v.trim().is_empty()) {
+                    text.push_str("\n\nResult:\n");
+                    text.push_str(result);
                 }
-            }
-            SessionMessageBody::RuntimeInstruction(instruction) => {
-                if let Some(provider_message) = &instruction.provider_message {
-                    (
-                        provider_message.content.text.clone(),
-                        provider_message.content.parts.clone(),
-                        provider_message.metadata.clone(),
-                        provider_message.never_compress,
-                    )
-                } else {
-                    let text = instruction
-                        .content
-                        .as_ref()
-                        .map(|content| content.text.clone())
-                        .unwrap_or_else(|| instruction.instruction.clone());
-                    let parts = instruction
-                        .content
-                        .as_ref()
-                        .map(|content| content.parts.clone())
-                        .unwrap_or_default();
-                    (text, parts, serde_json::Map::new(), false)
+                if let Some(error) = outcome.error.as_deref().filter(|v| !v.trim().is_empty()) {
+                    text.push_str("\n\nError:\n");
+                    text.push_str(error);
                 }
+                (text, Vec::new())
             }
         };
 
-        let mut message = if parts.is_empty() {
-            Message::user(text)
-        } else {
-            Message::user_with_parts(text, parts)
-        };
-        message.id = self.id.to_string();
-        message.created_at = self.created_at;
-        message.never_compress = never_compress;
-        let mut metadata = provider_metadata;
+        let mut message = Message::plain(self.id.to_string(), Role::User, text, self.created_at);
+        message.content_parts = (!parts.is_empty()).then_some(parts);
+        message.never_compress = presentation.is_some_and(|message| message.never_compress);
+        let mut metadata = presentation
+            .map(|message| message.metadata.clone())
+            .unwrap_or_default();
         if self.is_paced_loop_iteration() {
             metadata.insert("runtime_kind".into(), "paced_loop_iteration".into());
             metadata.insert("hidden_from_ui".into(), true.into());
@@ -1228,6 +1211,28 @@ impl SessionMessageEnvelope {
         message.metadata = Some(serde_json::Value::Object(metadata));
         Ok(message)
     }
+
+    /// Parent transcripts need the exact provider rendering, even when a
+    /// historical peer presentation would suffice for delivery deduplication.
+    pub fn matches_exact_provider_message(&self, message: &Message) -> bool {
+        validate_session_message_match(message, self).is_ok_and(|expected| {
+            serde_json::to_value(message).ok() == serde_json::to_value(expected).ok()
+        })
+    }
+
+    /// Reject ambiguous IDs before accepting an embedded envelope as proof.
+    pub fn from_unique_provider_message(session: &Session, id: &SessionMessageId) -> Option<Self> {
+        let mut found = session.messages.iter().filter(|m| m.id == id.as_str());
+        let message = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        let marker = message.metadata_value("session_message")?;
+        let envelope: Self = serde_json::from_value(marker.clone()).ok()?;
+        envelope
+            .matches_exact_provider_message(message)
+            .then_some(envelope)
+    }
 }
 
 /// Unbounded durable dedupe proof carried by the transcript itself.
@@ -1237,13 +1242,17 @@ impl SessionMessageEnvelope {
 /// marker carrying the full idempotency-defining envelope semantics, not
 /// against cursor membership alone.
 pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageEnvelope) -> bool {
-    validate_session_message_match(message, envelope).is_ok()
+    // Transcript scans can reject unrelated rows without rendering the input
+    // and its proof for each one. Keep diagnostic ordering in the validator.
+    message.id == envelope.id.as_str()
+        && message.role == Role::User
+        && validate_session_message_match(message, envelope).is_ok()
 }
 
 pub(super) fn validate_session_message_match(
     message: &Message,
     envelope: &SessionMessageEnvelope,
-) -> Result<(), &'static str> {
+) -> Result<Message, &'static str> {
     let expected = envelope
         .to_provider_message()
         .map_err(|_| "input envelope cannot be rendered as a message")?;
@@ -1284,26 +1293,20 @@ pub(super) fn validate_session_message_match(
     if message.never_compress != expected.never_compress {
         return Err("message.never_compress differs from the input envelope");
     }
-    let provider_metadata_matches = || {
-        let mut actual = message.metadata.as_ref()?.as_object()?.clone();
-        let mut wanted = expected.metadata.as_ref()?.as_object()?.clone();
-        actual.remove("session_message");
-        wanted.remove("session_message");
-        Some(actual == wanted)
+    // The rendering always contains the canonical marker. Compare the whole
+    // object in place on success, but retain the two diagnostic classes.
+    if message.metadata == expected.metadata {
+        return Ok(expected);
+    }
+    let without_marker = |m: &Message| {
+        let mut fields = m.metadata.as_ref()?.as_object()?.clone();
+        fields.remove("session_message");
+        Some(fields)
     };
-    let canonical_marker_matches = || {
-        Some(
-            message.metadata.as_ref()?.get("session_message")?
-                == expected.metadata.as_ref()?.get("session_message")?,
-        )
-    };
-    if provider_metadata_matches() != Some(true) {
+    if without_marker(message) != without_marker(&expected) {
         return Err("message.metadata differs from the input envelope");
     }
-    if canonical_marker_matches() != Some(true) {
-        return Err("message.metadata.session_message differs from the input envelope");
-    }
-    Ok(())
+    Err("message.metadata.session_message differs from the input envelope")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -3090,6 +3093,17 @@ pub enum SessionActivationDisposition {
     ActivationCoalesced,
 }
 
+impl SessionActivationDisposition {
+    /// Stable admission label used in tool and worker receipts.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveNotified => "active_notified",
+            Self::ActivationReserved => "activation_reserved",
+            Self::ActivationCoalesced => "activation_coalesced",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionActivationError {
     #[error("session activation target not found: {0}")]
@@ -3196,6 +3210,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_match_requires_the_full_proof_and_preserves_diagnostic_order() {
+        let mut input = SessionMessageEnvelope::user_input("root", "same content");
+        let original = input.to_provider_message().unwrap();
+        assert!(is_matching_session_message(&original, &input));
+
+        let mut unrelated = original.clone();
+        unrelated.id.push_str("-other");
+        assert!(!is_matching_session_message(&unrelated, &input));
+        let mut wrong_role = original.clone();
+        wrong_role.role = Role::Assistant;
+        assert!(!is_matching_session_message(&wrong_role, &input));
+        let mut missing_proof = original;
+        missing_proof.metadata = None;
+        assert!(!is_matching_session_message(&missing_proof, &input));
+
+        input.target_session_id.clear();
+        assert!(!is_matching_session_message(&unrelated, &input));
+        assert_eq!(
+            validate_session_message_match(&unrelated, &input),
+            Err("input envelope cannot be rendered as a message")
+        );
+    }
+
+    #[test]
     fn task_retry_distinguishes_prompt_refresh_from_other_inputs() {
         let mut s = Session::new("retry-root", "model");
         s.set_task_list(crate::TaskList {
@@ -3255,6 +3293,45 @@ mod tests {
                 serde_json::json!({"value":value})
             }
         })
+    }
+
+    #[test]
+    fn sender_checks_match_both_the_exact_name_and_source_kind() {
+        let runtime = SessionMessageSource::Runtime {
+            subsystem: "chat".into(),
+        };
+        let session = SessionMessageSource::Session {
+            session_id: "chat".into(),
+        };
+        assert!(runtime.is_runtime("chat"));
+        assert!(session.is_session("chat"));
+        assert!(!runtime.is_session("chat"));
+        assert!(!session.is_runtime("chat"));
+        for other in ["Chat", " chat", "chat "] {
+            assert!(!runtime.is_runtime(other));
+            assert!(!session.is_session(other));
+        }
+        assert!(!SessionMessageSource::User.is_session("chat"));
+        assert!(!SessionMessageSource::User.is_runtime("chat"));
+    }
+
+    #[test]
+    fn exact_provider_proof_rejects_duplicate_ids_and_modified_rendering() {
+        let envelope = skill_request_envelope();
+        let message = envelope.to_provider_message().unwrap();
+        let mut session = Session::new("skill-target", "model");
+        let read = |session: &Session| {
+            SessionMessageEnvelope::from_unique_provider_message(session, &envelope.id)
+        };
+        assert!(read(&session).is_none());
+        session.messages.push(message.clone());
+        assert_eq!(read(&session).as_ref(), Some(&envelope));
+        session.messages[0].compressed = true;
+        assert!(is_matching_session_message(&session.messages[0], &envelope));
+        assert!(read(&session).is_none());
+        session.messages[0] = message.clone();
+        session.messages.push(message);
+        assert!(read(&session).is_none());
     }
 
     #[test]
@@ -3559,6 +3636,16 @@ mod tests {
 
     #[test]
     fn skill_request_placement_rejects_peer_child_runtime_and_wrapped_guidance() {
+        let mut mismatched = skill_request_envelope()
+            .with_root_chat_prompt("System".into())
+            .unwrap();
+        mismatched.source = SessionMessageSource::User;
+        mismatched.kind = SessionMessageKind::UserInput;
+        assert_eq!(
+            mismatched.validate_chat_options(),
+            Err(SessionMessageValidationError::KindSourceBodyMismatch)
+        );
+
         let template = skill_request_envelope();
         let mut peer = template.clone();
         peer.source = SessionMessageSource::Session {
@@ -3976,6 +4063,7 @@ mod tests {
             body: SessionMessageBody::Content(SessionMessageContent {
                 skill_request: None,
                 root_orchestration_prompt: None,
+                goal_tasks: None,
                 text: "inspect this".to_string(),
                 parts: vec![
                     MessagePart::Text {
@@ -4051,6 +4139,7 @@ mod tests {
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
             text: String::new(),
             parts: vec![MessagePart::Text {
                 text: String::new(),
@@ -4064,6 +4153,7 @@ mod tests {
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
             text: String::new(),
             parts: vec![MessagePart::ImageUrl {
                 image_url: ImageUrlRef {
@@ -4202,6 +4292,7 @@ mod tests {
                     content: SessionMessageContent {
                         skill_request: None,
                         root_orchestration_prompt: None,
+                        goal_tasks: None,
                         text: "exact guardian resume".to_string(),
                         parts: vec![MessagePart::ImageUrl {
                             image_url: ImageUrlRef {

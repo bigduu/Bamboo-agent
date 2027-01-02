@@ -5,9 +5,10 @@ use bamboo_agent_core::tools::{
 };
 use bamboo_agent_core::{
     parse_tool_args_best_effort, ToolCall, ToolError, ToolExecutionContext, ToolExecutor,
-    ToolOutcome, ToolResult, ToolResultImage, ToolSchema,
+    ToolMutability, ToolOutcome, ToolResult, ToolResultImage, ToolSchema,
 };
 use bamboo_domain::{resolve_tool_reference_name, SessionMessageId};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -51,16 +52,14 @@ impl McpToolExecutor {
         endpoint: &str,
         recheck: impl std::future::Future<Output = bool> + Send,
     ) -> Result<crate::McpCallResult, ToolError> {
-        if call.function.name != reviewed.canonical_name()
-            || !reviewed.supports_projected_read(endpoint)
-            || call.function.arguments.len() > 64
-            || !matches!(serde_json::from_str::<serde_json::Value>(&call.function.arguments),
-                Ok(serde_json::Value::Object(map)) if map.is_empty())
-        {
-            return Err(ToolError::invalid_arguments(
-                "Expected a reviewed MCP read with empty arguments",
-            ));
-        }
+        ToolError::invalid_if(
+            call.function.name != reviewed.canonical_name()
+                || !reviewed.supports_projected_read(endpoint)
+                || call.function.arguments.len() > 64
+                || !matches!(serde_json::from_str::<serde_json::Value>(&call.function.arguments),
+                Ok(serde_json::Value::Object(map)) if map.is_empty()),
+            "Expected a reviewed MCP read with empty arguments",
+        )?;
         let (resolved, args) = self.prepare_call(call)?;
         if !reviewed.same_published_tool(&resolved) || args != serde_json::json!({}) {
             return Err(ToolError::execution("MCP read binding expired"));
@@ -172,7 +171,7 @@ impl McpToolExecutor {
     fn prepare_call(
         &self,
         call: &ToolCall,
-    ) -> std::result::Result<(ResolvedMcpCall, serde_json::Value), ToolError> {
+    ) -> std::result::Result<(ResolvedMcpCall, Value), ToolError> {
         let tool_name = &call.function.name;
         if !self.authority_matches {
             return Err(ToolError::NotFound(
@@ -218,7 +217,7 @@ impl McpToolExecutor {
     async fn execute_prepared(
         manager: Arc<McpServerManager>,
         resolved: ResolvedMcpCall,
-        args: serde_json::Value,
+        args: Value,
         original_call_id: String,
         task_started: Option<oneshot::Sender<()>>,
     ) -> std::result::Result<ToolResult, ToolError> {
@@ -368,8 +367,8 @@ impl ToolExecutor for McpToolExecutor {
     async fn local_mcp_prompts(
         &self,
         name: &str,
-        requested: Option<(&str, &serde_json::Map<String, serde_json::Value>)>,
-    ) -> Result<serde_json::Value, ToolError> {
+        requested: Option<(&str, &serde_json::Map<String, Value>)>,
+    ) -> Result<Value, ToolError> {
         self.manager
             .skill_prompts(name, requested)
             .await
@@ -433,18 +432,10 @@ pub struct CompositeToolExecutor {
     mcp: Arc<dyn ToolExecutor>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CompositeRoute {
-    Builtin { execution_name: String },
-    Secondary { execution_name: String },
-    LegacyFallback,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum CompositeOwner {
     Builtin,
     Secondary,
-    None,
 }
 
 impl CompositeToolExecutor {
@@ -452,42 +443,61 @@ impl CompositeToolExecutor {
         Self { builtin, mcp }
     }
 
-    /// Resolve once against both children. Builtin wins duplicate exact names;
-    /// the secondary wins an exact shadow before builtin alias fallback.
-    fn route(&self, reference: &str) -> CompositeRoute {
-        let mut owners = HashMap::<String, CompositeOwner>::new();
-        let mut selected_owner = CompositeOwner::None;
-        let resolved = resolve_tool_reference_name(reference, |candidate| {
-            let owner = *owners.entry(candidate.to_string()).or_insert_with(|| {
-                if self.builtin.owns_exact_tool(candidate) {
-                    CompositeOwner::Builtin
-                } else if self.mcp.owns_exact_tool(candidate) {
-                    CompositeOwner::Secondary
-                } else {
-                    CompositeOwner::None
-                }
-            });
-            if owner != CompositeOwner::None {
-                selected_owner = owner;
-                true
-            } else {
-                false
-            }
-        });
-        let Some(execution_name) = resolved else {
-            return CompositeRoute::LegacyFallback;
-        };
-        match selected_owner {
-            CompositeOwner::Builtin => CompositeRoute::Builtin { execution_name },
-            CompositeOwner::Secondary => CompositeRoute::Secondary { execution_name },
-            CompositeOwner::None => CompositeRoute::LegacyFallback,
+    fn owner(&self, name: &str) -> Option<CompositeOwner> {
+        if self.builtin.owns_exact_tool(name) {
+            Some(CompositeOwner::Builtin)
+        } else if self.mcp.owns_exact_tool(name) {
+            Some(CompositeOwner::Secondary)
+        } else {
+            None
         }
     }
 
-    fn call_with_execution_name(call: &ToolCall, execution_name: &str) -> ToolCall {
-        let mut resolved_call = call.clone();
-        resolved_call.function.name = execution_name.to_string();
-        resolved_call
+    fn require_owner(&self, name: &str) -> std::result::Result<CompositeOwner, ToolError> {
+        self.owner(name)
+            .ok_or_else(|| ToolError::NotFound(format!("Tool '{name}' not found")))
+    }
+
+    fn executor(&self, owner: CompositeOwner) -> &dyn ToolExecutor {
+        match owner {
+            CompositeOwner::Builtin => self.builtin.as_ref(),
+            CompositeOwner::Secondary => self.mcp.as_ref(),
+        }
+    }
+
+    /// Check each candidate once, including repeated misses. An exact secondary
+    /// name takes precedence over an alias for a different built-in.
+    fn route(&self, reference: &str) -> Option<(CompositeOwner, String)> {
+        let mut owners = HashMap::new();
+        let name = resolve_tool_reference_name(reference, |candidate| {
+            owners
+                .entry(candidate.to_owned())
+                .or_insert_with(|| self.owner(candidate))
+                .is_some()
+        })?;
+        owners.remove(&name).flatten().map(|owner| (owner, name))
+    }
+
+    async fn check_routed_permissions(
+        &self,
+        owner: CompositeOwner,
+        call: &ToolCall,
+        name: &str,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> std::result::Result<Option<ToolOutcome>, ToolError> {
+        match owner {
+            CompositeOwner::Builtin => {
+                self.builtin
+                    .check_permissions_for_exact(call, name, ctx)
+                    .await
+            }
+            CompositeOwner::Secondary => {
+                let args = ctx.arguments_for(call);
+                self.builtin
+                    .check_permissions_for_resolved(call, name, &args, ctx)
+                    .await
+            }
+        }
     }
 }
 
@@ -523,25 +533,15 @@ impl ToolExecutor for CompositeToolExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
-        match self.route(&call.function.name) {
-            CompositeRoute::Builtin { execution_name } => {
-                self.builtin
-                    .execute_exact_with_context_outcome(call, &execution_name, ctx)
-                    .await
-            }
-            CompositeRoute::Secondary { execution_name } => {
-                self.mcp
-                    .execute_exact_with_context_outcome(call, &execution_name, ctx)
-                    .await
-            }
-            CompositeRoute::LegacyFallback => {
-                match self.builtin.execute_with_context_outcome(call, ctx).await {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(ToolError::NotFound(_)) => {}
-                    Err(error) => return Err(error),
-                }
-                self.mcp.execute_with_context_outcome(call, ctx).await
-            }
+        if let Some((owner, name)) = self.route(&call.function.name) {
+            return self
+                .executor(owner)
+                .execute_exact_with_context_outcome(call, &name, ctx)
+                .await;
+        }
+        match self.builtin.execute_with_context_outcome(call, ctx).await {
+            Err(ToolError::NotFound(_)) => self.mcp.execute_with_context_outcome(call, ctx).await,
+            result => result,
         }
     }
 
@@ -551,20 +551,9 @@ impl ToolExecutor for CompositeToolExecutor {
         execution_name: &str,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
-        if self.builtin.owns_exact_tool(execution_name) {
-            self.builtin
-                .execute_exact_with_context_outcome(call, execution_name, ctx)
-                .await
-        } else if self.mcp.owns_exact_tool(execution_name) {
-            self.mcp
-                .execute_exact_with_context_outcome(call, execution_name, ctx)
-                .await
-        } else {
-            Err(ToolError::NotFound(format!(
-                "Tool '{}' not found",
-                execution_name
-            )))
-        }
+        self.executor(self.require_owner(execution_name)?)
+            .execute_exact_with_context_outcome(call, execution_name, ctx)
+            .await
     }
 
     /// Delegate the permission gate to the built-in executor, which is where the
@@ -583,18 +572,8 @@ impl ToolExecutor for CompositeToolExecutor {
         ctx: &ToolExecutionContext<'_>,
     ) -> std::result::Result<Option<ToolOutcome>, ToolError> {
         match self.route(&call.function.name) {
-            CompositeRoute::Builtin { execution_name } => {
-                self.builtin
-                    .check_permissions_for_exact(call, &execution_name, ctx)
-                    .await
-            }
-            CompositeRoute::Secondary { execution_name } => {
-                let args = ctx.arguments_for(call);
-                self.builtin
-                    .check_permissions_for_resolved(call, &execution_name, &args, ctx)
-                    .await
-            }
-            CompositeRoute::LegacyFallback => self.builtin.check_permissions_for(call, ctx).await,
+            Some((owner, name)) => self.check_routed_permissions(owner, call, &name, ctx).await,
+            None => self.builtin.check_permissions_for(call, ctx).await,
         }
     }
 
@@ -604,28 +583,20 @@ impl ToolExecutor for CompositeToolExecutor {
         execution_name: &str,
         ctx: &ToolExecutionContext<'_>,
     ) -> std::result::Result<Option<ToolOutcome>, ToolError> {
-        if self.builtin.owns_exact_tool(execution_name) {
-            self.builtin
-                .check_permissions_for_exact(call, execution_name, ctx)
-                .await
-        } else if self.mcp.owns_exact_tool(execution_name) {
-            let args = ctx.arguments_for(call);
-            self.builtin
-                .check_permissions_for_resolved(call, execution_name, &args, ctx)
-                .await
-        } else {
-            Err(ToolError::NotFound(format!(
-                "Tool '{}' not found",
-                execution_name
-            )))
-        }
+        self.check_routed_permissions(
+            self.require_owner(execution_name)?,
+            call,
+            execution_name,
+            ctx,
+        )
+        .await
     }
 
     async fn check_permissions_for_resolved(
         &self,
         call: &ToolCall,
         execution_name: &str,
-        args: &serde_json::Value,
+        args: &Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> std::result::Result<Option<ToolOutcome>, ToolError> {
         // The builtin executor hosts the real permission policy for every live
@@ -638,13 +609,7 @@ impl ToolExecutor for CompositeToolExecutor {
     }
 
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
-        if self.builtin.owns_exact_tool(name) {
-            self.builtin.exact_tool_owner(name)
-        } else if self.mcp.owns_exact_tool(name) {
-            self.mcp.exact_tool_owner(name)
-        } else {
-            None
-        }
+        self.executor(self.owner(name)?).exact_tool_owner(name)
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -663,37 +628,24 @@ impl ToolExecutor for CompositeToolExecutor {
     }
 
     fn owns_exact_tool(&self, tool_name: &str) -> bool {
-        self.builtin.owns_exact_tool(tool_name) || self.mcp.owns_exact_tool(tool_name)
+        self.owner(tool_name).is_some()
     }
 
-    fn tool_mutability(&self, tool_name: &str) -> bamboo_agent_core::ToolMutability {
+    fn tool_mutability(&self, tool_name: &str) -> ToolMutability {
         match self.route(tool_name) {
-            CompositeRoute::Builtin { execution_name } => {
-                self.builtin.tool_mutability(&execution_name)
-            }
-            CompositeRoute::Secondary { execution_name } => {
-                self.mcp.tool_mutability(&execution_name)
-            }
-            CompositeRoute::LegacyFallback => bamboo_agent_core::classify_tool(tool_name),
+            Some((owner, name)) => self.executor(owner).tool_mutability(&name),
+            None => bamboo_agent_core::classify_tool(tool_name),
         }
     }
 
-    fn call_mutability(&self, call: &ToolCall) -> bamboo_agent_core::ToolMutability {
+    fn call_mutability(&self, call: &ToolCall) -> ToolMutability {
         self.call_parallel_classification(call).0
     }
 
     fn tool_concurrency_safe(&self, tool_name: &str) -> bool {
         match self.route(tool_name) {
-            CompositeRoute::Builtin { execution_name } => {
-                self.builtin.tool_concurrency_safe(&execution_name)
-            }
-            CompositeRoute::Secondary { execution_name } => {
-                self.mcp.tool_concurrency_safe(&execution_name)
-            }
-            CompositeRoute::LegacyFallback => {
-                bamboo_agent_core::classify_tool(tool_name)
-                    == bamboo_agent_core::ToolMutability::ReadOnly
-            }
+            Some((owner, name)) => self.executor(owner).tool_concurrency_safe(&name),
+            None => bamboo_agent_core::classify_tool(tool_name) == ToolMutability::ReadOnly,
         }
     }
 
@@ -701,32 +653,14 @@ impl ToolExecutor for CompositeToolExecutor {
         self.call_parallel_classification(call).1
     }
 
-    fn call_parallel_classification(
-        &self,
-        call: &ToolCall,
-    ) -> (bamboo_agent_core::ToolMutability, bool) {
-        match self.route(&call.function.name) {
-            CompositeRoute::Builtin { execution_name } => self
-                .builtin
-                .call_parallel_classification(&Self::call_with_execution_name(
-                    call,
-                    &execution_name,
-                )),
-            CompositeRoute::Secondary { execution_name } => {
-                self.mcp
-                    .call_parallel_classification(&Self::call_with_execution_name(
-                        call,
-                        &execution_name,
-                    ))
-            }
-            CompositeRoute::LegacyFallback => {
-                let mutability = bamboo_agent_core::classify_tool(&call.function.name);
-                (
-                    mutability,
-                    mutability == bamboo_agent_core::ToolMutability::ReadOnly,
-                )
-            }
+    fn call_parallel_classification(&self, call: &ToolCall) -> (ToolMutability, bool) {
+        if let Some((owner, name)) = self.route(&call.function.name) {
+            let mut exact = call.clone();
+            exact.function.name = name;
+            return self.executor(owner).call_parallel_classification(&exact);
         }
+        let mutability = bamboo_agent_core::classify_tool(&call.function.name);
+        (mutability, mutability == ToolMutability::ReadOnly)
     }
 
     fn tool_guidance(&self) -> Option<String> {

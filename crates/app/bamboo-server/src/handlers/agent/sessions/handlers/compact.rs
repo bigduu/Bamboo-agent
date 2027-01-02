@@ -1,6 +1,6 @@
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::{AgentError, AgentEvent};
-use bamboo_domain::{ActorActivationFinish, SessionKind};
+use bamboo_domain::ActorActivationFinish;
 use bamboo_engine::events::RootActorEventPublication;
 use bamboo_engine::execution::{
     reserve_session_preparation, AgentStatus, SessionPreparationReservation,
@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::app_state::AppState;
 use crate::error::{json_error, json_error_with_code, json_internal_server_error};
 use crate::handlers::agent::events;
+use crate::handlers::owner_access::require_owner;
 use crate::tools::ToolSurface;
 
 mod history;
@@ -45,9 +46,7 @@ pub async fn get_session_compaction(
     let mut active = state.agent.context_compaction_progress(&id);
     if let Some(attempt) = active.as_mut() {
         if (attempt.can_watch_recovery || attempt.recovery.is_some())
-            && crate::handlers::agent::tickets::user(&state, &request)
-                .await
-                .is_err()
+            && require_owner(&state, &request).await.is_err()
         {
             attempt.can_watch_recovery = false;
             attempt.recovery = None;
@@ -71,15 +70,13 @@ pub async fn get_session_compaction(
             "compressed_less": event.compressed_less,
         })
     });
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(json!({
-            "session_id": id,
-            "configured_strategy": configured_strategy,
-            "last_attempt": state.agent.last_compaction_outcome(&session),
-            "active": active.filter(|attempt| attempt.is_active_for(&session)),
-            "applied": applied,
-        })))
+    Ok(crate::handlers::no_store_json(json!({
+        "session_id": id,
+        "configured_strategy": configured_strategy,
+        "last_attempt": state.agent.last_compaction_outcome(&session),
+        "active": active.filter(|attempt| attempt.is_active_for(&session)),
+        "applied": applied,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -96,11 +93,10 @@ pub async fn respond_to_compaction(
     path: web::Path<(String, String)>,
     body: web::Json<RecoveryRequest>,
 ) -> Result<HttpResponse> {
-    use crate::handlers::agent::tickets::{user, TicketHttpError};
     use actix_web::ResponseError;
     let (session, id) = path.into_inner();
-    if let Err(error) = user(&state, &request).await {
-        return Ok(TicketHttpError::from(error).error_response());
+    if let Err(error) = require_owner(&state, &request).await {
+        return Ok(error.error_response());
     }
     let Some(snapshot) = state
         .storage
@@ -203,7 +199,7 @@ async fn compact_owned_session(
     if let Some(response) = super::super::types::SessionSummary::execution_conflict(&observed) {
         return Ok(response);
     }
-    if observed.kind != SessionKind::Root || !observed.authority_identity.is_ordinary() {
+    if !observed.has_ordinary_root_authority() {
         return Ok(conflict(
             "Direct compression requires an ordinary chat Session",
         ));
@@ -295,9 +291,9 @@ async fn compact_owned_session(
                     if let Some(runner) = state.agent_runners.write().await.get_mut(id) {
                         runner.last_budget_event = None;
                     }
-                    Ok(HttpResponse::Ok()
-                        .insert_header(("Cache-Control", "no-store"))
-                        .json(json!({"session_id":id,"status":"updated"})))
+                    Ok(crate::handlers::no_store_json(
+                        json!({"session_id":id,"status":"updated"}),
+                    ))
                 }
                 Ok(None) => Ok(not_found()),
                 Err(RespondError::InvalidResponse(reason)) => Ok(conflict(reason)),

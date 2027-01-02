@@ -1,7 +1,10 @@
 //! Caller selection and Host integration for the one existing Root-create flow.
 
 use super::*;
-use bamboo_domain::{host_session_create_identity, HostSessionScopeToken, SessionCallerReference};
+use bamboo_domain::io_error::permission_denied;
+use bamboo_domain::{
+    host_session_create_identity, HostSessionScopeToken, ResultContext, SessionCallerReference,
+};
 use bamboo_engine::SessionPeerDeliveryReceipt;
 use bamboo_server_tools::session_control::root_creation::SessionRootCreatePort;
 
@@ -21,10 +24,8 @@ pub(in crate::app_state) trait HostRootFirstInputPort: Send + Sync {
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError>;
 }
 
-struct CanonicalHostRootFirstInput(Arc<SessionMessenger>);
-
 #[async_trait]
-impl HostRootFirstInputPort for CanonicalHostRootFirstInput {
+impl HostRootFirstInputPort for SessionMessenger {
     async fn deliver(
         &self,
         token: &HostSessionScopeToken,
@@ -33,8 +34,7 @@ impl HostRootFirstInputPort for CanonicalHostRootFirstInput {
         reserved_root: &Session,
         message: &str,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
-        self.0
-            .send_host_root_first_input(token, caller, operation_id, reserved_root, message)
+        self.send_host_root_first_input(token, caller, operation_id, reserved_root, message)
             .await
     }
 }
@@ -75,11 +75,12 @@ pub(super) struct CreationAuthorizationError {
 }
 
 impl CreationAuthorizationError {
+    fn denied(error: impl ToString) -> Self {
+        Self::blocked("scope_denied", error)
+    }
+
     fn io(error: std::io::Error) -> Self {
-        Self {
-            code: io_code(&error),
-            message: error.to_string(),
-        }
+        Self::blocked(io_code(&error), error)
     }
     fn blocked(code: &'static str, message: impl ToString) -> Self {
         Self {
@@ -93,9 +94,7 @@ impl SupervisedRootCreator {
     /// All framework assemblies share the same canonical create-purpose Inbox.
     /// Missing backend support fails closed at its final admission boundary.
     pub(in crate::app_state) fn caller_port(&self) -> Arc<dyn SessionRootCreatePort> {
-        self.with_host_first_input(Arc::new(CanonicalHostRootFirstInput(
-            self.messenger.clone(),
-        )))
+        self.with_host_first_input(self.messenger.clone())
     }
 
     #[cfg(test)]
@@ -134,6 +133,7 @@ impl SupervisedRootCreator {
             message,
             notify_on_material_event: false,
             thinking_mode: None,
+            ready_from: None,
         };
         request.validate()?;
         let authority = CreationAuthority::ProjectManager {
@@ -141,16 +141,13 @@ impl SupervisedRootCreator {
             project_id,
             project_path,
         };
-        let creator = self.clone();
-        tokio::spawn(async move {
-            creator
-                .create_authorized_inner(&authority, request, None)
-                .await
-        })
+        self.spawn_creation(
+            authority,
+            request,
+            None,
+            "Project Manager creation task failed",
+        )
         .await
-        .map_err(|error| {
-            ToolError::Execution(format!("Project Manager creation task failed: {error}"))
-        })?
     }
 
     pub(in crate::app_state) async fn check_original_caller(
@@ -161,18 +158,15 @@ impl SupervisedRootCreator {
             .store
             .load_execution_admission_snapshot(&caller.session_id)
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("Root caller admission unavailable: {error}"))
-            })?
+            .map_err_context("Root caller admission unavailable", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("Root caller is unavailable"))?;
         current
             .check_execution_compatibility()
             .map_err(ToolError::execution)?;
-        if !caller.matches_session(&current) {
-            return Err(ToolError::execution(
-                "Root caller lifetime, generation or authority changed",
-            ));
-        }
+        ToolError::fail_if(
+            !caller.matches_session(&current),
+            "Root caller lifetime, generation or authority changed",
+        )?;
         Ok(current)
     }
 }
@@ -200,32 +194,20 @@ impl CallerRootCreator {
         }
         // Lookup errors, revocation, stale identity and any installed finite
         // grant are terminal here. None means this caller was never installed.
-        match self
+        let token = self
             .creator
             .store
             .find_host_session_scope(caller)
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("Host Root scope unavailable: {error}"))
-            })? {
-            Some(token) => Ok(CreationAuthority::Host {
-                caller: caller.clone(),
-                token,
-                first_input: self.first_input.clone(),
-            }),
-            None => {
-                let incarnation_id = current.supervisor_incarnation_id().ok_or_else(|| {
-                    ToolError::execution("session_root_scope_unavailable: this caller has no explicit Host Root creation scope")
-                })?;
-                Ok(CreationAuthority::Supervisor {
-                    reference: SupervisorReference {
-                        session_id: current.id,
-                        incarnation_id,
-                    },
-                    original_caller: Some(caller.clone()),
-                })
-            }
-        }
+            .map_err_context("Host Root scope unavailable", ToolError::Execution)?
+            .ok_or_else(|| {
+                ToolError::execution("session_root_scope_unavailable: this caller has no explicit Host Root creation scope")
+            })?;
+        Ok(CreationAuthority::Host {
+            caller: caller.clone(),
+            token,
+            first_input: self.first_input.clone(),
+        })
     }
 }
 
@@ -261,16 +243,9 @@ impl SessionRootCreatePort for CallerRootCreator {
             return Ok(blocked(request.operation_id, None, "first_input", "host_root_first_input_unavailable",
                 "This Host has no canonical create-purpose first-input port; no Root creation was started"));
         }
-        let service = self.creator.clone();
-        tokio::spawn(async move {
-            service
-                .create_authorized_inner(&authority, request, None)
-                .await
-        })
-        .await
-        .map_err(|error| {
-            ToolError::Execution(format!("caller Root creation task failed: {error}"))
-        })?
+        self.creator
+            .spawn_creation(authority, request, None, "caller Root creation task failed")
+            .await
     }
 }
 
@@ -290,17 +265,19 @@ impl CreationAuthority {
         // Verified model-facing Supervisor calls retain the original operation
         // just like finite Host calls. A legacy reference-only caller keeps
         // its old terminal window; it cannot refresh original caller proof.
-        self.is_host()
-            || matches!(
-                self,
-                Self::Supervisor {
-                    original_caller: Some(_),
-                    ..
-                }
-            )
+        self.is_host() || self.observed_supervisor().is_some()
     }
 
-    pub(super) fn first_input_available(&self) -> bool {
+    pub(super) fn observed_supervisor(&self) -> Option<&SessionCallerReference> {
+        match self {
+            Self::Supervisor {
+                original_caller, ..
+            } => original_caller.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn first_input_available(&self) -> bool {
         !matches!(
             self,
             Self::Host {
@@ -328,26 +305,17 @@ impl CreationAuthority {
                 let fingerprint = payload_fingerprint(&(reference, request));
                 (digest, reserved_id, fingerprint)
             }
-            Self::ProjectManager { caller, .. } => {
+            Self::ProjectManager { caller, .. } | Self::Host { caller, .. } => {
                 let (digest, reserved_id) =
                     host_session_create_identity(caller, request.operation_id)
-                        .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                (
-                    digest,
-                    reserved_id,
-                    payload_fingerprint(&(
+                        .map_err(ToolError::invalid_arguments)?;
+                let fingerprint = match &caller.authority_identity {
+                    _ if matches!(self, Self::ProjectManager { .. }) => payload_fingerprint(&(
                         "project-manager-root:v1",
                         &caller.session_id,
                         caller.created_at,
                         request,
                     )),
-                )
-            }
-            Self::Host { caller, .. } => {
-                let (digest, reserved_id) =
-                    host_session_create_identity(caller, request.operation_id)
-                        .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                let fingerprint = match &caller.authority_identity {
                     // Preserve the already retained legacy operation across
                     // never-installed -> explicit Host scope selection changes.
                     bamboo_domain::SessionAuthorityIdentity::Supervisor { incarnation_id } => {
@@ -423,26 +391,20 @@ impl CreationAuthority {
                     .store
                     .find_host_session_scope(caller)
                     .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Host Root scope unavailable: {error}"))
-                    })?
+                    .map_err_context("Host Root scope unavailable", ToolError::Execution)?
                     .ok_or_else(|| {
                         ToolError::execution(
                             "Host Root scope is unavailable; no fallback is permitted",
                         )
                     })?;
-                if !current.same_installation(token) {
-                    return Err(ToolError::execution("Host Root scope was replaced; start a fresh admission with the unchanged request"));
-                }
+                ToolError::fail_if(!current.same_installation(token), "Host Root scope was replaced; start a fresh admission with the unchanged request")?;
                 // The integrated finite read validates publication, caller,
                 // Project and complete lineage while holding canonical guards.
                 creator
                     .store
                     .list_host_scoped_targets(token, caller)
                     .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Host Root scope validation failed: {error}"))
-                    })?;
+                    .map_err_context("Host Root scope validation failed", ToolError::Execution)?;
                 Ok(token.binding().revision)
             }
         }
@@ -472,8 +434,8 @@ impl CreationAuthority {
             Self::Host { token, .. } => {
                 let revision = self.current_revision(creator).await?;
                 let creates: Vec<_> = token.binding().creates.values().collect();
-                let available = self.first_input_available()
-                    && !creates.is_empty()
+                let first_input = self.first_input_available();
+                let available = first_input
                     && creates
                         .iter()
                         .any(|permit| permit.created_target_rights.is_empty());
@@ -481,7 +443,7 @@ impl CreationAuthority {
                     "action":"scope", "authority":"host_finite", "state_revision":revision,
                     "create_route_exposed":available, "creation_permits":creates,
                     "create_material_notifications":false,
-                    "code":if !self.first_input_available() { "host_root_first_input_unavailable" }
+                    "code":if !first_input { "host_root_first_input_unavailable" }
                         else if creates.is_empty() { "host_root_create_not_granted" }
                         else if !available { "host_created_target_rights_unsupported" }
                         else { "host_root_create_configured" },
@@ -496,15 +458,7 @@ impl CreationAuthority {
         creator: &SupervisedRootCreator,
         request: &SupervisedRootCreateRequest,
     ) -> Result<u64, CreationAuthorizationError> {
-        if request.notify_on_material_event
-            && !matches!(
-                self,
-                Self::Supervisor {
-                    original_caller: Some(_),
-                    ..
-                }
-            )
-        {
+        if request.notify_on_material_event && self.observed_supervisor().is_none() {
             return Err(CreationAuthorizationError::blocked(
                 "notification_scope_unavailable",
                 "First-input notifications require the original executing Supervisor",
@@ -519,12 +473,9 @@ impl CreationAuthority {
                     creator
                         .check_original_caller(caller)
                         .await
-                        .map_err(|error| {
-                            CreationAuthorizationError::blocked("scope_denied", error)
-                        })?;
+                        .map_err(CreationAuthorizationError::denied)?;
                 } else if request.project_id.is_none() {
-                    return Err(CreationAuthorizationError::blocked(
-                        "scope_denied",
+                    return Err(CreationAuthorizationError::denied(
                         "Standalone creation requires the original executing Supervisor",
                     ));
                 }
@@ -543,20 +494,19 @@ impl CreationAuthority {
                 if request.project_id.as_ref() != Some(project_id)
                     || request.workspace_path.as_ref() != Some(project_path)
                 {
-                    return Err(CreationAuthorizationError::blocked(
-                        "scope_denied",
+                    return Err(CreationAuthorizationError::denied(
                         "Create inside the bound Project and its current directory",
                     ));
                 }
                 self.current_revision(creator)
                     .await
-                    .map_err(|error| CreationAuthorizationError::blocked("scope_denied", error))
+                    .map_err(CreationAuthorizationError::denied)
             }
             Self::Host { token, .. } => {
                 let revision = self
                     .current_revision(creator)
                     .await
-                    .map_err(|error| CreationAuthorizationError::blocked("scope_denied", error))?;
+                    .map_err(CreationAuthorizationError::denied)?;
                 if !self.first_input_available() {
                     return Err(CreationAuthorizationError::blocked(
                         "host_root_first_input_unavailable",
@@ -569,8 +519,7 @@ impl CreationAuthority {
                     .get(&request.operation_id)
                     .filter(|scope| Some(&scope.project_id) == request.project_id.as_ref())
                     .ok_or_else(|| {
-                        CreationAuthorizationError::blocked(
-                            "scope_denied",
+                        CreationAuthorizationError::denied(
                             "This exact creation operation and Project are not granted",
                         )
                     })?;
@@ -595,15 +544,12 @@ impl CreationAuthority {
             // may use an alias of the same already-bound physical workspace.
             let workspace = bamboo_config::paths::path_to_display_string(canonical_workspace);
             let project = request.project_id.as_ref().ok_or_else(|| {
-                CreationAuthorizationError::blocked(
-                    "scope_denied",
-                    "Host creation requires a Project",
-                )
+                CreationAuthorizationError::denied("Host creation requires a Project")
             })?;
             token
                 .binding()
                 .create(request.operation_id, project, &workspace)
-                .map_err(|error| CreationAuthorizationError::blocked("scope_denied", error))?;
+                .map_err(CreationAuthorizationError::denied)?;
         }
         Ok(())
     }
@@ -707,6 +653,7 @@ impl CreationAuthority {
         creator: &SupervisedRootCreator,
         request: &SupervisedRootCreateRequest,
         candidate: &Session,
+        goal_tasks: Option<&bamboo_domain::GoalTaskSnapshot>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
         match self {
             Self::Supervisor {
@@ -716,13 +663,14 @@ impl CreationAuthority {
                 Some(caller) => {
                     creator
                         .messenger
-                        .supervisor_root_first_input_observed(
+                        .supervisor_root_first_input_with_tasks(
                             caller,
                             reference,
                             request.operation_id,
                             candidate,
                             &request.message,
                             request.notify_on_material_event,
+                            goal_tasks,
                         )
                         .await
                 }
@@ -793,12 +741,7 @@ impl bamboo_domain::ProjectManagerRootProof for ProjectManagerRootProof<'_> {
         manager: &Session,
         reserved_root: &Session,
     ) -> io::Result<Box<dyn Send + Sync>> {
-        let deny = || {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Project Manager binding or workspace changed",
-            )
-        };
+        let deny = || permission_denied("Project Manager binding or workspace changed");
         let lease = self
             .projects
             .retain_for_manager_admission(self.project_id)

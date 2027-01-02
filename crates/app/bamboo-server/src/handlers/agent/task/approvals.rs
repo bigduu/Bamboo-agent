@@ -2,12 +2,13 @@
 //! resume an existing run even on denial. Share the native response guard,
 //! policy CAS and receipt ledger, but never mint a reusable tool grant.
 use super::intent::{Checked, Intent};
+use crate::handlers::no_store_json;
 use crate::{
     app_state::AppState,
     error::json_error,
     handlers::agent::{
         chat,
-        sessions::{owner_authorized, process_busy},
+        sessions::{owner_denial, process_busy},
     },
 };
 use actix_web::{body::to_bytes, http::StatusCode, web, HttpRequest, HttpResponse};
@@ -55,12 +56,6 @@ fn stale() -> HttpResponse {
     )
 }
 
-fn ok(value: Value) -> HttpResponse {
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(value)
-}
-
 async fn inspect(state: &AppState, id: &str, intent: &Intent) -> Option<(Session, Checked)> {
     let session = state.storage.load_session(id).await.ok()??;
     if session.id != id
@@ -85,11 +80,8 @@ pub(crate) async fn preview(
     http: HttpRequest,
     body: web::Json<Intent>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &http).await {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &http).await {
+        return response;
     }
     let id = id.into_inner();
     let _guard = acquire_pending_response_guard(&id).await;
@@ -114,7 +106,7 @@ pub(crate) async fn preview(
         snapshot: checked.snapshot,
         intent,
     };
-    let response = ok(json!({
+    let response = no_store_json(json!({
         "session_id":id, "session_birth":session.created_at, "request_id":request.request_id,
         "request_generation":request.generation, "policy_revision":request.revision,
         "operation":checked.operation, "expected_version":checked.version,
@@ -146,11 +138,8 @@ pub(crate) async fn decide(
     http: HttpRequest,
     body: web::Json<Decision>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &http).await {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &http).await {
+        return response;
     }
     let id = id.into_inner();
     let guard = acquire_pending_response_guard(&id).await;
@@ -239,7 +228,7 @@ pub(crate) async fn decide(
         }
         "started"
     };
-    ok(
+    no_store_json(
         json!({"request_id":decision.request_id, "session_id":id, "operation":checked.operation,
         "decision":decision.decision, "status":status, "receipt":receipt}),
     )

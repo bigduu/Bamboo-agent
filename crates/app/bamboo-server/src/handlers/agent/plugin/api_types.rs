@@ -121,47 +121,28 @@ pub struct InstalledPluginView {
     pub event_sink_status: Vec<ToolEventSinkStatusView>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ToolEventSinkStatusView {
-    pub id: String,
-    pub service_id: String,
-    pub state: ToolEventSinkState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inactive_reason: Option<EventSinkInactiveReason>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_generation: Option<u64>,
-    pub requested_permissions: Vec<ObservationPermissionId>,
-    pub granted_permissions: Vec<ObservationPermissionId>,
-    pub queue_capacity: usize,
-    pub max_event_bytes: usize,
-    pub delivered: u64,
-    pub queue_full: u64,
-    pub service_down: u64,
-    pub serialization: u64,
-    pub oversize: u64,
-}
-
-impl From<ToolEventSinkStatusSnapshot> for ToolEventSinkStatusView {
-    fn from(snapshot: ToolEventSinkStatusSnapshot) -> Self {
-        Self {
-            id: snapshot.id,
-            service_id: snapshot.service_id,
-            state: snapshot.state,
-            inactive_reason: snapshot.inactive_reason,
-            generation: snapshot.generation,
-            policy_generation: snapshot.policy_generation,
-            requested_permissions: snapshot.requested_permissions,
-            granted_permissions: snapshot.granted_permissions,
-            queue_capacity: snapshot.queue_capacity,
-            max_event_bytes: snapshot.max_event_bytes,
-            delivered: snapshot.delivered,
-            queue_full: snapshot.queue_full,
-            service_down: snapshot.service_down,
-            serialization: snapshot.serialization,
-            oversize: snapshot.oversize,
-        }
+snapshot_view! {
+    ToolEventSinkStatusSnapshot =>
+    #[derive(Debug, Clone, Serialize)]
+    pub struct ToolEventSinkStatusView {
+        pub id: String,
+        pub service_id: String,
+        pub state: ToolEventSinkState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub inactive_reason: Option<EventSinkInactiveReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub generation: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub policy_generation: Option<u64>,
+        pub requested_permissions: Vec<ObservationPermissionId>,
+        pub granted_permissions: Vec<ObservationPermissionId>,
+        pub queue_capacity: usize,
+        pub max_event_bytes: usize,
+        pub delivered: u64,
+        pub queue_full: u64,
+        pub service_down: u64,
+        pub serialization: u64,
+        pub oversize: u64,
     }
 }
 
@@ -184,45 +165,27 @@ pub struct ServiceStatusView {
     pub input: Option<ServiceInputStatusView>,
 }
 
-/// Payload-free NDJSON input health/counters. Kept separate from the internal
-/// snapshot so future supervisor-only fields cannot leak into the HTTP API.
-#[derive(Debug, Clone, Serialize)]
-pub struct ServiceInputStatusView {
-    pub protocol: ServiceInputProtocol,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    pub health: ServiceInputHealth,
-    pub queue_capacity: usize,
-    pub max_line_bytes: usize,
-    pub accepted_lines: u64,
-    pub written_lines: u64,
-    pub dropped_queue_full: u64,
-    pub dropped_stale_generation: u64,
-    pub dropped_stopped: u64,
-    pub dropped_broken_stdin: u64,
-    pub serialization_failures: u64,
-    pub oversize_lines: u64,
-    pub write_failures: u64,
-}
-
-impl From<ServiceInputStatusSnapshot> for ServiceInputStatusView {
-    fn from(snapshot: ServiceInputStatusSnapshot) -> Self {
-        Self {
-            protocol: snapshot.protocol,
-            generation: snapshot.generation,
-            health: snapshot.health,
-            queue_capacity: snapshot.queue_capacity,
-            max_line_bytes: snapshot.max_line_bytes,
-            accepted_lines: snapshot.accepted_lines,
-            written_lines: snapshot.written_lines,
-            dropped_queue_full: snapshot.dropped_queue_full,
-            dropped_stale_generation: snapshot.dropped_stale_generation,
-            dropped_stopped: snapshot.dropped_stopped,
-            dropped_broken_stdin: snapshot.dropped_broken_stdin,
-            serialization_failures: snapshot.serialization_failures,
-            oversize_lines: snapshot.oversize_lines,
-            write_failures: snapshot.write_failures,
-        }
+snapshot_view! {
+    ServiceInputStatusSnapshot =>
+    /// Payload-free NDJSON input health/counters. Kept separate from the internal
+    /// snapshot so future supervisor-only fields cannot leak into the HTTP API.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct ServiceInputStatusView {
+        pub protocol: ServiceInputProtocol,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub generation: Option<u64>,
+        pub health: ServiceInputHealth,
+        pub queue_capacity: usize,
+        pub max_line_bytes: usize,
+        pub accepted_lines: u64,
+        pub written_lines: u64,
+        pub dropped_queue_full: u64,
+        pub dropped_stale_generation: u64,
+        pub dropped_stopped: u64,
+        pub dropped_broken_stdin: u64,
+        pub serialization_failures: u64,
+        pub oversize_lines: u64,
+        pub write_failures: u64,
     }
 }
 

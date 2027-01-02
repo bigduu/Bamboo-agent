@@ -1,21 +1,26 @@
 use super::{CompletionDiagnostics, Mode};
 use crate::provider::LLMError;
+use crate::providers::common::request_overrides::ENDPOINT_CHAT_COMPLETIONS;
 mod frames;
 use serde_json::Value;
 
-#[derive(Debug, Default, Clone, Copy)]
-pub(super) enum Replay {
-    #[default]
+/// The first barrier governs replay. The latest transport observation
+/// independently explains why a stream ended, even after a visible answer.
+#[derive(Debug, Default)]
+pub(super) struct ReplayState {
+    blocked: Option<&'static str>,
+    disconnected: bool,
+}
+
+enum Replay {
     Private,
     Disconnected,
     Blocked(&'static str),
 }
 
-impl Replay {
+impl ReplayState {
     pub(super) fn block(&mut self, reason: &'static str) {
-        if !matches!(self, Self::Blocked(_)) {
-            *self = Self::Blocked(reason);
-        }
+        self.blocked.get_or_insert(reason);
     }
 }
 
@@ -45,10 +50,8 @@ impl CompletionDiagnostics {
             Some("provider_tool")
         } else if state.finish_reason.is_some() || state.messages_stopped {
             Some("terminal")
-        } else if let Replay::Blocked(reason) = state.replay {
-            Some(reason)
         } else {
-            None
+            state.replay.blocked
         }
     }
 
@@ -57,10 +60,19 @@ impl CompletionDiagnostics {
             return;
         }
         let mut state = self.state();
-        if matches!(state.replay, Replay::Blocked(_)) {
+        state.replay.disconnected = false;
+        // Once blocked, only a Chat error envelope needs another inspection.
+        // Use the same strict wire classifier as before the first answer.
+        if state.replay.blocked.is_some()
+            && (state.endpoint != Some(ENDPOINT_CHAT_COMPLETIONS) || !value["error"].is_object())
+        {
             return;
         }
-        state.replay = frames::observe(state.endpoint, event, value);
+        match frames::observe(state.endpoint, event, value) {
+            Replay::Private => {}
+            Replay::Disconnected => state.replay.disconnected = true,
+            Replay::Blocked(reason) => state.replay.block(reason),
+        }
     }
 
     pub(crate) fn observe_body_error(&self, error: &reqwest::Error) {
@@ -80,10 +92,7 @@ impl CompletionDiagnostics {
                         | ErrorKind::TimedOut
                 )
             }) {
-                let mut state = self.state();
-                if matches!(state.replay, Replay::Private) {
-                    state.replay = Replay::Disconnected;
-                }
+                self.state().replay.disconnected = true;
                 return;
             }
             source = cause.source();
@@ -96,7 +105,7 @@ impl LLMError {
         let Self::Stream(message) = self else {
             return false;
         };
-        diagnostics.is_some_and(|d| matches!(d.state().replay, Replay::Disconnected))
+        diagnostics.is_some_and(|d| d.state().replay.disconnected)
             || matches!(
                 message.as_str(),
                 "unexpected EOF"
