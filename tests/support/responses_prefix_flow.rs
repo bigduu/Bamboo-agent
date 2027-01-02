@@ -307,11 +307,11 @@ async fn ordinary_project_responses_preserves_exact_input() {
         assert_eq!(request["prompt_cache_key"], requests[0]["prompt_cache_key"]);
         assert_eq!(request["tools"], requests[0]["tools"]);
         let input = request["input"].as_array().unwrap();
-        for title in [
-            "On-demand memory",
-            "On-demand Session coordination",
-            "Project Tickets",
-        ] {
+        assert!(!input.iter().any(|item| item["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("title: Project Tickets\n")
+                || text.contains("role=ticket-creator"))));
+        for title in ["On-demand memory", "On-demand Session coordination"] {
             assert_eq!(
                 input
                     .iter()

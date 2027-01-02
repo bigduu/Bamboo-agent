@@ -2045,48 +2045,6 @@ mod tests {
 
     struct QuestionTool(HostBridge);
 
-    struct TicketPlanProvider(std::sync::atomic::AtomicUsize);
-    #[async_trait]
-    impl LLMProvider for TicketPlanProvider {
-        async fn chat_stream(
-            &self,
-            messages: &[Message],
-            tools: &[ToolSchema],
-            _: Option<u32>,
-            _: &str,
-        ) -> Result<bamboo_llm::LLMStream, bamboo_llm::LLMError> {
-            assert!(
-                messages
-                    .iter()
-                    .all(|m| !m.content.contains("Private Root plan")),
-                "Root plan must never enter the Worker's provider context"
-            );
-            assert_eq!(
-                tools
-                    .iter()
-                    .map(|s| s.function.name.as_str())
-                    .collect::<Vec<_>>(),
-                ["Task"]
-            );
-            let chunks = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                vec![Ok(LLMChunk::ToolCalls(vec![ToolCall::function("ticket-task-call", "Task", serde_json::json!({"tasks":[{"id":"owned-step","content":"Own native step","status":"in_progress"}]}).to_string())])), Ok(LLMChunk::Done)]
-            } else {
-                assert!(
-                    messages
-                        .iter()
-                        .any(|m| m.tool_call_id.as_deref() == Some("ticket-task-call")
-                            && m.tool_success == Some(true)),
-                    "the next round must observe the Host-committed Task result"
-                );
-                vec![
-                    Ok(LLMChunk::Token("Task saved by Host".into())),
-                    Ok(LLMChunk::Done),
-                ]
-            };
-            Ok(Box::pin(futures::stream::iter(chunks)))
-        }
-    }
-
     #[async_trait]
     impl bamboo_agent_core::tools::ToolExecutor for QuestionTool {
         async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
