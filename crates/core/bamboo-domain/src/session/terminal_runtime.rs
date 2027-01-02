@@ -17,13 +17,68 @@ pub fn is_terminal_child_status(status: &str) -> bool {
     )
 }
 
+// Apply only on persisted Session reads. Fresh requests still go through
+// strict admission. Never turn a retired predicate into delivery evidence.
+fn restore_waits(mut state: AgentRuntimeState) -> AgentRuntimeState {
+    fn discard(wait: &mut super::ConditionWait) -> bool {
+        let previous = wait.conditions.len();
+        wait.conditions
+            .retain(|c| c.kind != super::ConditionKind::Retired);
+        if matches!(wait.source(), Some(super::DeliverySource::Retired { .. })) {
+            return true;
+        }
+        previous != wait.conditions.len()
+            && (wait.conditions.is_empty()
+                || wait.quorum.is_some_and(|n| n > wait.conditions.len()))
+    }
+
+    let mut removed = None;
+    if state
+        .waiting_for_conditions
+        .as_mut()
+        .is_some_and(|w| discard(&mut w.request))
+    {
+        state.waiting_for_conditions = None;
+        removed = Some("waiting_for_conditions");
+    }
+    if let Some(old) = state.waiting_for_bash.as_mut() {
+        if old.conditions.as_deref_mut().is_some_and(discard) {
+            old.conditions = None;
+            if old.bash_ids.is_empty() {
+                state.waiting_for_bash = None;
+                removed = Some("waiting_for_bash");
+            }
+        }
+    }
+    let Some(reason) = removed else {
+        return state;
+    };
+    if !state.has_background_wait()
+        && state.waiting_for_children.is_none()
+        && state.suspension.as_ref().is_none_or(|s| s.reason == reason)
+    {
+        state.suspension = None;
+        if state.status == AgentStatusState::Suspended {
+            state.status = AgentStatusState::Idle;
+        }
+    }
+    state
+}
+
+pub(super) fn restored_runtime<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<AgentRuntimeState>, D::Error> {
+    use serde::Deserialize;
+    Ok(Option::<AgentRuntimeState>::deserialize(d)?.map(restore_waits))
+}
+
 impl Session {
     /// Read only the compatibility mirror. Malformed and missing entries
     /// are distinct for callers that must verify the recorded run identity.
     pub fn legacy_runtime_state(&self) -> serde_json::Result<Option<AgentRuntimeState>> {
         self.metadata
             .get(RUNTIME_MIRROR)
-            .map(|raw| serde_json::from_str(raw))
+            .map(|raw| serde_json::from_str(raw).map(restore_waits))
             .transpose()
     }
 
@@ -189,6 +244,55 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_waits_cannot_suspend_a_restored_session_or_complete_a_live_condition() {
+        use serde_json::json;
+        for legacy in [false, true] {
+            for mixed in [false, true] {
+                let mut session = Session::new("ordinary", "model");
+                let mut runtime = serde_json::to_value(AgentRuntimeState::new("saved")).unwrap();
+                let mut conditions = vec![json!({"kind":"ticket_changed","target":"removed"})];
+                if mixed {
+                    conditions.push(json!({"kind":"ci_passed","target":"change"}));
+                }
+                let request = json!({"deadline_ms":5000,"conditions":conditions});
+                let now = chrono::Utc::now();
+                let reason = if legacy {
+                    "waiting_for_bash"
+                } else {
+                    "waiting_for_conditions"
+                };
+                runtime["status"] = json!("suspended");
+                runtime["suspension"] =
+                    json!({"reason":reason,"suspended_at":now,"resumable":true});
+                runtime[reason] = if legacy {
+                    json!({"registered_at":now,"conditions":request,"timeout_at":null})
+                } else {
+                    json!({"registered_at":now,"request":request})
+                };
+                session.set_raw_metadata(RUNTIME_MIRROR, runtime.to_string());
+                let mut doc = serde_json::to_value(&session).unwrap();
+                doc["agent_runtime_state"] = runtime;
+                let loaded: Session = serde_json::from_value(doc).unwrap();
+                let state = loaded.runtime_state().unwrap();
+                assert_eq!(
+                    state.as_ref(),
+                    &loaded.legacy_runtime_state().unwrap().unwrap()
+                );
+                assert_eq!(state.has_background_wait(), mixed);
+                if mixed {
+                    let remaining = &state.condition_plan().unwrap().conditions;
+                    assert_eq!(remaining.len(), 1);
+                    assert_eq!(remaining[0].target, "change");
+                    assert_eq!(state.status, AgentStatusState::Suspended);
+                } else {
+                    assert!(state.suspension.is_none());
+                    assert_eq!(state.status, AgentStatusState::Idle);
+                }
+            }
+        }
+    }
 
     #[test]
     fn typed_reads_take_precedence_but_commits_require_consistent_run_identity() {

@@ -1003,6 +1003,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "super::terminal_runtime::restored_runtime")]
     pub agent_runtime_state: Option<crate::session::runtime_state::AgentRuntimeState>,
     /// Typed view over the well-known runtime metadata keys previously smuggled
     /// through `metadata`. Accessed via the symmetric accessor layer

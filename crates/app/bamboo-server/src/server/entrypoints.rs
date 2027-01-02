@@ -467,6 +467,7 @@ async fn serve(
     }
     let mut listeners = build_bind_listeners(bind, port)?;
     let addresses = bound_addresses(&listeners)?;
+    app_state.dubhive.set_listeners(&addresses);
     // Reserve the requested sockets before changing persisted credentials.
     // Actix starts accepting only after the save has succeeded.
     if let Some(update) = password_update {

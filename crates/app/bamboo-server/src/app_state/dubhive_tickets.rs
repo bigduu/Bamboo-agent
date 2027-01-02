@@ -23,6 +23,7 @@ pub(super) struct TicketTool {
     pub op: Operation,
     pub turns: Arc<TicketTurns>,
     pub hub: Arc<dubhive::Hub>,
+    pub access: Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +88,13 @@ impl TicketTurns {
 }
 impl TicketTool {
     async fn current(&self, ctx: &ToolCtx) -> Result<Session, ToolError> {
+        if !matches!(self.op, Operation::Followup)
+            && !self.hub.shares_device(&*self.access.read().await)
+        {
+            return Err(ToolError::execution(
+                "Remote Bamboo access requires authentication to use the shared Dubhive device",
+            ));
+        }
         let id = ctx.require_session_id(self.name())?;
         let caller = ctx
             .executing_caller_for(id)

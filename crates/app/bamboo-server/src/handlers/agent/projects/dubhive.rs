@@ -96,7 +96,8 @@ struct Channel {
 pub(crate) struct Hub {
     home: PathBuf,
     bamboo: PathBuf,
-    channel: tokio::sync::Mutex<Option<Channel>>,
+    channel: std::sync::Arc<tokio::sync::Mutex<Option<Channel>>>,
+    public_listener: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -110,7 +111,24 @@ impl Hub {
             home: bamboo.with_file_name(name),
             bamboo,
             channel: Default::default(),
+            public_listener: Default::default(),
         }
+    }
+
+    pub(crate) fn set_listeners(&self, addresses: &[std::net::SocketAddr]) {
+        self.public_listener.store(
+            addresses.iter().any(|a| !a.ip().is_loopback()),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    // Tool invocations can outlive their originating HTTP request. Shared
+    // device access requires authenticated ingress on non-local listeners.
+    pub(crate) fn shares_device(&self, config: &bamboo_llm::Config) -> bool {
+        !self
+            .public_listener
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::handlers::settings::remote_credentials_required(config)
     }
 
     pub(crate) fn has_devices(&self) -> bool {
@@ -118,7 +136,7 @@ impl Hub {
     }
 
     fn start(&self) -> Result<Channel, ()> {
-        let mut child = tokio::process::Command::new(executable().ok_or(())?)
+        let child = tokio::process::Command::new(executable().ok_or(())?)
             .arg("lotus-host")
             .env("DUBHIVE_LOTUS_HOME", &self.home)
             .env("BAMBOO_DATA_DIR", &self.bamboo)
@@ -132,6 +150,10 @@ impl Hub {
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| ())?;
+        Self::connect(child)
+    }
+
+    fn connect(mut child: tokio::process::Child) -> Result<Channel, ()> {
         let input = child.stdin.take().ok_or(())?;
         let output = tokio::io::BufReader::new(child.stdout.take().ok_or(())?);
         Ok(Channel {
@@ -141,37 +163,62 @@ impl Hub {
         })
     }
 
-    // Serialize the local control channel, never the remote execution loops.
-    // A cancelled exchange cannot leave a response for a different caller.
-    pub(crate) async fn call(&self, input: Value) -> Result<Value, bool> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    // Cancellation before admission is harmless. Once written, drain this
+    // request's response even if the caller disconnects or stops waiting.
+    pub(crate) async fn call(self: &std::sync::Arc<Self>, input: Value) -> Result<Value, bool> {
         let mut data = serde_json::to_vec(&input).map_err(|_| false)?;
         data.push(b'\n');
-        let mut lock = self.channel.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut lock = tokio::time::timeout_at(deadline, self.channel.clone().lock_owned())
+            .await
+            .map_err(|_| false)?;
         let mut channel = match lock.take() {
-            Some(mut ch) if ch.child.id().is_some() => {
-                if ch.child.try_wait().map_err(|_| false)?.is_some() {
-                    self.start().map_err(|_| false)?
-                } else {
-                    ch
+            Some(mut ch) => match ch.child.try_wait() {
+                Ok(None) => ch,
+                _ => self.start().map_err(|_| false)?,
+            },
+            None => self.start().map_err(|_| false)?,
+        };
+        let owner = self.clone();
+        let task = tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_secs(120), channel.exchange(&data)).await {
+                Ok(Ok(answer)) => {
+                    *lock = Some(channel);
+                    answer.get("ok").cloned().ok_or(true)
+                }
+                _ => {
+                    // A broken stream has no reliable framing. Resume paired
+                    // devices on a fresh host, without replaying a mutation.
+                    let _ = channel.child.kill().await;
+                    *lock = owner.start().ok();
+                    Err(false)
                 }
             }
-            _ => self.start().map_err(|_| false)?,
-        };
-        let answer = tokio::time::timeout(Duration::from_secs(45), async {
-            channel.input.write_all(&data).await?;
-            let mut line = String::new();
-            (&mut channel.output)
-                .take(2_097_152)
-                .read_line(&mut line)
-                .await?;
-            serde_json::from_str::<Value>(&line).map_err(std::io::Error::other)
-        })
-        .await
-        .map_err(|_| false)?
-        .map_err(|_| false)?;
-        *lock = Some(channel);
-        answer.get("ok").cloned().ok_or(true)
+        });
+        tokio::time::timeout_at(deadline, task)
+            .await
+            .map_err(|_| false)?
+            .map_err(|_| false)?
+    }
+}
+
+impl Channel {
+    async fn exchange(&mut self, data: &[u8]) -> std::io::Result<Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        self.input.write_all(data).await?;
+        let mut line = String::new();
+        (&mut self.output)
+            .take(2_097_152)
+            .read_line(&mut line)
+            .await?;
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let value: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
+        if value.get("ok").is_none() && value["error"] != true {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(value)
     }
 }
 
@@ -351,6 +398,61 @@ pub(crate) async fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_anonymous_listener_cannot_use_shared_device_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path());
+        let mut config = bamboo_llm::Config::default();
+        let local = "127.0.0.1:1234".parse().unwrap();
+        hub.set_listeners(&[local]);
+        assert!(hub.shares_device(&config));
+        hub.set_listeners(&[local, "[::]:1234".parse().unwrap()]);
+        assert!(!hub.shares_device(&config));
+        config
+            .access_control
+            .get_or_insert_with(Default::default)
+            .password_enabled = true;
+        assert!(hub.shares_device(&config));
+        config.access_control = None;
+        assert!(!hub.shares_device(&config));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_control_call_drains_its_reply_and_preserves_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = std::sync::Arc::new(Hub::new(dir.path()));
+        let child = tokio::process::Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                r#"read first; touch started; while [ ! -e release ]; do sleep .01; done
+echo '{"ok":"first"}'; read second; echo '{"ok":"second"}'; read last"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        *hub.channel.lock().await = Some(Hub::connect(child).unwrap());
+        let first = hub.clone();
+        let task = tokio::spawn(async move { first.call(json!({"op":"list"})).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        std::fs::write(dir.path().join("release"), []).unwrap();
+        assert_eq!(hub.call(json!({"op":"list"})).await.unwrap(), "second");
+        assert_eq!(hub.channel.lock().await.as_ref().unwrap().child.id(), pid);
+    }
+
     use actix_web::{
         http::{header, StatusCode},
         test,
