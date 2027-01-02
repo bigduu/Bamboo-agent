@@ -4,8 +4,17 @@ use bamboo_orchestration::{ReadyDispatch, ReadyWorkHost};
 
 impl TicketApplication {
     pub async fn install_ready_work_policy(&self, policy: ReadyWorkPolicy) -> Result<()> {
+        self.install_observed_ready_work_policy(policy)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn install_observed_ready_work_policy(
+        &self,
+        policy: ReadyWorkPolicy,
+    ) -> Result<bamboo_orchestration::ReadyPolicyObserver> {
         self.record_update_dispatch().await?;
-        self.ready_scheduler.install(self, policy).await
+        self.ready_scheduler.install_observed(self, policy).await
     }
 
     pub async fn revoke_ready_work_policy(&self) {

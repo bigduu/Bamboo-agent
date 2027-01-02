@@ -620,6 +620,7 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
     let (code, busy) = http(&fixture.state, Method::GET, None).await;
     assert_eq!(code, StatusCode::OK, "{busy}");
     assert_eq!(busy.get("active"), Some(&Value::Null));
+    assert_eq!(busy.get("admission_issues"), Some(&Value::Null));
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     assert_eq!(
@@ -633,6 +634,7 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
     );
     assert_eq!(code, StatusCode::OK, "{busy}");
     assert_eq!(busy.get("active"), Some(&Value::Null));
+    assert_eq!(busy.get("admission_issues"), Some(&Value::Null));
     tokio::time::resume();
     drop(held);
     wait_known_inactive(&fixture).await;
@@ -757,5 +759,70 @@ async fn owner_status_and_revoke_do_not_wait_for_a_full_real_native_queue() {
         .is_empty());
     drop(held);
     fixture.assert_quiet(0).await;
+    fixture.state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn owner_observes_blocked_grants_after_workspace_restoration() {
+    let mut fixture = Fixture::with_explicit_scope(2, true).await;
+    configure_budget(&fixture, 2 * CAP).await;
+    // Lose the linked worktrees before dispatch. The quarantine outlives
+    // both the original installation and restoration of the missing paths.
+    for work in &fixture.works {
+        let path = Path::new(&work.workspace.worktree);
+        std::fs::rename(path, path.with_extension("saved")).unwrap();
+    }
+    fixture
+        .state
+        .tickets
+        .install_ready_work_policy(fixture.policy(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.state.tickets.reconcile_ready_work().await.unwrap(),
+        ReadyReconcile::Blocked {
+            kind: ReadyBlockKind::Configuration,
+            ..
+        }
+    ));
+    fixture.state.tickets.revoke_ready_work_policy().await;
+    for work in &fixture.works {
+        let path = Path::new(&work.workspace.worktree);
+        std::fs::rename(path.with_extension("saved"), path).unwrap();
+    }
+    let (_, status) = http(&fixture.state, Method::GET, None).await;
+    let request = install(&fixture, &status, "blocked-install", 1, 60);
+    let (code, receipt) = http(&fixture.state, Method::PUT, Some(&request)).await;
+    assert_eq!(code, StatusCode::OK, "{receipt}");
+    // Only the background worker reconciles the new installation.
+    let status = tokio::time::timeout(WAIT, async {
+        loop {
+            let (code, status) = http(&fixture.state, Method::GET, None).await;
+            assert_eq!(code, StatusCode::OK);
+            if !status["admission_issues"].is_null() {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background admission report for the new policy");
+    fixture.assert_quiet(0).await;
+    assert_eq!(status["active"], true);
+    assert_eq!(status["execution_progress"], "unknown");
+    let expected: Vec<_> = fixture
+        .works
+        .iter()
+        .map(|work| {
+            json!({
+                "work_id":work.id, "status":"blocked","kind":"configuration",
+                "next_action":"review_configuration",
+            })
+        })
+        .collect();
+    assert_eq!(status["admission_issues"], json!(expected));
+    revoke(&fixture, "blocked-revoke").await;
+    let (_, status) = http(&fixture.state, Method::GET, None).await;
+    assert_eq!(status.get("admission_issues"), Some(&Value::Null));
     fixture.state.shutdown().await;
 }

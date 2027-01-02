@@ -575,8 +575,8 @@ async fn missing_workspace_is_quarantined_while_valid_work_still_dispatches() {
     let bad = &fixture.grants[0].work_id;
     let good = &fixture.grants[1].work_id;
     std::fs::remove_dir(&fixture.grants[0].workspace.worktree).unwrap();
-    scheduler
-        .install(fixture.host.as_ref(), fixture.policy(2))
+    let observer = scheduler
+        .install_observed(fixture.host.as_ref(), fixture.policy(2))
         .await
         .unwrap();
     let first = scheduler.reconcile(fixture.host.as_ref()).await.unwrap();
@@ -588,6 +588,13 @@ async fn missing_workspace_is_quarantined_while_valid_work_still_dispatches() {
         panic!("valid grant must survive the bad workspace: {first:?}");
     };
     assert_eq!(&work_id, good);
+    let status = scheduler.policy_status(Some(&observer)).unwrap();
+    assert_eq!(
+        serde_json::to_value(status.admission_issues).unwrap(),
+        serde_json::json!([{
+            "work_id":bad, "status":"blocked", "kind":"configuration", "next_action":"review_configuration",
+        }])
+    );
     assert_eq!(
         scheduler.reconcile(fixture.host.as_ref()).await.unwrap(),
         ReadyReconcile::Dispatched {
@@ -771,13 +778,23 @@ async fn permanent_and_unknown_dispatch_outcomes_never_ensure_or_create_another_
         let fixture = Fixture::new(1, true);
         let scheduler = ReadyWorkScheduler::default();
         fixture.host.outcomes.lock().unwrap().push_back(kind);
-        scheduler
-            .install(fixture.host.as_ref(), fixture.policy(1))
+        let observer = scheduler
+            .install_observed(fixture.host.as_ref(), fixture.policy(1))
             .await
             .unwrap();
         assert!(
             matches!(scheduler.reconcile(fixture.host.as_ref()).await.unwrap(), ReadyReconcile::Blocked {kind:seen,..} if seen==kind)
         );
+        if kind == ReadyBlockKind::OutcomeUnknown {
+            let status = scheduler.policy_status(Some(&observer)).unwrap();
+            assert_eq!(
+                serde_json::to_value(status.admission_issues).unwrap(),
+                serde_json::json!([{
+                    "work_id":fixture.grants[0].work_id, "status":"blocked", "kind":"outcome_unknown",
+                    "next_action":"reconcile_original_receipt",
+                }])
+            );
+        }
         let before = fixture.host.service().published().unwrap().0;
         for _ in 0..4 {
             scheduler.reconcile(fixture.host.as_ref()).await.unwrap();

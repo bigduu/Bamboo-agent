@@ -819,6 +819,61 @@ async fn durable_metadata_never_restores_a_host_policy_or_polls_an_empty_queue()
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_observation_is_scoped_to_one_installation_and_one_pass() {
+    let fixture = Fixture::new();
+    let store = Arc::new(MemoryStore::default());
+    let clock = Clock::new();
+    let scheduler = fixture.scheduler(&store, &clock);
+    let host = fixture.host.as_ref();
+    let first = scheduler
+        .install_observed(host, fixture.policy())
+        .await
+        .unwrap();
+    let issues = |observer| {
+        scheduler
+            .policy_status(Some(observer))
+            .unwrap()
+            .admission_issues
+    };
+    assert!(issues(&first).is_none());
+    fixture.fail_preflight([HostError::Unavailable]);
+    assert_blocked(
+        scheduler.reconcile(host).await.unwrap(),
+        &fixture.grant.work_id,
+        ReadyBlockKind::Transient,
+    );
+    assert_eq!(issues(&first).unwrap().len(), 1);
+    scheduler.revoke().await;
+    assert!(issues(&first).is_none());
+    let second = scheduler
+        .install_observed(host, fixture.policy())
+        .await
+        .unwrap();
+    assert_deferred(
+        scheduler.reconcile(host).await.unwrap(),
+        &fixture.grant.work_id,
+        START_MS + 1_000,
+        1,
+    );
+    assert!(issues(&first).is_none());
+    assert_eq!(
+        serde_json::to_value(issues(&second)).unwrap(),
+        serde_json::json!([{
+            "work_id":fixture.grant.work_id, "status":"deferred", "attempts":1,
+            "next_check_at_ms":START_MS + 1_000,"next_action":"wait_for_scheduled_check",
+        }])
+    );
+    clock.advance(1_000).await;
+    dispatched_key(
+        scheduler.reconcile(host).await.unwrap(),
+        &fixture.grant.work_id,
+    );
+    assert!(issues(&second).unwrap().is_empty());
+    clock.advance(LIFETIME_MS).await;
+    assert!(issues(&second).is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn restart_and_fresh_gen_zero_policy_preserve_backoff_deadline_and_three_attempts() {
     let fixture = Fixture::new();
     let store = Arc::new(MemoryStore::default());
