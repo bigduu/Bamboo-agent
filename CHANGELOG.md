@@ -87,6 +87,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Explain blocked Nova integration upgrades and preserve the old installation
+  when the previous registration or its settings cannot be verified (#5351).
 - Keep session metrics consistent when a round finishes while its tool
   decisions and results are being read (#5660).
 - Agent Team now checks the preceding investigation for serial lookups before suggesting a split across file entries. Explicit assignments still take priority (#5556).

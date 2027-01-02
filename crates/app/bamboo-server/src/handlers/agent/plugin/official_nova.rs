@@ -23,8 +23,8 @@ use super::desktop_app::{
 };
 use super::errors::plugin_error_response;
 use crate::app_state::AppState;
-#[cfg(test)]
 use crate::plugin_installer::ServerPluginInstaller;
+use bamboo_plugin::error::NovaMigrationBlock;
 
 mod lifecycle;
 mod update;
@@ -151,6 +151,8 @@ impl Host {
 
 #[derive(Serialize)]
 struct Connector {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_block: Option<&'static str>,
     state: &'static str,
     version: Option<String>,
     reason: Option<&'static str>,
@@ -397,10 +399,18 @@ async fn legacy_registration_for(
     }
     let release = receipt_for(catalog, entry)?;
     let (_, manifest) = verified_connector(state, entry, release, os).await.ok()?;
-    let provides = manifest.provides;
+    registration_from_manifest(entry, &manifest, os)
+}
+
+fn registration_from_manifest(
+    entry: &InstalledPlugin,
+    manifest: &PluginManifest,
+    os: &str,
+) -> Option<LegacyRegistration> {
+    let provides = &manifest.provides;
     let registered = bamboo_plugin::RegisteredCapabilities {
         mcp_server_ids: provides.mcp_servers.iter().map(|m| m.id.clone()).collect(),
-        skill_dirs: provides.skills,
+        skill_dirs: provides.skills.clone(),
         preset_ids: provides.prompts.iter().map(|p| p.id.clone()).collect(),
         ..Default::default()
     };
@@ -415,7 +425,7 @@ async fn legacy_registration_for(
         .collect::<Option<_>>()?;
     Some(LegacyRegistration {
         servers,
-        prompts: provides.prompts,
+        prompts: provides.prompts.clone(),
     })
 }
 
@@ -857,6 +867,36 @@ fn manual_guidance(reason: Option<&str>) -> String {
     }.into()
 }
 
+// Advisory only for retiring the old sidecar. Reuse inspected bytes without
+// another CLI invocation. The installer rechecks the actual target and all
+// live defaults under the update lock before activation.
+async fn migration_block(
+    state: &web::Data<AppState>,
+    entry: &InstalledPlugin,
+    catalog: &Catalog,
+    manifest: Option<&PluginManifest>,
+    os: &str,
+) -> Option<NovaMigrationBlock> {
+    if entry.status != PluginInstallStatus::Installed || !LegacyRegistration::has_sidecar(entry) {
+        return None;
+    }
+    if receipt_for(catalog, entry).is_none() {
+        return Some(NovaMigrationBlock::UnverifiedRegistration);
+    }
+    // An unavailable platform, trust decision or inspection failure alone
+    // does not establish a migration conflict.
+    let Some(registration) = registration_from_manifest(entry, manifest?, os) else {
+        return Some(NovaMigrationBlock::UnverifiedRegistration);
+    };
+    match ServerPluginInstaller::new(state.clone())
+        .check_nova_defaults(&registration)
+        .await
+    {
+        Err(bamboo_plugin::PluginError::NovaMigration(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
 async fn inspect_locked(
     state: &web::Data<AppState>,
     host: Host,
@@ -868,6 +908,7 @@ async fn inspect_locked(
     let installed = entry.and_then(|entry| installed_catalog(catalog, entry));
     let catalog = installed.as_ref().unwrap_or(catalog);
     let mut connector = Connector {
+        migration_block: None,
         state: "missing",
         version: entry.map(|entry| entry.version.clone()),
         reason: Some("connector_missing"),
@@ -916,6 +957,12 @@ async fn inspect_locked(
     }
     let trust = config.plugin_trust.clone();
     drop(config);
+    if let Some(entry) = entry {
+        connector.migration_block =
+            migration_block(state, entry, catalog, desktop_manifest.as_ref(), &host.os)
+                .await
+                .map(NovaMigrationBlock::code);
+    }
     if host.supported {
         capability.reason = connector.reason;
         if let (Some(binary), Some(entry)) = (&command, entry) {
