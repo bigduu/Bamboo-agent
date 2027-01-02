@@ -37,6 +37,24 @@ impl SessionSnapshot {
         SessionRead(self.session.load_full())
     }
 
+    fn publish_version(&self, next: Arc<Session>, allow_new_lifetime: bool) {
+        let previous = self.session.rcu(|latest| {
+            if !allow_new_lifetime && !latest.same_birth(&next) {
+                return latest.clone();
+            }
+            if latest.created_at == next.created_at
+                && latest.model_selection_revision() > next.model_selection_revision()
+            {
+                let mut merged = (*next).clone();
+                merged.adopt_model_selection(latest);
+                Arc::new(merged)
+            } else {
+                next.clone()
+            }
+        });
+        self.publish_model_revision(allow_new_lifetime && previous.created_at != next.created_at);
+    }
+
     /// A primary request observes this Session only while deciding whether it may retry.
     pub(crate) fn model_selection_changes(&self) -> watch::Receiver<u64> {
         let channel = self.model_selection.get_or_init(|| watch::channel(0).0);
@@ -255,20 +273,26 @@ impl SessionCacheMap {
             entry.remove();
         };
         if !Arc::ptr_eq(&active, &snapshot) {
-            let next = snapshot.session.load_full();
-            let birth = next.created_at;
-            let previous = active.session.rcu(|latest| {
-                if latest.created_at == birth
-                    && latest.model_selection_revision() > next.model_selection_revision()
-                {
-                    let mut merged = (*next).clone();
-                    merged.adopt_model_selection(latest);
-                    Arc::new(merged)
-                } else {
-                    next.clone()
+            active.publish_version(snapshot.session.load_full(), true);
+        }
+    }
+
+    /// Background repairs may refresh an existing snapshot, but must never
+    /// insert a slot, claim a disposable backfill, or replace a new lifetime.
+    pub fn refresh_if_cached(&self, saved: &Session) {
+        let Some(entry) = self.entries.get(&saved.id) else {
+            return;
+        };
+        let refresh = |snapshot: &SessionSnapshot| {
+            snapshot.publish_version(Arc::new(saved.clone()), false);
+        };
+        match entry.value() {
+            Slot::Published(snapshot) => refresh(snapshot),
+            Slot::Backfill { state, .. } => {
+                if let Some(read) = state.load_full() {
+                    refresh(&read.snapshot);
                 }
-            });
-            active.publish_model_revision(previous.created_at != birth);
+            }
         }
     }
 
@@ -413,6 +437,28 @@ mod tests {
         assert_eq!(cache.evict_read_backfills(Duration::ZERO, |_| false), 1);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.read("unsaved").unwrap().model, "live");
+    }
+
+    #[test]
+    fn background_refresh_preserves_eviction_and_session_lifetime() {
+        let cache = SessionCacheMap::new();
+        let mut repaired = Session::new("root", "model");
+        cache.backfill(&repaired.id, &repaired);
+        repaired.set_last_run_status("completed");
+        cache.refresh_if_cached(&repaired);
+        assert_eq!(
+            cache.read("root").unwrap().last_run_status().as_deref(),
+            Some("completed")
+        );
+        assert_eq!(cache.evict_read_backfills(Duration::ZERO, |_| false), 1);
+        cache.refresh_if_cached(&repaired);
+        assert!(cache.is_empty());
+
+        let mut successor = Session::new("root", "new");
+        successor.created_at = repaired.created_at + chrono::Duration::seconds(1);
+        cache.publish(successor);
+        cache.refresh_if_cached(&repaired);
+        assert_eq!(cache.read("root").unwrap().model, "new");
     }
 
     #[test]
