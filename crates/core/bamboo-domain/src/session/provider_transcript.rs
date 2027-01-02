@@ -11,6 +11,7 @@ use crate::JsonFields;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 use ProviderTranscriptError::InvalidItem;
 
 use serde::de::Error as _;
@@ -373,7 +374,10 @@ pub struct ProviderTranscriptGroup {
     family: ProviderFamily,
     protocol: ProviderProtocol,
     provider_boundary_sha256: String,
-    items: Vec<ProviderTranscriptItem>,
+    // Snapshots can resequence groups independently. The validated payloads
+    // never change, so keep a single copy even when the saved state wins.
+    #[serde(serialize_with = "<[ProviderTranscriptItem]>::serialize")]
+    items: Arc<[ProviderTranscriptItem]>,
 }
 
 #[derive(Deserialize)]
@@ -459,7 +463,7 @@ impl ProviderTranscriptGroup {
             family,
             protocol,
             provider_boundary_sha256,
-            items,
+            items: items.into(),
         })
     }
 
@@ -4089,6 +4093,60 @@ mod tests {
             .as_str()
             .unwrap()
             .as_ptr()
+    }
+
+    #[test]
+    fn session_snapshots_share_items_but_resequence_independently() {
+        let mut saved = Session::new("root", "model");
+        activate_openai(&mut saved);
+        for id in ["first", "second"] {
+            add_retention_group(&mut saved, id, openai_output_items());
+        }
+        let original = serde_json::to_vec(&saved.provider_transcript).unwrap();
+        let mut live = saved.clone();
+        let second = saved.provider_transcript.groups()[1].items();
+        assert!(std::ptr::eq(
+            live.provider_transcript.groups()[1].items(),
+            second
+        ));
+
+        live.provider_transcript
+            .merge_durable_prefix(&saved.provider_transcript, &["second".to_owned()]);
+        let remaining = live.provider_transcript.groups();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].sequence(), 0);
+        assert!(std::ptr::eq(remaining[0].items(), second));
+        assert_eq!(
+            serde_json::to_vec(&saved.provider_transcript).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn checkpoint_shares_saved_items_on_equal_and_newer_revisions() {
+        let mut saved = Session::new("root", "model");
+        activate_openai(&mut saved);
+        add_retention_group(&mut saved, "first", openai_output_items());
+        let bytes = serde_json::to_vec(&saved.provider_transcript).unwrap();
+
+        for newer in [false, true] {
+            let mut live: ProviderTranscriptState = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&live).unwrap(), bytes);
+            if newer {
+                add_retention_group(&mut saved, "second", openai_output_items());
+            }
+            let durable = &saved.provider_transcript;
+            let order: Vec<_> = durable
+                .groups()
+                .iter()
+                .map(|group| group.anchor_message_id().to_owned())
+                .collect();
+            assert_eq!(live.merge_durable_prefix(durable, &order), 0);
+            assert_eq!(&live, durable);
+            for (merged, original) in live.groups().iter().zip(durable.groups()) {
+                assert!(std::ptr::eq(merged.items(), original.items()));
+            }
+        }
     }
 
     #[test]
