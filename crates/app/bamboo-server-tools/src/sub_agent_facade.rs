@@ -161,7 +161,7 @@ fn invalid(message: &'static str) -> ToolError {
 }
 
 // Never reveal whether a target exists or which Project it belongs to.
-pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Project Managers use project_manager_work followup_sessions for independent Workers. Supervisors use work_project_manager send to reach the Manager. Use the Ticket for tracked work.";
+pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Use Dubhive for tickets and assignments.";
 pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 pub(super) use child_session::dispatch_schema::description;

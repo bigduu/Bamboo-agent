@@ -94,11 +94,7 @@ pub(super) async fn handle(
     // under reservation and checks the exact checkpoint before admitting it.
     drop(guard);
     if goal.status == GoalRuntimeStatus::Complete
-        && !bamboo_engine::session_app::delivery::delivery_open(
-            &session,
-            Some(state.tickets.as_ref()),
-        )
-        .await
+        && !bamboo_engine::session_app::delivery::delivery_open(&session, None).await
     {
         return response(session_id, config, "status");
     }

@@ -3268,7 +3268,7 @@ async fn pre_turn_host_context_compression_includes_available_context_blocks_in_
     );
     assert_eq!(prompt.matches("WORKFLOW_PRIVATE_ARG_872").count(), 1);
 
-    let compression_blocks = build_compression_context_blocks(&session, None, None);
+    let compression_blocks = build_compression_context_blocks(&session, None);
     assert!(compression_blocks
         .iter()
         .all(|block| block.block_type != ContextBlockType::SessionIdentity));

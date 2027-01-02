@@ -57,7 +57,6 @@ fn ir(root: &Session) -> PromptIR {
         false,
         None,
         None,
-        None,
     )
     .0
     .ir

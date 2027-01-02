@@ -26,21 +26,15 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 助手可以把这件事记到个人 Ledger 里，设好一次提醒。你可以接着说“改到下午两点提醒”“已完成”或“取消”。记下在等谁回复，不会自动监听收件箱或发出草稿。
 
-要持续跟进，打开 **简报与主动跟进**。可以设置早晚简报，也可以说“帮我盯着 Windows 验收工单，能复核时告诉我”。核对目标和信息来源后，点 **允许并开始跟进**。退出 Bamboo 后检查随即停止，重新打开要点 **恢复检查**，错过的简报不补发。详情见[跟进范围与限制](./docs/supervisor-identity.md#briefs-and-follow-ups)。
+要持续跟进，打开 **简报与主动跟进**。可以设置早晚简报，也可以说“帮我盯着 个人待办，有逾期项时告诉我”。核对目标和信息来源后，点 **允许并开始跟进**。退出 Bamboo 后检查随即停止，重新打开要点 **恢复检查**，错过的简报不补发。详情见[跟进范围与限制](./docs/supervisor-identity.md#briefs-and-follow-ups)。
 
-在项目经理会话或工单看板里打开 **项目目标**，写下目标和验收标准。默认只跟进进度。勾选 **允许自动派工** 后，经理才可以启动范围内符合条件的就绪工单。个人助手的 **项目报告** 汇总进展和需要你处理的问题。重启后默认按项目手动恢复。使用独立服务器时，所有者可以通过 [API](./docs/guides/API.md#project-manager-goals) 为指定目标授权限时恢复只读检查。派工仍需手动恢复。参见[项目经理的跟进范围](./docs/supervisor-identity.md#project-manager-goals)。
+## Dubhive
 
-需要分工时，也可以在同一段对话里交办项目任务。
+在 Lotus 侧栏打开 **Dubhive · 我的工单**，创建工单、设置依赖并指派 Agent。Hub 和 Client 需单独运行。将 Dubhive Client 与项目配对，选择 Bamboo ACP 作为执行端。Client 会启动隔离会话。交付后，在 Dubhive 中查看结果、验收或要求返工。
 
-> 检查「项目名」的候选版本「提交号」。目标不明确时先问我。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
+默认地址为 `http://127.0.0.1:4317/`。从手机或另一台电脑访问时，构建 Lotus 网页版前请将 `VITE_DUBHIVE_URL` 设为该设备可访问的 Hub 地址。原生版打开本机 Hub。两个服务独立登录。Bamboo 旧工单文件保留在原处，不自动导入。
 
-![流程示意。Supervisor 分派两项检查，汇总构建日志和遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
-
-默认 Supervisor 可以协调当前用户在本实例中的项目和会话。执行会话各自使用自己的工具和权限。你可以查看待审批项，追问缺失的证据，再决定是否验收。
-
-**[动手体验分工与审批](https://bigduu.github.io/Pavilion/tour/?lang=zh)** · 在浏览器模拟环境中分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。
-
-[打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)
+[打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md)
 
 <details>
 <summary>用本地 Supervisor 试试这个任务</summary>
@@ -119,7 +113,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 | --- | --- |
 | 在同一次对话中交叉核对 | 用 [Agent Team](./docs/guides/API.md#多批任务如何使用-agent-team) 把独立检查分给子代理。下一批任务可以继续交给原来负责的成员。 |
 | 持续跟进多个独立会话 | 把目标交给 [Supervisor](#supervisor)。它可以跟进当前用户的工作，各会话保留自己的历史。 |
-| 管理有先后依赖的交付 | 把[项目工作](./docs/guides/PROJECT_WORK_BOARD.md)拆成工单，设置依赖，检查产物并[验收提交](./docs/guides/TICKET_CONTROLS.md)。派发受宿主策略和可用执行容量限制。 |
+| 管理有先后依赖的交付 | [在 Dubhive 中派工和验收](#dubhive)。 |
 
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
 
@@ -201,7 +195,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 
 公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
 
-[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### 历史结果与组件性能
 

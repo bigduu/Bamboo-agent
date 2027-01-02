@@ -136,10 +136,7 @@ impl ResolvedChildProfile {
             identity.name.as_str(),
             "explorer" | "reviewer" | "independent-reviewer"
         );
-        if identity.name == TICKET_CREATOR_ROLE
-            && (identity.source != NamedAgentProfileSource::Builtin
-                || parent.project_id_meta().is_none())
-        {
+        if identity.name == TICKET_CREATOR_ROLE {
             return Err(rejected());
         }
         let allowed = definition.tool_allow();
@@ -179,10 +176,6 @@ impl ResolvedChildProfile {
         self.model.as_ref()
     }
 
-    pub(super) fn ticket_creator(&self) -> bool {
-        self.identity.name == TICKET_CREATOR_ROLE
-    }
-
     /// Upper bound for route selection. Binding and invocation may narrow it.
     pub fn supports_tool(&self, name: &str) -> bool {
         self.tools.iter().any(|tool| tool == name)
@@ -195,12 +188,11 @@ impl ResolvedChildProfile {
 
     /// Inspection profiles with reader-only grants use read-only execution.
     pub fn read_only(&self) -> bool {
-        self.ticket_creator()
-            || self.inspection_role
-                && self
-                    .tools
-                    .iter()
-                    .all(|tool| INSPECTION_TOOLS.contains(&tool.as_str()))
+        self.inspection_role
+            && self
+                .tools
+                .iter()
+                .all(|tool| INSPECTION_TOOLS.contains(&tool.as_str()))
     }
 
     pub(super) fn append_prompt(&self, base: &str) -> String {
@@ -853,40 +845,18 @@ mod tests {
     }
 
     #[test]
-    fn parent_work_excludes_a_completed_builtin_ticket_creator() {
+    fn retired_ticket_creator_is_not_a_builtin() {
         let home = tempfile::tempdir().unwrap();
-        let mut parent = Session::new("parent", "model");
-        parent.set_project_id_meta("assigned-project");
         let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
             &home.path().canonicalize().unwrap(),
             None,
             NamedAgentLimits::default(),
         )
         .unwrap();
-        let identity = catalog
-            .metadata()
-            .entries
-            .iter()
-            .find_map(|row| {
-                row.identity
-                    .as_ref()
-                    .filter(|id| id.name == TICKET_CREATOR_ROLE)
-            })
-            .unwrap()
-            .clone();
-        let profile = ResolvedChildProfile::from_catalog(
-            identity.clone(),
-            catalog.get(&identity).unwrap(),
-            &parent,
-            "openai",
-        )
-        .unwrap();
-        let mut creator = bound(profile, &parent);
-        creator.set_last_run_status("completed");
-        assert!(is_ticket_creator(&creator));
-        assert!(!super::super::result_projection::ordinary_completed_child(
-            &creator
-        ));
+        assert!(!catalog.metadata().entries.iter().any(|row| row
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.name == TICKET_CREATOR_ROLE)));
     }
 
     #[test]

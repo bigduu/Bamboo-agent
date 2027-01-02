@@ -699,9 +699,7 @@ impl ProjectStoreContextSource {
         let project = self
             .observe_active_project(id, ManagerObservation::Scope(session), wait)
             .await?;
-        if !crate::app_state::ticket_application::project_manager::manager_matches(
-            &project, session,
-        ) {
+        if !crate::project_context::manager_matches(&project, session) {
             return None;
         }
         Some(if project.project_path.is_some() {
@@ -732,9 +730,7 @@ impl ProjectStoreContextSource {
             .await
             .ok()?;
         (manager.is_project_manager_session()
-            && crate::app_state::ticket_application::project_manager::manager_matches(
-                &project, &manager,
-            ))
+            && crate::project_context::manager_matches(&project, &manager))
         .then(|| bamboo_domain::SessionCallerReference::from(&manager))
     }
 
@@ -1421,4 +1417,17 @@ mod tests {
             }
         ));
     }
+}
+
+// Historical sessions retain their original access boundary.
+pub(crate) fn manager_matches(
+    project: &bamboo_domain::ProjectManifest,
+    session: &bamboo_domain::Session,
+) -> bool {
+    project.project_manager.as_ref().is_some_and(|binding| {
+        session.has_ordinary_root_authority()
+            && session.id == binding.session_id.to_string()
+            && session.created_at == binding.created_at
+            && session.project_id_meta().as_deref() == Some(project.id.as_str())
+    })
 }

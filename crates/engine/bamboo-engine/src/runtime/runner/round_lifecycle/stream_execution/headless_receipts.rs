@@ -154,7 +154,6 @@ fn protected(row: &Message) -> bool {
 
 #[derive(Default)]
 pub(super) struct TranscriptProjection {
-    pub(super) board: Option<bamboo_orchestration::managed_session::board::BoardProjection>,
     pub(super) results: ToolHistoryProjection,
     pub(super) arguments: BTreeMap<String, ArgumentPreview>,
     pub(super) child_notices: BTreeMap<String, (String, String)>,
@@ -170,10 +169,7 @@ pub(super) struct ArgumentPreview {
 
 impl TranscriptProjection {
     pub(super) fn is_empty(&self) -> bool {
-        self.board.is_none()
-            && self.results.is_empty()
-            && self.arguments.is_empty()
-            && self.child_notices.is_empty()
+        self.results.is_empty() && self.arguments.is_empty() && self.child_notices.is_empty()
     }
 
     pub(super) fn message_tokens(&self, messages: &[Message]) -> u32 {
@@ -184,9 +180,6 @@ impl TranscriptProjection {
         }
         let mut projected = messages.to_vec();
         self.apply(&mut projected);
-        if let Some(board) = &self.board {
-            board.apply(&mut projected);
-        }
         counter.count_messages(&projected)
     }
 

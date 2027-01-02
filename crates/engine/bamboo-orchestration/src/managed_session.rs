@@ -8,7 +8,7 @@ use std::{future::Future, time::Duration};
 
 pub mod approval;
 pub mod approval_handoff;
-pub mod board;
+pub mod delivery;
 mod git_delivery;
 pub mod goal;
 mod handoff;

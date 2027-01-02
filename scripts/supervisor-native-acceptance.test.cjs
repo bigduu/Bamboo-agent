@@ -26,7 +26,7 @@ const c = mode => ({ mode, api_base: 'http://127.0.0.1:39001', host_pid: 123, ho
   data_dir: path.join(FIXTURE_ROOT, 'data-' + mode), workspace_path: path.join(FIXTURE_ROOT, 'work-' + mode),
   project_id: 'project-' + mode, supervisor_created_at: BIRTH, ordinary_session_id: 'ordinary-' + mode,
   ordinary_created_at: BIRTH, provider_port: mode === 'standard' ? 39002 : 39004,
-  operation_id: randomUUID(), expected_standard_ticket_denial: mode === 'standard' });
+  operation_id: randomUUID() });
 function receipt() {
   const standard = c('standard'), ultra = c('ultra'); ultra.api_base = 'http://127.0.0.1:39003';
   return { schema: 'bamboo.v2-native-fixture.v1', source_sha: d.SOURCE, tree_sha: d.TREE, fixture_id: randomUUID(),
@@ -55,10 +55,9 @@ test('receipt cannot add credentials, provider fallback, cache paths or nonisola
   v = receipt(); v.binary.path = path.join(os.tmpdir(), 'target', 'debug', 'bamboo'); fails(() => d.validateReceipt(v), 'exported_host_artifact_required');
   v = receipt(); v.cases[0].workspace_path = path.resolve(os.tmpdir(), 'unrelated-user'); fails(() => d.validateReceipt(v), 'fixture_paths_required');
 });
-test('mode hosts and provider ports must be separate; no pretending an Ultra denial is Standard coverage', () => {
+test('mode hosts and provider ports must be separate', () => {
   let v = receipt(); v.cases[1].mode = 'standard'; fails(() => d.validateReceipt(v), 'unique_modes_required');
   v = receipt(); v.cases[1].api_base = v.cases[0].api_base; fails(() => d.validateReceipt(v), 'separate_mode_hosts_required');
-  v = receipt(); v.cases[1].expected_standard_ticket_denial = true; fails(() => d.validateReceipt(v), 'explicit_standard_boundary_required');
 });
 test('bounded nofollow file reader and artifact hashing use actual bytes', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'v2-protocol-files-')); t.after(() => fs.rm(dir, { recursive: true }));
@@ -187,21 +186,8 @@ async function mockHost(t, mode, options = {}) {
     if (req.url === '/api/v1/bootstrap') return send(200, { server: { product: 'bamboo' }, api: { name: 'bamboo.agent' }, capabilities: ['http.single_chat_turn.v1'] });
     if (req.url === '/api/v1/sessions') return send(200, { sessions: [...sessions.values()] });
     if (req.url === '/api/v1/supervisor/default/scope') return send(200, scope);
-    if (req.url === '/api/v1/tickets/scope') return send(200, {
-      mutation_enabled: true, available: mode === 'ultra', readable: mode === 'ultra',
-      availability: mode === 'standard' ? { kind: 'forbidden', reason_code: 'supervisor_mode_required' } : { kind: 'ready', reason_code: 'scope_ready' },
-      binding: { supervisor_session_id: sup.id, scope_id: 'supervisor/' + fixtureId, binding_revision: 1 }
-    });
     if (req.url === '/api/v1/chat') {
       if (mode === 'standard' && body.session_id === sup.id && (body.thread_id || options.standardDenial)) {
-        if (options.lazySystemCheckpoint) {
-          sup.workspace_path = path.join(modeCase.data_dir, 'workspaces', sup.id);
-          sup.message_count = 1;
-          histories.set(sup.id, [{ role: 'system', content: 'Existing native system prompt.' }]);
-          if (options.refusalUserWrite) { histories.get(sup.id).push({ role: 'user', content: body.message }); sup.message_count++; }
-          if (options.refusalOrdinaryPermission) ordinary.permission_mode = 'auto';
-          if (options.refusalScopeWrite) scope.scope.state_revision++;
-        }
         return send(403, { code: 'scope_denied', error: { message: options.wrongDenial ? 'unrelated access error' : 'Supervisor orchestration authority required' } });
       }
       const s = sessions.get(body.session_id);
@@ -235,17 +221,17 @@ test('FRAMEWORK HTTP: both modes create one Root, replay one input, share Child 
   for (const f of [a, b]) {
     assert.equal([...f.sessions.values()].filter(s => s.kind === 'root').length, 3);
     assert.ok(f.calls.every(c => c.method === 'GET' || c.url === '/api/v1/chat'));
-    assert.equal(f.calls.filter(c => c.method === 'POST').length, f === a ? 3 : 2);
+    assert.equal(f.calls.filter(c => c.method === 'POST').length, 2);
   }
 });
 test('FRAMEWORK HTTP: plain Standard 403 is a regression rather than a successful Work refusal', { timeout: 10000 }, async t => {
   const a = await mockHost(t, 'standard', { standardDenial: true });
   await assert.rejects(d.runSuite({ fixture_id: a.fixtureId, cases: [a.case] }), e => e.code === 'chat_admission_failed');
-  assert.equal(a.calls.filter(c => c.method === 'POST').length, 2);
+  assert.equal(a.calls.filter(c => c.method === 'POST').length, 1);
 });
 test('FRAMEWORK HTTP: an unrelated 403 cannot masquerade as the known Standard boundary', { timeout: 5000 }, async t => {
   const a = await mockHost(t, 'standard', { standardDenial: true, wrongDenial: true });
-  await assert.rejects(d.runSuite({ fixture_id: a.fixtureId, cases: [a.case] }), e => e.code === 'unexpected_standard_denial');
+  await assert.rejects(d.runSuite({ fixture_id: a.fixtureId, cases: [a.case] }), e => e.code === 'chat_admission_failed');
 });
 
 test('composition validation rejects Child-as-Root, workspace/permission drift, duplicated input and missing notification', () => {
@@ -522,28 +508,14 @@ test('STOCK_CLI_FIXTURE: plain Standard 403 cannot count as an expected Work ref
   await assert.rejects(d.runSuite({ fixture_id: f.fixtureId, cases: [f.case] }), e => e.code === 'chat_admission_failed');
 });
 
-test('STOCK_CLI_FIXTURE: Standard permits Root composition while its explicit Work reference is refused', { timeout: 10000 }, async t => {
+test('STOCK_CLI_FIXTURE: Root composition requires no local ticket scope or thread', { timeout: 10000 }, async t => {
   const f = await mockHost(t, 'standard');
   const result = await d.runSuite({ fixture_id: f.fixtureId, cases: [f.case] });
   assert.equal(result.status, 'PASS');
-  assert.equal(result.cases[0].standard_formal_work_refused, true);
-  assert.equal(result.cases[0].formal_work_dispatch, 'UNRUN');
-  assert.equal(f.calls.filter(c => c.url === '/api/v1/chat' && c.body.thread_id).length, 1);
+  assert.equal(f.calls.filter(c => c.url === '/api/v1/chat' && c.body.thread_id).length, 0);
+  assert.equal(f.calls.some(c => c.url.includes('/tickets/')), false);
   assert.deepEqual(f.errors, []);
 });
-
-
-test('NATIVE CHECKPOINT: formal Work refusal permits only native system/workspace initialization', async t => {
-  const f = await mockHost(t, 'standard', { lazySystemCheckpoint: true });
-  const result = await d.runSuite({ fixture_id: f.fixtureId, cases: [f.case] });
-  assert.equal(result.status, 'PASS');
-});
-for (const rejected of ['refusalUserWrite', 'refusalOrdinaryPermission', 'refusalScopeWrite']) {
-  test(`NATIVE CHECKPOINT: refusal still rejects ${rejected}`, async t => {
-    const f = await mockHost(t, 'standard', { lazySystemCheckpoint: true, [rejected]: true });
-    await assert.rejects(d.runSuite({ fixture_id: f.fixtureId, cases: [f.case] }), e => e.code === 'standard_refusal_had_side_effects');
-  });
-}
 
 
 test('NATIVE REPORT: scripted Child emits the existing required-packet v1 report', async () => {

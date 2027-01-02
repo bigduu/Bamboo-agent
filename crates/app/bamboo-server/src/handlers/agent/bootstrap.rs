@@ -49,10 +49,6 @@ const CAPABILITIES: &[&str] = &[
     "ledger.todos.v1",
     "supervisor.personal_ledger.v1",
     "supervisor.personal_followups.v1",
-    // Only the default Supervisor can create Ticket ingress from chat.
-    // This grants no access and discloses no Work scope state.
-    "tickets.default_supervisor_ingress.v1",
-    "projects.manager_goals.v1",
     "http.session_message_fork.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
@@ -243,8 +239,6 @@ mod tests {
                     "ledger.todos.v1",
                     "supervisor.personal_ledger.v1",
                     "supervisor.personal_followups.v1",
-                    "tickets.default_supervisor_ingress.v1",
-                    "projects.manager_goals.v1",
                     "http.session_message_fork.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",

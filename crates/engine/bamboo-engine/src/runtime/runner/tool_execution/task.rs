@@ -7,7 +7,6 @@ use bamboo_agent_core::{AgentEvent, Session};
 
 mod progress;
 mod taskwrite;
-pub(in crate::runtime::runner) use taskwrite::apply_status_updates;
 
 pub(super) async fn maybe_apply_ticket_task(
     tool_call: &ToolCall,

@@ -326,11 +326,6 @@ enum AdapterCommand {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Explicit offline Supervisor Ticket administration.
-    Tickets {
-        #[command(subcommand)]
-        command: bamboo_agent::ticket_cli::TicketCommands,
-    },
     /// Start the Bamboo HTTP server
     Serve(ServeArgs),
 
@@ -1584,13 +1579,6 @@ async fn run(cli: Cli, telemetry: &mut TelemetryGuard) {
                     eprintln!("{error}");
                     exit_after_telemetry(telemetry, 1);
                 }
-            }
-        }
-
-        Commands::Tickets { command } => {
-            if let Err(error) = bamboo_agent::ticket_cli::run(command).await {
-                eprintln!("{error:#}");
-                exit_after_telemetry(telemetry, 1);
             }
         }
 

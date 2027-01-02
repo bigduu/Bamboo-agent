@@ -407,8 +407,7 @@ async fn model_scope_reports_owner_action_without_grant_or_work_readiness() {
     assert_eq!(scope["requires_project_authorization"], false);
     assert_eq!(scope["legacy_scope_is_authorization"], false);
     assert!(scope["owner_action"].is_null());
-    assert_eq!(scope["work_scope"]["availability"], "not_observed");
-    assert_eq!(scope["work_scope"]["status_path"], "/api/v1/tickets/scope");
+    assert!(scope.get("work_scope").is_none());
     let observed = SupervisorSessionService::new(f.state.storage.clone())
         .inspect_scope(&f.reference)
         .await
@@ -459,7 +458,7 @@ async fn ultra_owner_scope_and_model_observation_use_management_revision_not_wor
     assert_eq!(http["scope"]["state_revision"], model["state_revision"]);
     assert_eq!(http["scope"]["allowed_projects"], model["allowed_projects"]);
     assert_eq!(model["state_revision"], 2);
-    assert_eq!(model["work_scope"]["availability"], "not_observed");
+    assert!(model.get("work_scope").is_none());
     let canonical = f
         .state
         .storage

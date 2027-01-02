@@ -93,8 +93,6 @@ impl AppState {
         self.mcp_proxy_shutdown.cancel();
         self.official_plugins.shutdown().await;
         self.wait_for_boot_reconcile_services().await;
-        self.tickets.close_cancellation_tasks();
-        self.tickets.shutdown_ready_worker().await;
         if !children_already_stopped {
             if let Err(error) = self.external_child_runner.shutdown().await {
                 tracing::warn!(%error, "Child runtime shutdown did not complete cleanly");
@@ -103,7 +101,6 @@ impl AppState {
         self.cluster_runtime.lock().await.stop().await;
         self.mcp_manager.shutdown_all().await;
         self.browser.shutdown().await;
-        self.tickets.drain_cancellation_tasks().await;
         if let Err(error) = self.session_store.export_session_index().await {
             tracing::warn!(%error, "could not export the session list snapshot at shutdown");
         }

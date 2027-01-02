@@ -737,22 +737,6 @@ impl AppState {
         let memory_store = memory_store
             .with_plugin_home(data_dir.clone(), config.clone())
             .with_plugin_authority(config_facade.clone());
-        let tickets = Arc::new(
-            super::ticket_application::TicketApplication::open(
-                &data_dir,
-                storage.clone(),
-                config.clone(),
-            )
-            .await,
-        );
-        // Native completion can outlive a Host exit at Ticket HEAD publication.
-        // Recover its durable result before any startup path can admit work.
-        if recover_work {
-            if let Err(error) = tickets.reconcile_completed_native_results().await {
-                tracing::warn!(%error, "failed to reconcile completed native Ticket results on startup");
-            }
-        }
-
         // Build one coherent configured-default/root provider pair. The process
         // globals below intentionally remain first-registration-wins, while
         // this AppState retains the same pair for instance-scoped Project
@@ -952,13 +936,6 @@ impl AppState {
             messenger: session_messenger.clone(),
             account: account_sink.clone(),
         });
-        tickets.bind_managed_work_host(
-            root_creator.clone(),
-            persistence.clone(),
-            provider_registry.clone(),
-            file_session_inbox.clone(),
-        );
-        tickets.initialize_project_activity().await;
         let diagnostics = Arc::new(crate::tools::diagnostics::DiagnosticsSource::default());
         let workflow_workspace_scope_guard =
             Arc::new(crate::workflow::WorkflowWorkspaceScopeGuard::default());
@@ -1005,7 +982,7 @@ impl AppState {
             session_messenger.clone(),
             directory.clone(),
             Some(root_creator.caller_port()),
-            tickets.managed_work_service(),
+            std::sync::Weak::new(),
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
@@ -1129,15 +1106,7 @@ impl AppState {
             agent_builder
                 .build()
                 .expect("agent runtime should be fully configured")
-                .with_session_model_selection(provider_registry.clone(), sessions.clone())
-                .with_managed_work_runtime(
-                    bamboo_engine::ticket_runtime::managed::ManagedWorkRuntime {
-                        service: tickets.managed_work_service(),
-                        inbox: file_session_inbox.clone(),
-                        config: config.clone(),
-                        projects: project_context_source,
-                    },
-                ),
+                .with_session_model_selection(provider_registry.clone(), sessions.clone()),
         );
 
         // Only Host-owned Connect and Schedule use the mutable default
@@ -1163,9 +1132,7 @@ impl AppState {
                 data_dir.clone(),
                 Some(account_sink.inbox()),
             )
-            .with_root_account_sink(account_sink.clone())
-            .with_conditions(Arc::downgrade(&(tickets.clone() as Arc<dyn bamboo_engine::session_app::child_completion_coordinator::HostConditions>)))
-            .with_ticket_draft_publisher(tickets.clone()),
+            .with_root_account_sink(account_sink.clone()),
         );
         let host_spawner = Arc::downgrade(&child_completion_coordinator);
         session_activation_router
@@ -1237,13 +1204,6 @@ impl AppState {
             },
         ));
         external_runner.set_actor_directory_store(Some(session_store.clone()));
-        external_runner.set_ticket_service(tickets.service().ok());
-        let ticket_runner = Arc::downgrade(&external_runner);
-        tickets.bind_service_publisher(Arc::new(move |service| {
-            if let Some(runner) = ticket_runner.upgrade() {
-                runner.set_ticket_service(Some(service));
-            }
-        }));
         external_runner.set_actor_event_observer(Some(actor_event_hub.clone()));
         // Broker receipts belong only to explicitly configured legacy routes.
         // The default local runtime must not scan/reconnect old broker receipts.
@@ -1259,18 +1219,14 @@ impl AppState {
             // A bounded startup pass keeps an unavailable remote broker from
             // delaying the HTTP server indefinitely. The periodic pass retries
             // receipts left after that bound or a transient broker failure.
-            // Route configuration stays frozen at boot. Resolve only the
-            // current in-process Work service at each existing repair pass.
             let build_broker_receipt_reconciler = {
                 let store = session_store.clone();
                 let boot_config = config_snapshot.clone();
-                let app = tickets.clone();
                 move || {
                     bamboo_engine::external_agents::actor_adapter::BrokerTerminalReceiptReconciler::new(
                         store.clone(),
                         &boot_config,
                     )
-                    .with_ticket_service(app.service().ok())
                 }
             };
             let broker_receipt_reconciler = build_broker_receipt_reconciler();
@@ -1518,7 +1474,6 @@ impl AppState {
             live_retry: live_retry.clone(),
             fresh_sync: fresh_sync.clone(),
         });
-        tickets.bind_managed_work_runs(root_run.clone());
 
         // Root tools and host services share dependencies, but each needs
         // its own parent wait slots and recovered launch tracking.
@@ -1564,7 +1519,6 @@ impl AppState {
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
         let editor = Arc::new(std::sync::OnceLock::new());
         let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
-        let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
         let workflow_run_tool =
             Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(
@@ -1588,7 +1542,6 @@ impl AppState {
             provider_registry.clone(),
             session_activation_router.clone(),
             &account_sink,
-            tickets.clone(),
             proactive_shutdown.clone(),
         );
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
@@ -1705,9 +1658,6 @@ impl AppState {
         if recover_work && startup.start_inbox_reconciler() {
             discussions.start_polling(mcp_proxy_shutdown.clone());
             personal_followups.listen(&account_sink);
-            tickets.spawn_project_scans(proactive_shutdown.clone());
-            tickets.spawn_worker_observations(&account_sink, proactive_shutdown.clone());
-            tickets.spawn_project_goals(&account_sink, proactive_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             bamboo_domain::future::boxed_for_debug(|| {
                 observer_subscriptions.tick(chrono::Utc::now())
@@ -1786,20 +1736,6 @@ impl AppState {
             .bind_team_observer(child_adapter.clone())
             .map_err(|error| anyhow::anyhow!(error))?;
         let guardian_spawner: Arc<dyn bamboo_engine::GuardianSpawner> = child_adapter.clone();
-        tickets.bind_adapter(child_adapter.clone());
-        tickets.bind_messenger(session_messenger.clone());
-        tickets.bind_patrol_sources(
-            memory_store.clone(),
-            project_store.clone(),
-            provider_registry.clone(),
-            config_io_lock.clone(),
-            config_facade
-                .as_ref()
-                .map(|facade| facade.registry().model_limits.clone()),
-        );
-        if recover_work {
-            tickets.spawn_ready_worker(mcp_proxy_shutdown.clone());
-        }
         // Wire the spawner into the completion coordinator too, so a resumed run
         // can re-spawn a guardian to re-review a fix after a reject verdict.
         child_completion_coordinator
@@ -1933,7 +1869,6 @@ impl AppState {
             spawn_scheduler,
             external_child_runner: external_runner,
             managed_update_runtime,
-            tickets,
             child_completion_coordinator,
             paced_loops,
             personal_followups,

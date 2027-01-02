@@ -1103,8 +1103,6 @@ fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjectio
 /// current, compacted, and post-boundary versions of the same request.
 #[derive(Clone, Copy)]
 pub(super) struct RequestProjection<'a> {
-    pub(super) task_progress:
-        Option<&'a bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     pub(super) config: &'a AgentLoopConfig,
     pub(super) model_name: &'a str,
     pub(super) tool_schemas: &'a [ToolSchema],
@@ -1123,13 +1121,7 @@ impl<'a> RequestProjection<'a> {
             model_name,
             tool_schemas,
             llm,
-            task_progress: None,
         }
-    }
-
-    pub(super) fn with_progress(mut self, round: &'a RoundPreparation) -> Self {
-        self.task_progress = round.task_progress.as_ref();
-        self
     }
 
     /// Project the exact PromptIR message input after ledger reconciliation without
@@ -1147,7 +1139,6 @@ impl<'a> RequestProjection<'a> {
             model_name: model,
             tool_schemas,
             llm,
-            task_progress,
         } = self;
         let mut shadow = session.clone();
         let required_tool = required_tool_for_session(&shadow);
@@ -1175,7 +1166,6 @@ impl<'a> RequestProjection<'a> {
                 && llm.uses_client_tool_search().await,
             false,
             None,
-            task_progress,
             context_hashes.as_deref_mut(),
         );
         // Use exactly the replacements applied to this IR. Re-querying a live
@@ -1303,7 +1293,6 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         false,
         standalone_discovery,
         request_advisories,
-        None,
         None,
     )
     .0
@@ -1614,9 +1603,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     client_search: bool,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
-    task_progress: Option<
-        &bamboo_orchestration::managed_session::board::task_progress::TaskProgress,
-    >,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
 ) -> (
     PreparedRequestEnvelope,
@@ -1637,29 +1623,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     {
         project_child_notices(&mut history, session, config, &prepared_context.messages);
     }
-    use bamboo_orchestration::managed_session::board::WorkerBoard;
-    if !standalone_discovery
-        && WorkerBoard::available(session)
-        && history_actions_callable(
-            session,
-            wire_tool_schemas,
-            &["read_slice", "search_current"],
-        )
-    {
-        let paged = history_actions_callable(session, wire_tool_schemas, &["worker_board"]);
-        history.board = WorkerBoard::read(session, session.messages.len()).projection(
-            session,
-            &prepared_context.messages,
-            paged,
-        );
-    }
     if let Some(hashes) = context_hashes.as_deref_mut() {
-        if let Some(board) = &history.board {
-            hash_projection_part(&mut hashes.live, board.text.as_bytes());
-            for id in &board.omit {
-                hash_projection_part(&mut hashes.live, id.as_bytes());
-            }
-        }
         for (id, (_, projected)) in &history.child_notices {
             hash_projection_part(&mut hashes.live, b"child-read-notice");
             hash_projection_part(&mut hashes.live, id.as_bytes());
@@ -1840,7 +1804,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let workflow_is_active = active_workflow.is_some();
     context_blocks.extend(active_workflow);
     context_blocks.extend(build_project_resources_context_block(session));
-    context_blocks.extend(build_task_list_context_block(session, task_progress));
+    context_blocks.extend(build_task_list_context_block(session));
     // Session goal rides the volatile tail (built directly from the active goal),
     // NOT injected into the system message — so a goal change never invalidates
     // the cached system prefix (goal-leak fix).
@@ -2223,7 +2187,6 @@ fn build_request_envelope_with_context_hashes<'a>(
         } else {
             tool_guidance.extend(coordination);
         }
-        tool_guidance.extend(guidance.project);
     }
     if let Some(hashes) = context_hashes.as_deref_mut() {
         if let Some(fixed) = hashes.fixed.as_mut() {
@@ -2547,9 +2510,6 @@ fn build_request_envelope_with_context_hashes<'a>(
                     .messages
                     .insert(index, guide.render_runtime_context_message());
             }
-        }
-        if let Some(board) = &history.board {
-            board.apply(&mut transcript.messages);
         }
     }
 
@@ -2969,7 +2929,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
         prepared = Box::pin(super::context_preparation::prepare_dispatch_context(
             session,
-            RequestProjection::new(config, frame.model, tool_schemas, llm).with_progress(round),
+            RequestProjection::new(config, frame.model, tool_schemas, llm),
             frame.session_id,
             Some((frame.event_tx, frame.cancel_token)),
             Some(round),
@@ -3263,7 +3223,6 @@ async fn execute_prepared_stream(
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
-            round.task_progress.as_ref(),
             None,
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
@@ -3341,9 +3300,6 @@ async fn execute_prepared_stream(
             tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
                 refit_pass, "Budget checked against the outgoing request");
         }
-        // Stateful continuation would retain the old board and all prior
-        // receipts upstream. Send a complete replacement on projected turns.
-        let previous_response_id = previous_response_id.filter(|_| history.board.is_none());
         drop(history);
         let output_plan = super::token_budget::RoundOutputPlan::resolve(
             &budget,
@@ -3510,8 +3466,7 @@ async fn execute_prepared_stream(
                     } else {
                         effective_schemas.as_ref()
                     };
-                    let projection =
-                        RequestProjection::new(config, model, schemas, llm).with_progress(round);
+                    let projection = RequestProjection::new(config, model, schemas, llm);
                     // Changed input invalidates both text fitting and paid descriptions.
                     if change == RequestChange::Transcript {
                         if recovery.is_some() {

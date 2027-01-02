@@ -5,11 +5,9 @@ the smallest authorized observation. Keep product knowledge separate from
 instance evidence. If time, scope, revision or coverage is missing, say what is
 unknown. This chapter does not collect diagnostic data automatically.
 
-## Supervisor Work
+## Dubhive
 
-Check `GET /api/v1/tickets/scope` for the scope's availability, storage health and
-the Work feature flags. The Work chapter explains setup and pending message
-review. See [Supervisor Work](work.md).
+If the link in Lotus does not open, check the Hub address on the device running the browser. If a ticket remains queued, check the paired Client, the workspace and its Bamboo ACP executable in Dubhive. See [Project work](work.md#project-work-in-dubhive).
 
 ## A setting did not take effect
 

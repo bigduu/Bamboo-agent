@@ -554,16 +554,7 @@ async fn serve(
                 biased;
                 result = &mut server => result,
                 ready = async { on_listening.map_or(Ok(()), |notify| notify(scheme, &addresses)) } => match ready {
-                    Ok(()) => {
-                        // Keep the HTTP server responsive during inspection. A
-                        // failed bind, failed notification, short-lived CLI or
-                        // desktop replacement must never trigger this recovery.
-                        tokio::select! {
-                            biased;
-                            result = &mut server => result,
-                            _ = app_state_for_shutdown.resume_standalone_monitoring() => server.await,
-                        }
-                    },
+                    Ok(()) => server.await,
                     Err(error) => Err(error),
                 },
             }

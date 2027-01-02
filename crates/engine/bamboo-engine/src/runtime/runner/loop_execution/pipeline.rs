@@ -1663,7 +1663,6 @@ async fn maybe_suspend_for_orphaned_children(
 
 fn goal_join_targets(session: &Session) -> Option<Vec<String>> {
     bamboo_orchestration::managed_session::goal::last_dispatch(session)
-        .or_else(|| super::super::goal_dispatch::repair_wait(session))
 }
 
 /// The same completion-serialized wait gate serves both end-of-turn safety and
@@ -2740,7 +2739,7 @@ async fn handle_no_tool_calls_with_native(
         // terminal gates. Only the run owner projects a visible delivery.
         assistant.metadata = Some(serde_json::json!({
             "hidden_from_ui": true,
-            "runtime_kind": bamboo_orchestration::managed_session::board::DELIVERY_DRAFT
+            "runtime_kind": bamboo_orchestration::managed_session::delivery::DELIVERY_DRAFT
         }));
     }
     let buffered_candidate =
@@ -3946,7 +3945,6 @@ pub(super) async fn run_pipeline(
         && state.runtime_state.suspension.is_none()
         && !session.metadata.contains_key("runtime.suspend_reason");
     let final_delivery = delivery.private_reply && completed;
-    delivery.recover_goals(session);
     if let Some(mut reply) = delivery.into_message() {
         session.metadata.remove("responses.previous_response_id");
         if !final_delivery {
@@ -4603,13 +4601,10 @@ async fn run_pipeline_inner(
                 .has_hooks_for(AgentHookPoint::BeforeRound)
         {
             let wait = state.runtime_state.waiting_for_children.as_ref();
-            let pending = if let Some(review) = pending_review.as_ref() {
-                review
-                    .pending_peer(session, wait)
-                    .map(|peer| vec![peer.to_owned()])
-            } else {
-                wait.and_then(|w| super::super::goal_dispatch::pending(session, w))
-            };
+            let pending = pending_review
+                .as_ref()
+                .and_then(|review| review.pending_peer(session, wait))
+                .map(|peer| vec![peer.to_owned()]);
             if let Some(targets) = pending {
                 receipt.settle().await?;
                 if maybe_suspend_for_children(
@@ -4952,10 +4947,7 @@ async fn run_pipeline_inner(
                 request_tools,
                 (ordinary && pending_observation.is_none()
                     && report_retry.is_none() && !cancel_token.is_cancelled()
-                    && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
-                            && !buffer_acceptance && !delivery.pending()
-                            && super::super::goal_dispatch::host_candidate(session))
-                        || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                    && ((turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
                         || (direct_dispatch && pending_review.is_some() && !fresh_human_input
                             && !resumed_progress_question)))
                     .then_some(&tools),
@@ -5725,13 +5717,7 @@ async fn run_pipeline_inner(
                 if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
-                let verified = llm_output.tool_dispatch.host_tool_origin
-                    == Some(super::super::goal_dispatch::VERIFICATION_ORIGIN);
-                if verified {
-                    assistant.metadata = Some(serde_json::json!({"tool_origin": super::super::goal_dispatch::VERIFICATION_ORIGIN}));
-                }
-                if buffer_acceptance || (verified && !config.features_final_evidence_check && !delivery.private_reply) {
-                    // The Host has no provider stream to publish its verified report.
+                if buffer_acceptance {
                     publish_buffered_message(event_tx, &assistant).await;
                 }
                 match boxed_for_debug(|| handle_no_tool_calls_with_native(

@@ -2,7 +2,7 @@
 
 [简体中文](./architecture.zh-CN.md) · [Bamboo README](../README.md)
 
-A single run can end while its session and Work are still open. Bamboo keeps session history, run state, and Work records separately. You can open a conversation again or reassign Work while keeping its goal and acceptance criteria.
+Bamboo stores session history and run state. Dubhive retains tickets and reviews when an execution session changes.
 
 ## Runtime entry points
 
@@ -68,19 +68,17 @@ Session notes provide continuity. A reflection stays pending for up to seven day
 
 Memory queries use the saved Session, Section and Project context. Switching folders preserves that scope. Bamboo puts returned memory into the model context as a tool result. [Memory ownership and scope](../crates/infra/bamboo-skills/assets/bamboo-manual/references/memory.md#ownership-and-scope) · [Project identity](./project-identity.md#project-and-workspace) · [Jiandu](https://github.com/bigduu/Jiandu)
 
-## Supervisor, Work and execution
+## Dubhive and execution sessions
 
 ```mermaid
 flowchart TD
-    User["User · goal and approval"] --> Supervisor["Supervisor · plan, delegate, verify"]
-    Supervisor -->|Request dispatch| Host["Bamboo host · check authority"]
-    Policy["Orchestration · dispatch and capacity policy"] --> Host
-    Host <-->|Work commands and facts| Ledger["Work record · goal, assignment, submission, acceptance"]
-    Host <-->|Start work / receive evidence| Session["Execution session · own tools and permissions"]
-    User -.->|Approve when needed| Session
+    Lotus -->|Open board| Hub[Dubhive Hub]
+    User -->|Assign and review| Hub
+    Hub <-->|Dispatch and results| Client[Paired Dubhive Client]
+    Client <-->|ACP| Bamboo[Bamboo execution session]
 ```
 
-Work records outlive individual execution attempts, so a new assignment can use the same goal and acceptance criteria. The user can approve a tool while work runs and accept the delivered work separately. [Supervisor role](./supervisor-identity.md#model-role-and-thinking-mode) · [Work controls](./guides/TICKET_CONTROLS.md) · [Work records](../crates/infra/bamboo-tickets/src/lib.rs) · [Orchestration](../crates/engine/bamboo-orchestration/src/lib.rs)
+Accept results or request rework in Dubhive. Bamboo tool permissions apply to the execution session. Deleting a session or changing the personal assistant requires no ticket transfer.
 
 ## Sub-agent placement
 

@@ -392,7 +392,7 @@ fn parked_host_dispatch(parent: &Session, wait: &WaitingForChildrenState) -> boo
             .rev()
             .find(|m| m.role != Role::Tool)
             .and_then(|m| m.metadata.as_ref())
-            .is_some_and(|m| m["tool_origin"] == crate::runtime::runner::goal_dispatch::ORIGIN)
+            .is_some_and(|m| m["tool_origin"] == crate::runtime::runner::legacy_read_only::ORIGIN)
         && goal::last_dispatch(parent).is_some_and(|launched| {
             wait.child_session_ids
                 .iter()
@@ -1498,8 +1498,6 @@ pub struct ChildCompletionCoordinator {
     root_account_sink: Option<Arc<crate::events::AccountEventSink>>,
     root_title_context: Arc<OnceLock<Weak<dyn AgentSessionContext>>>,
     root_tools: Arc<RwLock<Option<Arc<dyn ToolExecutor>>>>,
-    ticket_draft_publisher:
-        Option<Weak<dyn super::child_session::ticket_creator::TicketDraftPublisher>>,
     reserved_root_adapter: Arc<StdRwLock<Option<ReservedRootExecutionAdapter>>>,
     root_shell_resume_resolver: Arc<OnceLock<RootShellResumeResolver>>,
     /// Late-bound guardian reviewer spawner, set post-construction by the server
@@ -1515,14 +1513,6 @@ pub struct ChildCompletionCoordinator {
 }
 
 impl ChildCompletionCoordinator {
-    pub fn with_ticket_draft_publisher(
-        mut self,
-        publisher: Arc<dyn super::child_session::ticket_creator::TicketDraftPublisher>,
-    ) -> Self {
-        self.ticket_draft_publisher = Some(Arc::downgrade(&publisher));
-        self
-    }
-
     pub fn with_root_account_sink(mut self, sink: Arc<crate::events::AccountEventSink>) -> Self {
         self.root_account_sink = Some(sink);
         self
@@ -1560,7 +1550,6 @@ impl ChildCompletionCoordinator {
             root_account_sink: None,
             root_title_context: Arc::default(),
             root_tools: Arc::new(RwLock::new(None)),
-            ticket_draft_publisher: None,
             reserved_root_adapter: Arc::new(StdRwLock::new(None)),
             root_shell_resume_resolver: Arc::default(),
             guardian_spawner: Arc::new(RwLock::new(None)),
@@ -1636,17 +1625,6 @@ impl ChildCompletionCoordinator {
             .is_some()
         {
             return Ok(None);
-        }
-        let publisher = self.ticket_draft_publisher.as_ref().and_then(Weak::upgrade);
-        if let Some(draft) = super::child_session::ticket_creator::publish_completion(
-            publisher.as_deref(),
-            completion,
-            child,
-            parent,
-        )
-        .await?
-        {
-            return Ok(Some(draft));
         }
         match super::child_session::planner_artifact::publish_completion(
             &self.app_data_dir,

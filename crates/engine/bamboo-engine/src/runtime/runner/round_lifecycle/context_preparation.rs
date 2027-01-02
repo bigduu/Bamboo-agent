@@ -382,8 +382,6 @@ pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadlin
 /// One request can be prepared more than once while checkpoints converge.
 #[derive(Default)]
 pub(super) struct RoundPreparation {
-    pub(super) task_progress:
-        Option<bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     pub deadline: RoundSummaryDeadline,
     semantic: bamboo_compression::retrieval_window::SemanticRecovery,
     // Standalone fits and evidence selection need a projection before returning.
@@ -999,12 +997,11 @@ async fn checkpoint_retrieval_overflow_prompt_degradation(
 
 fn build_compression_context_blocks(
     session: &Session,
-    progress: Option<&bamboo_orchestration::managed_session::board::task_progress::TaskProgress>,
     app_data_dir: Option<&std::path::Path>,
 ) -> Vec<ContextBlock> {
     let mut blocks = Vec::new();
     blocks.extend(build_active_workflow_context_block(session));
-    blocks.extend(build_task_list_context_block(session, progress));
+    blocks.extend(build_task_list_context_block(session));
     blocks.extend(build_external_memory_context_block(session));
     blocks.extend(build_project_resources_context_block(session));
     // Plan blocks come straight from session state, not reparsed markers.

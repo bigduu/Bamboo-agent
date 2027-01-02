@@ -8,7 +8,7 @@ use crate::handlers::{
     agent::{
         self, browser, chat, guidance, health, ledger, mcp, messages, metrics, notifications,
         plugin, proactive, projects, prompt_presets, respond, schedules, sessions, stop,
-        supervisor, task, tickets, traces, worktrees,
+        supervisor, task, traces, worktrees,
     },
     settings,
 };
@@ -32,14 +32,6 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
                 .route("/status", get().to(proactive::status))
                 .route("/actions", post().to(proactive::edit)),
         )
-        .service(
-            web::scope("/personal/project-reports")
-                .app_data(web::JsonConfig::default().limit(32 * 1024))
-                .route("", get().to(proactive::reports))
-                .route("/status", get().to(proactive::reports_status))
-                .route("/actions", post().to(proactive::edit_reports)),
-        )
-        .service(tickets_scope())
         .configure(browser_routes)
         .configure(chat_routes)
         .configure(session_index_routes)
@@ -176,39 +168,6 @@ fn supervisor_routes(cfg: &mut web::ServiceConfig) {
         );
 }
 
-fn tickets_scope() -> impl HttpServiceFactory {
-    web::scope("/tickets")
-        .configure(tickets::codex_handoff::configure)
-        .configure(tickets::patrol::configure)
-        .configure(tickets::ready_policy::configure)
-        .configure(tickets::sprints::configure)
-        .configure(tickets::token_budget::configure)
-        .route("/scope", get().to(tickets::scope))
-        .route("/initialize", post().to(tickets::initialize))
-        .route("/overview", get().to(tickets::overview))
-        .route("/world", post().to(tickets::world))
-        .route("/ingress/{message_id}", get().to(tickets::inspect_ingress))
-        .route(
-            "/ingress/{message_id}/dismiss",
-            post().to(tickets::dismiss_ingress),
-        )
-        .route("/search", post().to(tickets::search))
-        .route("/project-board", post().to(tickets::project_board))
-        .route(
-            "/project-run",
-            post().to(crate::app_state::ticket_application::project_manager::native_run::run),
-        )
-        .route("/inspect", post().to(tickets::inspect))
-        .route("/changes", post().to(tickets::changes))
-        .route("/control-receipt", post().to(tickets::control_receipt))
-        .route("/update", post().to(tickets::update))
-        .route("/requests/respond", post().to(tickets::respond))
-        .route("/dispatch", post().to(tickets::dispatch))
-        .route("/bind-work-session", post().to(tickets::bind_work_session))
-        .route("/dispatch/{key:.*}", get().to(tickets::dispatch_query))
-        .route("/artifacts/{hash}", get().to(tickets::artifact))
-}
-
 fn browser_routes(cfg: &mut web::ServiceConfig) {
     let mut route = super::routes_under(cfg, "/browser/sessions/{session_id}");
     route("", put().to(browser::open));
@@ -296,7 +255,6 @@ fn session_index_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn project_routes(cfg: &mut web::ServiceConfig) {
-    use crate::app_state::ticket_application::{project_manager, project_scan};
     const PROJECT: &str = "/projects/{project_id}";
     const WORKTREES: &str = "/projects/{project_id}/worktrees";
     cfg.route(
@@ -322,18 +280,9 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
         get().to(worktrees::merge_state),
     )
     .route("/projects", get().to(projects::list_projects))
-    .route("/projects", post().to(projects::create_project))
-    .route("/projects/{project_id}/goals", get().to(proactive::goal))
-    .service(
-        web::resource("/projects/{project_id}/goals/actions")
-            .app_data(web::JsonConfig::default().limit(32 * 1024))
-            .route(post().to(proactive::edit_goal)),
-    );
+    .route("/projects", post().to(projects::create_project));
     {
         let mut route = super::routes_under(cfg, PROJECT);
-        route("/manager", post().to(project_manager::open));
-        route("/scan", get().to(project_scan::status));
-        route("/scan", post().to(project_scan::control));
         route("", get().to(projects::get_project));
         route(
             "/session-categories",

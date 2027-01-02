@@ -128,7 +128,7 @@ impl ChildSessionAdapter {
             .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
         {
             return Err(steering_input(
-                "tracked_work: use the Ticket for this Child",
+                "tracked_work: this legacy Child is read-only",
             ));
         }
         self.validate_child_model(&latest_child).await?;

@@ -13,7 +13,6 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::ticket_application::TicketUpdatePreparation;
 use super::update_admission::{DispatchHold, TrackedUpdateHold, UntrackedUpdateAdmission};
 use super::AppState;
 use crate::browser::{BrowserManager, BrowserUpdateHold};
@@ -39,7 +38,6 @@ struct ReadyHosts {
     browser: BrowserUpdateHold,
     memory: MemoryMaintenanceUpdateHold,
     lifecycle_hooks: DispatchHold,
-    ticket: TicketUpdatePreparation,
     _plugin: MutexGuard<'static, ()>,
     _config: OwnedMutexGuard<()>,
 }
@@ -48,13 +46,11 @@ enum HostUpdatePhase {
     Preparing(Option<ReadyHosts>),
     Committing {
         finish: JoinHandle<io::Result<()>>,
-        _ticket: TicketUpdatePreparation,
         _plugin: MutexGuard<'static, ()>,
         _config: OwnedMutexGuard<()>,
     },
     Finished {
         result: Result<(), String>,
-        _ticket: TicketUpdatePreparation,
         _plugin: MutexGuard<'static, ()>,
         _config: OwnedMutexGuard<()>,
     },
@@ -71,7 +67,6 @@ pub(crate) struct HostUpdatePreparation {
     lifecycle_hooks: UntrackedUpdateAdmission,
     services: Arc<crate::service_manager::ServiceManager>,
     mcp: Arc<bamboo_mcp::manager::McpServerManager>,
-    tickets: Arc<super::ticket_application::TicketApplication>,
     fabric: bamboo_server_tools::DeployedRegistry,
     phase: HostUpdatePhase,
     plugin_activation: TrackedUpdateHold,
@@ -154,7 +149,6 @@ impl AppState {
             lifecycle_hooks: runtime.lifecycle_hooks.clone(),
             services: self.service_manager.clone(),
             mcp: self.mcp_manager.clone(),
-            tickets: self.tickets.clone(),
             fabric: self.fabric_deployer.registry(),
             phase: HostUpdatePhase::Preparing(None),
             plugin_activation,
@@ -219,7 +213,6 @@ impl HostUpdatePreparation {
             "Waiting for lifecycle hook admission",
             "This Host has dispatched a lifecycle hook without an update checkpoint",
         )?;
-        let ticket = self.tickets.try_hold_for_planned_update()?;
         let memory = self
             .memory
             .try_hold_for_update()?
@@ -243,7 +236,6 @@ impl HostUpdatePreparation {
             browser,
             memory,
             lifecycle_hooks,
-            ticket,
             _plugin: plugin,
             _config: config,
         })
@@ -294,7 +286,6 @@ impl HostUpdatePreparation {
             browser,
             memory,
             lifecycle_hooks,
-            mut ticket,
             _plugin,
             _config,
         } = ready;
@@ -308,7 +299,6 @@ impl HostUpdatePreparation {
         self.plugin_activation.close();
         self.side_chat.close();
         lifecycle_hooks.close();
-        ticket.commit();
         let external_child = self.child.clone();
         let finish = tokio::spawn(async move {
             root.finish_committed().await?;
@@ -319,7 +309,6 @@ impl HostUpdatePreparation {
         });
         self.phase = HostUpdatePhase::Committing {
             finish,
-            _ticket: ticket,
             _plugin,
             _config,
         };
@@ -342,17 +331,13 @@ impl HostUpdatePreparation {
                     .and_then(|result| result)
                     .map_err(|error| error.to_string());
                 let HostUpdatePhase::Committing {
-                    _ticket,
-                    _plugin,
-                    _config,
-                    ..
+                    _plugin, _config, ..
                 } = std::mem::replace(phase, HostUpdatePhase::Preparing(None))
                 else {
                     unreachable!("only the owning protocol can change update phase");
                 };
                 *phase = HostUpdatePhase::Finished {
                     result,
-                    _ticket,
                     _plugin,
                     _config,
                 };

@@ -1001,26 +1001,14 @@ do not establish release performance or latency with installed plugins.
 
 ### Two-project recovery
 
-Run `python3 -B scripts/supervisor_benchmark.py --binary ./bamboo` for an
-offline rehearsal using scripted answers, two temporary Git repositories
-and a disposable loopback Host. To repeat with a live DeepSeek route, set
-`BAMBOO_BENCH_API_KEY` privately if needed and run the following command.
+The historical two-project benchmark used the retired Bamboo ticket API.
+Its figures describe that older implementation. Current project assignment
+and review live in [Dubhive](../architecture.md#dubhive-and-execution-sessions).
+The Host regression checks legacy flags, removed routes and on-disk isolation.
 
 ```sh
-BAMBOO_BENCH_BASE_URL=http://127.0.0.1:3425/v1 \
-BAMBOO_BENCH_MODEL=opencode-go/deepseek-v4.1-flash \
-python3 -B scripts/supervisor_benchmark.py --binary ./bamboo --live > recovery.json
+cargo test --locked -p bamboo-server --lib dubhive_owns_dispatch_even_when_legacy_flags_and_data_remain
 ```
-
-An early A2 dispatch must return HTTP 423. The driver injects a bad A1 submission,
-rejects it, restarts the Host and replays the initial operation without creating
-a duplicate. A new A1 submission must be accepted before A2 can use its artifact
-hash. B1 belongs to a second project. Acceptance requires a stopped, current
-assignment with the expected submission and SHA-256. Four distinct Child sessions
-and seven metered completions are required. Four decisions choose among board
-actions and three solve ledgers after a verified Read. The driver owns dispatch,
-tool selection and acceptance. This does not measure autonomous Supervisor tool
-choice, mid-execution crashes or long-running unattended work.
 
 ### Interpret the DeepSeek results
 

@@ -39,8 +39,7 @@ lock as permission updates. An exact retry uses that stored mode. Each worker
 has its own permission mode after creation.
 
 The new Root has its own history, prompt, model, workspace and Ordinary Root
-authority. A bounded SubAgent creates a Child, and formal Work/Ticket uses the
-canonical Ticket API.
+authority. A bounded SubAgent creates a Child. Dubhive owns project tickets.
 This entry creates neither a Ticket nor an isolated Git worktree. The Host must
 prepare an appropriate workspace before invoking it.
 
@@ -74,10 +73,6 @@ changed target birth/authority, deletion and replaced Supervisor incarnations
 fail closed. Retries never reattach a revoked or unrelated session. Partial
 creation/link publication remains visible by its reserved target ID for Host
 recovery; no automatic deletion or permission repair is performed.
-
-This slice addresses Bamboo #1058 under #1048/#1968/#2072. Work initialization,
-status rendering and existing frontend actions remain separate canonical
-Ticket/UI responsibilities; this feature does not remove their gates.
 
 ## Explicit Server owner Project authorization
 
@@ -152,14 +147,8 @@ authorizes fallback to ordinary Session save, permission changes or storage
 repair.
 
 The model's `session_control scope` names this explicit owner action as
-`model_callable: false`. Its Work projection is `availability: not_observed`:
-Project scope does not imply that formal Work is ready. The owner reads
-`GET /api/v1/tickets/scope` separately and offers initialization only from that
-endpoint's `can_initialize=true` and exact `initialization` payload.
-`binding_revision` is a Work authority revision; `state_revision` is the
-management CAS revision. They are not interchangeable. Neither operation
-grants shell/build permissions, binds a workspace, creates a worktree or
-changes a feature/mode setting.
+`model_callable: false`. Project scope applies to Bamboo sessions only.
+Dubhive manages its own project membership, assignment and review.
 
 ## Shared browser and shell acceptance (#2072)
 
@@ -178,8 +167,7 @@ projects and data, no paid model, and keep the installed app untouched.
 3. Reject stale incarnation/revision, archived/missing Projects and unknown claims.
    Never auto-retry a conflict or uncertain result. Removing Projects revokes
    links; regrant never revives historical links.
-4. Scope does not initialize Work or grant execution/tool permissions. The
-   separate existing Root-creation and Work contracts remain in force.
+4. Scope grants no execution or tool permissions. Root creation retains its own permission checks.
 
 The shared HTTP composition and browser integration require their own
 current-source acceptance. Optional native channels, installed-app changes,

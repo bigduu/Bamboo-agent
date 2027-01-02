@@ -37,10 +37,10 @@ test("feature shards partition package targets and additive owners exactly once"
   }
   const agent = packages.find(item => item.name === "bamboo-agent");
   const agentShards = [
-    ["ticket_runtime_files", "ticket_runtime_publication"],
+    [],
     ["actor_recovery", "headless_cli_config", "local_actor"],
     ["actor_dispatch"],
-    ["project_shell_server", "ticket_runtime"],
+    ["project_shell_server"],
   ];
   agentShards.forEach((names, index) => {
     const targets = integrationTargets(agent, "agent-tests-" + index);
@@ -69,16 +69,6 @@ test("feature shards partition package targets and additive owners exactly once"
     integrationTargets(server, shard).includes("env_cache_isolation")), ["server-tests-1"]);
   assert.equal(FEATURE_CONTEXTS.some(context => context.targets.some(target =>
     (target.added || []).some(name => name.endsWith("startup_log_rejects_previous_launch_and_foreign_listener")))), false);
-  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
-    integrationTargets(server, shard).includes("ready_work_scheduler")), ["server-tests-1"]);
-  assert.ok(!FEATURE_CONTEXTS.filter(context => context.package === server.name)
-    .some(context => context.targets.some(target => target.name === "ready_work_scheduler")),
-  "Ready owner cases use their existing default integration owner, without additive repetition");
-  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
-    integrationTargets(server, shard).includes("native_work_token_budget")), ["server-tests-0"]);
-  assert.ok(!FEATURE_CONTEXTS.filter(context => context.package === server.name)
-    .some(context => context.targets.some(target => target.name === "native_work_token_budget")),
-  "Budget owner HTTP cases use their default integration owner without additive repetition");
   assert.equal(packageShard("bamboo-tickets"), "packages-0");
   assert.equal(packageShard("bamboo-mcp"), "packages-2");
   assert.equal(FEATURE_CONTEXTS.some(context => context.package === server.name), false);
@@ -183,7 +173,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 22);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 16);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));
@@ -270,7 +260,16 @@ test("Ticket fault targets run only their additive cases", (t) => {
     defaultCase,
     "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive",
     "inspect_uses_fresh_connection_after_idle_peer_close_without_retry"] };
-  const context = FEATURE_CONTEXTS.find(item => item.package === "bamboo-agent");
+  // Synthetic fixtures keep coverage of additive test selection independent of live targets.
+  const context = { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
+    { name: "ticket_runtime_publication", kind: "test", added: [
+      "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
+      "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
+      "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
+      "completion_inspect_reports_408_without_retry_or_payload",
+      "command_scope_reports_failure_without_retry_or_payload"] },
+    { name: "ticket_runtime_files", kind: "test", added: [
+      "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] };
   const after = { "test/ticket_runtime_publication": [
     "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
     "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",

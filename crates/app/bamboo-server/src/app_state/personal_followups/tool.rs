@@ -19,7 +19,7 @@ enum Command {
 impl Command {
     fn parse(args: Value, plan: bool) -> Result<Self, ToolError> {
         let command: Self = serde_json::from_value(args).map_err(|_| {
-            ToolError::invalid_arguments("Use list alone or propose with a goal and one source. Only ticket requires ticket_id.")
+            ToolError::invalid_arguments("Use list alone or propose with a goal and one source.")
         })?;
         ToolError::fail_if(
             plan && matches!(command, Self::Propose { .. }),
@@ -53,11 +53,9 @@ impl Tool for PersonalFollowupTool {
                     "description":"Required for propose. Describe what to check and when to stop."},
                 "source":{
                     "type":"object","additionalProperties":false,"required":["kind"],
-                    "description":"Required for propose. Choose the global agenda summary, one Work ticket, or inbox updates supplied by the owner.",
+                    "description":"Required for propose. Choose the global agenda summary or inbox updates supplied by the owner.",
                     "properties":{
-                        "kind":{"type":"string","enum":["agenda","ticket","inbox"]},
-                        "ticket_id":{"type":"string","minLength":1,
-                            "description":"Only for ticket. Copy the exact existing Work ticket ID."}
+                        "kind":{"type":"string","enum":["agenda","inbox"]}
                     }
                 }
             }
@@ -223,11 +221,7 @@ mod tests {
         let list = json!({"action":"list"});
         assert_eq!(tool.classify(&list), ToolClass::READONLY_PARALLEL);
         assert!(Command::parse(list, true).is_ok());
-        for source in [
-            json!({"kind":"agenda"}),
-            json!({"kind":"inbox"}),
-            json!({"kind":"ticket","ticket_id":"ticket-a"}),
-        ] {
+        for source in [json!({"kind":"agenda"}), json!({"kind":"inbox"})] {
             let proposal =
                 json!({"action":"propose","goal":"Check until resolved","source":source});
             assert_eq!(tool.classify(&proposal), ToolClass::MUTATING_SERIAL);

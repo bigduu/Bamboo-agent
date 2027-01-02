@@ -7,8 +7,8 @@ use bamboo_agent_core::{AgentError, TokenUsage};
 
 pub(crate) mod auxiliary_budget;
 mod desktop;
-pub(crate) mod goal_dispatch;
 pub mod image_fallback;
+pub(crate) mod legacy_read_only;
 mod logging;
 mod loop_execution;
 mod metrics_lifecycle;

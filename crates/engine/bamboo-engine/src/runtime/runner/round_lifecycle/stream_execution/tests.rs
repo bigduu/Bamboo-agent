@@ -37,7 +37,6 @@ mod input_ownership;
 mod lesson_exposure;
 mod peer_reply;
 mod selected_root_prefix;
-mod supervisor_fanout;
 mod task_snapshot_position;
 mod team_timing;
 
@@ -6940,7 +6939,6 @@ fn only_client_deferred_definition_changes_can_reuse_the_prefix() {
             false,
             None,
             None,
-            None,
         )
         .0
         .prefix_epoch
@@ -6999,7 +6997,6 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
             Some(ProviderProtocol::OpenAiResponsesV1),
             client,
             false,
-            None,
             None,
             None,
         );

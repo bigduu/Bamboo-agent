@@ -403,14 +403,6 @@ pub(super) async fn updates_settled(
     Ok(complete)
 }
 
-impl crate::app_state::AppState {
-    pub(crate) async fn resume_standalone_monitoring(&self) {
-        self.tickets
-            .resume_project_monitoring(async { updates_settled(self, None).await.unwrap_or(false) })
-            .await;
-    }
-}
-
 /// Called after the desktop has verified its replacement runtime. Only durable
 /// progress by the authorized continuation completes a recorded member.
 pub(super) async fn resume(

@@ -372,8 +372,7 @@ async fn root_tools_include_server_overlays_and_memory() {
             "search_current",
             "read_current",
             "read_around",
-            "read_slice",
-            "worker_board"
+            "read_slice"
         ])
     );
     assert!(current_history.function.parameters["properties"]
@@ -386,9 +385,6 @@ async fn root_catalog_keeps_only_current_history_in_the_core_functions() {
     let temp_dir = tempfile::tempdir().unwrap();
     let state = AppState::for_test(temp_dir.path()).await;
 
-    // Work and loop definitions stay resident for filtering at provider
-    // dispatch. Registration does not grant the execution's scope.
-    assert!(state.tickets.service().is_err());
     let full = state.get_all_tool_schemas();
     let core_names = full
         .iter()
@@ -412,15 +408,6 @@ async fn root_catalog_keeps_only_current_history_in_the_core_functions() {
             "session_history_current".to_string(),
             "session_loop".to_string(),
             "schedule_loop_wakeup".to_string(),
-            "project_manager_work".to_string(),
-            "work_overview".to_string(),
-            "work_search".to_string(),
-            "work_inspect".to_string(),
-            "work_changes".to_string(),
-            "work_update".to_string(),
-            "work_dispatch".to_string(),
-            #[cfg(unix)]
-            "work_review".to_string(),
         ])
     );
     let broad_history = bamboo_domain::ClassifiedToolIdentity::from_schema_name("session_history")
@@ -496,8 +483,7 @@ async fn shared_base_history_keeps_host_scopes_separate_from_current_history() {
             "search_current",
             "read_current",
             "read_around",
-            "read_slice",
-            "worker_board"
+            "read_slice"
         ])
     );
     assert!(child_current_history.function.parameters["properties"]
@@ -649,8 +635,7 @@ async fn current_history_survives_app_state_restart_with_archived_messages() {
                 "search_current",
                 "read_current",
                 "read_around",
-                "read_slice",
-                "worker_board"
+                "read_slice"
             ])
         );
     }

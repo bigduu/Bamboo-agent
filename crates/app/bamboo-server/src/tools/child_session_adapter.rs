@@ -1388,11 +1388,6 @@ impl ChildSessionPort for ChildSessionAdapter {
         ChildSessionError,
     > {
         use bamboo_skills::named_agents::{NamedAgentProfileStatus, ScopedNamedAgentCatalogStatus};
-        if name == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE
-            && !self.config.read().await.features.ticket_mutation
-        {
-            return Err(Execution("Project Ticket creation is disabled".into()));
-        }
         let invalid = || Execution("named_profile_catalog_unavailable".into());
         // Reuse this adapter's actual data home and durable authority. A worker
         // embedding without ProjectStore has no supported profile producer.

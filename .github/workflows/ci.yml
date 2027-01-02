@@ -1075,12 +1075,12 @@ jobs:
 
       - name: Prepare verified Jiandu test plugin
         run: python3 scripts/install-jiandu-test-plugin.py
-      - name: Verify the actual Native Host and Ready assembly
+      - name: Verify Host execution without local ticket dispatch
         run: >-
-          cargo test --locked -p bamboo-server
-          --test native_work_token_budget --test native_work_acceptance
-          --test native_work_project_isolation --test patrol_ready_assembly
-          -- --test-threads=1 --nocapture
+          cargo test --locked -p bamboo-server --lib --
+          dubhive_owns_dispatch_even_when_legacy_flags_and_data_remain
+          queued_chat_delivers_hook_context_without_creating_a_local_board
+          --test-threads=1 --nocapture
 
       - name: Verify metering, auxiliary consumers and the bounded lint regressions
         shell: bash
@@ -1141,9 +1141,7 @@ jobs:
           cargo clippy --locked --all-features --lib \
             -p bamboo-tickets -p bamboo-orchestration -p bamboo-llm \
             -p bamboo-engine -p bamboo-server -- "${policy[@]}"
-          cargo clippy --locked --all-features -p bamboo-server \
-            --test native_work_token_budget --test native_work_acceptance \
-            --test native_work_project_isolation --test patrol_ready_assembly -- "${policy[@]}"
+          cargo clippy --locked --all-features -p bamboo-server --lib --tests -- "${policy[@]}"
           cargo clippy --locked --all-features -p bamboo-tickets \
             --test execution_budget -- "${policy[@]}"
           cargo clippy --locked --all-features -p bamboo-engine \

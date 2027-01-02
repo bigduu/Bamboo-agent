@@ -323,9 +323,6 @@ pub struct AppState {
     pub(crate) external_child_runner: Arc<dyn bamboo_engine::execution::ExternalChildRunner>,
     managed_update_runtime: Option<planned_update::ManagedUpdateRuntime>,
 
-    /// One Host-owned Ticket authority; records survive disabling dispatch.
-    pub tickets: Arc<ticket_application::TicketApplication>,
-
     /// Coordinates child completion notifications into parent resume.
     pub child_completion_coordinator: Arc<bamboo_engine::ChildCompletionCoordinator>,
 
@@ -647,7 +644,6 @@ mod supervisor_observers;
 pub use observer_subscriptions::ObserverSubscriptionStart;
 mod running_session_directory;
 pub mod supervisor_owner_authorization;
-pub mod ticket_application;
 mod tools;
 pub(crate) mod update_admission;
 pub mod watchers;

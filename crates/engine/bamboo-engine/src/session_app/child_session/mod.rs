@@ -28,7 +28,6 @@ pub mod shared_brief;
 mod shared_workspace;
 pub(crate) mod team_review;
 mod terminal_wait;
-pub mod ticket_creator;
 
 #[cfg(test)]
 mod tests;

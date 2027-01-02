@@ -1,8 +1,4 @@
-use actix_web::{
-    http::{header, StatusCode},
-    test, web,
-};
-use bamboo_agent_core::AgentEvent;
+use actix_web::{http::StatusCode, test, web};
 use bamboo_domain::Session;
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
@@ -95,89 +91,64 @@ async fn projects_list_reports_indexed_session_counts_and_latest_activity() {
 }
 
 #[actix_web::test]
-async fn project_reads_project_manager_id_only_for_the_owner() {
+async fn dubhive_owns_dispatch_even_when_legacy_flags_and_data_remain() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        Box::pin(AppState::new(data.path().to_path_buf()))
-            .await
-            .unwrap(),
-    );
+    let ledger = data.path().join("tickets");
+    std::fs::create_dir(&ledger).unwrap();
+    std::fs::write(ledger.join("legacy"), b"do not change").unwrap();
+    let state = web::Data::new(AppState::for_test(data.path()).await);
+    {
+        let mut config = state.config.write().await;
+        config.features.ticket_mutation = true;
+        config.features.ticket_dispatch = true;
+    }
     let project = state.project_store.create("Research", None).unwrap();
-    let detail = format!("/api/v1/projects/{}", project.id);
-    let manager = format!("{detail}/manager");
-    let owner = "127.0.0.1:5700".parse().unwrap();
-    let remote = "198.51.100.42:5700".parse().unwrap();
     let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
-
-    let before: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .peer_addr(owner)
-            .uri(&detail)
-            .to_request(),
-    )
-    .await;
-    assert_eq!(before, json!(project.clone().into_public_view()));
+    let routes = [
+        ("GET", "tickets/scope"),
+        ("POST", "tickets/takeover"),
+        ("POST", "tickets/dispatch"),
+        ("POST", "tickets/update"),
+        ("GET", "personal/project-reports"),
+        ("POST", "projects/id/manager"),
+        ("POST", "projects/id/scan"),
+        ("GET", "projects/id/goals"),
+    ];
+    for (method, path) in routes {
+        let req = test::TestRequest::default()
+            .method(method.parse().unwrap())
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .uri(&format!(
+                "/api/v1/{}",
+                path.replace("/id/", &format!("/{}/", project.id))
+            ))
+            .to_request();
+        let status = test::call_service(&app, req).await.status();
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{path}: {status}"
+        );
+    }
+    for schema in state.get_all_tool_schemas() {
+        let name = schema.function.name.as_str();
+        assert!(
+            !name.starts_with("work_") && name != "project_manager_work",
+            "{name}"
+        );
+    }
     assert!(state
         .project_store
         .get(&project.id)
         .unwrap()
         .project_manager
         .is_none());
-
-    let mut feed = state.account_sink.subscribe();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .peer_addr(owner)
-            .uri(&manager)
-            .to_request(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let opened: Value = test::read_body_json(response).await;
-    let session_id = opened["session_id"].as_str().expect("manager session ID");
-    let updated = tokio::time::timeout(std::time::Duration::from_secs(2), feed.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        &updated.event,
-        AgentEvent::ProjectUpdated { project_id, revision }
-            if project_id == project.id.as_str() && *revision == project.revision + 1
-    ));
-
-    for uri in [detail.as_str(), "/api/v1/projects"] {
-        for peer in [owner, remote] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .peer_addr(peer)
-                    .uri(uri)
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.headers().get(header::CACHE_CONTROL).unwrap(),
-                "no-store"
-            );
-            assert_eq!(
-                response.headers().get(header::VARY).unwrap(),
-                "Origin, Cookie, Authorization"
-            );
-            let result: Value = test::read_body_json(response).await;
-            let view = if uri == "/api/v1/projects" {
-                &result["projects"][0]
-            } else {
-                &result
-            };
-            assert!(view.get("project_manager").is_none());
-            if peer == owner {
-                assert_eq!(view["project_manager_session_id"], session_id);
-            } else {
-                assert!(view.get("project_manager_session_id").is_none());
-            }
-        }
-    }
+    assert_eq!(
+        std::fs::read(ledger.join("legacy")).unwrap(),
+        b"do not change"
+    );
+    assert_eq!(std::fs::read_dir(ledger).unwrap().count(), 1);
+    state.shutdown().await;
 }

@@ -901,81 +901,16 @@ async fn unsupported_denied_and_fresh_store_issuer_never_become_a_legacy_fallbac
 }
 
 #[tokio::test]
-async fn worker_board_pages_only_the_live_callers_own_admitted_goals() {
-    use bamboo_agent_core::{FunctionCall, ToolCall};
-    use bamboo_domain::SupervisorCurrentUserTarget;
+async fn history_does_not_offer_or_execute_the_retired_worker_board() {
     let fixture = Fixture::new().await;
-    let mut supervisor = fixture.supervisor().await;
-    supervisor.add_message(Message::user("Review two objectives in this one project"));
-    let mut operations = vec![];
-    for (i, target) in fixture.targets.iter().take(2).enumerate() {
-        let call = format!("dispatch-{i}");
-        let operation = format!("00000000-0000-4000-8000-00000000000{i}");
-        operations.push(operation.clone());
-        supervisor.add_message(Message::assistant("",Some(vec![ToolCall{
-            id:call.clone(),tool_type:"function".into(),
-            function:FunctionCall{name:"session_control".into(),arguments:json!({
-                "action":"create","goal":{"scope":"project"},"request":{
-                    "project_id":"target-project","workspace_path":"/test","expected_state_revision":2,
-                    "operation_id":operation,"message":"review just this objective"
-                }
-            }).to_string()}
-        }])));
-        supervisor.add_message(Message::tool_result(call,json!({
-            "action":"create","code":"admitted","created_durable":true,"replayed":false,
-            "operation_id":operation,"target_session_id":target.id,"project_id":"target-project",
-            "activation":"activation_reserved","receipt_id":format!("receipt-{i}"),"generation":1,
-            "admitted":true,"notify_on_material_event":true,
-            "current_user_target":SupervisorCurrentUserTarget::capture(target).unwrap()
-        }).to_string()));
-    }
-    fixture.store.save_session(&supervisor).await.unwrap();
+    let supervisor = fixture.supervisor().await;
     let current = SessionInspectorTool::current(fixture.store.clone(), fixture.store.clone());
-    let page = json!({"action":"worker_board","limit":1});
-    let initial = result(
-        current
-            .invoke(page.clone(), Fixture::ctx(&supervisor))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(initial["total"], 2);
-    assert_eq!(initial["next_offset"], 1);
-    assert_eq!(initial["entries"][0]["manager"], true);
-    assert_eq!(initial["entries"][0]["goal_id"], operations[0]);
-    let single = result(
-        current
-            .invoke(
-                json!({"action":"worker_board","message_id":operations[1]}),
-                Fixture::ctx(&supervisor),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(single["total"], 1);
-    assert_eq!(single["entries"][0]["session_id"], fixture.targets[1].id);
-    assert!(!single.to_string().contains("private target"));
-    for invalid in [
-        json!({"action":"worker_board","session_id":fixture.targets[0].id}),
-        json!({"action":"worker_board","offset":-1}),
-        json!({"action":"worker_board","limit":21}),
-    ] {
-        assert!(current
-            .invoke(invalid, Fixture::ctx(&supervisor))
-            .await
-            .is_err());
-    }
-    assert!(fixture
-        .tool()
-        .invoke(page.clone(), Fixture::ctx(&supervisor))
-        .await
-        .is_err());
+    assert!(!current
+        .parameters_schema()
+        .to_string()
+        .contains("worker_board"));
     assert!(current
-        .invoke(page.clone(), Fixture::ctx(&fixture.caller))
+        .invoke(json!({"action":"worker_board"}), Fixture::ctx(&supervisor))
         .await
         .is_err());
-    let mut old = Fixture::ctx(&supervisor);
-    let mut stale = SessionCallerReference::from(&supervisor);
-    stale.conversation_reset = Some(Default::default());
-    old.executing_caller = Some(Arc::new(stale));
-    assert!(current.invoke(page, old).await.is_err());
 }

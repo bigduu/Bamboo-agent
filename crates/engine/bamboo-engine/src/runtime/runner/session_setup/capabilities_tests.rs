@@ -112,14 +112,13 @@ fn child_creation_has_a_separate_depth_gate_in_both_thinking_modes() {
         let allowed = view(&config(2));
         assert_eq!(facts(&allowed)["role"], "root");
         assert_eq!(facts(&allowed)["SubAgent.create"], "callable");
-        assert!(allowed.project.unwrap().content.contains("ticket-creator"));
+        assert!(!allowed.routes.unwrap().content.contains("ticket-creator"));
         let at_limit = view(&config(0));
         assert_eq!(
             facts(&at_limit)["SubAgent.create"]["blocked"],
             "depth_limit"
         );
         assert_eq!(facts(&at_limit)["SubAgent.wait"], "callable");
-        assert!(at_limit.project.is_none());
     }
 }
 
@@ -312,7 +311,6 @@ async fn suspension_restriction_keeps_inspection_and_suppresses_wait_and_creatio
         assert_eq!(facts(&view())[action], "callable");
     }
     assert_eq!(facts(&restricted)["SubAgent.inspect"], "callable");
-    assert!(restricted.project.is_none());
 }
 
 #[tokio::test]
@@ -426,7 +424,6 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
         CapabilityLoadingMode::Progressive,
     );
     assert_eq!(facts(&native)["SubAgent.create"], "discoverable");
-    assert!(native.project.unwrap().content.contains("tool discovery"));
     let wire = [bamboo_domain::discovery_control_fallback_schema()];
     let fallback = |catalog: &[ToolSchema], wire: &[ToolSchema]| {
         guidance(
@@ -439,14 +436,8 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
     };
     let offered = fallback(&tools, &wire);
     assert_eq!(facts(&offered)["SubAgent.create"], "discoverable");
-    assert!(offered
-        .project
-        .unwrap()
-        .content
-        .contains("discover_capabilities"));
     for absent in [fallback(&tools[1..], &wire), fallback(&tools, &[])] {
         assert_eq!(facts(&absent)["delegate_child"], "unavailable");
-        assert!(absent.project.is_none());
         assert!(!absent
             .routes
             .unwrap()
@@ -569,30 +560,7 @@ fn supervisor_history_route_tracks_the_available_search_after_compression() {
 }
 
 #[test]
-fn project_reports_are_only_suggested_for_an_available_supervisor_action() {
-    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
-    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
-        incarnation_id: uuid::Uuid::new_v4(),
-    };
-    for action in ["project_reports", "inspect"] {
-        let tools = [schema("work_project_manager", &[action])];
-        let view = guidance(
-            &session,
-            &config(2),
-            &tools,
-            &tools,
-            CapabilityLoadingMode::LegacyFullCatalog,
-        );
-        let _ = facts(&view);
-        assert_eq!(
-            view.routes.unwrap().content.contains("project_reports"),
-            action == "project_reports"
-        );
-    }
-}
-
-#[test]
-fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog() {
+fn legacy_project_reports_are_hidden_without_changing_child_advice() {
     let mut supervisor = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
         incarnation_id: uuid::Uuid::new_v4(),
@@ -605,11 +573,7 @@ fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog()
     let mut chat = schema("SubAgent", &[]);
     chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
     let catalog = [chat, schema("work_project_manager", &["project_reports"])];
-    for (session, reports, branch) in [
-        (&supervisor, true, false),
-        (&worker, false, true),
-        (&root, false, false),
-    ] {
+    for (session, branch) in [(&supervisor, false), (&worker, true), (&root, false)] {
         let view = guidance(
             session,
             &config(2),
@@ -619,13 +583,13 @@ fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog()
         );
         let _ = facts(&view);
         let text = view.routes.unwrap().content;
-        assert_eq!(text.contains("project_reports"), reports);
+        assert!(!text.contains("project_reports"));
         assert_eq!(text.contains("Honor named roles."), branch);
     }
 }
 
 #[test]
-fn ticket_navigation_requires_both_supervisor_inspection_routes() {
+fn retired_ticket_routes_stay_out_of_supervisor_guidance() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
         incarnation_id: uuid::Uuid::new_v4(),
@@ -636,12 +600,7 @@ fn ticket_navigation_requires_both_supervisor_inspection_routes() {
         schema("work_inspect", &[]),
         schema("SubAgent", &["chat", "wait", "inspect"]),
     ];
-    for (schemas, can_navigate) in [
-        (&tools[..2], false),
-        (&tools[..3], true),
-        (&tools[..], true),
-        (&tools[1..], false),
-    ] {
+    for schemas in [&tools[..2], &tools[..3], &tools[..], &tools[1..]] {
         let view = guidance(
             &session,
             &config(2),
@@ -650,18 +609,14 @@ fn ticket_navigation_requires_both_supervisor_inspection_routes() {
             CapabilityLoadingMode::LegacyFullCatalog,
         );
         let _ = facts(&view);
-        assert_eq!(
-            view.routes
-                .unwrap()
-                .content
-                .contains("ticket_link.ticket_id"),
-            can_navigate
-        );
+        let text = view.routes.unwrap().content;
+        assert!(!text.contains("ticket_link.ticket_id"));
+        assert!(!text.contains("work_project_manager"));
     }
 }
 
 #[test]
-fn supervisor_mutation_and_new_start_are_distinct() {
+fn legacy_flags_never_advertise_local_dispatch() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
         incarnation_id: uuid::Uuid::new_v4(),
@@ -679,17 +634,14 @@ fn supervisor_mutation_and_new_start_are_distinct() {
             CapabilityLoadingMode::LegacyFullCatalog,
         );
         let routes = &facts(&view)["main_execution"];
-        assert_eq!(routes["work_update"] == "callable", mutation, "{routes}");
-        assert_eq!(
-            routes["work_dispatch.start"] == "callable",
-            mutation && dispatch,
-            "{routes}"
-        );
+        assert!(routes.get("work_update").is_none());
+        assert!(routes.get("work_dispatch").is_none());
+        assert!(routes.get("work_dispatch.start").is_none());
     }
 }
 
 #[test]
-fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
+fn historical_manager_metadata_never_advertises_board_actions() {
     let mut session = Session::new("PRIVATE_MANAGER", "model");
     session.set_project_id_meta("PRIVATE_PROJECT");
     session
@@ -725,62 +677,25 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     };
     let mut config = config(2);
     let stale = view(&config);
-    assert_eq!(facts(&stale)["board"]["blocked"], "project_binding");
-    assert_ne!(facts(&stale)["role"], "project_manager");
-    assert!(stale.project.is_none());
-    config.capability_observations.manager_scope = Some(ManagerScope::BoardOnly);
-    let board = view(&config);
-    assert_eq!(facts(&board)["actions"]["list"], "callable");
-    assert_eq!(
-        facts(&board)["actions"]["create_session"]["blocked"],
-        "project_workspace"
-    );
-    for name in ["start", "manage", "replan"] {
-        assert_eq!(
-            facts(&board)["actions"][name]["blocked"],
-            "ticket_mutation_disabled"
-        );
-    }
+    assert!(facts(&stale).get("board").is_none());
     config.capability_observations.ticket_mutation_enabled = true;
-    let board = view(&config);
-    assert_eq!(facts(&board)["actions"]["manage"], "callable");
-    assert_eq!(facts(&board)["actions"]["replan"], "callable");
-    assert_eq!(
-        facts(&board)["actions"]["start"]["blocked"],
-        "ticket_dispatch_disabled"
-    );
-    assert!(board.project.is_some());
     config.capability_observations.ticket_dispatch_enabled = true;
-    assert_eq!(
-        facts(&view(&config))["actions"]["start"]["blocked"],
-        "project_workspace"
-    );
-    config.capability_observations.manager_scope = Some(ManagerScope::BoundWorkspaces);
-    let bound = facts(&view(&config));
-    assert_eq!(bound["actions"]["start"], "callable");
-    assert_eq!(
-        bound["actions"]["create_session"]["blocked"],
-        "project_workspace"
-    );
-    config.capability_observations.manager_scope = Some(ManagerScope::Workspace);
-    let current = view(&config);
-    assert_eq!(facts(&current)["role"], "project_manager");
-    assert_eq!(facts(&current)["session_message.send"], "callable");
-    assert_eq!(facts(&current)["actions"]["start"], "callable");
-    assert_eq!(
-        facts(&current)["actions"]["followup_sessions"],
-        "unavailable"
-    );
-    let tips = current.project.unwrap().content;
-    assert!(tips.contains("action=create_session"));
-    assert!(tips.contains("action=goal") && tips.contains("propose_goal"));
-    assert!(!tips.contains("followup_sessions"));
+    for scope in [
+        ManagerScope::BoardOnly,
+        ManagerScope::BoundWorkspaces,
+        ManagerScope::Workspace,
+    ] {
+        config.capability_observations.manager_scope = Some(scope);
+        let current = facts(&view(&config));
+        assert!(current.get("project_manager_work").is_none());
+        assert!(current.get("actions").is_none());
+        assert!(current.get("spawn_session").is_none());
+    }
     config.permission_mode = Some(PermissionMode::Plan);
     let plan = view(&config);
     assert_eq!(facts(&plan)["permission"], "plan");
-    assert_eq!(facts(&plan)["project_manager_work"]["blocked"], "read_only");
+    assert!(facts(&plan).get("project_manager_work").is_none());
     assert_eq!(facts(&plan)["session_message.send"]["blocked"], "read_only");
-    assert!(plan.project.is_none());
 }
 
 #[test]

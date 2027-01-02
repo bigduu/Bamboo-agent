@@ -4,7 +4,7 @@ use super::{
     is_session_running, load_for_patch, metadata_revision_exhausted, precondition_failed,
     session_not_found, AppState, PatchSessionRequest,
 };
-use crate::app_state::ticket_application::project_manager::manager_matches;
+use crate::project_context::manager_matches;
 use actix_web::{web, HttpResponse, Result};
 use bamboo_domain::ResultContext;
 use bamboo_engine::project_context::{

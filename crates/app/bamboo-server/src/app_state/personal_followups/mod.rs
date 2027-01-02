@@ -15,7 +15,6 @@ mod tests;
 pub(crate) use book::Edit;
 pub(crate) use tool::PersonalFollowupTool;
 
-use super::ticket_application::TicketApplication;
 use bamboo_domain::sha256_hex as digest;
 use bamboo_domain::{
     Session, SessionCallerReference, SessionConversationFence, Storage, SupervisorReference,
@@ -105,7 +104,6 @@ pub(crate) struct PersonalFollowups {
     registry: Arc<ProviderRegistry>,
     router: Arc<SessionActivationRouter>,
     ledger: LedgerStore,
-    tickets: Arc<TicketApplication>,
     shutdown: CancellationToken,
 }
 
@@ -118,7 +116,6 @@ impl PersonalFollowups {
         registry: Arc<ProviderRegistry>,
         router: Arc<SessionActivationRouter>,
         account: &Arc<AccountEventSink>,
-        tickets: Arc<TicketApplication>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -128,7 +125,6 @@ impl PersonalFollowups {
             registry,
             router,
             ledger: account.ledger_store(data_dir.to_path_buf()),
-            tickets,
             shutdown: shutdown.child_token(),
         })
     }
@@ -253,9 +249,7 @@ impl PersonalFollowups {
             source.validate()?;
             self.allowed(&session, Some(&source)).await?;
             if matches!(source, Source::Ticket { .. }) {
-                evidence::observe(&self.ledger, &self.tickets, &source, Utc::now())
-                    .await
-                    .map_err(|_| Error::Invalid)?;
+                return Err(Error::Invalid);
             }
         }
         if !next.apply(edit, Utc::now())? {
@@ -283,9 +277,7 @@ impl PersonalFollowups {
         self.allowed(&session, Some(&source)).await?;
         source.validate()?;
         if matches!(source, Source::Ticket { .. }) {
-            evidence::observe(&self.ledger, &self.tickets, &source, Utc::now())
-                .await
-                .map_err(|_| Error::Invalid)?;
+            return Err(Error::Invalid);
         }
         let mut next = guard.as_ref().ok_or(Error::Unavailable)?.book.clone();
         let key = request_id;

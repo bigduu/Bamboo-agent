@@ -10,27 +10,21 @@ use super::{
 use bamboo_engine::{
     events::{AccountEventSink, ChangeEvent},
     model_config_helper::ResolvedPrimaryModel,
-    session_app::child_completion_coordinator::HostConditions,
 };
 use bamboo_llm::{work_text::Admission, LLMError};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use std::{collections::HashSet, sync::Arc, time::Duration as Timeout};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 struct Events {
     ledger: broadcast::Receiver<Arc<ChangeEvent>>,
-    tickets: Option<watch::Receiver<()>>,
     dirty: HashSet<Uuid>,
 }
 
 impl Events {
     fn collect(&mut self, book: &Book) {
-        let tickets = self
-            .tickets
-            .as_mut()
-            .is_some_and(|rx| rx.borrow_and_update().has_changed());
         let mut ledger = false;
         for _ in 0..128 {
             match self.ledger.try_recv() {
@@ -52,7 +46,7 @@ impl Events {
             if w.status == Status::Active
                 && match w.source {
                     Source::Agenda => ledger,
-                    Source::Ticket { .. } => tickets,
+                    Source::Ticket { .. } => false,
                     Source::Inbox => false,
                 }
             {
@@ -100,7 +94,6 @@ impl PersonalFollowups {
         let shutdown = self.shutdown.clone();
         let mut events = Events {
             ledger: account.subscribe(),
-            tickets: self.tickets.subscribe_tickets(),
             dirty: HashSet::new(),
         };
         tokio::spawn(async move {
@@ -209,7 +202,7 @@ impl PersonalFollowups {
         }
         tokio::time::timeout(
             Timeout::from_secs(15),
-            evidence::observe(&self.ledger, &self.tickets, &job.source, now),
+            evidence::observe(&self.ledger, &job.source, now),
         )
         .await
         .map_err(|_| ())?

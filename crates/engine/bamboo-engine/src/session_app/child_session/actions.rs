@@ -181,7 +181,7 @@ async fn create_child_action_inner(
     }
     input.parent_session = super::validate_spawn_parent(port, &input.parent_session).await?;
     // A Host-scheduled computation can only narrow the parent's authority.
-    input.read_only |= crate::runtime::runner::goal_dispatch::read_only_assignment(
+    input.read_only |= crate::runtime::runner::legacy_read_only::read_only_assignment(
         &input.parent_session,
         &input.assignment_prompt,
     );
@@ -209,12 +209,7 @@ async fn create_child_action_inner(
                 .await?
         }
     };
-    let ticket_creator = profile
-        .as_ref()
-        .is_some_and(super::named_profile::ResolvedChildProfile::ticket_creator);
-    if input.subagent_type == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE
-        && !ticket_creator
-    {
+    if input.subagent_type == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE {
         return Err(ChildSessionError::Execution(
             "The built-in Ticket Creator is unavailable".into(),
         ));
@@ -302,15 +297,7 @@ async fn create_child_action_inner(
         // The strict route protects the complete assignment in task_brief.
         // Do not duplicate it as the default objective: both fields are rendered
         // and counted against the required-context budget.
-        if ticket_creator {
-            let parent = port.load_parent_session(&input.parent_session.id).await?;
-            let packet = super::ticket_creator::draft_context(&parent)?;
-            input.runtime_metadata.insert(
-                bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
-                serde_json::to_string(&packet)
-                    .map_err(|_| InvalidArguments("invalid_ticket_creator_context".into()))?,
-            );
-        } else if !input
+        if !input
             .runtime_metadata
             .contains_key(bamboo_domain::CHILD_PACKET_INPUT_KEY)
         {
@@ -1427,7 +1414,7 @@ async fn send_message_to_child(
         .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
     {
         return Err(InvalidArguments(
-            "tracked_work: use the Ticket for this Child".into(),
+            "tracked_work: this legacy Child is read-only".into(),
         ));
     }
 
