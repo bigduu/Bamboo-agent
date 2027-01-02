@@ -95,13 +95,17 @@ async fn projects(isolated: bool) {
         json!({"cwd":shared,"additionalDirectories":[extra,foreign],"mcpServers":[]}),
     )
     .await;
-    let start = client
-        .request(
-            2,
-            "session/new",
-            json!({"cwd":shared,"additionalDirectories":[extra],"mcpServers":[]}),
-        )
-        .await;
+    let mut setup = json!({"cwd":shared,"additionalDirectories":[extra],"mcpServers":[]});
+    if isolated {
+        let mut forged = setup.clone();
+        forged["_meta"] = json!({"dubhive":{"projectId":"wrong"}});
+        refused(&mut client, forged).await;
+        setup["_meta"] = json!({"dubhive":{"projectId":project.id}});
+    }
+    let start = client.request(2, "session/new", setup).await;
+    if isolated {
+        assert_eq!(start["_meta"]["dubhive"]["projectId"], project.id.as_str());
+    }
     let sid = &start["sessionId"];
     for id in [3, 4] {
         client
