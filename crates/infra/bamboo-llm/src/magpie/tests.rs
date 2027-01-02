@@ -40,6 +40,10 @@ fn managed(server: &MockServer, kind: &str, protocol: &str) -> Value {
 }
 
 async fn inference(provider: &dyn LLMProvider, id: Option<&str>) {
+    inference_with_opening(provider, id, "same opening").await;
+}
+
+async fn inference_with_opening(provider: &dyn LLMProvider, id: Option<&str>, opening: &str) {
     let options = LLMRequestOptions {
         session_id: id.map(str::to_owned),
         ..Default::default()
@@ -47,7 +51,7 @@ async fn inference(provider: &dyn LLMProvider, id: Option<&str>) {
     // The gateway records each request before returning a terminal status.
     assert!(provider
         .chat_stream_with_options(
-            &[Message::user("same opening")],
+            &[Message::user(opening)],
             &[],
             Some(128),
             "alias",
@@ -96,6 +100,49 @@ async fn one_opaque_identity_across_protocols_and_repeated_turns_but_not_childre
             assert!(!String::from_utf8_lossy(&call.body).contains(root));
             assert!(!String::from_utf8_lossy(&call.body).contains(&key));
         }
+    }
+}
+
+#[tokio::test]
+async fn compatible_gateway_opt_in_groups_by_child_even_when_openings_change() {
+    for (protocol, path) in [
+        ("chat_completions", "/v1/chat/completions"),
+        ("responses", "/v1/responses"),
+    ] {
+        let server = rejecting().await;
+        let mut config = json!({
+            "provider_type":"openai", "api_key":"fixture",
+            "openai_wire_protocol":protocol, "base_url":format!("{}/v1", server.uri())
+        });
+        let plain = provider(config.clone()).await;
+        config["request_overrides"] = json!({
+            "common":{"headers":{"X-Magpie-Session":{"type":"format","template":"{session_affinity}"}}}
+        });
+        let selected = provider(config).await;
+        for id in ["root", "child-a", "child-b"] {
+            inference(selected.as_ref(), Some(id)).await;
+        }
+        inference_with_opening(selected.as_ref(), Some("child-a"), "changed opening").await;
+        inference(selected.as_ref(), None).await;
+        inference(plain.as_ref(), Some("child-a")).await;
+
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls.iter().all(|call| call.url.path() == path));
+        let input = if protocol == "responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        let opening = |i: usize| calls[i].body_json::<Value>().unwrap()[input].clone();
+        assert_eq!(opening(1), opening(2));
+        assert_ne!(opening(1), opening(3));
+        for (i, id) in ["root", "child-a", "child-b", "child-a"].iter().enumerate() {
+            assert_eq!(calls[i].headers[SESSION], session_affinity(id));
+        }
+        assert_ne!(calls[1].headers[SESSION], calls[2].headers[SESSION]);
+        assert!(!calls[4].headers.contains_key(SESSION));
+        assert!(!calls[5].headers.contains_key(SESSION));
     }
 }
 
