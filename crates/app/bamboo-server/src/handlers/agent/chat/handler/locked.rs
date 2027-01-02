@@ -385,13 +385,6 @@ impl Chat<'_> {
             |session| session.accepts_queued_root_delegation(),
         );
         if ordinary
-            && authoritative_session.is_none()
-            && config_snapshot.features.chat_team_by_default
-            && !config_snapshot.features.chat_ultra_by_default
-        {
-            input.root_orchestration_prompt.get_or_insert(true);
-        }
-        if ordinary
             && root_input_messages.is_some()
             && goal_command.is_some()
             && input.root_orchestration_prompt.is_some_and(|choice| {
@@ -417,6 +410,16 @@ impl Chat<'_> {
             None
         };
 
+        // Seed the new session only. A replay sees an existing session, so
+        // only an explicit choice belongs in the stable Inbox envelope.
+        if ordinary
+            && authoritative_session.is_none()
+            && queued_delegation.is_none()
+            && config_snapshot.features.chat_team_by_default
+            && !config_snapshot.features.chat_ultra_by_default
+        {
+            input.root_orchestration_prompt.get_or_insert(true);
+        }
         let checkpoint = Checkpoint {
             workflow: WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref()),
             authority: RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref()),

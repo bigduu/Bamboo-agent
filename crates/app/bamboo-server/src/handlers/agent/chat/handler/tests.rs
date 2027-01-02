@@ -7039,10 +7039,30 @@ mod native_chat_scope {
 
     #[actix_web::test]
     async fn activated_root_delegation_first_explicit_id_uses_the_http_owner() {
+        check_first_team_delivery(false, Some(true)).await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_first_default_replays_the_same_receipt() {
+        check_first_team_delivery(true, None).await;
+        check_first_team_delivery(true, Some(false)).await;
+    }
+
+    async fn check_first_team_delivery(default_team: bool, choice: Option<bool>) {
         let mut fixture = Fixture::new("separate-seed").await;
         fixture.id = "new-root-with-id".into();
-        let body = json!({"message": "first input", "message_id": "initial-choice",
-            "workspace_path":fixture.a, "root_orchestration_prompt": true});
+        fixture
+            .state
+            .config
+            .write()
+            .await
+            .features
+            .chat_team_by_default = default_team;
+        let mut body = json!({"message": "first input", "message_id": "initial-choice",
+            "workspace_path":fixture.a});
+        if let Some(enabled) = choice {
+            body["root_orchestration_prompt"] = enabled.into();
+        }
         let (status, first) = fixture
             .post_with_key(body.clone(), Some("first-explicit"))
             .await;
@@ -7063,7 +7083,10 @@ mod native_chat_scope {
         assert_eq!(status, StatusCode::CREATED, "{retry}");
         assert_eq!(first["ingress_seq"], retry["ingress_seq"]);
         let current = fixture.state.storage.expect_session(&fixture.id).await;
-        assert!(current.root_orchestration_prompt_enabled());
+        assert_eq!(
+            current.root_orchestration_prompt_enabled(),
+            choice.unwrap_or(default_team)
+        );
         assert_eq!(
             current
                 .messages
