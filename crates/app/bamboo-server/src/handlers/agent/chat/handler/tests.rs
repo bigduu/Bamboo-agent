@@ -6898,6 +6898,24 @@ mod native_chat_scope {
             assert_eq!(proof.id.as_str(), "stable-delegation");
             assert_eq!(proof.correlation_id.as_deref(), Some("chat-reference"));
             assert_eq!(proof.source, bamboo_domain::SessionMessageSource::User);
+            #[cfg(unix)]
+            let hook_marker = fixture.a.join("unexpected-replay");
+            #[cfg(unix)]
+            if matches!(path, DelegationPath::CheckedId) {
+                fixture.state.config.write().await.lifecycle_hooks =
+                    bamboo_config::LifecycleHooksConfig {
+                        enabled: true,
+                        user_prompt_submit: vec![bamboo_config::LifecycleHookGroup {
+                            enabled: true,
+                            matcher: None,
+                            hooks: vec![bamboo_config::LifecycleHookHandler::command(
+                                format!("printf x >> '{}'", hook_marker.display()),
+                                bamboo_config::DEFAULT_LIFECYCLE_HOOK_TIMEOUT_MS,
+                            )],
+                        }],
+                        ..Default::default()
+                    };
+            }
             let (status, retry) = fixture
                 .post_with_key(body.clone(), Some("delegation-retry"))
                 .await;
@@ -6905,6 +6923,23 @@ mod native_chat_scope {
             assert_eq!(retry["message_id"], response["message_id"]);
             assert_eq!(retry["ingress_seq"], response["ingress_seq"]);
             if matches!(path, DelegationPath::CheckedId) {
+                let mut changed = body.clone();
+                changed["images"] = json!([{"base64":"YQ==","type":"image/png"}]);
+                let (status, denied) = fixture.post_with_key(changed, Some("changed-image")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+                let image_url = fixture
+                    .state
+                    .session_store
+                    .deduplicated_image_url(&stored, "YQ==", Some("image/png"))
+                    .unwrap();
+                let attachment_id = image_url.rsplit('/').next().unwrap();
+                assert!(fixture
+                    .state
+                    .session_store
+                    .read_attachment(&stored.id, attachment_id)
+                    .await
+                    .unwrap()
+                    .is_none());
                 let mut stale = body.clone();
                 stale["message_id"] = "different-delegation".into();
                 let (status, rejected) =
@@ -6919,6 +6954,11 @@ mod native_chat_scope {
             if matches!(path, DelegationPath::CheckedId) {
                 assert_eq!(status, StatusCode::CONFLICT, "{denied}");
                 assert_eq!(denied["error"]["code"], "root_chat_mode_conflict");
+                #[cfg(unix)]
+                assert!(
+                    !hook_marker.exists(),
+                    "receipt lookup must not re-run hooks"
+                );
             } else {
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
                 assert!(

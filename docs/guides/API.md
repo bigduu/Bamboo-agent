@@ -545,7 +545,8 @@ change before publication returns `409 root_chat_mode_conflict`. The failed
 request publishes no User input and starts no model turn. The Inbox keeps the
 accepted expectation alongside the message identity. An exact retry with the
 same `message_id` and a still-current expectation returns the existing receipt.
-An Inbox retry by `message_id` with a stale expectation returns the same `409`.
+An Inbox retry by `message_id` with a stale session identity, mode epoch or
+tool authority revision returns the same `409`.
 The execution owner checks the expectation again before writing the queued
 input to the transcript. If the selection is stale, the owner discards that
 input and continues with any eligible siblings. Chat returns
@@ -561,6 +562,13 @@ when the Inbox accepts the message. It returns the same conflict for a
 stale choice. Each accepted message keeps its own selection until the
 execution owner commits that input. Read Session detail again after that
 checkpoint to confirm the active choice.
+
+After a Team change takes effect, an exact retry with the same message ID,
+input and activation intent can recover the original receipt even though
+the observed Team choice has changed. It cannot publish another message.
+Receipt lookup does not run submission hooks or write image attachments.
+If a hook added context to the original prompt, raw text alone cannot prove
+the same input. Check the session history before deciding to resubmit.
 
 The transcript checkpoint for a matching input pins its effective mode through
 the turn, including interruptions and durable waits. A mode operation that

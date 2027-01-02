@@ -7246,14 +7246,24 @@ impl SessionStoreV2 {
             .await
     }
 
-    async fn write_image_attachment_inner(
+    /// Reconstruct the immutable reference for receipt verification without
+    /// touching the session directory or publishing an attachment.
+    pub fn deduplicated_image_url(
         &self,
         session: &Session,
         raw_base64_or_data_url: &str,
         mime_hint: Option<&str>,
+    ) -> io::Result<String> {
+        Ok(Self::prepare_image_attachment(session, raw_base64_or_data_url, mime_hint, true)?.url)
+    }
+
+    fn prepare_image_attachment(
+        session: &Session,
+        raw_base64_or_data_url: &str,
+        mime_hint: Option<&str>,
         deduplicate: bool,
-    ) -> io::Result<(String, String)> {
-        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
+    ) -> io::Result<PreparedImageAttachment> {
+        validate_session_id(&session.id)?;
         let (mime, base64_data) =
             parse_data_url_base64(raw_base64_or_data_url).unwrap_or_else(|| {
                 (
@@ -7277,7 +7287,33 @@ impl SessionStoreV2 {
             Uuid::new_v4().to_string()
         };
         let ext = mime_to_extension(mime.as_str()).unwrap_or("bin");
+        Ok(PreparedImageAttachment {
+            url: format!("bamboo-attachment://{}/{}", session.id, attachment_id),
+            attachment_id,
+            ext,
+            bytes,
+        })
+    }
 
+    async fn write_image_attachment_inner(
+        &self,
+        session: &Session,
+        raw_base64_or_data_url: &str,
+        mime_hint: Option<&str>,
+        deduplicate: bool,
+    ) -> io::Result<(String, String)> {
+        let (_lifecycle, _runtime_task) = self.lock_lifecycle_and_task().await?;
+        let PreparedImageAttachment {
+            attachment_id,
+            ext,
+            bytes,
+            url,
+        } = Self::prepare_image_attachment(
+            session,
+            raw_base64_or_data_url,
+            mime_hint,
+            deduplicate,
+        )?;
         let rel_path = self.ensure_session_dirs(session).await?;
         let abs_dir = self.abs_path_from_rel(&rel_path);
         let attachments_dir = abs_dir.join("attachments");
@@ -7288,10 +7324,7 @@ impl SessionStoreV2 {
         fs::write(&tmp, &bytes).await?;
         atomic_rename(&tmp, &path).await?;
 
-        Ok((
-            attachment_id.clone(),
-            format!("bamboo-attachment://{}/{}", session.id, attachment_id),
-        ))
+        Ok((attachment_id, url))
     }
 
     /// Read an attachment by id, returning bytes + inferred MIME.
@@ -8758,6 +8791,13 @@ async fn durable_deactivate_recovery_marker(path: &Path) -> io::Result<()> {
         let _ = sync_parent_directory_entry(&tombstone).await;
     }
     Ok(())
+}
+
+struct PreparedImageAttachment {
+    attachment_id: String,
+    url: String,
+    ext: &'static str,
+    bytes: Vec<u8>,
 }
 
 fn parse_data_url_base64(url: &str) -> Option<(String, String)> {
@@ -16001,6 +16041,41 @@ mod tests {
     fn test_child_rel_path() {
         let path = SessionStoreV2::child_rel_path("root-1", "child-2");
         assert_eq!(path, "sessions/root-1/children/child-2");
+    }
+
+    #[tokio::test]
+    async fn deduplicated_image_url_matches_writer_without_creating_files() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::for_test(home.path()).await;
+        let session = Session::new("preview-image", "model");
+        let directory = home.path().join(SessionStoreV2::root_rel_path(&session.id));
+        let url = store.deduplicated_image_url(&session, "aGVsbG8=", Some("image/png"))?;
+        assert_ne!(
+            url,
+            store.deduplicated_image_url(&session, "b3RoZXI=", None)?
+        );
+        assert_ne!(
+            url,
+            store.deduplicated_image_url(&session, "aGVsbG8=", Some("image/jpeg"))?
+        );
+        assert!(store
+            .deduplicated_image_url(&session, "not base64!", None)
+            .is_err());
+        assert!(!directory.try_exists()?);
+
+        let (id, written) = store
+            .write_image_attachment_deduplicated(
+                &session,
+                "data:image/png;base64,aGVsbG8=",
+                Some("image/jpeg"),
+            )
+            .await?;
+        assert_eq!(url, written);
+        assert_eq!(
+            fs::read(directory.join("attachments").join(format!("{id}.png"))).await?,
+            b"hello"
+        );
+        Ok(())
     }
 
     #[test]

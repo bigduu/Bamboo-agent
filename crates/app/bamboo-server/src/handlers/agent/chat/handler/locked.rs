@@ -337,7 +337,6 @@ impl Chat<'_> {
                     session,
                     req,
                     self.http_request,
-                    &config_snapshot,
                 ))
                 .await?
                 {
