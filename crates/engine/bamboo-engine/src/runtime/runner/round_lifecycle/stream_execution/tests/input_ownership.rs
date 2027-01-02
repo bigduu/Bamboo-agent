@@ -312,6 +312,9 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         root.session_inbox_admission_mut()
             .record(input.id.clone(), generation);
     }
+    if marker == RECHECK {
+        add_investigation(&mut root, &mut config, case);
+    }
     let mut tools = vec![
         provider_visible_schema(
             "Read",
@@ -397,6 +400,7 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         }
         "initial" | "off" | "unadmitted" | "unscoped" | "other_hint" => {}
         case if case.starts_with("read_") => {}
+        _ if marker == RECHECK => {}
         _ => panic!("unknown fixture"),
     }
     config.persistence = Some(Arc::new(Checkpoint(RootActorRuntimeWrite {
@@ -498,13 +502,20 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         llm.ir_call_count.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    assert_eq!(root.model_context_state, expected.model_context_state);
+    assert_eq!(
+        root.model_context_state, expected.model_context_state,
+        "{case}"
+    );
     assert_eq!(root.messages, expected.messages);
     let wire = llm.requested_messages.lock().unwrap();
     let mut notes = wire.iter().filter(|row| row.content.contains(marker));
     if let Some(note) = notes.next() {
         assert!(notes.next().is_none());
-        if marker == MARKER {
+        if marker == RECHECK {
+            assert!(note.content.contains("authorized SubAgent chat"));
+            assert!(note.content.contains("within budget"));
+            assert!(!note.content.contains("/vault"));
+        } else if marker == MARKER {
             assert!(note.content.contains("saves time or context"));
             assert!(note.content.contains("If authorized"));
             assert!(note.content.contains("discovery and verification"));
@@ -718,4 +729,121 @@ async fn skip_when_input_or_routes_are_ineligible() {
     ] {
         assert!(!dispatch(case, 4096).await, "{case}");
     }
+}
+
+const RECHECK: &str = "If independent checks remain";
+
+fn add_investigation(root: &mut Session, config: &mut crate::config::AgentLoopConfig, case: &str) {
+    let rounds = match case {
+        "early" => 2,
+        "late" => 4,
+        _ => 3,
+    };
+    config.tool_projection_usage = (rounds, rounds);
+    for i in 0..rounds {
+        let id = format!("call-{i}");
+        let name = match (case, i) {
+            ("assigned", 0) => "SubAgent",
+            ("mixed", 0) => "Read",
+            _ => "exec_command",
+        };
+        let path = if case == "repeats" { 0 } else { i };
+        let args = if name == "Read" {
+            serde_json::json!({"file_path":"/vault/input.txt"})
+        } else {
+            serde_json::json!({"cmd":format!("cat /vault/{path}")})
+        };
+        let mut batch = vec![ToolCall::function(&id, name, args.to_string())];
+        let partial = i == 0 && matches!(case, "partial" | "wrong_receipt");
+        if partial {
+            config.tool_projection_usage.1 += 1;
+            batch.push(ToolCall::function(
+                "missing",
+                "Read",
+                r#"{"file_path":"missing.txt"}"#,
+            ));
+        }
+        root.add_message(Message::assistant("", Some(batch)));
+        let mut result = Message::tool_result(&id, "ok");
+        result.metadata = Some(serde_json::json!({"tool_name":name,"success":true}));
+        if i == 1 {
+            match case {
+                "failure" => result.tool_success = Some(false),
+                "gap" => result.tool_call_id = None,
+                _ => {}
+            }
+        }
+        root.add_message(result);
+        if partial {
+            let mut error = Message::tool_result_with_status("missing", "not found", false);
+            let tool = if case == "wrong_receipt" {
+                "SubAgent"
+            } else {
+                "Read"
+            };
+            error.metadata = Some(serde_json::json!({"tool_name":tool,"success":false}));
+            root.add_message(error);
+        }
+    }
+    match case {
+        "no_room" => config.run_budget.max_tool_calls = Some(4),
+        "no_time" => config.run_budget.max_rounds = Some(5),
+        "last_spawn" => config.run_budget.max_subagents = Some(1),
+        "no_spawn" => config.run_budget.max_subagents = Some(0),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn reconsider_only_a_live_solo_investigation_with_room_to_delegate() {
+    for case in ["mixed", "shell", "ultra", "partial"] {
+        assert!(
+            request(case, 512, 1, "Investigate.", RECHECK).await,
+            "{case}"
+        );
+    }
+    assert!(!request("shell", 0, 1, "Investigate.", RECHECK).await);
+    for case in [
+        "early",
+        "late",
+        "off",
+        "assigned",
+        "wrong_receipt",
+        "member",
+        "reuse",
+        "repeats",
+        "failure",
+        "no_room",
+        "no_time",
+        "last_spawn",
+        "no_spawn",
+        "other_hint",
+        "no_chat",
+        "target_required",
+        "worker",
+        "depth",
+        "wait_only",
+        "pending",
+        "unadmitted",
+        "plan_mode",
+        "task",
+        "unscoped",
+    ] {
+        assert!(
+            !request(case, 512, 1, "Investigate.", RECHECK).await,
+            "{case}"
+        );
+    }
+}
+
+// Provider preflight repairs orphaned calls independently. Check the original
+// gap before that repair can legitimately reset the transcript prefix.
+#[test]
+fn missing_receipt_cannot_count_as_investigation() {
+    let mut root = previous_turns("gap", 1);
+    add_investigation(&mut root, &mut test_config("system"), "gap");
+    assert!(!super::super::investigation::local_progress(
+        &root.messages,
+        3
+    ));
 }
