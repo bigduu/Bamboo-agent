@@ -8,6 +8,9 @@ mod input;
 mod instructions;
 #[path = "acp_isolation.rs"]
 mod isolation;
+#[cfg(unix)]
+#[path = "acp_mcp.rs"]
+mod mcp;
 #[path = "acp_models.rs"]
 mod models;
 #[path = "acp_resume.rs"]
