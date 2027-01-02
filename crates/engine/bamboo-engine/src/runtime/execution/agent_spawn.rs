@@ -278,19 +278,7 @@ impl SessionExecutionReservation {
                 self.root_actor = Some(Box::new(RootActorExecution::start(binding)));
             }
         }
-        if !for_compaction
-            && crate::ticket_runtime::is_managed_work_root(session)
-            && self.root_actor.as_ref().is_some_and(|actor| {
-                let owner = &actor.binding.owner;
-                owner.fence.actor_id.as_str() == session.id
-                    && owner.fence.run_id == self.run_id
-                    && owner.created_at == session.created_at
-            })
-        {
-            if let Some(admission) = self.physical_admission.as_mut() {
-                admission.track_managed_work_root(session)?;
-            }
-        }
+
         self.bind_execution_persistence(agent, session)
     }
 
@@ -326,47 +314,6 @@ impl SessionExecutionReservation {
 
     pub fn execution_persistence(&self) -> Option<Arc<dyn RuntimeSessionPersistence>> {
         self.execution_persistence.clone()
-    }
-
-    /// Older Hosts parked Project Managers alongside ordinary Roots. Retire
-    /// that exact handoff under its successor writer so a user can continue
-    /// the interrupted transcript, without entering the agent loop. The
-    /// caller still closes this reservation with the normal Cancelled finish.
-    pub(crate) async fn cancel_parked_manager_turn(
-        &mut self,
-        mut session: Session,
-    ) -> io::Result<()> {
-        let invalid = || io::Error::other("Missing bound Project Manager update checkpoint");
-        let writer = self.execution_persistence().ok_or_else(invalid)?;
-        let actor = self.root_actor.as_mut().ok_or_else(invalid)?;
-        let expected = actor.planned_update_startup.take().ok_or_else(invalid)?;
-        if !expected.is_project_manager_session()
-            || !session.is_project_manager_session()
-            || self.cancel_token.is_cancelled()
-        {
-            return Err(invalid());
-        }
-        writer
-            .save_bound_startup_session(&mut session, &expected)
-            .await?;
-        if self.cancel_token.is_cancelled() {
-            return Err(invalid());
-        }
-        // Just like a resumed Root, advance the exact startup fence once.
-        // Neither a startup projection nor a cancelled reservation alone
-        // constitutes completion. The final Main write supplies that proof.
-        actor
-            .binding
-            .directory
-            .checkpoint_activation(&actor.binding.owner.fence, Utc::now(), 0)
-            .await
-            .map_err(io::Error::other)?;
-        session.set_last_run_status("cancelled");
-        session.set_last_run_error(
-            "Project Manager stopped for an update. Resume the interrupted turn to continue.",
-        );
-        session.synchronize_terminal_runtime_status();
-        writer.save_finalized_runtime_session(&mut session).await
     }
 
     /// Commit a fresh hidden Goal on this bound Root. The private digest
@@ -528,7 +475,11 @@ impl SessionExecutionReservation {
     /// Finish a valid adapter-owned pause only after its actual history
     /// publication barrier. Abandonment remains the rejected-startup fallback.
     pub async fn finish_root_actor(&mut self, outcome: ActorActivationFinish) {
-        self.finish_root_actor_with_stop(outcome).await;
+        if let Some(owner) = self.root_actor.take() {
+            if let Err(error) = owner.finish_observed(outcome, false).await {
+                tracing::warn!(%error, "Root Actor closure unconfirmed");
+            }
+        }
     }
 
     /// A mode conflict rejected this exact HTTP admission before provider
@@ -545,15 +496,6 @@ impl SessionExecutionReservation {
                 tracing::warn!(%error, "Rejected Root admission closure unconfirmed");
             }
         }
-    }
-
-    async fn finish_root_actor_with_stop(&mut self, outcome: ActorActivationFinish) -> bool {
-        let Some(owner) = self.root_actor.take() else {
-            return false;
-        };
-        (*owner)
-            .finish(outcome, self.physical_admission.as_ref())
-            .await
     }
 
     /// Build the handoff owned by a router activation launch.
@@ -652,27 +594,14 @@ impl SessionExecutionReservation {
     pub(crate) async fn rollback_unpublished_activation(mut self) {
         self.armed = false;
         self.cancel_token.cancel();
-        let stopped = self
-            .finish_root_actor_with_stop(ActorActivationFinish::Cancelled)
+        self.finish_root_actor(ActorActivationFinish::Cancelled)
             .await;
         let activation = std::mem::take(&mut self.activation);
         debug_assert!(matches!(
             activation,
             SessionExecutionActivationOwnership::UnpublishedActivation(_)
         ));
-        if stopped {
-            // Retain the exact terminal runner as the cancellation observer.
-            // It carries the verified no-launch proof, with no Router owner.
-            finalize_runner_exact(
-                &self.runners,
-                &self.session_id,
-                &self.run_id,
-                &Err(AgentError::Cancelled),
-            )
-            .await;
-        } else {
-            remove_runner_exact(&self.runners, &self.session_id, &self.run_id).await;
-        }
+        remove_runner_exact(&self.runners, &self.session_id, &self.run_id).await;
     }
 
     /// Adopt a router-published activation placeholder before any adapter-side
@@ -1467,9 +1396,8 @@ pub fn spawn_session_execution_with_title_generation(
     } else {
         None
     };
-    let managed_root = crate::ticket_runtime::is_managed_work_root(&args.session);
+
     let managed_ordinary_root = is_root
-        && !managed_root
         && args.session.authority_identity.is_ordinary()
         && args
             .agent
@@ -1481,16 +1409,6 @@ pub fn spawn_session_execution_with_title_generation(
         None
     };
     let task_outer = outer.clone();
-    let (work_completion, joined_work) = if managed_root && outer.is_some() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<(
-            crate::ticket_runtime::managed::ManagedWorkRun,
-            bamboo_tools::DrainedLocalTaskResources,
-        )>();
-        (Some(tx), Some((rx, args.agent.storage().clone())))
-    } else {
-        (None, None)
-    };
-
     let headless = args.agent.activation_router().and_then(|router| {
         let root = if is_root {
             &args.session_id
@@ -1656,27 +1574,6 @@ pub fn spawn_session_execution_with_title_generation(
             // for session attribution / logging (same value the caller set).
             let model = model_roster.model.clone().unwrap_or_default();
 
-            let (work, work_error) = if managed_root {
-                match (agent.managed_work_runtime(), work_completion.as_ref()) {
-                    (Some(runtime), Some(_)) => {
-                        match boxed_for_debug(|| runtime
-                            .admit(&agent, &mut session, &run.id, &model_roster))
-                            .await
-                        {
-                            Ok(work) => (Some(work), None),
-                            Err(error) => (None, Some(AgentError::Tool(error.to_string()))),
-                        }
-                    }
-                    _ => (
-                        None,
-                        Some(AgentError::Tool(
-                            "managed Work native ownership unavailable".into(),
-                        )),
-                    ),
-                }
-            } else {
-                (None, None)
-            };
             let initial_message = initial_user_message_for_session(&session);
             let selected_skill_ids =
                 selected_skill_ids.or_else(|| selected_skill_ids_for_session(&session));
@@ -1714,7 +1611,7 @@ pub fn spawn_session_execution_with_title_generation(
             let inherited_child_wait = agent.persistence().inherited_child_wait();
             // Carry resolved overrides directly. The builder still owns the
             // defaults and normalizes empty auxiliary model roles.
-            let mut execute_request = ExecuteRequest {
+            let execute_request = ExecuteRequest {
                 tools: tools_override,
                 provider_override,
                 reasoning_effort,
@@ -1786,12 +1683,8 @@ pub fn spawn_session_execution_with_title_generation(
             let result = {
                 use futures::FutureExt;
                 let execution_future = async {
-                    if let Some(error) = startup_error.or(work_error) {
+                    if let Some(error) = startup_error {
                         return Err(error);
-                    }
-                    if let Some(work) = &work {
-                        work.bind_request(&agent, &mut session, &mut execute_request)
-                            .map_err(|error| AgentError::Tool(error.to_string()))?;
                     }
                     // Keep the large execution state out of the nested task-local
                     // scopes in unoptimized builds.
@@ -1817,11 +1710,7 @@ pub fn spawn_session_execution_with_title_generation(
                             None => execution.await,
                         }
                     };
-                    match work
-                        .as_ref()
-                        .map(|work| &work.resources)
-                        .or(ordinary_resources.as_ref())
-                    {
+                    match ordinary_resources.as_ref() {
                         Some(resources) => resources.scope(execution).await,
                         None => execution.await,
                     }
@@ -1829,9 +1718,6 @@ pub fn spawn_session_execution_with_title_generation(
                 match std::panic::AssertUnwindSafe(execution_future).catch_unwind().await {
                     Ok(result) => result,
                     Err(panic) => {
-                        if let Some(work) = &work {
-                            work.resources.record_unconfirmed("Work execution unwound");
-                        }
                         if let Some(outer) = &task_outer {
                             outer
                                 .unconfirmed("Root loop unwound; physical effects are unconfirmed");
@@ -1869,20 +1755,6 @@ pub fn spawn_session_execution_with_title_generation(
                     }
                     .clamped_for_durable_metrics()
                 });
-            let stopped_work = if let Some(work) = work {
-                match work.resources.close_and_drain().await {
-                    Ok(drained) => Some((work, drained)),
-                    Err(error) => {
-                        if let Some(outer) = &task_outer {
-                            outer.unconfirmed(format!("Work resources did not drain: {error}"));
-                        }
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
             // Send terminal event for all error cases (including cancellation).
             if let Some(error_event) = terminal_error_event_for_result(&result) {
                 let _ = mpsc_tx.send(error_event).await;
@@ -2063,7 +1935,6 @@ pub fn spawn_session_execution_with_title_generation(
                     && result.is_ok()
                     && !suspended_non_terminal
                     && is_root
-                    && !managed_root
                     && session.authority_identity.is_ordinary()
                     && run.has_title_evidence(&session)
             });
@@ -2098,9 +1969,6 @@ pub fn spawn_session_execution_with_title_generation(
             }
 
             tracing::info!("[{}] Agent execution completed", session_id);
-            if let (Some(tx), Some(stopped)) = (work_completion, stopped_work) {
-                let _ = tx.send(stopped);
-            }
             if let Some(outer) = &task_outer {
                 outer.tail_completed();
             }
@@ -2108,15 +1976,7 @@ pub fn spawn_session_execution_with_title_generation(
         .instrument(session_span),
     );
     if let Some(outer) = outer {
-        outer.retain_with_completion(task, || async move {
-            if let Some((rx, storage)) = joined_work {
-                if let Ok((work, drained)) = rx.await {
-                    if let Err(error) = work.publish_joined(storage.as_ref(), drained).await {
-                        tracing::warn!(%error, "managed Work completion retained for reconciliation");
-                    }
-                }
-            }
-        });
+        outer.retain_with_completion(task, || async move {});
     } else if is_root {
         // Legacy/custom composition has no supported Root issuer. Still join
         // this actual task, but do not invent an observable physical receipt.
@@ -2433,23 +2293,6 @@ impl RootActorExecution {
 
     pub(super) fn persistence(&self) -> std::sync::Arc<dyn RuntimeSessionPersistence> {
         self.binding.persistence.clone()
-    }
-
-    async fn finish(
-        self,
-        outcome: ActorActivationFinish,
-        admission: Option<&super::root_execution_lifetime::RootRunAdmission>,
-    ) -> bool {
-        match self.finish_observed(outcome, false).await {
-            Ok(()) => {
-                outcome == ActorActivationFinish::Cancelled
-                    && admission.is_some_and(|admission| admission.record_prelaunch_stop())
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Root Actor closure unconfirmed");
-                false
-            }
-        }
     }
 
     async fn finish_observed(

@@ -2446,12 +2446,6 @@ impl ProviderConfigs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeatureFlags {
-    /// File-authoritative Tickets for a newly bootstrapped Supervisor only.
-    pub ticket_mutation: bool,
-    /// Actual fresh one-shot dispatch; independent of Ticket record writes.
-    pub ticket_dispatch: bool,
-    /// Defaults and admission capacity for Supervisor Work execution.
-    pub work_execution: WorkExecutionSettings,
     /// Start new interactive chats in Root Ultra mode.
     pub chat_ultra_by_default: bool,
     /// Use the highest supported reasoning tier for new Work. Managed Work
@@ -3666,11 +3660,7 @@ impl Config {
         config.finish_load(publish, apply_env)
     }
 
-    pub(crate) fn apply_first_install_work_defaults(&mut self) {
-        self.features.ticket_mutation = true;
-        self.features.ticket_dispatch = true;
-        self.features.work_execution.max_parallel = Some(std::num::NonZeroU32::MIN);
-    }
+    pub(crate) fn apply_first_install_work_defaults(&mut self) {}
 
     /// Load configuration from a specific data directory.
     ///
@@ -6952,49 +6942,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|value| value.contains("https://internal.example"))
         }));
-    }
-
-    #[test]
-    fn new_install_enables_manual_work_and_existing_disabled_flags_are_preserved() {
-        let data = tempfile::tempdir().unwrap();
-        let fresh = Config::from_data_dir_without_env(Some(data.path().into()));
-        assert!(fresh.features.ticket_mutation);
-        assert!(fresh.features.ticket_dispatch);
-        assert_eq!(
-            fresh
-                .features
-                .work_execution
-                .max_parallel
-                .map(|cap| cap.get()),
-            Some(1)
-        );
-        assert_eq!(fresh.run_budget.max_rounds, None);
-
-        let opened = tempfile::tempdir().unwrap();
-        let facade = crate::ConfigFacade::open_or_migrate(opened.path()).unwrap();
-        let configured = facade.effective_config();
-        assert!(configured.features.ticket_mutation);
-        assert!(configured.features.ticket_dispatch);
-        assert_eq!(
-            configured
-                .features
-                .work_execution
-                .max_parallel
-                .map(|cap| cap.get()),
-            Some(1)
-        );
-        assert_eq!(configured.run_budget.max_rounds, None);
-
-        let existing = tempfile::tempdir().unwrap();
-        std::fs::write(
-            existing.path().join("config.json"),
-            r#"{"features":{"ticket_mutation":false,"ticket_dispatch":false}}"#,
-        )
-        .unwrap();
-        let upgraded = Config::from_data_dir_without_env(Some(existing.path().into()));
-        assert!(!upgraded.features.ticket_mutation);
-        assert!(!upgraded.features.ticket_dispatch);
-        assert_eq!(upgraded.features.work_execution.max_parallel, None);
     }
 
     #[test]

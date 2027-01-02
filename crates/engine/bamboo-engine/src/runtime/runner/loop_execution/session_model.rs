@@ -165,9 +165,7 @@ pub(super) async fn execute(
         if cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        if session.is_project_manager_session()
-            || bamboo_orchestration::managed_session::goal::active(session)
-        {
+        if bamboo_orchestration::managed_session::goal::active(session) {
             return Err(AgentError::Tool(
                 "Legacy coordination is disabled in this experiment".into(),
             ));

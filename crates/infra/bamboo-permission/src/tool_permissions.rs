@@ -492,53 +492,6 @@ pub fn current_user_reply_restrictions(
     ])
 }
 
-/// Every deliverable row narrows the single batch approval. Reuse the same
-/// decoder as the Host so malformed rows can only produce a local rejection.
-pub fn project_worker_restrictions(
-    args: &Value,
-) -> Result<Vec<(&'static str, Value, PermissionContext)>, PermissionError> {
-    use bamboo_domain::session::inbox::{ProjectWorkerInstruction, MAX_PROJECT_WORKER_FOLLOWUPS};
-    let mut restrictions = Vec::new();
-    let Some(rows) = args.array_field("instructions").filter(|rows| {
-        (1..=MAX_PROJECT_WORKER_FOLLOWUPS).contains(&rows.len())
-            && args["action"] == "followup_sessions"
-    }) else {
-        return Err(PermissionError::InvalidArguments(
-            "invalid Project Worker batch".into(),
-        ));
-    };
-    for item in rows
-        .iter()
-        .cloned()
-        .filter_map(ProjectWorkerInstruction::parse)
-    {
-        let mut peer = serde_json::json!({
-            "action":"send", "target_session_id":item.session_id,
-            "operation_id":item.operation_id, "message":item.message,
-            "delivery_intent":if item.expected_run_id.is_some() { "queue_only" } else { "trigger_turn" }
-        });
-        let (legacy, context) = framework_scoped_session_send_restriction(&peer)?;
-        restrictions.push(("session_control", legacy, context));
-        let mut add_peer = |args: Value| -> Result<(), PermissionError> {
-            let context = check_permissions("session_message", &args)?
-                .and_then(|mut contexts| contexts.pop())
-                .ok_or_else(|| PermissionError::CheckFailed("missing peer permission".into()))?;
-            restrictions.push(("session_message", args, context));
-            Ok(())
-        };
-        add_peer(peer.clone())?;
-        if let Some(run_id) = item.expected_run_id {
-            peer["action"] = "steer".into();
-            peer["expected_run_id"] = run_id.into();
-            peer.as_object_mut()
-                .expect("peer object")
-                .remove("delivery_intent");
-            add_peer(peer)?;
-        }
-    }
-    Ok(restrictions)
-}
-
 /// Classify a tool invocation without granting permission or executing it.
 ///
 /// # Errors
@@ -789,29 +742,7 @@ pub fn check_permissions(
             )
         }
         "session_control" => return checks::session_control(args),
-        "work_project_manager" if required_string_arg(args, "action")? == "allocate_worktree" => {
-            let ticket = required_string_arg(args, "work_id")?;
-            let repo = required_string_arg(args, "repo")?;
-            let digest = Sha256::digest(args.to_string().as_bytes());
-            PermissionContext::new(
-                ExecuteCommand,
-                format!("work_project_manager allocate_worktree {digest:x}"),
-                format!("Create a Git branch and worktree from {repo} for Ticket {ticket} under the configured root"),
-            )
-        }
-        "project_manager_work" => {
-            let action = required_string_arg(args, "action")?;
-            let (resource, description) = match action {
-                "manage" => {
-                    let op = required_string_arg(&args["change"], "op")?;
-                    (format!("project_manager_work manage {op}"), "Change an existing Ticket in this Project. Review the exact action, reason and revision.")
-                }
-                "replan" => ("project_manager_work replan".into(), "Add prerequisites to a Project Ticket"),
-                "followup_sessions" => ("project_manager_work followup_sessions".into(), "Deliver instructions to selected Project Workers with their existing permissions"),
-                _ => return Ok(None),
-            };
-            PermissionContext::new(ExecuteCommand, resource, description)
-        }
+
         "session_message" => {
             // Match the tool's exact serde action names. Messaging can activate
             // another Session, so only target discovery is permission-free.

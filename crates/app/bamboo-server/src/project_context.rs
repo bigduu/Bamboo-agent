@@ -1,7 +1,7 @@
 //! Adapter from the authoritative `bamboo-projects` store into the engine's
 //! secret-free Project context seam.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
@@ -10,7 +10,7 @@ use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
 use bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace;
-use bamboo_orchestration::session_capabilities::ManagerScope;
+
 use bamboo_projects::{ProjectStore, ProjectStoreError};
 
 #[derive(Debug, thiserror::Error)]
@@ -612,15 +612,9 @@ fn check_workspace_owner(
 }
 
 pub struct ProjectStoreContextSource {
-    store: Arc<ProjectStore>,
     storage: Option<Arc<dyn Storage>>,
+    store: Arc<ProjectStore>,
 }
-
-enum ManagerObservation<'a> {
-    Scope(&'a Session),
-    WorkerAssignment,
-}
-
 impl ProjectStoreContextSource {
     pub fn new(store: Arc<ProjectStore>) -> Self {
         Self {
@@ -628,110 +622,9 @@ impl ProjectStoreContextSource {
             storage: None,
         }
     }
-
     pub fn with_session_storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
         self
-    }
-
-    async fn active_project(
-        &self,
-        id: &ProjectId,
-    ) -> bamboo_projects::ProjectStoreResult<Option<bamboo_domain::ProjectManifest>> {
-        let store = self.store.clone();
-        let requested = id.clone();
-        let project = tokio::task::spawn_blocking(move || store.get_read_only(&requested))
-            .await
-            .map_err(std::io::Error::other)??;
-        Ok(
-            (project.id == *id && project.status == bamboo_domain::ProjectStatus::Active)
-                .then_some(project),
-        )
-    }
-
-    // A normal ProjectStore::get can briefly hold the writer lock for repairs.
-    // Only retry a contended primary read. No proof may cross a wait.
-    async fn observe_active_project<F: std::future::Future<Output = ()>>(
-        &self,
-        id: &ProjectId,
-        observation: ManagerObservation<'_>,
-        mut wait: impl FnMut(Duration) -> F,
-    ) -> Option<bamboo_domain::ProjectManifest> {
-        let mut delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
-        loop {
-            // Scope requires current Manager control on every attempt. A Worker
-            // checks both peers only after the manifest identifies its Manager.
-            if let ManagerObservation::Scope(session) = observation {
-                let current = self
-                    .storage
-                    .as_ref()?
-                    .load_runtime_control_plane(&session.id)
-                    .await
-                    .ok()??;
-                if !bamboo_domain::SessionCallerReference::from(session).matches_session(&current)
-                    || !current.is_project_manager_session()
-                    || current.project_id_meta().as_deref() != Some(id.as_str())
-                {
-                    return None;
-                }
-            }
-            match self.active_project(id).await {
-                Ok(project) => return project,
-                Err(ProjectStoreError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || fs2::lock_contended_error()
-                            .raw_os_error()
-                            .is_some_and(|code| error.raw_os_error() == Some(code)) =>
-                {
-                    wait(Duration::from_millis(delays.next()?)).await;
-                }
-                Err(_) => return None,
-            }
-        }
-    }
-
-    async fn manager_scope_with_backoff<F: std::future::Future<Output = ()>>(
-        &self,
-        id: &ProjectId,
-        session: &Session,
-        wait: impl FnMut(Duration) -> F,
-    ) -> Option<ManagerScope> {
-        let project = self
-            .observe_active_project(id, ManagerObservation::Scope(session), wait)
-            .await?;
-        if !crate::project_context::manager_matches(&project, session) {
-            return None;
-        }
-        Some(if project.project_path.is_some() {
-            ManagerScope::Workspace
-        } else if project.workspace_roots().next().is_some() {
-            ManagerScope::BoundWorkspaces
-        } else {
-            ManagerScope::BoardOnly
-        })
-    }
-
-    async fn worker_manager_with_backoff<F: std::future::Future<Output = ()>>(
-        &self,
-        id: &ProjectId,
-        worker: &Session,
-        wait: impl FnMut(Duration) -> F,
-    ) -> Option<bamboo_domain::SessionCallerReference> {
-        let storage = self.storage.as_ref()?;
-        let project = self
-            .observe_active_project(id, ManagerObservation::WorkerAssignment, wait)
-            .await?;
-        let manager_id = project.project_manager.as_ref()?.session_id.to_string();
-        let manager = storage
-            .load_same_project_root_peer(
-                &bamboo_domain::SessionCallerReference::from(worker),
-                &manager_id,
-            )
-            .await
-            .ok()?;
-        (manager.is_project_manager_session()
-            && crate::project_context::manager_matches(&project, &manager))
-        .then(|| bamboo_domain::SessionCallerReference::from(&manager))
     }
 
     async fn lookup_project(
@@ -811,20 +704,6 @@ impl ProjectStoreContextSource {
 
 #[async_trait]
 impl ProjectContextSource for ProjectStoreContextSource {
-    async fn manager_scope(&self, id: &ProjectId, session: &Session) -> Option<ManagerScope> {
-        self.manager_scope_with_backoff(id, session, tokio::time::sleep)
-            .await
-    }
-
-    async fn worker_manager(
-        &self,
-        id: &ProjectId,
-        worker: &Session,
-    ) -> Option<bamboo_domain::SessionCallerReference> {
-        self.worker_manager_with_backoff(id, worker, tokio::time::sleep)
-            .await
-    }
-
     async fn workspace_facts(
         &self,
         project_id: &ProjectId,
@@ -928,276 +807,6 @@ mod tests {
             project_workspace_error_response(ProjectWorkspaceValidationError::Store(error)),
             Err(ProjectStoreError::Io(_))
         ));
-    }
-
-    async fn registered_manager() -> (
-        tempfile::TempDir,
-        ProjectStoreContextSource,
-        bamboo_domain::ProjectManifest,
-        Session,
-    ) {
-        let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(ProjectStore::open(home.path()).unwrap());
-        let project = store.create("Current", None).unwrap();
-        let storage = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
-        let source =
-            ProjectStoreContextSource::new(store.clone()).with_session_storage(storage.clone());
-        let id = uuid::Uuid::new_v4();
-        let mut session = Session::new(id.to_string(), "model");
-        session.set_project_id_meta(project.id.to_string());
-        session.metadata.insert(
-            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-            session.id.clone(),
-        );
-        storage.save_session(&session).await.unwrap();
-        assert!(source.manager_scope(&project.id, &session).await.is_none());
-        let registered = store
-            .update(&project.id, project.revision, |project| {
-                project.project_manager = Some(bamboo_domain::ProjectManagerBinding {
-                    session_id: id,
-                    created_at: session.created_at,
-                });
-                Ok(())
-            })
-            .unwrap();
-        (home, source, registered, session)
-    }
-
-    #[tokio::test]
-    async fn manager_observation_requires_active_project_and_exact_current_lifetime() {
-        let (_home, source, project, session) = registered_manager().await;
-        let store = &source.store;
-        let other = store.create("Other", None).unwrap();
-        let id = project.project_manager.as_ref().unwrap().session_id;
-        assert_eq!(
-            source.manager_scope(&project.id, &session).await,
-            Some(ManagerScope::BoardOnly)
-        );
-        assert!(source.manager_scope(&other.id, &session).await.is_none());
-        let mut stale = session.clone();
-        stale.created_at -= chrono::Duration::seconds(1);
-        assert!(source.manager_scope(&project.id, &stale).await.is_none());
-        let moved = store
-            .update(&project.id, project.revision, |project| {
-                project.project_manager.as_mut().unwrap().session_id = uuid::Uuid::new_v4();
-                Ok(())
-            })
-            .unwrap();
-        assert!(source.manager_scope(&project.id, &session).await.is_none());
-        let restored = store
-            .update(&project.id, moved.revision, |project| {
-                project.project_manager.as_mut().unwrap().session_id = id;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            source.manager_scope(&project.id, &session).await,
-            Some(ManagerScope::BoardOnly)
-        );
-        store.archive(&project.id, restored.revision).unwrap();
-        assert!(source.manager_scope(&project.id, &session).await.is_none());
-    }
-
-    #[cfg(any(unix, windows))]
-    fn hold_project_lock(store: &ProjectStore, id: &ProjectId) -> std::fs::File {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(store.paths().project_home(id).join(".project.lock"))
-            .unwrap();
-        fs2::FileExt::lock_exclusive(&file).unwrap();
-        file
-    }
-
-    #[cfg(any(unix, windows))]
-    fn release_project_lock(writer: &mut Option<std::fs::File>) {
-        let file = writer.take().expect("one contended read");
-        fs2::FileExt::unlock(&file).unwrap();
-    }
-
-    #[cfg(any(unix, windows))]
-    async fn save_project_worker(source: &ProjectStoreContextSource, id: &ProjectId) -> Session {
-        let mut worker = Session::new(uuid::Uuid::new_v4().to_string(), "model");
-        worker.set_project_id_meta(id.to_string());
-        worker.metadata.insert(
-            "session.origin.v1".into(),
-            bamboo_orchestration::managed_session::project_worker::WORKER_ORIGIN.into(),
-        );
-        source
-            .storage
-            .as_ref()
-            .unwrap()
-            .save_session(&worker)
-            .await
-            .unwrap();
-        worker
-    }
-
-    #[cfg(any(unix, windows))]
-    #[tokio::test]
-    async fn worker_observation_retries_only_a_busy_manifest_and_bounds_the_wait() {
-        let (_home, source, project, manager) = registered_manager().await;
-        let id = &project.id;
-        let worker = save_project_worker(&source, id).await;
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let observed = source
-            .worker_manager_with_backoff(id, &worker, |_| {
-                release_project_lock(&mut writer);
-                std::future::ready(())
-            })
-            .await;
-        assert!(writer.is_none());
-        assert_eq!(
-            observed,
-            Some(bamboo_domain::SessionCallerReference::from(&manager))
-        );
-        let mut stale = worker.clone();
-        stale.created_at -= chrono::Duration::seconds(1);
-        assert!(source.worker_manager(id, &stale).await.is_none());
-
-        let writer = hold_project_lock(&source.store, id);
-        let mut waited = Duration::ZERO;
-        let observed = source
-            .worker_manager_with_backoff(id, &worker, |delay| {
-                waited += delay;
-                assert!(waited <= Duration::from_millis(127));
-                std::future::ready(())
-            })
-            .await;
-        assert!(observed.is_none());
-        assert!(!waited.is_zero());
-        fs2::FileExt::unlock(&writer).unwrap();
-
-        let path = source.store.paths().manifest_path(id);
-        std::fs::write(&path, b"invalid").unwrap();
-        let observed = source
-            .worker_manager_with_backoff(id, &worker, |_| async {
-                panic!("unexpected retry of a damaged manifest")
-            })
-            .await;
-        assert!(observed.is_none());
-        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
-    }
-
-    #[cfg(any(unix, windows))]
-    #[tokio::test]
-    async fn worker_observation_checks_current_binding_and_peers_after_contention() {
-        let (_home, source, project, _manager) = registered_manager().await;
-        let id = &project.id;
-        let worker = save_project_worker(&source, id).await;
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let observed = source
-            .worker_manager_with_backoff(id, &worker, |_| {
-                release_project_lock(&mut writer);
-                source
-                    .store
-                    .update(id, project.revision, |project| {
-                        project.project_manager = None;
-                        Ok(())
-                    })
-                    .unwrap();
-                std::future::ready(())
-            })
-            .await;
-        assert!(writer.is_none());
-        assert!(observed.is_none());
-
-        let (_home, source, project, mut manager) = registered_manager().await;
-        let id = &project.id;
-        let worker = save_project_worker(&source, id).await;
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let storage = source.storage.as_ref().unwrap();
-        manager
-            .metadata
-            .remove(bamboo_domain::PROJECT_MANAGER_SESSION_HINT);
-        let observed = source
-            .worker_manager_with_backoff(id, &worker, |_| {
-                release_project_lock(&mut writer);
-                async { storage.save_session(&manager).await.unwrap() }
-            })
-            .await;
-        assert!(writer.is_none());
-        assert!(observed.is_none());
-    }
-
-    #[cfg(any(unix, windows))]
-    #[tokio::test]
-    async fn manager_observation_retries_only_a_busy_manifest_and_bounds_the_wait() {
-        let (_home, source, project, session) = registered_manager().await;
-        let id = &project.id;
-        // Release only after the real nonblocking read has lost the lock.
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let scope = source
-            .manager_scope_with_backoff(id, &session, |_| {
-                release_project_lock(&mut writer);
-                std::future::ready(())
-            })
-            .await;
-        assert!(writer.is_none());
-        assert_eq!(scope, Some(ManagerScope::BoardOnly));
-
-        let writer = hold_project_lock(&source.store, id);
-        let mut waited = Duration::ZERO;
-        let scope = source
-            .manager_scope_with_backoff(id, &session, |delay| {
-                waited += delay;
-                assert!(waited <= Duration::from_millis(127));
-                std::future::ready(())
-            })
-            .await;
-        assert!(scope.is_none());
-        assert!(!waited.is_zero());
-        fs2::FileExt::unlock(&writer).unwrap();
-
-        // A damaged primary must not trigger a retry or fallback to backup.
-        std::fs::write(source.store.paths().manifest_path(id), b"invalid").unwrap();
-        let scope = source
-            .manager_scope_with_backoff(id, &session, |_| async {
-                panic!("unexpected retry of an invalid manifest")
-            })
-            .await;
-        assert!(scope.is_none());
-    }
-
-    #[cfg(any(unix, windows))]
-    #[tokio::test]
-    async fn manager_observation_rechecks_binding_and_control_after_contention() {
-        let (_home, source, project, session) = registered_manager().await;
-        let id = &project.id;
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let scope = source
-            .manager_scope_with_backoff(id, &session, |_| {
-                release_project_lock(&mut writer);
-                source
-                    .store
-                    .update(id, project.revision, |project| {
-                        project.project_manager = None;
-                        Ok(())
-                    })
-                    .unwrap();
-                std::future::ready(())
-            })
-            .await;
-        assert!(writer.is_none());
-        assert!(scope.is_none());
-
-        let (_home, source, project, session) = registered_manager().await;
-        let id = &project.id;
-        let mut writer = Some(hold_project_lock(&source.store, id));
-        let mut ordinary = session.clone();
-        ordinary
-            .metadata
-            .remove(bamboo_domain::PROJECT_MANAGER_SESSION_HINT);
-        let storage = source.storage.as_ref().unwrap();
-        let scope = source
-            .manager_scope_with_backoff(id, &session, |_| {
-                release_project_lock(&mut writer);
-                async { storage.save_session(&ordinary).await.unwrap() }
-            })
-            .await;
-        assert!(writer.is_none());
-        assert!(scope.is_none());
-        assert!(source.manager_scope(id, &ordinary).await.is_none());
     }
 
     #[test]
@@ -1420,14 +1029,3 @@ mod tests {
 }
 
 // Historical sessions retain their original access boundary.
-pub(crate) fn manager_matches(
-    project: &bamboo_domain::ProjectManifest,
-    session: &bamboo_domain::Session,
-) -> bool {
-    project.project_manager.as_ref().is_some_and(|binding| {
-        session.has_ordinary_root_authority()
-            && session.id == binding.session_id.to_string()
-            && session.created_at == binding.created_at
-            && session.project_id_meta().as_deref() == Some(project.id.as_str())
-    })
-}

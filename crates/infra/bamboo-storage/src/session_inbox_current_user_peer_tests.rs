@@ -201,60 +201,6 @@ async fn stale_project_replaced_lifetime_and_forged_peer_input_fail_before_commi
 }
 
 #[tokio::test]
-async fn ticket_workers_can_exchange_only_non_activating_peer_text() {
-    use bamboo_domain::session::inbox::TICKET_DISPATCH_KEY;
-
-    let (_home, store, inbox, left, right) = fixture().await;
-    // Both targets become bound after selecting their logical addresses.
-    for mut worker in [left.clone(), right.clone()] {
-        worker
-            .metadata
-            .insert(TICKET_DISPATCH_KEY.into(), "pending".into());
-        worker.metadata_version += 1;
-        store.save_session(&worker).await.unwrap();
-    }
-    let original = message(&left, &right);
-    let mut reply = message(&right, &left);
-    reply.thread_id = original.thread_id.clone();
-    reply.in_reply_to = Some(original.id.clone());
-    for (source, target, envelope, proof) in [
-        (&left, &right, &original, None),
-        (&right, &left, &reply, Some(&original)),
-    ] {
-        let caller = SessionCallerReference::from(source);
-        let send = |intent| {
-            inbox.deliver_current_user_peer_message(envelope, &caller, target, proof, intent)
-        };
-        let error = send(TriggerTurn).await.unwrap_err();
-        assert!(error.to_string().contains("tracked_work"), "{error}");
-        assert_eq!(inbox.inspect(&target.id).await.unwrap().pending, 0);
-        assert!(send(QueueOnly).await.unwrap().pending);
-        assert!(send(TriggerTurn).await.is_err());
-        let backlog = inbox.inspect(&target.id).await.unwrap();
-        assert_eq!(backlog.pending, 1);
-        assert!(!backlog.activation_pending());
-        assert!(!backlog.interrupt_pending());
-        assert!(inbox
-            .inspect_wake_readiness(&target.id, Utc::now())
-            .await
-            .unwrap()
-            .ready
-            .is_none());
-        let claim = inbox.claim(&target.id, 1).await.unwrap().remove(0);
-        assert_eq!(claim.envelope, *envelope);
-        assert_eq!(
-            claim.activation_policy,
-            SessionActivationPolicy::RespectSpecificWait
-        );
-        let mut worker = store.load_session(&target.id).await.unwrap().unwrap();
-        assert_eq!(worker.metadata[TICKET_DISPATCH_KEY], "pending");
-        worker.add_message(claim.envelope.to_provider_message().unwrap());
-        store.save_session(&worker).await.unwrap();
-        inbox.ack(&target.id, &claim).await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn external_chat_and_its_unmarked_descendants_cannot_send_or_receive_local_peers() {
     let (_home, store, inbox, local, _) = fixture().await;
     let mut chat = Session::new("external", "model");

@@ -676,10 +676,9 @@ async fn peer_only_manager_cannot_fall_back_to_the_legacy_tree_or_host_send() {
     let f = Fixture::new().await;
     let mut manager = Session::new("manager", "model");
     manager.set_project_id_meta("local");
-    manager.metadata.insert(
-        bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-        manager.id.clone(),
-    );
+    manager
+        .metadata
+        .insert("runtime.project_manager_session".into(), manager.id.clone());
     f.store.save_session(&manager).await.unwrap();
     let tool = f.tool();
     let ctx = || Fixture::ctx(&manager);

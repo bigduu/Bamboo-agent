@@ -193,10 +193,9 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                 }
             }
             "ticket-binding" => {
-                parent.metadata.insert(
-                    crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                    "invalid".into(),
-                );
+                parent
+                    .metadata
+                    .insert("ticket.runtime.dispatch.v1".into(), "invalid".into());
             }
             "duplicate" => parent.add_message(msg.clone()),
             "duplicate-prepared" => prepared.messages.push(parent.messages[1].clone()),
@@ -267,12 +266,6 @@ fn compact_child_notice_preserves_worker_receipts_until_an_ordinary_turn() {
     let parent = read_notice_parent("42", true, 0);
     let prepared = browser_history_prepared(&parent);
     let render = |cfg: &AgentLoopConfig| request_with_config(&parent, &prepared, cfg).0;
-    let mut cfg = test_config("system");
-    cfg.capability_observations.project_worker = true;
-    assert_eq!(render(&cfg), parent.messages[1].content);
-    cfg.capability_observations.project_worker = false;
+    let cfg = test_config("system");
     assert!(projection(&render(&cfg))["host_observation"]["terminal_ref"].is_object());
-    let fixture = crate::ticket_worker_plan::tests::Fixture::new();
-    cfg.bind_ticket_worker_plan(std::sync::Arc::new(fixture.plan()));
-    assert_eq!(render(&cfg), parent.messages[1].content);
 }

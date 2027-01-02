@@ -655,7 +655,6 @@ pub(crate) async fn preflight(
     reject_recovery(session)?;
     if let Some(control) = config.loop_control.as_ref() {
         if config.counted_loop.is_some()
-            || config.ticket_worker_plan.is_some()
             || config.gold_config.as_ref().is_some_and(|gold| gold.enabled)
             || config.persistence.is_none()
         {

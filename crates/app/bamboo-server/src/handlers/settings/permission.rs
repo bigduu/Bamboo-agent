@@ -188,7 +188,7 @@ pub async fn get_default_session_permission_mode(
     Ok(
         HttpResponse::Ok().json(DefaultSessionPermissionModeResponse::from_snapshot(
             &snapshot,
-            app_state.spawn_scheduler.supports_native_ticket_budget(),
+            app_state.spawn_scheduler.supports_native_task_execution(),
         )),
     )
 }
@@ -207,7 +207,7 @@ pub async fn update_default_session_permission_mode(
     Ok(
         HttpResponse::Ok().json(DefaultSessionPermissionModeResponse::from_snapshot(
             &snapshot,
-            app_state.spawn_scheduler.supports_native_ticket_budget(),
+            app_state.spawn_scheduler.supports_native_task_execution(),
         )),
     )
 }
@@ -227,7 +227,7 @@ pub async fn update_supervisor_approval_handoff(
     crate::handlers::owner_access::require_owner(&state, &request)
         .await
         .map_err(|error| AppError::Forbidden(error.to_string()))?;
-    if !state.spawn_scheduler.supports_native_ticket_budget() {
+    if !state.spawn_scheduler.supports_native_task_execution() {
         return Err(AppError::Forbidden(
             "Approval handoff requires the native Host".into(),
         ));

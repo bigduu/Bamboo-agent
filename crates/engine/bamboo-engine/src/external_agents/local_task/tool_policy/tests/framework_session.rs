@@ -246,7 +246,7 @@ async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_bo
     }
     for key in [
         crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY,
-        crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
+        "ticket.local_plan.v1",
     ] {
         let mut strict = f.child.clone();
         strict.metadata.insert(key.into(), "fixture".into());
@@ -425,10 +425,9 @@ async fn central_replay_and_child_keep_frozen_known_custom_owner_without_root_re
     assert!(fresh.invocations().is_empty());
     assert_eq!(serde_json::to_value(&child).unwrap(), before);
     let mut strict = child.clone();
-    strict.metadata.insert(
-        crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
-        "fixture".into(),
-    );
+    strict
+        .metadata
+        .insert("ticket.local_plan.v1".into(), "fixture".into());
     let strict_tools = local(&f, &strict, inner, &["spawn_session"], &[]);
     assert!(
         resolve_permission_replay_owner(&strict, &target, &strict_tools)

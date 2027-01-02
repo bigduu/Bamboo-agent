@@ -41,7 +41,7 @@ mod token_budget;
 pub use token_budget::auxiliary_output_limits;
 pub(crate) use token_budget::{
     auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
-    resolve_chat_model_limits, resolve_known_token_ceilings,
+    resolve_chat_model_limits,
 };
 #[cfg(test)]
 mod token_estimation;
@@ -762,13 +762,7 @@ async fn execute_observed_round(
         .as_deref()
         .ok_or_else(|| AgentError::LLM("model_name is required in AgentLoopConfig".to_string()))?;
 
-    let highest_reasoning = session.root_orchestration_only_enabled()
-        || (session.kind == SessionKind::Child
-            && config.ticket_worker_plan.is_some()
-            && crate::ticket_runtime::read_dispatch(session)
-                .ok()
-                .flatten()
-                .is_some_and(|dispatch| dispatch.highest_reasoning));
+    let highest_reasoning = session.root_orchestration_only_enabled();
     let frame = stream_execution::LlmStreamFrame {
         event_tx,
         cancel_token,
@@ -1481,10 +1475,9 @@ mod tests {
         let mut ultra = root.clone();
         ultra.set_root_orchestration_only(true).unwrap();
         let mut ticket = root.clone();
-        ticket.metadata.insert(
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
-            "assignment".into(),
-        );
+        ticket
+            .metadata
+            .insert("ticket.local_plan.v1".into(), "assignment".into());
         let schemas = [
             "Read",
             "SubAgent",
@@ -1543,10 +1536,7 @@ mod tests {
                         "discover_capabilities",
                     ],
                 ),
-                (
-                    &supervisor,
-                    vec!["work_overview", "Task", "discover_capabilities"],
-                ),
+                (&supervisor, vec!["Task", "discover_capabilities"]),
             ] {
                 let (mode, selection) = request_tool_policy(&provider, "chat-model", None)
                     .await
@@ -1568,10 +1558,7 @@ mod tests {
                         session, &eligible, mode,
                     );
                 assert!(!callable.contains_execution_name("Glob"));
-                assert_eq!(
-                    callable.contains_execution_name("work_overview"),
-                    session.supervisor_incarnation_id().is_some()
-                );
+                assert!(!callable.contains_execution_name("work_overview"));
             }
         }
     }

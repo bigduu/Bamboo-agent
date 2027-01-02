@@ -876,7 +876,6 @@ impl SessionRepository {
         };
         if !Arc::ptr_eq(storage, &self.storage)
             || self.root_inbox_receipt.is_some()
-            || crate::ticket_runtime::is_managed_work_root(session)
             || session.id != owner.fence.actor_id
             || session.created_at != owner.created_at
             || active_run_id.is_some_and(|id| id != owner.fence.run_id)
@@ -1428,23 +1427,6 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
             root_inbox::Admission::Continuing,
         )
         .await
-    }
-
-    async fn admit_managed_work_input(
-        &self,
-        session: &mut Session,
-        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
-        run_id: &str,
-        expected: &bamboo_domain::SessionMessageId,
-    ) -> std::io::Result<bamboo_domain::RootInboxAdmission> {
-        self.admit_owned_root_inbox(
-            session,
-            inbox,
-            Some(run_id),
-            root_inbox::Admission::Work(expected),
-        )
-        .await?
-        .ok_or_else(|| root_actor_binding_error("managed Work requires its exact Root writer"))
     }
 
     async fn checkpoint_retrieval_window(

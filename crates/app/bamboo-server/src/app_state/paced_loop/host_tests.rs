@@ -396,10 +396,10 @@ impl Fixture {
     }
 
     async fn with_probe(probe: Probe, ultra: bool) -> Self {
-        Self::with_root(probe, ultra, false).await
+        Self::with_root(probe, ultra).await
     }
 
-    async fn with_root(probe: Probe, ultra: bool, manager: bool) -> Self {
+    async fn with_root(probe: Probe, ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let probe = Arc::new(probe);
         let mut config = Config::from_data_dir(Some(home.path().to_path_buf()));
@@ -431,24 +431,7 @@ impl Fixture {
             .unwrap();
         let mut session = Session::new(SESSION_ID, MODEL);
         session.set_root_orchestration_only(ultra).unwrap();
-        if manager {
-            let project = state.project_store.create("Loop project", None).unwrap();
-            state
-                .project_store
-                .update(&project.id, project.revision, |manifest| {
-                    manifest.project_manager = Some(bamboo_domain::ProjectManagerBinding {
-                        session_id: SESSION_ID.parse().unwrap(),
-                        created_at: session.created_at,
-                    });
-                    Ok(())
-                })
-                .unwrap();
-            session.set_project_id_meta(project.id.to_string());
-            session.metadata.insert(
-                bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-                SESSION_ID.into(),
-            );
-        }
+
         session.title_generated = true;
         session.set_workspace_path_meta(workspace.to_string_lossy());
         session.metadata.insert("provider".into(), PROVIDER.into());

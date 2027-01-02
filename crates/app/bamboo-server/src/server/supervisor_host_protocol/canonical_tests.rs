@@ -169,8 +169,6 @@ async fn mock_confirmed_scope_uses_real_cas_with_no_http_grant_and_no_work_initi
     assert_eq!(scope.allowed_projects, [project].into());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(state.supervisor_project_scope_owner_authorizer.is_none());
-    assert!(!state.config.read().await.features.ticket_mutation);
-    assert!(!state.config.read().await.features.ticket_dispatch);
     assert!(!home.path().join("tickets").exists());
     state.shutdown().await;
     drop(service);

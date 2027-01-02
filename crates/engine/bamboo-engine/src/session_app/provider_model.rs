@@ -4,9 +4,6 @@ use bamboo_domain::{ProviderModelRef, Session};
 pub fn supports_live_model_selection(session: &Session) -> bool {
     session.raw_metadata("runtime.kind") != Some("external")
         && !session.metadata.contains_key("created_by_schedule_id")
-        && !session
-            .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
 }
 
 pub(crate) fn normalize_model_name(raw: Option<&str>) -> Option<String> {

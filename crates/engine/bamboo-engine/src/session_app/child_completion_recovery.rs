@@ -66,9 +66,6 @@ pub(super) fn ordinary_child_result_candidate(child: &Session) -> bool {
         )
         && !child
             .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-        && !child
-            .metadata
             .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
             .is_some_and(|value| value == "true")
 }
@@ -403,14 +400,12 @@ impl ChildCompletionCoordinator {
         let meta = receipt.metadata.as_ref()?;
         // The first provider turn can still have startup's Initializing
         // checkpoint. The router must independently verify the live owner.
-        if crate::ticket_runtime::is_managed_work_root(parent)
-            || !matches!(
-                runtime.status,
-                bamboo_domain::AgentStatusState::Idle
-                    | bamboo_domain::AgentStatusState::Initializing
-                    | bamboo_domain::AgentStatusState::Running
-            )
-            || runtime.plan_mode.is_some()
+        if !matches!(
+            runtime.status,
+            bamboo_domain::AgentStatusState::Idle
+                | bamboo_domain::AgentStatusState::Initializing
+                | bamboo_domain::AgentStatusState::Running
+        ) || runtime.plan_mode.is_some()
             || runtime.suspension.is_some()
             || parent.metadata.contains_key("runtime.suspend_reason")
             || wait

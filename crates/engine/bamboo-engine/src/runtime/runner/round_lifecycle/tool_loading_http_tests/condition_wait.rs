@@ -68,9 +68,6 @@ fn condition_wait_preserves_full_schema_without_an_automatic_discovery_route() {
     limited.tool_projection_usage = (1, 2);
     limited.run_budget.max_tool_calls = Some(3);
     check(&root, &catalog, StickyFallback, true, &auto, &limited);
-    limited.run_budget.max_tool_calls = None;
-    limited.capability_observations.project_worker = true;
-    check(&root, &catalog, StickyFallback, true, &auto, &limited);
 }
 
 #[test]

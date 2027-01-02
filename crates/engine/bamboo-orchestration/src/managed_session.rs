@@ -12,7 +12,6 @@ pub mod delivery;
 mod git_delivery;
 pub mod goal;
 mod handoff;
-pub mod project_worker;
 pub use git_delivery::GitDeliveryClaim;
 pub use handoff::{
     completed_delivery_update, is_internal_handoff, project_handoff_notice, project_managed_notice,

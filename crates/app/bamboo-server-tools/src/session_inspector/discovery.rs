@@ -13,10 +13,6 @@ use bamboo_domain::{
     ProjectId, Role, Session, SessionCallerReference, Storage, SupervisorCurrentUserTarget,
     SupervisorReference, TaskItemStatus,
 };
-use bamboo_engine::ticket_runtime::{
-    links::{supervisor_link, TicketLink, TicketSource},
-    TICKET_DISPATCH_KEY,
-};
 use bamboo_orchestration::worker_matching::{assess, Route, WorkerMatch};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -119,8 +115,7 @@ pub struct SessionProgressObservation {
     pub completion_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchestration: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_link: Option<TicketLink>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_match: Option<WorkerMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,18 +145,12 @@ pub trait SessionDiscoveryPort: Send + Sync {
 
 pub struct SupervisorSessionDiscovery {
     storage: Arc<dyn Storage>,
-    tickets: TicketSource,
 }
 
 impl SupervisorSessionDiscovery {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self::with_tickets(storage, TicketSource::new())
+        Self { storage }
     }
-
-    pub(super) fn with_tickets(storage: Arc<dyn Storage>, tickets: TicketSource) -> Self {
-        Self { storage, tickets }
-    }
-
     async fn caller(&self, ctx: &ToolCtx) -> Result<CallerBinding, ToolError> {
         let id = ctx.session_id().ok_or_else(authority_required)?;
         let observation = ctx
@@ -369,10 +358,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         } else {
             bamboo_orchestration::status::bounded_wait(&session, result.observed_at)
         };
-        if session.metadata.contains_key(TICKET_DISPATCH_KEY) {
-            result.followup_blocker = Some("tracked_work".into());
-            result.ticket_link = supervisor_link(&self.tickets, &caller.reference, &session);
-        }
+
         if target.is_some() {
             // This is persisted history, not a live idle check or an implicit
             // invitation to reuse user-opened Sessions.
@@ -463,7 +449,7 @@ pub(super) fn progress_observation(
         completion_verified: false,
         // Bounded metadata rights do not grant task IDs, wait targets, or checkout access.
         orchestration: None,
-        ticket_link: None,
+
         worker_match: None,
         intervention: None,
         followup_blocker: None,

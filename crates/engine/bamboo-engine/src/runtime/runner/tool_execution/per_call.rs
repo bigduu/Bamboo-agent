@@ -673,8 +673,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .tools
             .framework_session_tool_for_exact(execution_name)
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
-    let work_unavailable =
-        bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
+
     let personal_unavailable = bamboo_domain::tool_names::personal_tool_contract(execution_name)
         .is_some()
         && (!executing_supervisor
@@ -700,7 +699,6 @@ async fn execute_tool_call_only_with_execution_name_inner(
     if outside_evaluation
         || framework_unavailable
         || personal_unavailable
-        || work_unavailable
         || (executing_supervisor
             && (exact_owner_shadowed
                 || !bamboo_domain::SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name)))
@@ -725,10 +723,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
             } else if personal_unavailable {
                 format!("{execution_name} requires the current Supervisor and its native Host tool")
-            } else if work_unavailable {
-                "Work tools require a trusted Supervisor session".into()
             } else {
-                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
+                format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Use Dubhive for tracked work. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
             },
         )));
     }
@@ -1850,42 +1846,6 @@ async fn apply_completed_tool_execution_outcome(
                 ctx.session,
                 ctx.runtime_state,
             )?;
-        }
-    }
-    if matches!(
-        ctx.admitted_execution_name,
-        Some("work_update" | "work_dispatch")
-    ) && ctx.session.supervisor_incarnation_id().is_some()
-        && serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments)
-            .is_ok_and(|args| args["follow_progress"] == true)
-    {
-        if let Ok(receipt) = &outcome.result {
-            if receipt.success {
-                bamboo_orchestration::autonomy::enroll(ctx.session, &receipt.result);
-            }
-        }
-    }
-    if ctx.admitted_execution_name == Some("project_manager_work")
-        && ctx.session.is_project_manager_session()
-    {
-        if let Ok(receipt) = &mut outcome.result {
-            if receipt.success {
-                let missing = bamboo_orchestration::managed_session::project_worker::watch::enroll(
-                    ctx.session,
-                    &receipt.result,
-                );
-                if !missing.is_empty() {
-                    if let Ok(mut reply) =
-                        serde_json::from_str::<serde_json::Value>(&receipt.result)
-                    {
-                        reply["observation_limit"] = serde_json::json!({
-                            "inspect_sessions_required": missing,
-                            "reason": "automatic_observation_capacity"
-                        });
-                        receipt.result = reply.to_string();
-                    }
-                }
-            }
         }
     }
     if ctx.admitted_execution_name == Some("session_control")
@@ -4280,7 +4240,7 @@ mod hook_tests {
                 .unwrap();
                 let allowed = matches!(
                     name,
-                    "SubAgent" | "Task" | "session_control" | "session_history" | "work_dispatch"
+                    "SubAgent" | "Task" | "session_control" | "session_history"
                 );
                 assert_eq!(outcome.result.is_ok(), allowed, "ultra={ultra}: {name}");
                 if !allowed {
@@ -4288,13 +4248,7 @@ mod hook_tests {
                     assert!(outcome.portable_tool.is_none());
                 }
             }
-            let expected = vec![
-                "SubAgent",
-                "Task",
-                "session_control",
-                "session_history",
-                "work_dispatch",
-            ];
+            let expected = vec!["SubAgent", "Task", "session_control", "session_history"];
             assert_eq!(concrete.entered(), expected);
             assert_eq!(
                 std::iter::from_fn(|| rx.try_recv().ok())
@@ -4359,7 +4313,7 @@ mod hook_tests {
                     .unwrap();
                     let allowed = match name {
                         "session_history" => !trusted_supervisor || framework_proof,
-                        "work_dispatch" => trusted_supervisor,
+                        "work_dispatch" => false,
                         _ => !trusted_supervisor,
                     };
                     assert_eq!(
@@ -4808,221 +4762,6 @@ mod hook_tests {
             raw_fingerprint,
         )
         .await
-    }
-
-    #[tokio::test]
-    async fn ticket_task_lifecycle_metadata_tracks_final_ticket_result() {
-        use bamboo_agent_core::{Message, Role, Storage, Tool, ToolCtx};
-        use bamboo_tickets::{Command, CommandSource, RequestKind, RequestStatus};
-
-        use crate::ticket_worker_plan::tests::Fixture;
-        use crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY;
-
-        const CHILD: &str = "BAMBOO_TICKET_TOOL_RESULT_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            // The normal soft-failure collector uses the process Bamboo data dir.
-            let dir = tempfile::tempdir().unwrap();
-            let (_, module) = module_path!().split_once("::").unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg(format!(
-                    "{module}::ticket_task_lifecycle_metadata_tracks_final_ticket_result"
-                ))
-                .env(CHILD, "1")
-                .env("BAMBOO_DATA_DIR", dir.path())
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed;"),
-                "isolated Ticket result test failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-
-        let args = serde_json::json!({
-            "tasks": [{"id":"own", "content":"Check the saved output", "status":"blocked"}],
-            "question": {"prompt":"Which output should be kept?"}
-        });
-        let calls = [("stale-question", false), ("fresh-question", true)];
-        let mut fixture = Fixture::new();
-        let plan = fixture.plan();
-        plan.bind_session(&mut fixture.session).unwrap();
-        fixture
-            .session
-            .add_message(Message::user("Check the saved output"));
-        let host = fixture.session.clone();
-        let stale = fixture.freeze_question_before_unrelated_draft(plan, calls[0].0, &args);
-        let original_seq = fixture.service.published().unwrap().1.seq;
-        let mut config = AgentLoopConfig::default();
-        config.bind_ticket_worker_plan(Arc::new(stale));
-        let tools: Arc<dyn ToolExecutor> = Arc::new(
-            bamboo_tools::BuiltinToolExecutorBuilder::new()
-                .with_tool(bamboo_tools::TaskTool::new())
-                .unwrap()
-                .build(),
-        );
-        let (event_tx, mut event_rx) = mpsc::channel(16);
-        let mut results = Vec::new();
-        let mut observed_completions = Vec::new();
-        let mut verified_question = None;
-        let completed_task = |result| ToolExecutionOutcome {
-            portable_tool: Some(PortableToolExecution {
-                name: "Task".into(),
-                input: args.clone(),
-                test_shell_receipt: None,
-                validation: None,
-            }),
-            ..ToolExecutionOutcome::with_post_hook(Ok(result))
-        };
-
-        for (call_id, success) in calls {
-            if success {
-                let plan = fixture.plan();
-                plan.bind_session(&mut fixture.session).unwrap();
-                config.bind_ticket_worker_plan(Arc::new(plan));
-            }
-            let call = ToolCall::function(call_id, "Task", args.to_string());
-            fixture
-                .session
-                .add_message(Message::assistant("", Some(vec![call.clone()])));
-            let ToolOutcome::Completed(initial) = bamboo_tools::TaskTool::new()
-                .invoke(args.clone(), ToolCtx::none(call_id))
-                .await
-                .unwrap()
-            else {
-                panic!("built-in Task must accept both inputs before Ticket processing");
-            };
-            assert!(initial.success);
-            let should_yield = apply_test_outcome(
-                &config,
-                &tools,
-                &call,
-                &mut fixture.session,
-                &event_tx,
-                completed_task(initial),
-            )
-            .await
-            .unwrap();
-            assert_eq!(should_yield, success);
-            let completions: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok())
-                .filter(|event| matches!(event, AgentEvent::ToolComplete { .. }))
-                .collect();
-            let [AgentEvent::ToolComplete {
-                tool_call_id: completed_id,
-                result,
-            }] = completions.as_slice()
-            else {
-                panic!("expected exactly one completion for {call_id}");
-            };
-            assert_eq!(completed_id, call_id);
-            assert_eq!(result.success, success);
-
-            let (_, snapshot) = fixture.service.published().unwrap();
-            let assignment = &snapshot.assignments[&fixture.assignment];
-            let operation_id = format!("worker-plan/{}/{call_id}", assignment.dispatch_key);
-            if success {
-                assert_eq!(snapshot.seq, original_seq + 1);
-                assert_eq!(snapshot.requests.len(), 1);
-                let request_id = assignment.awaiting_request.as_ref().unwrap();
-                let request = &snapshot.requests[request_id];
-                assert_eq!(request.status, RequestStatus::Open);
-                assert_eq!(request.kind, RequestKind::Question);
-                assert_eq!(
-                    request.assignment_id.as_deref(),
-                    Some(fixture.assignment.as_str())
-                );
-                assert_eq!(request.prompt, args["question"]["prompt"].as_str().unwrap());
-                let body: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-                assert_eq!(body["status"], "waiting_for_answer");
-                assert_eq!(body["request"]["id"].as_str(), Some(request_id.as_str()));
-                let receipt = &snapshot.receipts[&operation_id];
-                let command: Command = serde_json::from_str(&receipt.canonical_request).unwrap();
-                assert_eq!(command.operation_id, operation_id);
-                let Some(CommandSource::WorkerTask { arguments }) = command.source else {
-                    panic!("expected committed Task arguments in the fresh receipt");
-                };
-                assert_eq!(arguments, args);
-                verified_question = Some((arguments, request.clone()));
-            } else {
-                assert_eq!(result.result, "revision_conflict");
-                assert_eq!(snapshot.seq, original_seq);
-                assert!(snapshot.requests.is_empty());
-                assert!(assignment.awaiting_request.is_none());
-                assert!(!snapshot.receipts.contains_key(&operation_id));
-                assert!(!fixture
-                    .session
-                    .metadata
-                    .contains_key(TICKET_QUESTION_YIELD_KEY));
-            }
-            results.push((call_id, result.clone()));
-            observed_completions.extend(completions);
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let storage = bamboo_storage::SessionStoreV2::for_test(dir.path()).await;
-        storage.save_session(&fixture.session).await.unwrap();
-        let stored = storage.expect_session(&fixture.session.id).await;
-        let mut flags = Vec::new();
-        for (call_id, result) in results {
-            let messages: Vec<_> = stored
-                .messages
-                .iter()
-                .filter(|message| {
-                    message.role == Role::Tool && message.tool_call_id.as_deref() == Some(call_id)
-                })
-                .collect();
-            let [message] = messages.as_slice() else {
-                panic!("expected exactly one stored Tool message for {call_id}");
-            };
-            assert_eq!(message.content, result.result);
-            assert_eq!(message.tool_success, Some(result.success));
-            let metadata_success = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("success"))
-                .and_then(serde_json::Value::as_bool);
-            flags.push((call_id, message.tool_success, metadata_success));
-        }
-        assert_eq!(
-            flags,
-            [
-                ("stale-question", Some(false), Some(false)),
-                ("fresh-question", Some(true), Some(true)),
-            ],
-            "stored Tool success and lifecycle metadata must agree for both results"
-        );
-        let (committed_arguments, question) = verified_question.unwrap();
-        crate::external_agents::actor_adapter::assert_ticket_question_history_checkpoint(
-            host,
-            &stored.messages,
-            &observed_completions,
-            calls[1].0,
-            committed_arguments,
-            question,
-        )
-        .await;
-
-        let ordinary_call = ToolCall::function("plain-failure", "Task", args.to_string());
-        let mut ordinary = Session::new("ordinary-tool-result", "fixture-model");
-        ordinary.add_message(Message::assistant("", Some(vec![ordinary_call.clone()])));
-        let should_yield = apply_test_outcome(
-            &AgentLoopConfig::default(),
-            &tools,
-            &ordinary_call,
-            &mut ordinary,
-            &event_tx,
-            completed_task(ToolResult::text(false, "ordinary task failure")),
-        )
-        .await
-        .unwrap();
-        assert!(!should_yield);
-        let message = ordinary.messages.last().unwrap();
-        assert_eq!(message.role, Role::Tool);
-        assert_eq!(message.tool_call_id.as_deref(), Some("plain-failure"));
-        assert_eq!(message.tool_success, Some(false));
-        assert_eq!(message.metadata.as_ref().unwrap()["success"], false);
     }
 
     #[tokio::test]

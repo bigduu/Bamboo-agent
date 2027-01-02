@@ -409,8 +409,6 @@ async fn managed_sessions_owner_attach_detach_is_cas_bound_and_preserves_targets
     assert_eq!(observed["sessions"][0]["authorized"], true);
     assert_eq!(observed["legacy_links"]["target-a"]["enabled"], false);
     assert_eq!(f.target_bytes("target-a").await, before);
-    assert!(!f.state.config.read().await.features.ticket_mutation);
-    assert!(!f.state.config.read().await.features.ticket_dispatch);
     assert!(!f.home.path().join("tickets").exists());
     f.state.shutdown().await;
     let recovered = web::Data::new(Box::pin(AppState::new(f.home.path().into())).await.unwrap());

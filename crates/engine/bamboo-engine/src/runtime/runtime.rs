@@ -154,7 +154,7 @@ pub struct AgentRuntime {
     pub(crate) workspace_execution_host:
         Option<Arc<dyn crate::runtime::config::WorkspaceExecutionHost>>,
     pub session_inbox: Option<Arc<dyn SessionInboxPort>>,
-    pub(crate) managed_work: Option<Arc<crate::ticket_runtime::managed::ManagedWorkRuntime>>,
+
     pub(crate) live_bootstrap_host: Option<Arc<dyn crate::runtime::config::LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
     pub(crate) gold_target_resolver: Option<crate::runtime::config::GoldTargetResolver>,
@@ -327,7 +327,7 @@ impl AgentRuntimeBuilder {
                 .persistence
                 .ok_or("AgentRuntimeBuilder: missing persistence")?,
             session_inbox: self.session_inbox,
-            managed_work: None,
+
             live_bootstrap_host: None,
             interrupted_resume_context: false,
             gold_target_resolver: None,
@@ -384,10 +384,6 @@ impl Default for AgentRuntimeBuilder {
 /// be provided.  The provider is taken from [`AgentRuntime::provider`]; tools
 /// default to [`AgentRuntime::default_tools`] when `None`.
 pub struct ExecuteRequest {
-    /// Native Host attribution, never decoded from HTTP or Worker arguments.
-    pub ticket_token_budget: Option<Arc<crate::ticket_token_budget::NativeWorkTokenBudget>>,
-    /// Host-installed, per-run private plan capability. Never decoded from HTTP.
-    pub ticket_worker_plan: Option<Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>>,
     // -- Required ----------------------------------------------------------
     pub initial_message: String,
     pub event_tx: mpsc::Sender<AgentEvent>,
@@ -503,14 +499,6 @@ macro_rules! model_role {
 }
 
 impl ExecuteRequestBuilder {
-    pub(crate) fn ticket_token_budget(
-        mut self,
-        budget: Arc<crate::ticket_token_budget::NativeWorkTokenBudget>,
-    ) -> Self {
-        self.request.ticket_token_budget = Some(budget);
-        self
-    }
-
     /// Create a builder with the three required fields. All optional overrides
     /// default to `None`.
     pub fn new(
@@ -521,8 +509,7 @@ impl ExecuteRequestBuilder {
         Self {
             request: ExecuteRequest {
                 initial_message: initial_message.into(),
-                ticket_worker_plan: None,
-                ticket_token_budget: None,
+
                 event_tx,
                 cancel_token,
                 tools: None,
@@ -550,8 +537,6 @@ impl ExecuteRequestBuilder {
     }
 
     request_options! {
-        /// Install a trusted, per-run private LocalPlan port.
-        ticket_worker_plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
         /// Override the tool executor for this execution.
         tools: Arc<dyn ToolExecutor>,
         /// Override the LLM provider for this execution.
@@ -751,9 +736,7 @@ impl AgentRuntime {
         session
             .check_execution_compatibility()
             .map_err_text(bamboo_agent_core::AgentError::Tool)?;
-        if session.has_ordinary_root_authority()
-            && !crate::ticket_runtime::is_managed_work_root(session)
-        {
+        if session.has_ordinary_root_authority() {
             if let Some(router) = &self.activation_router {
                 if router.tracks_ordinary_root_update()
                     && !router.owns_ordinary_root_resources(
@@ -838,30 +821,14 @@ impl AgentRuntime {
                 "Root execution route requires a bound Actor writer and event handoff".into(),
             ));
         }
-        let managed_root = crate::ticket_runtime::is_managed_work_root(session);
-        if managed_root
-            && (req.ticket_worker_plan.is_none()
-                || self.persistence.root_actor_writer().is_none_or(|writer| {
-                    req.ticket_token_budget.as_ref().is_none_or(|budget| {
-                        !budget.matches_managed_root(session, &writer.fence.run_id)
-                    })
-                }))
-        {
-            return Err(bamboo_agent_core::AgentError::Tool(
-                "managed Work requires its exact native dispatch owner".into(),
-            ));
-        }
+
         let session_activation_notifications = match self.activation_router.as_ref() {
             Some(router) => Some(Arc::new(parking_lot::Mutex::new(
                 router.subscribe(&session.id).await,
             ))),
             None => None,
         };
-        let guidance_active_run_id = if managed_root {
-            self.persistence
-                .root_actor_writer()
-                .map(|owner| owner.fence.run_id.clone())
-        } else {
+        let guidance_active_run_id = {
             match self.activation_router.as_ref() {
                 Some(router) => router.current_run_id(&session.id).await,
                 None => None,
@@ -880,8 +847,6 @@ impl AgentRuntime {
         let system_prompt = extract_system_prompt(session);
         let config = self.config.read().await;
         let ExecuteRequest {
-            ticket_worker_plan,
-            ticket_token_budget,
             initial_message,
             event_tx,
             cancel_token,
@@ -1017,23 +982,20 @@ impl AgentRuntime {
         }
         // Work shares one durable token budget across chat and auxiliary calls.
         // A pending summary must not reserve the foreground request's tokens.
-        let background_message_summaries =
-            if config.features.async_message_summary && ticket_token_budget.is_none() {
-                Some(self.background_message_summaries.clone())
-            } else {
-                self.background_message_summaries.discard(&session.id);
-                None
-            };
+        let background_message_summaries = if config.features.async_message_summary {
+            Some(self.background_message_summaries.clone())
+        } else {
+            self.background_message_summaries.discard(&session.id);
+            None
+        };
         let mut loop_config = AgentLoopConfig {
-            session_model_router: if ticket_token_budget.is_none()
-                && ticket_worker_plan.is_none()
-                && crate::session_app::provider_model::supports_live_model_selection(session)
-            {
-                self.session_model_router.clone()
-            } else {
-                None
-            },
-            ticket_worker_plan: ticket_worker_plan.clone(),
+            session_model_router:
+                if crate::session_app::provider_model::supports_live_model_selection(session) {
+                    self.session_model_router.clone()
+                } else {
+                    None
+                },
+
             guidance_active_run_id,
             system_prompt,
             paced_loop_turn: self.paced_loop_turn.clone(),
@@ -1052,21 +1014,9 @@ impl AgentRuntime {
             skip_initial_user_message: true,
             storage: Some(self.storage.clone()),
             persistence: Some(self.persistence.clone()),
-            session_inbox: if managed_root {
-                None
-            } else {
-                self.session_inbox.clone()
-            },
-            work_peer_inbox: if managed_root {
-                self.session_inbox.clone()
-            } else {
-                None
-            },
-            mcp_task_messenger: if managed_root {
-                None
-            } else {
-                self.session_messenger.clone()
-            },
+            session_inbox: { self.session_inbox.clone() },
+
+            mcp_task_messenger: { self.session_messenger.clone() },
             live_bootstrap_host: self.live_bootstrap_host.clone(),
             interrupted_resume_context: self.interrupted_resume_context,
             gold_target_resolver: self.gold_target_resolver.clone(),
@@ -1101,9 +1051,7 @@ impl AgentRuntime {
                 .map_or(0.20, |memory| memory.summary_target_ratio),
             context_management: config.context_management.clone(),
             context_compactions: Some(self.context_compactions.clone()),
-            segment_warmups: if config.features.background_summary_segments
-                && ticket_token_budget.is_none()
-            {
+            segment_warmups: if config.features.background_summary_segments {
                 Some(self.segment_warmups.clone())
             } else {
                 self.segment_warmups.discard(&session.id);
@@ -1158,7 +1106,7 @@ impl AgentRuntime {
             capability_observations: Default::default(),
             team_observer: self.team_observer.get().cloned(),
             prior_team: Vec::new(),
-            active_workers: None,
+
             native_exec_guidance: false,
             compact_read_context: false,
             tool_projection_usage: (0, 0),
@@ -1191,10 +1139,6 @@ impl AgentRuntime {
 
         drop(config);
         let undecorated_main = llm.clone();
-        let llm = match ticket_token_budget.as_ref() {
-            Some(budget) => budget.decorate(&mut loop_config, llm),
-            None => llm,
-        };
         // A Host default provider can change between main and Gold. Capture
         // each accepted main dispatch rather than asking the mutable handle
         // again when a dedicated Gold request starts.
@@ -1209,13 +1153,6 @@ impl AgentRuntime {
                 let source_tracker = tracker.clone();
                 let live_config = self.config.clone();
                 let original_main = undecorated_main.clone();
-                let budget = ticket_token_budget.clone();
-                let limits = Arc::new(AgentLoopConfig {
-                    app_data_dir: loop_config.app_data_dir.clone(),
-                    model_limits_section: loop_config.model_limits_section.clone(),
-                    legacy_model_limits: loop_config.legacy_model_limits.clone(),
-                    ..Default::default()
-                });
                 let inherited = loop_config.gold_target_resolver.take();
                 loop_config.gold_target_resolver = Some(Arc::new(move |model, _mutable_main| {
                     let receipt = match source_tracker.accepted() {
@@ -1241,10 +1178,7 @@ impl AgentRuntime {
                             )
                         }
                     };
-                    let delegate = match budget.as_ref() {
-                        Some(budget) => budget.wrap(fixed, &limits),
-                        None => fixed,
-                    };
+                    let delegate = fixed;
                     match receipt.origin {
                         crate::runtime::host_gold::HostGoldOrigin::Injected => inherited
                             .as_ref()
@@ -1290,19 +1224,6 @@ impl AgentRuntime {
             &session.id,
             loop_config.initial_untrusted_inputs(),
         );
-
-        if let Some(plan) = &ticket_worker_plan {
-            session
-                .agent_runtime_state
-                .get_or_insert_with(Default::default)
-                .run_id = plan.run_id().to_owned();
-            plan.bind_session(session)
-                .map_err_text(bamboo_agent_core::AgentError::LLM)?;
-            if let Some(resolver) = loop_config.project_context_resolver.as_deref() {
-                loop_config.project_context_resolver =
-                    Some(Arc::new(resolver.for_work_execution(plan.clone())));
-            }
-        }
 
         let trace_message_start = session.messages.len();
         let session_end_runner = loop_config.hook_runner.clone();

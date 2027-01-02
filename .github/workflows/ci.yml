@@ -22,22 +22,6 @@ on:
         description: Run the Linux API-only Native Work budget checks
         type: boolean
         default: false
-      windows_ticket_probe:
-        description: Optional Ticket probe within Windows native diagnostics
-        type: choice
-        default: none
-        options:
-          - none
-          - directory-flush
-          - writer-lock
-          - publication
-          - publication-process-exit
-          - scope-identity
-          - rust-writer
-          - rust-immutable
-          - rust-head
-          - rust-graph
-          - rust-graph-process-exit
   pull_request:
     branches: [ dev, main ]
 
@@ -96,7 +80,6 @@ jobs:
         id: source
         env:
           EXPECTED_SNAPSHOT_SHA: ${{ inputs.snapshot_sha }}
-          WINDOWS_TICKET_PROBE: ${{ inputs.windows_ticket_probe || 'none' }}
           NATIVE_DIAGNOSTICS: ${{ inputs.native_diagnostics }}
         shell: bash
         run: |
@@ -108,7 +91,6 @@ jobs:
               test "$GITHUB_REF" = refs/heads/dev
               [[ "$EXPECTED_SNAPSHOT_SHA" =~ ^[0-9a-f]{40}$ ]]
               test "$EXPECTED_SNAPSHOT_SHA" = "$GITHUB_SHA"
-              if [[ "$WINDOWS_TICKET_PROBE" != none ]]; then test "$NATIVE_DIAGNOSTICS" = true; fi
               feature=true ;;
             pull_request)
               case "$GITHUB_BASE_REF" in
@@ -1087,7 +1069,7 @@ jobs:
         run: |
           set -euo pipefail
           filters=(
-            ticket_runtime::tests::token_budget llm_summarizer::
+            llm_summarizer::
             runtime::runner::image_fallback::tests::
             execute_external_child_rejects_direct_remote_worker
             owned_glob_collector_requires_actual_ordered_tool_trace_and_typed_tail
@@ -1139,11 +1121,9 @@ jobs:
             -A clippy::too-many-arguments -A clippy::while-let-loop
             -A clippy::type_complexity -A dead-code)
           cargo clippy --locked --all-features --lib \
-            -p bamboo-tickets -p bamboo-orchestration -p bamboo-llm \
+            -p bamboo-orchestration -p bamboo-llm \
             -p bamboo-engine -p bamboo-server -- "${policy[@]}"
           cargo clippy --locked --all-features -p bamboo-server --lib --tests -- "${policy[@]}"
-          cargo clippy --locked --all-features -p bamboo-tickets \
-            --test execution_budget -- "${policy[@]}"
           cargo clippy --locked --all-features -p bamboo-engine \
             --lib --tests -- "${policy[@]}"
 
@@ -1212,20 +1192,6 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           node scripts/frontend-package.cjs verify
           openssl version
-      - name: Run the selected Windows Ticket probe
-        if: runner.os == 'Windows' && inputs.windows_ticket_probe != 'none'
-        env:
-          PROBE_CASE: ${{ inputs.windows_ticket_probe }}
-          RUSTUP_TOOLCHAIN: stable
-        shell: pwsh
-        run: ./scripts/run-windows-ticket-directory-flush-probe.ps1 -ProbeCase $env:PROBE_CASE
-
-      - name: Verify unsupported file operations fail closed
-        if: runner.os == 'Windows'
-        env:
-          RUSTUP_TOOLCHAIN: stable
-        run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact
-
       - name: Verify the native read-only Project proof
         if: runner.os == 'Windows'
         env:

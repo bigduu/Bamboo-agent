@@ -97,11 +97,6 @@ async fn dubhive_owns_dispatch_even_when_legacy_flags_and_data_remain() {
     std::fs::create_dir(&ledger).unwrap();
     std::fs::write(ledger.join("legacy"), b"do not change").unwrap();
     let state = web::Data::new(AppState::for_test(data.path()).await);
-    {
-        let mut config = state.config.write().await;
-        config.features.ticket_mutation = true;
-        config.features.ticket_dispatch = true;
-    }
     let project = state.project_store.create("Research", None).unwrap();
     let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
     let routes = [
@@ -139,12 +134,7 @@ async fn dubhive_owns_dispatch_even_when_legacy_flags_and_data_remain() {
             "{name}"
         );
     }
-    assert!(state
-        .project_store
-        .get(&project.id)
-        .unwrap()
-        .project_manager
-        .is_none());
+    assert!(state.project_store.get(&project.id).is_ok());
     assert_eq!(
         std::fs::read(ledger.join("legacy")).unwrap(),
         b"do not change"

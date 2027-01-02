@@ -424,7 +424,6 @@ mod tests {
         state.wait_for_boot_reconcile_services().await;
         assert!(state.supports_managed_planned_update());
         let config = state.config.read().await;
-        assert!(config.features.ticket_mutation && config.features.ticket_dispatch);
         drop(config);
         state
     }

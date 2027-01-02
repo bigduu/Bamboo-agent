@@ -214,14 +214,6 @@ fn local_port<'a>(
         || session.metadata.contains_key(super::NATIVE_LEAF_ROLE_HINT);
     if session.kind != SessionKind::Child
         || config.compact_read_context
-        || config.ticket_worker_plan.is_some()
-        || config.capability_observations.project_worker
-        || session
-            .metadata
-            .contains_key(bamboo_domain::TICKET_DISPATCH_KEY)
-        || session
-            .metadata
-            .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
         || session
             .metadata
             .contains_key(bamboo_domain::CONNECT_SESSION_ORIGIN_KEY)

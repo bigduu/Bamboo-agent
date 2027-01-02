@@ -20,26 +20,6 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         return None;
     }
 
-    if session
-        .metadata
-        .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-    {
-        // TicketService already committed the exact private LocalPlan. Publish
-        // that snapshot without starting ordinary tool-count status tracking.
-        *task_context = None;
-        if let Some(task_list) = session.task_list.clone() {
-            let _ = event_tx
-                .send(AgentEvent::TaskListUpdated {
-                    task_list,
-                    version: session
-                        .task_list_version_meta()
-                        .and_then(|v| v.parse().ok()),
-                })
-                .await;
-        }
-        return None;
-    }
-
     let args = serde_json::from_str::<serde_json::Value>(&tool_call.function.arguments).ok()?;
     let revision = args["replan"].is_object();
     if revision {
@@ -104,7 +84,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     if args.get("dispatch").is_some() {
         return Some(ToolResult::text(
             false,
-            "Task is a local plan. Use work_update and work_dispatch for shared work.",
+            "Task only updates this session’s plan. Use Dubhive for shared tickets.",
         ));
     }
     let reopened = match (

@@ -37,9 +37,7 @@ the PR's changes or an exact-`dev` seed dispatch.
 
 Each case uses its own data and provider. Real lease waits overlap with
 independent cases in the same harness. The recovery and dispatch fixtures
-bound each Host to two HTTP workers so cases can share the runner. The Ticket fixture's startup-log
-regression runs once in `ticket_runtime`. This harness reuses the same
-fixture for nine synthetic Ticket modules and runs on `agent-tests-3`.
+bound each Host to two HTTP workers so cases can share the runner.
 
 Each additive owner shares a shard with its relevant default catalog; serial
 selections and the SSH fixture stay with their package. Dependencies may be compiled in more than one isolated runner; the
@@ -61,18 +59,15 @@ records elapsed milliseconds for each command so later adjustments can
 distinguish compilation from test execution.
 
 The default infrastructure context must compile and execute the telemetry
-feature-unavailable regression. Tickets retain the direct production publication
-branches. Standalone storage retains its own default dependency configuration.
+feature-unavailable regression. Standalone storage retains its own default dependency configuration.
 Different configurations may require different compiled artifacts; their
 compatible units share the owned target without cleanup/recompilation cycles.
 
-Four feature configurations run 22 additional cases.
+Two feature configurations run 11 additional cases.
 
 | Package | Explicit features | Additional cases |
 | --- | --- | --- |
 | Infrastructure | otel-otlp, test-utils | 5 OTLP, 1 shutdown, 1 sampling, 1 public test-API |
-| Tickets | test-utils | 5 file publication/reconciliation fault cases |
-| Agent | ticket-runtime-fixtures | 5 publication and command cases, 1 file reconciliation case |
 | LiteLLM wire types | schema | 3 schema generation cases |
 
 The four ACP isolation cases run in the default `headless_cli_config`
@@ -98,7 +93,7 @@ Update that inventory only after reviewing the default/additive case map.
 Ordinary cases in existing ungated targets join default execution automatically.
 
 Supervisor role/current-user cases remain ordinary tests in their existing
-Domain, Engine, Server, Storage, Tickets and server-tools Cargo targets. They
+Domain, Engine, Server, Storage and server-tools Cargo targets. They
 join that default catalog. Original feature-head receipts, including
 `447a1e13`, retain their original source and configuration.
 
@@ -219,7 +214,7 @@ Linux Shell probes. Windows x64 and macOS diagnostics still require
 A cold PR still runs all selected checks, but its retry cannot use a new
 PR-local cache.
 
-Eight jobs can save CI dependency caches. Ticket and Server settings seed
+Eight jobs can save CI dependency caches. Agent and Server settings seed
 Agent and Server. Observer tests read the Server cache. The Shell probe
 keeps a separate Ubuntu 22.04 cache. All five package shards read the
 dependencies saved by packages-4. Each ARM64 target and MSRV has its own

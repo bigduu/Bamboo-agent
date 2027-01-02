@@ -607,7 +607,7 @@ impl AppState {
         &self,
         request: ObserverSubscriptionStart,
     ) -> io::Result<ObserverSubscription> {
-        if !self.spawn_scheduler.supports_native_ticket_budget() {
+        if !self.spawn_scheduler.supports_native_task_execution() {
             return Err(unsupported(
                 "Observer subscriptions require the native backend",
             ));

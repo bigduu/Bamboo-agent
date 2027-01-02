@@ -127,8 +127,6 @@ async fn owner_scope_cas_is_explicit_restartable_and_does_not_initialize_work() 
         .await;
     assert!(!authority.root_orchestration_only_enabled());
     assert!(authority.messages.is_empty());
-    assert!(!recovered.config.read().await.features.ticket_mutation);
-    assert!(!recovered.config.read().await.features.ticket_dispatch);
     assert!(!home.path().join("tickets").exists());
     recovered.shutdown().await;
 }

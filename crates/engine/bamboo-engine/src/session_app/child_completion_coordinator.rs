@@ -197,10 +197,6 @@ async fn settled_inbox_parent(
     };
     if parent.id != id
         || !parent.has_ordinary_root_authority()
-        || crate::ticket_runtime::is_managed_work_root(&parent)
-        // A Manager must pass the project's current activation check under
-        // the writer lock, even when its previous wait has already settled.
-        || parent.is_project_manager_session()
         || parent.supervisor_management.is_some()
         || parent.last_run_status().as_deref() != Some("suspended")
         || parent.last_run_error().is_some()
@@ -253,9 +249,8 @@ async fn prepare_session_inbox_activation(
             // Inbox steering never answers a human question. Check under the
             // same final writer lock, including when an earlier user envelope
             // has already advanced the prefix's interrupt watermark.
-            if expected_birth.is_some_and(|birth| {
-                latest.created_at != birth || crate::ticket_runtime::is_managed_work_root(latest)
-            }) || inbox_gate_closed(latest)
+            if expected_birth.is_some_and(|birth| latest.created_at != birth)
+                || inbox_gate_closed(latest)
             {
                 return;
             }
@@ -1258,12 +1253,6 @@ fn typed_child_notice(
             completion.child_session_id
         ),
         (Some("planner_artifact"), _, _) => "The saved planner result is unavailable.".into(),
-        (Some("ticket_draft"), Some(true), _) => {
-            "Use the Host-confirmed Work ID and surface any open questions.".into()
-        }
-        (Some("ticket_draft"), _, _) => {
-            "Report the specific draft blocker or ask the returned question.".into()
-        }
         _ => format!(
             "For unavailable results or transcript evidence, call SubAgent with {inspection} and follow returned cursors."
         ),
@@ -1684,12 +1673,6 @@ impl ChildCompletionCoordinator {
         }
     }
 
-    /// Check project permission only for automatic loop occurrences. Owner
-    /// actions also share the reservation and binding helpers below.
-    pub fn allows_paced_loop_turn(&self, session: &Session) -> bool {
-        self.project_activity_hold(session).is_none()
-    }
-
     /// Bind the reserved turn's actual Root writer and logical lifetime before
     /// accepting a prompt that must never be forwarded to a later owner.
     pub async fn prepare_paced_loop_turn(
@@ -1708,7 +1691,6 @@ impl ChildCompletionCoordinator {
         predecessor: Option<&bamboo_domain::ActorActivationFence>,
     ) -> std::io::Result<()> {
         if !session.has_ordinary_root_authority()
-            || crate::ticket_runtime::is_managed_work_root(session)
             || self.root_account_sink.is_none()
             || self.root_tools.read().await.is_none()
         {
@@ -1773,9 +1755,7 @@ impl ChildCompletionCoordinator {
         let config_snapshot = self.config.read().await.clone();
         let config = self.build_resume_config(&session, &config_snapshot);
         let event_sender = ResumeExecutionPort::get_or_create_event_sender(self, &session.id).await;
-        if !self.allows_paced_loop_turn(&session) {
-            return Ok(false);
-        }
+
         let receipt = inbox
             .deliver_paced_loop_for_run(&envelope, &writer, router.clone())
             .await
@@ -1813,9 +1793,8 @@ impl ChildCompletionCoordinator {
         let Some(mut session) = self.storage.load_session(session_id).await? else {
             return Ok(());
         };
-        if self.project_activity_hold(&session).is_some()
-            || crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
-                != Some(&checkpoint)
+        if crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
+            != Some(&checkpoint)
         {
             return Ok(());
         }
@@ -1874,8 +1853,7 @@ impl ChildCompletionCoordinator {
             reservation.abandon().await;
             return Ok(false);
         };
-        let manager = saved.is_project_manager_session();
-        if !manager {
+        {
             let config = self.config.read().await.clone();
             let provider = resolve_provider_routing_key(
                 &config,
@@ -1901,13 +1879,6 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
         drop(guard);
-        if manager {
-            // A desktop update receipt authorizes resolving its old checkpoint,
-            // never a new Project Manager turn (even after project resume).
-            let result = reservation.cancel_parked_manager_turn(resumed).await;
-            reservation.abandon().await;
-            return result.map(|()| false);
-        }
         self.dispatch_bound_root_continuation(resumed, reservation)
             .await?;
         Ok(true)
@@ -2076,9 +2047,7 @@ impl ChildCompletionCoordinator {
                 tracing::warn!(%parent_session_id, "cannot resume parent after child completion: session not found");
                 return ResumeOutcome::NotFound;
             };
-            if self.project_activity_hold(&session).is_some() {
-                return ResumeOutcome::Completed;
-            }
+
             let config_snapshot = self.config.read().await.clone();
             let resume_config = self.build_resume_config(&session, &config_snapshot);
             let outcome =
@@ -2683,15 +2652,7 @@ impl ChildCompletionCoordinator {
                 child.raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
                     == Some("true")
             });
-            if !tracked_wait
-                && (workflow_owned
-                    || crate::ticket_runtime::is_independent_ticket_child(
-                        self.storage.as_ref(),
-                        &parent,
-                        &completion.child_session_id,
-                    )
-                    .await)
-            {
+            if !tracked_wait && (workflow_owned) {
                 return;
             }
             let previous_delivery = match self
@@ -2888,10 +2849,7 @@ impl ChildCompletionCoordinator {
                 && !should_resume
                 && remaining_children > 0
                 && !recovering_released_wait
-                && !crate::ticket_runtime::is_managed_work_root(&parent)
-                && loaded_child.as_ref().is_some_and(|child| {
-                    !super::child_session::named_profile::is_ticket_creator(child)
-                })
+                && loaded_child.is_some()
                 && child_final_response
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
@@ -2916,14 +2874,8 @@ impl ChildCompletionCoordinator {
             let mut join_siblings = should_resume && ordinary_all;
             let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
-            let mut may_refresh = ordinary_all
-                && !refreshed_batch
-                && previous_delivery.is_none()
-                && replay.is_none()
-                && !crate::ticket_runtime::is_managed_work_root(&parent)
-                && !loaded_child
-                    .as_ref()
-                    .is_some_and(super::child_session::named_profile::is_ticket_creator);
+            let may_refresh =
+                ordinary_all && !refreshed_batch && previous_delivery.is_none() && replay.is_none();
 
             // Correlation must be final before applying the typed size cap, even
             // when a historical envelope will win. Only new deliveries may add
@@ -3136,8 +3088,7 @@ impl ChildCompletionCoordinator {
                         );
                         join_siblings &= sibling_completion.status == "completed"
                             && ordinary_child_replay_candidate(&sibling);
-                        may_refresh = may_refresh
-                            && !super::child_session::named_profile::is_ticket_creator(&sibling);
+
                         // A concurrent ACK can remove the pending envelope after
                         // we loaded the parent. Its receipt only prompts a fresh
                         // read. The transcript, source and wait still have to match.
@@ -4035,7 +3986,6 @@ impl ChildCompletionCoordinator {
         let title_context = if shell_resume.is_none()
             && session.has_ordinary_root_authority()
             && !session.title_generated
-            && !crate::ticket_runtime::is_managed_work_root(&session)
         {
             self.root_title_context.get().and_then(Weak::upgrade)
         } else {
@@ -4256,9 +4206,6 @@ impl ChildCompletionCoordinator {
                     .map(|startup| startup.target_created_at),
                 child_scheduler.is_some(),
                 |session| {
-                    if self.project_activity_hold(session).is_some() {
-                        return false;
-                    }
                     // Observe the last completed run before Inbox activation
                     // advances the launch generation and marks it pending.
                     predecessor = peer_completion::predecessor(session);
@@ -4284,16 +4231,6 @@ impl ChildCompletionCoordinator {
                 .persistence()
                 .root_actor_execution_required(&session)
         {
-            return Ok(SessionActivationReserveOutcome::NoWork);
-        }
-        if crate::ticket_runtime::is_managed_work_root(&session)
-            && !self
-                .agent
-                .managed_work_runtime()
-                .is_some_and(|runtime| runtime.require_launch_permission(&session).is_ok())
-        {
-            // A retained Inbox input cannot relaunch cancelled Work. The
-            // actual run still checks the ledger again before taking authority.
             return Ok(SessionActivationReserveOutcome::NoWork);
         }
 
@@ -4407,9 +4344,7 @@ impl ChildCompletionCoordinator {
             }
             Err(e) => return Err(Internal(e.into())),
         };
-        if self.project_activity_hold(&session).is_some() {
-            return Ok(SessionActivationReserveOutcome::NoWork);
-        }
+
         let reservation = match reserve_runner_core(
             &self.agent_runners,
             &self.session_event_senders,
@@ -4462,12 +4397,7 @@ impl ChildCompletionCoordinator {
                         "Root Actor reservation rejected: {error}"
                     )));
                 }
-                if self.project_activity_hold(&session).is_some() {
-                    execution_reservation
-                        .rollback_unpublished_activation()
-                        .await;
-                    return Ok(SessionActivationReserveOutcome::NoWork);
-                }
+
                 let coordinator = self.clone();
                 let launch_sessions = self.sessions.clone();
                 let launch_session_id = session.id.clone();
@@ -4800,11 +4730,7 @@ impl ChildCompletionCoordinator {
                 return other.map(|_| BoundWaitResume::Superseded);
             }
         };
-        if self.project_activity_hold(&current).is_some() {
-            drop(guard);
-            reservation.abandon().await;
-            return Ok(BoundWaitResume::Deferred);
-        }
+
         let runtime = read_runtime_state(&current);
         let mut resumed = match transition(&current, runtime) {
             Ok(resumed) => resumed,
@@ -4823,10 +4749,6 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
 
-        if self.project_activity_hold(&current).is_some() {
-            reservation.abandon().await;
-            return Ok(BoundWaitResume::Deferred);
-        }
         resumed.updated_at = Utc::now();
         self.start_bound_root_continuation(resumed, &current, reservation)
             .await?;
@@ -5208,9 +5130,7 @@ impl ChildCompletionCoordinator {
                 }
                 Err(_) => return BashResumeResult::RetryStorage { attempts: attempt },
             };
-            if self.project_activity_hold(&session).is_some() {
-                return BashResumeResult::DeferredForForeground { attempts: attempt };
-            }
+
             let runtime = read_runtime_state(&session);
             if session.created_at != created_at
                 || !expected_wait.matches(&runtime)
@@ -7238,7 +7158,6 @@ impl ChildCompletionCoordinator {
             session.created_at == parent.created_at
                 && session.check_conversation_generation(parent).is_ok()
                 && session.authority_identity.is_ordinary()
-                && !crate::ticket_runtime::is_managed_work_root(session)
                 && !bash_resume_has_conflicting_gate(session)
                 && !read_guardian_state(session).is_some_and(|state| state.phase.is_pending())
                 && !runtime.has_background_wait()
@@ -7431,7 +7350,7 @@ impl ChildCompletionCoordinator {
         wait: &WaitingForChildrenState,
         now: chrono::DateTime<Utc>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if crate::ticket_runtime::is_managed_work_root(parent) || parent.has_pending_question() {
+        if parent.has_pending_question() {
             return Ok(false);
         }
         let runtime = read_runtime_state(parent);
@@ -7549,7 +7468,6 @@ impl ChildCompletionCoordinator {
                 .agent
                 .persistence()
                 .root_actor_execution_required(observed)
-            || crate::ticket_runtime::is_managed_work_root(observed)
         {
             return;
         }
@@ -7563,7 +7481,6 @@ impl ChildCompletionCoordinator {
                     || runtime != expected
                     || runtime.missing_child_wait_since(current) != Some(suspended_at)
                     || has_pending_runtime_resume(current)
-                    || crate::ticket_runtime::is_managed_work_root(current)
                 {
                     return Err(BoundWaitResume::Superseded);
                 }
@@ -11063,7 +10980,7 @@ mod tests {
                 "workflow-child",
                 bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY,
             ),
-            ("ticket-child", crate::ticket_runtime::TICKET_DISPATCH_KEY),
+            ("ticket-child", "ticket.runtime.dispatch.v1"),
         ] {
             let mut child = Session::new_child_of(child_id, &parent, "model", "Child");
             child.metadata.insert(route_marker.into(), "true".into());
@@ -12816,44 +12733,6 @@ mod tests {
         let parent = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn settled_parent_keeps_a_project_manager_on_the_authorized_activation_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
-        let locked = LockedSessionStore::new(store.clone());
-        let mut manager = Session::new("idle-project-manager", "model");
-        manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
-        manager.metadata.insert(
-            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-            manager.id.clone(),
-        );
-        let mut gate = AgentRuntimeState::new("run");
-        gate.status = AgentStatusState::Idle;
-        write_runtime_state(&mut manager, &gate);
-        manager.set_last_run_status("suspended");
-        store.save_session(&manager).await.unwrap();
-
-        assert!(settled_inbox_parent(&locked, &manager.id)
-            .await
-            .unwrap()
-            .is_none());
-        let (held, ready) =
-            prepare_session_inbox_activation(&locked, &manager.id, true, None, true, |latest| {
-                !latest.is_project_manager_session()
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!ready);
-        assert_eq!(held.last_run_status().as_deref(), Some("suspended"));
-        let (_, ready) =
-            prepare_session_inbox_activation(&locked, &manager.id, true, None, true, |_| true)
-                .await
-                .unwrap()
-                .unwrap();
-        assert!(ready);
     }
 
     #[tokio::test]

@@ -1709,16 +1709,10 @@ async fn maybe_suspend_for_children(
     if !inherited_wait {
         let mut ordinary = Vec::with_capacity(active.len());
         for child_id in active {
-            if !crate::ticket_runtime::is_independent_ticket_child(
-                storage.as_ref(),
-                session,
-                &child_id,
-            )
-            .await
-                && !storage
-                    .is_supervisor_observer_child(session, &child_id)
-                    .await
-                    .map_err_context("Observer classification unavailable", AgentError::Tool)?
+            if !storage
+                .is_supervisor_observer_child(session, &child_id)
+                .await
+                .map_err_context("Observer classification unavailable", AgentError::Tool)?
             {
                 ordinary.push(child_id);
             }
@@ -2472,8 +2466,7 @@ fn spawn_task_evaluation_if_needed(
     let Some(ctx) = state.task_context.as_mut() else {
         return Ok(());
     };
-    // Consume the write even for a Ticket plan, which only its Task port may change.
-    if !std::mem::take(&mut ctx.task_list_dirty) || config.ticket_worker_plan.is_some() {
+    if !std::mem::take(&mut ctx.task_list_dirty) {
         return Ok(());
     }
 
@@ -2817,98 +2810,6 @@ async fn handle_no_tool_calls_with_native(
         return Ok(TurnOutcome::Continue);
     }
 
-    // Only a natural idle transition can be reconsidered. Never
-    // override Gold, counted repetition, explicit waits or budget finalization.
-    let coding_run = config
-        .ticket_worker_plan
-        .as_ref()
-        .filter(|plan| plan.correction_enabled())
-        .map(|plan| plan.run_id());
-    if !add_message_before_gold
-        && !private_delivery
-        && !goal_no_progress_limit
-        && config.paced_loop_turn.is_none()
-        && config.run_deadline.is_none()
-        && (coding_run.is_some() || config.run_budget == Default::default())
-        && runtime_state.suspension.is_none()
-        && runtime_state.plan_mode.is_none()
-        && !session.has_runtime_wait()
-        && !session.has_pending_question()
-        && !runtime_state.has_background_wait()
-        && runtime_state.waiting_for_children.is_none()
-        && (coding_run.is_some() || bamboo_orchestration::autonomy::tracking(session))
-    {
-        use bamboo_orchestration::autonomy::Decision;
-        if let Some(host) = config
-            .bash_resume_hook
-            .as_ref()
-            .filter(|hook| hook.supports_conditions() && config.persistence.is_some())
-            .and_then(|hook| hook.condition_host())
-        {
-            let next = if let Some(run_id) = coding_run {
-                // A final round can close a previous request, but cannot
-                // spend another model turn. Include this uncommitted usage.
-                let room = config
-                    .run_budget
-                    .max_rounds
-                    .is_none_or(|cap| iteration < cap)
-                    && check_run_budget_exceeded(&runtime_state.round, &config.run_budget)
-                        .is_none()
-                    && config.run_budget.max_total_tokens.is_none_or(|cap| {
-                        run_tokens_used(&runtime_state.round)
-                            .saturating_add(round_usage.total_tokens)
-                            < cap
-                    });
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                    reason = host.coding_handoff(session, run_id, room) =>
-                        reason.filter(|_| room).map_or(Decision::Stop, Decision::Reconsider)
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    _=cancel_token.cancelled()=>return Err(AgentError::Cancelled),
-                    result=tokio::time::timeout(Duration::from_secs(3),host.objective_decision(session))=>result.unwrap_or(Decision::Stop)
-                }
-            };
-            if !matches!(next, Decision::Stop) {
-                if cancel_token.is_cancelled() {
-                    return Err(AgentError::Cancelled);
-                }
-                if let Some((message, items)) = deferred.take() {
-                    commit_assistant_message(session, message, items)?;
-                }
-                publish_candidate().await;
-                let waiting = match next {
-                    Decision::Reconsider(reason) => {
-                        let mut message = Message::user(reason);
-                        let kind = if coding_run.is_some() {
-                            "coding_correction"
-                        } else {
-                            "objective_reconsider"
-                        };
-                        message.metadata =
-                            Some(serde_json::json!({"hidden_from_ui":true,"runtime_kind":kind}));
-                        session.add_message(message);
-                        false
-                    }
-                    Decision::Await(plan) => {
-                        suspend_for_conditions(session, config, runtime_state, plan).await?;
-                        true
-                    }
-                    Decision::Stop => unreachable!(),
-                };
-                record_completed(session);
-                return Ok(if waiting {
-                    TurnOutcome::Stop
-                } else {
-                    TurnOutcome::Continue
-                });
-            }
-        }
-    }
-
     // Gold has decided to stop. Adversarial guardian review: before
     // completing, spawn a read-only reviewer child to verify the work and suspend
     // until its verdict returns. `maybe_spawn_guardian_review` returns `Some` when
@@ -3157,7 +3058,6 @@ async fn should_continue_for_mention(
             .plan_mode
             .as_ref()
             .is_some_and(|plan| plan.status == bamboo_domain::PlanModeStatus::AwaitingApproval)
-        || crate::ticket_runtime::is_managed_work_root(session)
     {
         return false;
     }
@@ -3600,7 +3500,6 @@ async fn handle_tool_calls_path(
         && !tool_execution.yield_supervisor_wait
         && !cancel_token.is_cancelled()
         && frame.config.persistence.is_some()
-        && frame.config.ticket_worker_plan.is_none()
         && frame.config.paced_loop_turn.is_none()
         && frame.config.effective_counted_loop().is_none()
         && !frame.config.goal_loop_active()
@@ -3618,7 +3517,6 @@ async fn handle_tool_calls_path(
                     if runtime_state.plan_mode.is_some()
                         || runtime_state.has_background_wait()
                         || tool_execution.condition_wait.is_some()
-                        || crate::ticket_runtime::is_managed_work_root(session)
                         || !goal::active(session)
                     {
                         return None;
@@ -3658,15 +3556,7 @@ async fn handle_tool_calls_path(
         .is_some();
     }
 
-    let ticket_question_yield = frame.config.ticket_worker_plan.is_some()
-        && session
-            .metadata
-            .contains_key(crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY);
-    if ticket_question_yield
-        || awaiting_clarification
-        || waiting_for_children
-        || tool_execution.yield_supervisor_wait
-    {
+    if awaiting_clarification || waiting_for_children || tool_execution.yield_supervisor_wait {
         crate::runtime::runner::metrics_lifecycle::record_round_completed(
             frame.metrics_collector,
             frame.round_id,
@@ -3677,26 +3567,8 @@ async fn handle_tool_calls_path(
             session.token_usage.as_ref(),
             round_error,
         );
-        if ticket_question_yield {
-            session.set_raw_metadata("runtime.completion_reason", "ticket_question_yield");
-            if !super::defers_terminal_complete(frame.config) {
-                let _ = frame
-                    .event_tx
-                    .send(AgentEvent::Complete {
-                        usage: to_event_token_usage(
-                            round_usage.prompt_tokens,
-                            round_usage.completion_tokens,
-                        ),
-                    })
-                    .await;
-            }
-        }
         return Ok(ToolTurn {
-            outcome: if ticket_question_yield && !super::defers_terminal_complete(frame.config) {
-                TurnOutcome::CompleteSent
-            } else {
-                TurnOutcome::Stop
-            },
+            outcome: TurnOutcome::Stop,
             observation: recoverable,
             unloaded: None,
         });
@@ -4215,7 +4087,7 @@ async fn run_pipeline_inner(
     let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
     let mut sent_complete = false;
     let mut turn_counter: u32 = 0;
-    config.capability_observations.project_worker = false;
+
     let mut worker_text_timeout_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut review_retried = false;
@@ -4432,18 +4304,6 @@ async fn run_pipeline_inner(
         });
         let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
         delivery.observe_admission(session, delivery_opening, &admitted_messages);
-        if turn_counter == 0 || !admitted_messages.is_empty() {
-            let inputs = if turn_counter == 0 {
-                &session.messages
-            } else {
-                &admitted_messages
-            };
-            config.capability_observations.project_worker =
-                super::super::session_setup::capabilities::project_assignment(
-                    session, config, inputs,
-                )
-                .await;
-        }
         if split_request.is_some() && fresh_human_input {
             return Err(AgentError::LLMNonRetryable(
                 "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),
@@ -4590,7 +4450,6 @@ async fn run_pipeline_inner(
             && !resumed_progress_question
             && !cancel_token.is_cancelled()
             && config.persistence.is_some()
-            && config.ticket_worker_plan.is_none()
             && config.effective_counted_loop().is_none()
             && !config.goal_loop_active()
             && bamboo_agent_core::tools::suspension_allowed()

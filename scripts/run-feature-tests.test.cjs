@@ -69,16 +69,13 @@ test("feature shards partition package targets and additive owners exactly once"
     integrationTargets(server, shard).includes("env_cache_isolation")), ["server-tests-1"]);
   assert.equal(FEATURE_CONTEXTS.some(context => context.targets.some(target =>
     (target.added || []).some(name => name.endsWith("startup_log_rejects_previous_launch_and_foreign_listener")))), false);
-  assert.equal(packageShard("bamboo-tickets"), "packages-0");
   assert.equal(packageShard("bamboo-mcp"), "packages-2");
   assert.equal(FEATURE_CONTEXTS.some(context => context.package === server.name), false);
   const sideChatCase = "handlers::agent::side_chat::tests::side_chat_runs_with_the_main_turn_retries_and_follows_its_source_lifecycle";
   const childToolCase = "tools::sub_agent_tests::new_child";
   const credentialsCase = "handlers::settings::bamboo_config::credentials::tests::generic_mutations_reject_env_refs_without_changing_any_layer";
   for (const name of [credentialsCase, "browser::one", "handlers::agent::chat::browser::two", "handlers::agent::execute::x", childToolCase,
-    "handlers::settings::x", "app_state::x", "handlers::other", "misc::other", sideChatCase,
-    "handlers::agent::tickets::token_budget::tests::verified_worker_credentials_cannot_read_or_configure_owner_budget",
-    "handlers::agent::tickets::ready_policy::tests::verified_worker_credentials_cannot_observe_or_install_owner_policy"]) {
+    "handlers::settings::x", "app_state::x", "handlers::other", "misc::other", sideChatCase]) {
     const matches = SERVER_LIB_SHARDS.filter((shard, index) => {
       const positives = SERVER_FILTERS[index];
       return (!positives.length || positives.some(filter => name.includes(filter))) &&
@@ -104,7 +101,7 @@ test("actual Cargo runs split agent and server targets, doctests and examples on
   fs.writeFileSync(path.join(root, "src/lib.rs"), '/// ```\n/// assert_eq!(bamboo_agent::answer(), 42);\n/// ```\npub fn answer()->u8{42}\n#[test]fn unit(){' + record("unit") + '}\n');
   fs.writeFileSync(path.join(root, "src/main.rs"), 'fn main(){}\n#[test]fn binary(){' + record("binary") + '}\n');
   fs.writeFileSync(path.join(root, "examples/demo.rs"), 'fn main(){}\n');
-  const targets = ["ticket_runtime_files", "ticket_runtime_publication", ...Array.from({ length: 20 }, (_, i) => `target_${i}`)];
+  const targets = ["example_files", "example_publication", ...Array.from({ length: 20 }, (_, i) => `target_${i}`)];
   for (const name of targets) fs.writeFileSync(path.join(root, "tests", name + ".rs"), `#[test]fn check(){${record(name)}}\n`);
   const serverGroups = ["browser", "chat", "execute", "settings", "app-state", "handlers", "other", "child-tool"];
   fs.writeFileSync(path.join(root, "server/src/lib.rs"), '/// ```\n/// assert_eq!(bamboo_server::answer(), 42);\n/// ```\npub fn answer()->u8{42}\n' +
@@ -173,7 +170,7 @@ test("ordinary owners preserve isolated defaults and feature owners select only 
       assert.deepEqual(args.slice(args.indexOf("--") + 1), SERIAL_STORAGE_SELECTORS.flatMap((name) => ["--skip", name]));
     } else assert.ok(!args.includes("--"));
   }
-  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 16);
+  assert.equal(FEATURE_CONTEXTS.flatMap((context) => context.targets.flatMap((target) => target.added)).length, 11);
   assert.ok(FEATURE_CONTEXTS.find((context) => context.package === "bamboo-infrastructure")
     .targets.find((target) => target.name === "bamboo_infrastructure").added
     .includes("telemetry::config::tests::zero_export_sampling_keeps_local_spans_without_sending_them"));
@@ -251,43 +248,43 @@ test("new or removed feature cases fail closed without rerunning common defaults
   }
 });
 
-test("Ticket fault targets run only their additive cases", (t) => {
+test("Synthetic fault targets run only their additive cases", (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-target-runtime-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const helper = "fixture::startup_log_rejects_previous_launch_and_foreign_listener";
   const defaultCase = "actual_native_worker_writes_only_its_git_worktree_and_submits_managed_code";
-  const before = { "test/ticket_runtime_publication": [], "test/ticket_runtime_files": [
+  const before = { "test/example_publication": [], "test/example_files": [
     defaultCase,
     "expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_alive",
     "inspect_uses_fresh_connection_after_idle_peer_close_without_retry"] };
   // Synthetic fixtures keep coverage of additive test selection independent of live targets.
-  const context = { package: "bamboo-agent", features: ["ticket-runtime-fixtures"], targets: [
-    { name: "ticket_runtime_publication", kind: "test", added: [
+  const context = { package: "bamboo-agent", features: ["fixture-faults"], targets: [
+    { name: "example_publication", kind: "test", added: [
       "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
       "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
       "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
       "completion_inspect_reports_408_without_retry_or_payload",
       "command_scope_reports_failure_without_retry_or_payload"] },
-    { name: "ticket_runtime_files", kind: "test", added: [
+    { name: "example_files", kind: "test", added: [
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"] }] };
-  const after = { "test/ticket_runtime_publication": [
+  const after = { "test/example_publication": [
     "actual_admission_exit_retains_exact_prepared_run_without_worker_execution",
     "actual_intent_exit_before_or_after_head_never_launches_unpublished_or_unknown_work",
     "actual_result_exit_recovers_submission_before_broker_ack_without_reexecution",
     "completion_inspect_reports_408_without_retry_or_payload",
     "command_scope_reports_failure_without_retry_or_payload"].sort(),
-    "test/ticket_runtime_files": [...before["test/ticket_runtime_files"],
+    "test/example_files": [...before["test/example_files"],
       "actual_stopped_native_unknown_file_is_reconciled_offline_without_rewriting_or_acceptance"].sort() };
   validateFeatureCatalog(context, before, after);
   // Original run 40425939556 included a duplicate fixture case in the
-  // feature publication catalog. The default Ticket owner now runs it once.
+  // feature publication catalog. The default test owner now runs it once.
   assert.throws(() => validateFeatureCatalog(context, before, {
-    ...after, "test/ticket_runtime_publication": [...after["test/ticket_runtime_publication"], helper],
+    ...after, "test/example_publication": [...after["test/example_publication"], helper],
   }), /Unowned additive cases/);
 
   const metadata = metadataFixture();
   metadata.packages[0].targets = context.targets.map(target => ({ name: target.name, kind: [target.kind], test: true }));
-  metadata.packages[0].features["ticket-runtime-fixtures"] = [];
+  metadata.packages[0].features["fixture-faults"] = [];
   const packages = selectedPackages(metadata), sourceCatalogSha = sourceFeatureHash(packages, root);
   for (const fault of ["none", "nonfresh", "foreign", "missing", "duplicate", "executable", "bytes", "repeated-default", "exit"]) {
     const listings = new Map(), calls = [];
@@ -304,10 +301,10 @@ test("Ticket fault targets run only their additive cases", (t) => {
           const binary = path.join(options.env.CARGO_TARGET_DIR, target.name + (featured ? "-feature" : ""));
           if (!runtime) fs.writeFileSync(binary, "compiled " + target.name);
           listings.set(binary, owner.name === "bamboo-agent" ? (featured ? after : before)["test/" + target.name] : ["ordinary"]);
-          return { reason: "compiler-artifact", package_id: owner.id, target, features: featured ? ["ticket-runtime-fixtures"] : [],
+          return { reason: "compiler-artifact", package_id: owner.id, target, features: featured ? ["fixture-faults"] : [],
             profile: { test: true }, fresh: runtime, filenames: [binary], executable: binary };
         });
-        const publication = runtime && selected[0].name === "ticket_runtime_publication";
+        const publication = runtime && selected[0].name === "example_publication";
         if (publication && fault === "nonfresh") rows[0].fresh = false;
         if (publication && fault === "foreign") rows[0].package_id = "foreign";
         if (publication && fault === "missing") rows.length = 0;
@@ -722,7 +719,7 @@ test("starting server-other first leaves overlapping server tests with one Cargo
     ["runtime::background", "server-other"],
     ["handlers::agent::chat::browser::action", "server-browser"],
     ["handlers::agent::chat::turn", "server-chat"],
-    ["handlers::tickets::event", "server-handlers"],
+    ["handlers::projects::event", "server-handlers"],
     ["app_state::session", "server-app-state"],
   ]) {
     const matches = selections.filter(({ include, exclude }) =>

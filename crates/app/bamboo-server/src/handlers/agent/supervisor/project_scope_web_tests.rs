@@ -70,8 +70,6 @@ impl Fixture {
             .expect_root_authority(&self.supervisor.session_id)
             .await;
         assert!(authority.messages.is_empty());
-        assert!(!self.state.config.read().await.features.ticket_mutation);
-        assert!(!self.state.config.read().await.features.ticket_dispatch);
         assert!(!self.home.path().join("tickets").exists());
     }
 }
@@ -135,8 +133,6 @@ async fn existing_access_http_local_put_needs_no_new_login_and_survives_restart(
     let (status, stale) = f.call(Method::PUT, Some(f.body(0))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["code"], "scope_revision_conflict");
-    assert!(!f.state.config.read().await.features.ticket_mutation);
-    assert!(!f.state.config.read().await.features.ticket_dispatch);
     assert!(!f.home.path().join("tickets").exists());
     f.state.shutdown().await;
     let recovered = Box::pin(AppState::new(f.home.path().into())).await.unwrap();
@@ -151,8 +147,6 @@ async fn existing_access_http_local_put_needs_no_new_login_and_survives_restart(
         .expect_root_authority(&f.supervisor.session_id)
         .await;
     assert!(authority.messages.is_empty());
-    assert!(!recovered.config.read().await.features.ticket_mutation);
-    assert!(!recovered.config.read().await.features.ticket_dispatch);
     assert!(!f.home.path().join("tickets").exists());
     recovered.shutdown().await;
 }

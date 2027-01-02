@@ -81,10 +81,6 @@ impl<'a> StreamInterruption<'a> {
 
 fn checkpoint_model(session: &Session, config: &AgentLoopConfig) -> Option<ProviderModelRef> {
     if !session.has_ordinary_root_authority()
-        // A Manager must finish or stop on its current Host. Its replacement
-        // cannot promise the desktop an unattended continuation.
-        || session.is_project_manager_session()
-        || crate::ticket_runtime::is_managed_work_root(session)
         || session.has_runtime_wait()
         || config.run_budget != Default::default()
         || config.run_deadline.is_some()
@@ -205,7 +201,6 @@ impl ParkedUpdateRoot {
     // older Hosts, even though checkpoint_model no longer creates them.
     pub fn matches_checkpoint(&self, session: &Session) -> bool {
         session.has_ordinary_root_authority()
-            && !crate::ticket_runtime::is_managed_work_root(session)
             && session.id == self.session_id
             && session.created_at == self.created_at
             && session.root_tool_authority_revision == self.root_tool_authority_revision
@@ -339,10 +334,9 @@ mod tests {
 
         let mut manager = session.clone();
         manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
-        manager.metadata.insert(
-            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-            manager.id.clone(),
-        );
+        manager
+            .metadata
+            .insert("runtime.project_manager_session".into(), manager.id.clone());
         assert!(checkpoint_model(&session, &config).is_some());
         assert!(checkpoint_model(&manager, &config).is_none());
         assert!(

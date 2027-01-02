@@ -50,6 +50,12 @@ fn paired_task_ready(wait: &ConditionWait, condition: &WaitCondition) -> bool {
 }
 
 pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
+    if w.conditions
+        .iter()
+        .any(|condition| condition.kind == Kind::Retired)
+    {
+        return Err("Retired condition");
+    }
     let n = w.conditions.len();
     if !(1..=8).contains(&n) || !(1000..=21_600_000).contains(&w.deadline_ms) {
         return Err("Specify 1 to 8 conditions and deadline_ms between 1000 and 21600000");
@@ -72,20 +78,12 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
     let mut seen = HashSet::new();
     let mut pr = None;
     for c in &w.conditions {
-        if matches!(
-            c.kind,
-            Kind::DeploymentSucceeded | Kind::ArtifactVerified | Kind::ReportPassed
-        ) {
+        if matches!(c.kind, Kind::DeploymentSucceeded) {
             return Err("This condition requires delivery_v3");
         }
         let id = &c.target;
         if !seen.insert(c)
-            || id.len()
-                > if matches!(c.kind, Kind::WorkerChanged | Kind::TicketChanged) {
-                    256
-                } else {
-                    128
-                }
+            || id.len() > 128
             || id.is_empty()
             || id.trim() != id
             || id.chars().any(char::is_control)
@@ -95,13 +93,7 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
         if w.delivery
             && matches!(
                 c.kind,
-                Kind::TaskReady
-                    | Kind::ProcessExited
-                    | Kind::ApprovalResolved
-                    | Kind::QuestionAnswered
-                    | Kind::TicketChanged
-                    | Kind::WorkerChanged
-                    | Kind::ChildCompleted
+                Kind::TaskReady | Kind::ProcessExited | Kind::ChildCompleted
             )
         {
             return Err("Readiness or termination alone cannot verify delivery");
@@ -196,15 +188,7 @@ pub fn decision(
             .iter()
             .filter(|v| **v == Observation::Pending)
             .count();
-    // A change watch cannot recover its original identity by waiting for
-    // an unrelated lane. Return the full snapshot for replanning without
-    // counting a revoked cursor as success or changing delivery quorum.
-    let invalidated = wait.mode == WaitMode::Any
-        && wait.conditions.iter().zip(&observations).any(|(c, v)| {
-            matches!(c.kind, Kind::WorkerChanged | Kind::TicketChanged)
-                && matches!(v, Observation::Unavailable | Observation::RevisionChanged)
-        });
-    if !expired && !invalidated && satisfied < need && possible >= need {
+    if !expired && satisfied < need && possible >= need {
         return None;
     }
     Some(WaitReceipt {
@@ -222,6 +206,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use Observation::*;
+    #[test]
+    fn retired_conditions_load_but_never_verify_delivery() {
+        for kind in [
+            "ticket_accepted",
+            "ticket_changed",
+            "worker_changed",
+            "report_passed",
+            "artifact_verified",
+            "approval_resolved",
+            "question_answered",
+        ] {
+            let wait: ConditionWait = serde_json::from_value(json!({
+                "delivery":true,"deadline_ms":5000, "conditions":[{"kind": kind,"target":"t"}],
+                "delivery_v3":{"id":"test","revision":1,"source":{"provider":"ticket","submission":"old"}}
+            })).unwrap();
+            assert!(validate_model_wait(&wait).is_err());
+            assert!(decision(&wait, vec![Satisfied], Utc::now(), false).is_none());
+        }
+    }
+
     #[test]
     fn open_is_enough_only_when_requested_and_a_stale_head_never_satisfies_merge() {
         let mut w:ConditionWait=serde_json::from_value(json!({"delivery":true,"base":"dev","repository":"example/repo","head":"a".repeat(40),"deadline_ms":60000,

@@ -106,7 +106,7 @@ pub fn personal_tool_contract(name: &str) -> Option<&'static str> {
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 41] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 33] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -140,14 +140,6 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 41] = [
     "team_board",
     "supervisor_log_monitor",
     "workflow_run",
-    "work_overview",
-    "work_search",
-    "work_inspect",
-    "work_changes",
-    "work_update",
-    "work_dispatch",
-    "work_review",
-    "project_manager_work",
 ];
 
 pub const SESSION_LOOP_TOOL_NAME: &str = "session_loop";

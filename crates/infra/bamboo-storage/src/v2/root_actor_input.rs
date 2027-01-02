@@ -107,7 +107,7 @@ pub(super) struct RootActorInputProof {
     claim: SessionInboxOwnedClaim,
     intent: Option<Box<SessionInboxActivationIntent>>,
     message_policy: Option<SessionActivationPolicy>,
-    work_peer_binding: Option<String>,
+
     chat_mode_pin: Option<Box<RootChatModePin>>,
 }
 
@@ -276,7 +276,7 @@ impl RootActorInputProof {
             claim,
             intent: intent.map(Box::new),
             message_policy: input.message_policy,
-            work_peer_binding: input.work_peer_binding,
+
             chat_mode_pin,
         })
     }
@@ -382,42 +382,7 @@ impl RootActorInputProof {
             return Err(conflict("Root input origin differs from its owned claim"));
         }
         let previous = durable.supervised_root_outcomes().cloned();
-        if let Some(binding) = &self.work_peer_binding {
-            // A queued note cannot create a Work run or follow a reassignment.
-            // Confirm the dispatch and its first input at the durable checkpoint.
-            let fence = &root.owner().fence;
-            let running = previous
-                .as_ref()
-                .and_then(|ledger| ledger.facts.last())
-                .is_some_and(|fact| {
-                    fact.run_id == fence.run_id
-                        && fact.activation_id == fence.activation_id
-                        && fact.result.is_none()
-                        && fact
-                            .inputs
-                            .iter()
-                            .any(|input| input.supervisor_origin.is_some())
-                });
-            if !running
-                || !intent.is_some_and(SessionInboxActivationIntent::is_queue_only)
-                || std::iter::once(durable).chain(runtime).any(|session| {
-                    session.has_runtime_wait()
-                        || session
-                            .metadata
-                            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
-                        || session
-                            .metadata
-                            .get(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
-                            .is_none_or(|current| {
-                                FileSessionInbox::work_peer_binding_digest(current) != *binding
-                            })
-                })
-            {
-                return Err(conflict(
-                    "Work peer no longer matches its running assignment",
-                ));
-            }
-        }
+
         if previous.is_none() && origin.is_none() {
             return Ok((None, None));
         }

@@ -59,9 +59,6 @@ pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
         && ordinary_result_contract(child)
         && !child
             .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-        && !child
-            .metadata
             .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
         && !child.metadata.contains_key("lifecycle")
 }
@@ -73,7 +70,6 @@ pub(crate) fn ordinary_completed_child(child: &Session) -> bool {
 pub(crate) fn ordinary_result_contract(child: &Session) -> bool {
     child.subagent_type().as_deref() != Some("guardian")
         && !super::planner_artifact::uses_artifact_contract(child)
-        && !super::named_profile::is_ticket_creator(child)
 }
 
 pub(crate) const MAX_READ_RECEIPT_BYTES: usize = 64 * 1024;
@@ -155,9 +151,7 @@ pub(super) fn read_path(
     let Some([call]) = request.tool_calls.as_deref() else {
         return None;
     };
-    (bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
-        && !parent.is_project_manager_session())
-    .then_some(())?;
+    (bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()).then_some(())?;
     current_read(parent, child, request, run)?;
     successful_read(call, receipt, run)
 }
@@ -230,11 +224,8 @@ pub(in crate::session_app) fn coordinator_read_count(
         || parent.root_session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
         || [parent, child].into_iter().any(|s| {
             !s.authority_identity.is_ordinary()
-                || s.is_project_manager_session()
                 || s.raw_metadata("spawned_by") != Some("SubAgent")
                 || s.metadata.contains_key("lifecycle")
-                || s.metadata
-                    .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
                 || s.metadata
                     .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
         })

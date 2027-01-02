@@ -324,11 +324,11 @@ test("feature source controller preserves the official log and rejects main or r
     const result = spawnSync("bash", ["-c", shell], { encoding: "utf8", env: { ...process.env,
       GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: sha, EXPECTED_SNAPSHOT_SHA: sha,
       GITHUB_REF: "refs/heads/dev", GITHUB_BASE_REF: "", GITHUB_OUTPUT: output,
-      WINDOWS_TICKET_PROBE: "none", NATIVE_DIAGNOSTICS: "false", ...overrides } });
+      NATIVE_DIAGNOSTICS: "false", ...overrides } });
     return { ...result, output: fs.readFileSync(output, "utf8") };
   };
   for (const overrides of [{}, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "dev" },
-    { WINDOWS_TICKET_PROBE: "rust-graph", NATIVE_DIAGNOSTICS: "true" }]) {
+    { NATIVE_DIAGNOSTICS: "true" }]) {
     const result = run(overrides); assert.equal(result.status, 0, result.stderr);
     assert.equal(result.output, "full=false\nfeature=true\n");
     assert.equal(result.stdout, `Event source: ${sha}; full validation: false\n`);
@@ -338,7 +338,6 @@ test("feature source controller preserves the official log and rejects main or r
     { EXPECTED_SNAPSHOT_SHA: "A".repeat(40) }, { EXPECTED_SNAPSHOT_SHA: `${sha}\nfeature=true` },
     { EXPECTED_SNAPSHOT_SHA: "$(touch injected)" }, { GITHUB_SHA: "" },
     { GITHUB_REF: "refs/heads/main" }, { GITHUB_REF: "refs/heads/release/" + sha },
-    { WINDOWS_TICKET_PROBE: "rust-graph" },
     { GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main" },
     { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "integration/batch" },
     { GITHUB_EVENT_NAME: "pull_request_target" }, { GITHUB_EVENT_NAME: "unknown" },
@@ -607,20 +606,10 @@ test("Windows Ticket and Project cases run in the existing native Windows CI job
   assert.ok(native.includes("timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 350 || 110 }}"));
   assert.match(native, /name: Require the committed native inputs\n[\s\S]*test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
   assert.match(native, /name: Verify native CI source stayed clean\n        if: always\(\)/);
-  assert.match(native, /run: cargo test --locked -p bamboo-tickets --lib workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation -- --exact/);
   assert.match(native, /test "\$RUNNER_ARCH" = X64/);
   assert.match(native, /host: x86_64-pc-windows-msvc/);
   assert.match(native, /cargo test --locked -p bamboo-projects --lib read_only::windows::tests::/);
   assert.match(native, /grep -Fxc "test read_only::windows::tests::\$name \.\.\. ok"/);
-  const choices = [
-    "none", "directory-flush", "writer-lock", "publication", "publication-process-exit",
-    "scope-identity", "rust-writer", "rust-immutable", "rust-head", "rust-graph", "rust-graph-process-exit",
-  ];
-  const input = ci.split("      windows_ticket_probe:\n")[1].split("\n  pull_request:")[0];
-  assert.match(input, /type: choice\n        default: none/);
-  assert.deepEqual([...input.matchAll(/^          - ([\w-]+)$/gm)].map(match => match[1]), choices);
-  assert.match(native, /if: runner\.os == 'Windows' && inputs\.windows_ticket_probe != 'none'/);
-  assert.match(native, /run: \.\/scripts\/run-windows-ticket-directory-flush-probe\.ps1 -ProbeCase \$env:PROBE_CASE/);
   assert.doesNotMatch(job(ci, "native-budget"), /windows_ticket_probe|read_only::windows/);
 });
 

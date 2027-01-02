@@ -1022,7 +1022,6 @@ impl AppState {
             session_messenger.clone(),
             directory.clone(),
             Some(root_creator.caller_port()),
-            std::sync::Weak::new(),
             diagnostics.clone(),
             workflow_workspace_scope_guard.clone(),
             workspace_handoffs.clone(),
@@ -1710,7 +1709,7 @@ impl AppState {
                 file_session_inbox,
                 session_activation_router.clone(),
                 storage.clone(),
-                spawn_scheduler.supports_native_ticket_budget(),
+                spawn_scheduler.supports_native_task_execution(),
             ),
         );
         if recover_work && startup.start_inbox_reconciler() {

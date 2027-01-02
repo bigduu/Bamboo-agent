@@ -3,9 +3,7 @@
 use super::*;
 
 pub(in crate::session_app::child_session) fn request(session: &Session) -> Option<usize> {
-    if !SessionCallerReference::from(session).is_ordinary_root()
-        || session.is_project_manager_session()
-    {
+    if !SessionCallerReference::from(session).is_ordinary_root() {
         return None;
     }
     let i = session

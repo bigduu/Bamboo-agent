@@ -92,24 +92,6 @@ fn repeated_sticky_tool_surface_keeps_selected_root_guidance_stable() {
 
 #[test]
 fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
-    struct Handoff;
-    #[async_trait]
-    impl crate::ticket_worker_plan::WorkerLocalPlan for Handoff {
-        fn run_id(&self) -> &str {
-            "run"
-        }
-        fn bind_session(&self, _: &mut Session) -> bamboo_tickets::Result<()> {
-            unreachable!()
-        }
-        async fn apply_task(
-            &self,
-            _: &mut Session,
-            _: &str,
-            _: &serde_json::Value,
-        ) -> bamboo_tickets::Result<TaskList> {
-            unreachable!()
-        }
-    }
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     for case in [
         "explicit_native",
@@ -118,9 +100,6 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
         "other_family",
         "ultra",
         "supervisor",
-        "worker",
-        "ticket",
-        "handoff",
     ] {
         let (mut root, mut config) = selected();
         let mut mode = CapabilityLoadingMode::StickyFallback;
@@ -137,14 +116,6 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
                     incarnation_id: uuid::Uuid::new_v4(),
                 };
             }
-            "worker" => config.capability_observations.project_worker = true,
-            "handoff" => config.bind_ticket_worker_plan(Arc::new(Handoff)),
-            "ticket" => {
-                root.metadata.insert(
-                    crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                    "ticket".into(),
-                );
-            }
             _ => unreachable!(),
         }
         let (event, sent) = project(&mut root, &config, &[], mode, native);
@@ -158,11 +129,6 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
             ),
             "{case}"
         );
-        if matches!(case, "worker" | "ticket" | "handoff") {
-            assert!(sent
-                .content
-                .contains("Own task boundaries, ordering, progress, integration"));
-        }
     }
 }
 

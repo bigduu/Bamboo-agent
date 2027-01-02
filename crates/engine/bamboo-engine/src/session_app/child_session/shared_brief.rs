@@ -53,9 +53,7 @@ pub(crate) fn ordinary_root(parent: &Session) -> bool {
         && parent.parent_session_id.is_none()
         && parent.spawn_depth == 0
         && parent.id == parent.root_session_id
-        && !parent.is_project_manager_session()
         && parent.supervisor_management.is_none()
-        && !crate::ticket_runtime::is_managed_work_root(parent)
 }
 
 fn enabled(session: &Session) -> bool {
@@ -215,9 +213,6 @@ fn assignment(child: &Session, source: &Source) -> Option<String> {
         || task.id.is_empty()
         || !intact(task)
         || child.metadata.get("spawned_by")? != "SubAgent"
-        || child
-            .metadata
-            .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
         || child.has_pending_injected_messages()
         || child.is_child_launch_cancelled(child.child_launch_generation())
         || !enabled(child)

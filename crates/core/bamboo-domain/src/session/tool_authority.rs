@@ -84,7 +84,7 @@ pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
 /// These are delegation or bounded business views, never raw workspace/file,
 /// process, Skill, Workflow or external-provider execution. Concrete Session
 /// ports still require their live Host instance proof; names grant nothing.
-pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 23] = [
+pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 15] = [
     "SubAgent",
     "spawn_session",
     "Task",
@@ -100,50 +100,9 @@ pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 23] = [
     "ticket_create",
     "ticket_get",
     "ticket_list",
-    "work_overview",
-    "work_search",
-    "work_inspect",
-    "work_changes",
-    "work_update",
-    "work_dispatch",
-    "work_review",
-    "work_project_manager",
 ];
 
-/// This marker only controls schema exposure. The server separately checks the
-/// manager's canonical Project binding and exact Session lifetime.
-pub const PROJECT_MANAGER_SESSION_HINT: &str = "runtime.project_manager_session";
 pub const TICKET_CREATOR_ROLE: &str = "ticket-creator";
-
-/// Exact Project Manager surface. The Manager is a worker first: it owns its
-/// Project's board through `project_manager_work` and may inspect or edit the
-/// Project workspace directly. Delegation stays available but auxiliary — the
-/// facade, not a narrow allow-list, decides which child roles are admitted, so
-/// an exposed `SubAgent` can never become a tool that is shown but unusable.
-pub const PROJECT_MANAGER_TOOLS: [&str; 17] = [
-    "project_manager_work",
-    "SubAgent",
-    "session_history_current",
-    "session_history",
-    "session_message",
-    "Read",
-    "Grep",
-    "Glob",
-    "GetFileInfo",
-    "ViewImage",
-    "Edit",
-    "Write",
-    "exec_command",
-    "write_stdin",
-    "browser",
-    "memory",
-    "load_skill",
-];
-
-/// Server Work operations are exposed only to the trusted Supervisor.
-pub fn supervisor_work_tool(execution_name: &str) -> bool {
-    execution_name.starts_with("work_") && SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name)
-}
 
 #[deprecated(note = "Check the current Session tool eligibility instead")]
 #[allow(deprecated)]
@@ -235,15 +194,6 @@ impl Session {
         self.supervisor_incarnation_id().is_some()
     }
 
-    /// True only for the canonical Project Manager Session of an active Project.
-    /// The marker alone grants nothing: the Session must be its own Root and
-    /// carry a Project assignment.
-    pub fn is_project_manager_session(&self) -> bool {
-        self.kind == super::SessionKind::Root
-            && self.metadata.get(PROJECT_MANAGER_SESSION_HINT) == Some(&self.id)
-            && self.project_id_meta().is_some()
-    }
-
     /// Defense in depth at both catalog projection and final dispatch.
     pub fn allows_model_tool_execution(&self, execution_name: &str) -> bool {
         if matches!(
@@ -251,22 +201,29 @@ impl Session {
             "ticket_create" | "ticket_list" | "ticket_get" | "ticket_followup"
         ) {
             return self.kind == super::SessionKind::Root
-                && !self.is_project_manager_session()
                 && (crate::SessionCallerReference::from(self).is_ordinary_root()
                     || (execution_name != "ticket_followup"
                         && self.supervisor_incarnation_id().is_some()));
         }
-        if self.is_project_manager_session() {
-            return PROJECT_MANAGER_TOOLS.contains(&execution_name);
-        }
-        if execution_name == "project_manager_work" {
+
+        if matches!(
+            execution_name,
+            "work_overview"
+                | "work_search"
+                | "work_inspect"
+                | "work_changes"
+                | "work_dispatch"
+                | "work_review"
+                | "work_update"
+                | "work_project_manager"
+                | "project_manager_work"
+        ) {
             return false;
         }
         if self.model_orchestration_only_enabled() {
             return SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name);
         }
-        !supervisor_work_tool(execution_name)
-            && execution_name != "supervisor_log_monitor"
+        execution_name != "supervisor_log_monitor"
             && crate::tool_names::personal_tool_contract(execution_name).is_none()
     }
 
@@ -330,7 +287,6 @@ impl Session {
 mod tests {
     use super::*;
     use crate::session::{AgentRuntimeState, ModelContextState, PlanModeState, PlanModeStatus};
-    use crate::ProjectId;
 
     #[test]
     fn supervisor_direct_files_and_processes_require_delegation_in_both_modes() {
@@ -789,91 +745,5 @@ mod tests {
         durable.root_mode_transition_epoch += 1;
         running.adopt_root_tool_authority_from(&durable).unwrap();
         assert_eq!(running.model_context_state, owner_context);
-    }
-
-    fn project_manager() -> Session {
-        let mut manager = Session::new("manager", "model");
-        manager.set_project_id_meta(ProjectId::new().to_string());
-        manager
-            .metadata
-            .insert(PROJECT_MANAGER_SESSION_HINT.to_string(), manager.id.clone());
-        manager
-    }
-
-    /// The Project Manager works directly. Its exposed surface must contain the
-    /// tools that let it do the work, and must never expose a delegation route
-    /// it cannot use: that combination is what made a Manager delegate, get
-    /// rejected, and lose the run (#3884, #3796).
-    #[test]
-    fn project_manager_exposes_work_tools_and_only_usable_delegation() {
-        let manager = project_manager();
-        assert!(manager.is_project_manager_session());
-        for name in [
-            "project_manager_work",
-            "SubAgent",
-            "Read",
-            "Grep",
-            "Glob",
-            "GetFileInfo",
-            "ViewImage",
-            "Edit",
-            "Write",
-            "exec_command",
-            "write_stdin",
-            "session_history_current",
-            "session_message",
-        ] {
-            assert!(
-                manager.allows_model_tool_execution(name),
-                "Project Manager lost {name}"
-            );
-        }
-        // Supervisor-only Work routes stay out: the Manager owns exactly its
-        // own Project through project_manager_work.
-        for name in [
-            "work_dispatch",
-            "work_update",
-            "work_project_manager",
-            "session_control",
-            "supervisor_log_monitor",
-            "personal_ledger",
-            "personal_followup",
-        ] {
-            assert!(
-                !manager.allows_model_tool_execution(name),
-                "Project Manager must not reach {name}"
-            );
-        }
-    }
-
-    /// The marker is not authority on its own: it needs a real Project binding
-    /// and the Session's own Root identity.
-    #[test]
-    fn project_manager_marker_without_project_or_root_grants_nothing() {
-        let mut unbound = Session::new("manager", "model");
-        unbound
-            .metadata
-            .insert(PROJECT_MANAGER_SESSION_HINT.to_string(), unbound.id.clone());
-        assert!(!unbound.is_project_manager_session());
-        assert!(!unbound.allows_model_tool_execution("project_manager_work"));
-
-        let mut stale = project_manager();
-        // A hint pointing at another Session's ID is stale, not authority.
-        stale.metadata.insert(
-            PROJECT_MANAGER_SESSION_HINT.to_string(),
-            "another-session".to_string(),
-        );
-        assert!(!stale.is_project_manager_session());
-        assert!(!stale.allows_model_tool_execution("project_manager_work"));
-    }
-
-    /// Ordinary Project Sessions must not inherit the Manager surface.
-    #[test]
-    fn ordinary_project_session_keeps_no_manager_authority() {
-        let mut ordinary = Session::new("ordinary", "model");
-        ordinary.set_project_id_meta(ProjectId::new().to_string());
-        assert!(!ordinary.is_project_manager_session());
-        assert!(!ordinary.allows_model_tool_execution("project_manager_work"));
-        assert!(ordinary.allows_model_tool_execution("Edit"));
     }
 }

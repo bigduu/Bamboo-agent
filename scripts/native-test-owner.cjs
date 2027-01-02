@@ -13,7 +13,6 @@ const { spawnSync } = require("node:child_process");
 const SKILLS = ["progressive::source_tests::", "progressive::read_tests::"];
 const TLS = "server::tls::tests::";
 const FRONTEND = "frontend_build::tests::";
-const TICKET = "workspace_files::physical::tests::unsupported_platform_file_operations_fail_closed_without_mutation";
 const ACTOR_TOOLCHAIN = "1.99.0-x86_64-pc-windows-msvc";
 const LLM_RETRY_TLS = "retry::tls_terminal_tests::";
 const LLM_RETRY_BODY = "retry::continuous_tests::request_body_error_after_prefix_is_not_replayed";
@@ -55,7 +54,6 @@ function recipes(platform) {
         { id: "frontend-default", package: "bamboo-server", targets: ["--test", "frontend_build_contract"], filters: [], count: 7, cargoMinutes: 75 }]),
     { id: "recorder-protocol", package: "bamboo-tool-event-recorder-example", targets: [], filters: [], count: 2 },
     { id: "recorder-default", package: "bamboo-server", targets: ["--test", "tool_event_lifecycle"], filters: [], count: 2, recorder: true },
-    ...(windows ? [{ id: "ticket-default", package: "bamboo-tickets", targets: ["--lib"], filters: [TICKET], count: 1, exact: true }] : []),
     { id: "skills-default", package: "bamboo-skills", targets: ["--lib"], filters: SKILLS, count: windows ? 43 : 47,
       mandatoryCases: windows ? [
         "progressive::source_tests::windows_real_opened_handle_identity_admits_and_reuses_regular_sources",
@@ -333,7 +331,7 @@ function runNativeOwner({ root = process.cwd(), environment = process.env, platf
   return { ...result, directory };
 }
 
-module.exports = { ACTOR_TOOLCHAIN, TLS, FRONTEND, TICKET, recipes, childEnvironment, fileIdentity, compilerArtifacts, selectedCases, assertRuntime, cargoArguments, observeArtifacts, assertActorManifest, assertActorCounts, runNativeOwner };
+module.exports = { ACTOR_TOOLCHAIN, TLS, FRONTEND, recipes, childEnvironment, fileIdentity, compilerArtifacts, selectedCases, assertRuntime, cargoArguments, observeArtifacts, assertActorManifest, assertActorCounts, runNativeOwner };
 if (require.main === module) {
   try { process.exitCode = runNativeOwner().status; }
   catch (error) { console.error(error.message); process.exitCode = 1; }

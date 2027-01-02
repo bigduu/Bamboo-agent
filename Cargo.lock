@@ -1142,7 +1142,6 @@ dependencies = [
  "bamboo-skills",
  "bamboo-storage",
  "bamboo-subagent",
- "bamboo-tickets",
  "bamboo-tools",
  "base64 0.23.1",
  "bytes",
@@ -1387,7 +1386,6 @@ dependencies = [
  "async-trait",
  "bamboo-domain",
  "bamboo-permission",
- "bamboo-tickets",
  "chrono",
  "futures",
  "serde",
@@ -1544,7 +1542,6 @@ dependencies = [
  "bamboo-skills",
  "bamboo-storage",
  "bamboo-subagent",
- "bamboo-tickets",
  "bamboo-tools",
  "base64 0.23.1",
  "bytes",
@@ -1727,25 +1724,6 @@ dependencies = [
  "tokio-util",
  "uuid",
  "webpki-roots",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "bamboo-tickets"
-version = "0.0.0"
-dependencies = [
- "bamboo-domain",
- "chrono",
- "fs2",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-normalization",
- "uuid",
  "windows-sys 0.101.0",
 ]
 

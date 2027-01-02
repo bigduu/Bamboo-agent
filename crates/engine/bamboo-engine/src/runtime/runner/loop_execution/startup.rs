@@ -285,33 +285,17 @@ pub(super) async fn initialize_loop_state(
                     && writer.fence.run_id == owner.run_id
                     && writer.created_at == owner.child_birth
             });
-        let managed_work_root = crate::ticket_runtime::is_managed_work_root(session)
-            && config
-                .ticket_worker_plan
-                .as_ref()
-                .is_some_and(|plan| plan.run_id() == owner.run_id)
-            && exact_root_writer;
+
         let ordinary_root = resources.is_ordinary_root_update_scope()
             && session.has_ordinary_root_authority()
             && exact_root_writer;
         if owner.session_id != session.id
             || owner.child_birth != session.created_at
-            || !(session.kind == bamboo_domain::SessionKind::Child
-                || managed_work_root
-                || ordinary_root)
+            || !(session.kind == bamboo_domain::SessionKind::Child || ordinary_root)
             || (resources.is_ordinary_root_update_scope() && !ordinary_root)
         {
             return Err(bamboo_agent_core::AgentError::LLM(
                 "local execution resource identity does not match canonical Session".into(),
-            ));
-        }
-        if config
-            .ticket_worker_plan
-            .as_ref()
-            .is_some_and(|plan| plan.run_id() != owner.run_id)
-        {
-            return Err(bamboo_agent_core::AgentError::LLM(
-                "local Ticket execution run identity changed".into(),
             ));
         }
     }
@@ -320,7 +304,6 @@ pub(super) async fn initialize_loop_state(
             .as_ref()
             .filter(|scope| !scope.is_ordinary_root_update_scope())
             .map(|scope| scope.identity().run_id.as_str())
-            .or_else(|| config.ticket_worker_plan.as_ref().map(|plan| plan.run_id()))
             .unwrap_or(&session_id),
     );
     // Persist the actual pipeline UUID before its first mirror/checkpoint.

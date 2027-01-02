@@ -317,11 +317,7 @@ impl SessionSummary {
             (bamboo_domain::SessionKind::Root, None, Some("supervisor_created")) => {
                 Some("supervisor")
             }
-            (
-                bamboo_domain::SessionKind::Root,
-                None,
-                Some(bamboo_orchestration::managed_session::project_worker::WORKER_ORIGIN),
-            ) => Some("project_manager"),
+
             _ => None,
         };
         let mut summary = Self {

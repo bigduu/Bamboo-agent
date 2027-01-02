@@ -26,7 +26,6 @@ pub fn current_reader(tools: &dyn ToolExecutor) -> Option<HostFrameworkSessionTo
 
 pub fn admits_history(session: &Session) -> bool {
     SessionCallerReference::from(session).is_ordinary_root()
-        && !session.is_project_manager_session()
         && session.supervisor_management.is_none()
         && !session.root_orchestration_only
         && session

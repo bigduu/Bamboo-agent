@@ -98,11 +98,7 @@ pub(super) async fn handle(
     {
         return response(session_id, config, "status");
     }
-    if !crate::skill_runtime::registered_main(&session)
-        || session
-            .metadata
-            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
-    {
+    if !crate::skill_runtime::registered_main(&session) {
         return conflict("This Goal must be resumed by its execution owner.");
     }
     if session.has_runtime_wait() || goal.status == GoalRuntimeStatus::NeedInput {

@@ -656,31 +656,6 @@ impl SessionStoreV2 {
         ))
     }
 
-    /// Retain the existing lifecycle/Task/Session authority while staging a
-    /// decision for this exact Supervisor, without managing itself as a Root.
-    pub(crate) async fn lock_supervisor_patrol_notice(
-        &self,
-        reference: &SupervisorReference,
-        orchestration_revision: u64,
-    ) -> io::Result<SupervisorFollowupGuard> {
-        reference_is_valid(reference)?;
-        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
-        let sessions = self.management_session_locks(None).await?;
-        let current = self.management_supervisor_locked(reference).await?;
-        self.check_management_session_compatibility(&current)
-            .await?;
-        if current.supervisor_orchestration_revision() != Some(orchestration_revision) {
-            return Err(denied("Supervisor orchestration binding changed"));
-        }
-        Ok(SupervisorFollowupGuard {
-            sessions,
-            _task: task,
-            _lifecycle: lifecycle,
-            scoped_loop_stopped: false,
-            scoped_native: None,
-        })
-    }
-
     /// Each started job owns the complete physical guard set through sync and
     /// error cleanup, even if its caller or originating runtime disappears.
     /// This does not promise that the next management stage will be started.

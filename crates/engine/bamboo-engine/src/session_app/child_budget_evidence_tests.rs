@@ -198,10 +198,9 @@ mod budget_evidence {
                     envelope = fallback(&parent, &child, &completion).0;
                 }
                 "ticket" => {
-                    parent.metadata.insert(
-                        crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                        "managed".into(),
-                    );
+                    parent
+                        .metadata
+                        .insert("ticket.runtime.dispatch.v1".into(), "managed".into());
                 }
                 "ultra" => {
                     parent.set_root_orchestration_only(true).unwrap();

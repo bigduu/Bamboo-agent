@@ -46,7 +46,7 @@ impl AppState {
         child_id: &str,
         targets: BTreeSet<String>,
     ) -> io::Result<SupervisorObserverReceipt> {
-        if !self.spawn_scheduler.supports_native_ticket_budget() {
+        if !self.spawn_scheduler.supports_native_task_execution() {
             return Err(unsupported(
                 "Observer registration requires the assembled native-only backend",
             ));

@@ -13,38 +13,6 @@ impl BambooRuntimeExecutor {
         tree_host: Option<HostBridge>,
     ) -> Result<ExecuteRequestBuilder, String> {
         let logical_identity = &run.logical_session;
-        let ticket_file_tools = if let Some(plan) =
-            bamboo_engine::ticket_worker_plan::remote::RemoteWorkerPlan::from_run(
-                run,
-                tree_host.clone(),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            let ceiling = self
-                .native_tool_ceiling
-                .as_ref()
-                .filter(|c| {
-                    c.tools.iter().any(|t| t == "Task")
-                        && c.tools
-                            .iter()
-                            .all(|t| matches!(t.as_str(), "Task" | "Read" | "Write"))
-                })
-                .ok_or("Ticket native route requires bounded Task/Read/Write ceiling")?;
-            let tools = bamboo_engine::ticket_worker_plan::files::RemoteFileExecutor::new(
-                self.run_tools
-                    .clone()
-                    .unwrap_or_else(|| self.agent.default_tools().clone()),
-                tree_host.clone().expect("verified bridge"),
-                session.id.clone(),
-                &ceiling.tools,
-            )
-            .map_err(|error| error.to_string())?;
-            builder = builder.ticket_worker_plan(Arc::new(plan));
-            Some(Arc::new(tools))
-        } else {
-            None
-        };
         if self.native_tool_ceiling.is_some() {
             // The runtime requires a manager; explicit empty selection prevents
             // workspace auto-selection or a retained workflow expanding this Run.
@@ -117,9 +85,6 @@ impl BambooRuntimeExecutor {
             // descendants. Only the Host's canonical Child index may decide
             // whether this logical Child has an unfinished descendant.
             session.set_raw_metadata("runtime.canonical_subagent_host", "true");
-        }
-        if let Some(tools) = ticket_file_tools {
-            builder = builder.tools(tools);
         }
 
         Ok(builder)

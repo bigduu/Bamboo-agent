@@ -8,10 +8,7 @@ pub(super) fn strict_child(session: &Session) -> Result<bool, AgentError> {
     Ok(bamboo_domain::ChildContextBinding::from_session(session)
         .map_err(failure)?
         .is_some()
-        || crate::session_app::child_session::named_profile::has_named_profile(session)
-        || session
-            .metadata
-            .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY))
+        || crate::session_app::child_session::named_profile::has_named_profile(session))
 }
 
 pub(super) fn skill_interface(name: &str) -> bool {

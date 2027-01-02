@@ -44,12 +44,7 @@ struct Launch {
 impl ChildStartup {
     pub(super) fn new(child: &Session) -> Option<Self> {
         let generation = child.recoverable_child_launch_generation()?;
-        if child
-            .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-        {
-            return None;
-        }
+
         Some(Self(Arc::new(Launch {
             child_id: child.id.clone(),
             root_id: child.root_session_id.clone(),
@@ -88,9 +83,6 @@ impl ChildStartup {
             && child.root_session_id == expected.root_session_id
             && child.host_run_id() == expected.host_run_id()
             && (child.host_run_id().is_none() || !child.host_run_matches_launch())
-            && !child
-                .metadata
-                .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
             && child
                 .metadata
                 .get("runtime.local_task.state")

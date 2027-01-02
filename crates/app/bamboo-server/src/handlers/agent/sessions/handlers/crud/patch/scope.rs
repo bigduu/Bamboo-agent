@@ -4,7 +4,6 @@ use super::{
     is_session_running, load_for_patch, metadata_revision_exhausted, precondition_failed,
     session_not_found, AppState, PatchSessionRequest,
 };
-use crate::project_context::manager_matches;
 use actix_web::{web, HttpResponse, Result};
 use bamboo_domain::ResultContext;
 use bamboo_engine::project_context::{
@@ -113,16 +112,6 @@ pub(super) async fn apply(
     };
     if let Some(current_project) = current_project.as_ref().filter(|_| membership_changed) {
         match state.project_store.get(current_project) {
-            Ok(project) if manager_matches(&project, &session) => {
-                return Ok(Some(HttpResponse::Conflict().json(
-                    crate::error::api_error_body!(
-                        "project_manager_membership_fixed",
-                        "A Project Manager must stay in its Project",
-                        "session_id": session_id,
-                        "project_id": current_project,
-                    ),
-                )));
-            }
             Ok(_) | Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {}
             Err(error) => {
                 return Err(crate::error::json_internal_server_error(format!(

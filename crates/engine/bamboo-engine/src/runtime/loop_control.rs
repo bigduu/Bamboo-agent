@@ -435,7 +435,7 @@ pub(crate) async fn apply_current(
     if config.persistence.is_none() {
         return Err(fatal("durable checkpoint required"));
     }
-    if config.ticket_worker_plan.is_some() || config.goal_loop_active() {
+    if config.goal_loop_active() {
         return Err(fatal("incompatible execution mode"));
     }
     if session.messages.iter().any(|message| {

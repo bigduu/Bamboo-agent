@@ -357,49 +357,6 @@ pub(super) mod tests {
         )
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn native_shutdown_releases_ticket_writer_with_pairing_runner_still_alive() {
-        use bamboo_tickets::{ScopeBinding, TicketService};
-        let root = tempfile::tempdir().unwrap();
-        let binding = ScopeBinding {
-            scope_id: "writer-lifecycle/root".into(),
-            supervisor_session_id: "root".into(),
-            binding_revision: 1,
-        };
-        let service = Arc::new(TicketService::open(root.path(), binding.clone()).unwrap());
-        let writer = Arc::downgrade(&service);
-        let host = runner(&Config::default());
-        host.set_ticket_service(Some(service.clone()));
-        assert_eq!(writer.strong_count(), 2, "only native and fixture owners");
-        host.shutdown().await.unwrap();
-        host.set_ticket_service(Some(service.clone()));
-        drop(service);
-        assert!(writer.upgrade().is_none());
-        let reopened = Arc::new(TicketService::open(root.path(), binding).unwrap());
-        drop(host);
-
-        // An existing actor with startup routes keeps its prior binding.
-        let mut config = Config::default();
-        config
-            .subagents_mut()
-            .schedulable_placements
-            .push(SchedulablePlacement {
-                role: "reviewer".into(),
-                pool: "ordinary".into(),
-                ..Default::default()
-            });
-        let mixed = runner(&config);
-        mixed.set_ticket_service(Some(reopened.clone()));
-        assert_eq!(
-            Arc::strong_count(&reopened),
-            3,
-            "native, configured actor and fixture"
-        );
-        mixed.set_ticket_service(None);
-        assert_eq!(Arc::strong_count(&reopened), 1);
-    }
-
     fn child(role: &str) -> Session {
         let mut session = Session::new_child("child", "root", "model", "Child");
         session
@@ -460,7 +417,7 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
         let other = runner(&config);
         let cert = cert();
         let mut session = child(ROLES[0]);
-        assert!(host.supports_native_ticket_budget());
+        assert!(host.supports_native_task_execution());
         assert!(host.supports_native_child_startup(&session));
         let hold = host.try_hold_native_children_for_update().unwrap().unwrap();
         let grants = ROLES.map(|role| grant(&cert, role)).to_vec();
@@ -473,7 +430,7 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
         host.set_paired_routes(grants, Default::default())
             .await
             .unwrap();
-        assert!(!host.supports_native_ticket_budget());
+        assert!(!host.supports_native_task_execution());
         assert!(host
             .try_hold_native_children_for_update()
             .unwrap()
@@ -488,7 +445,7 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .await
             .unwrap();
         assert!(host.pool_bindings().unwrap().is_empty());
-        assert!(host.supports_native_ticket_budget());
+        assert!(host.supports_native_task_execution());
         assert!(host.supports_native_child_startup(&child("worker")));
         assert!(!host.supports_native_child_startup(&session));
         let job = SpawnJob {
@@ -529,16 +486,16 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .set_paired_routes(grants.clone(), inventory.clone())
             .await
             .is_err());
-        assert!(host.supports_native_ticket_budget());
+        assert!(host.supports_native_task_execution());
         assert!(host.pool_bindings().unwrap().is_empty());
         assert!(!host.supports_native_child_startup(&child(ROLES[0])));
         drop(update);
         host.set_paired_routes(grants, inventory).await.unwrap();
-        assert!(!host.supports_native_ticket_budget());
+        assert!(!host.supports_native_task_execution());
         host.set_paired_routes(vec![], Default::default())
             .await
             .unwrap();
-        assert!(host.supports_native_ticket_budget());
+        assert!(host.supports_native_task_execution());
         assert!(!host.supports_native_child_startup(&child(ROLES[0])));
     }
 
@@ -601,7 +558,7 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .await
             .unwrap();
         assert!(
-            !host.supports_native_ticket_budget(),
+            !host.supports_native_task_execution(),
             "the configured P2 route is still present"
         );
         assert!(host.try_hold_native_children_for_update().is_err());

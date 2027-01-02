@@ -804,20 +804,6 @@ impl Agent {
         })
     }
 
-    #[doc(hidden)]
-    pub fn with_managed_work_runtime(
-        &self,
-        work: crate::ticket_runtime::managed::ManagedWorkRuntime,
-    ) -> Self {
-        self.fork_runtime(|runtime| runtime.managed_work = Some(Arc::new(work)))
-    }
-
-    pub(crate) fn managed_work_runtime(
-        &self,
-    ) -> Option<&crate::ticket_runtime::managed::ManagedWorkRuntime> {
-        self.runtime.managed_work.as_deref()
-    }
-
     /// Mark this execution's legacy image fallback as derived by the Host
     /// from configuration. The shared agent and caller-owned runs stay unchanged.
     #[doc(hidden)]

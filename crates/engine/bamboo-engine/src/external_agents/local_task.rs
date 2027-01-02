@@ -52,7 +52,7 @@ struct Bindings {
     runtime: Option<LocalTaskRuntime>,
     inbox: Option<SessionInboxRuntimeBinding>,
     store: Option<Arc<bamboo_storage::SessionStoreV2>>,
-    tickets: Option<Arc<bamboo_tickets::TicketService>>,
+
     subagent: Option<Arc<dyn bamboo_agent_core::tools::Tool>>,
     observer: Option<Arc<dyn super::actor_event_stream::ActorEventObserver>>,
 }
@@ -665,70 +665,6 @@ impl LocalTaskChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for LocalTaskChildRunner {
-    async fn owns_current_native_work(
-        &self,
-        session_id: &str,
-        run_id: &str,
-        child_birth: chrono::DateTime<chrono::Utc>,
-    ) -> bool {
-        let Some(before) = self.native_task_liveness(session_id, run_id, child_birth) else {
-            return false;
-        };
-        let (Some(store), Some(service)) = ({
-            let bindings = lock(&self.bindings);
-            (bindings.store.clone(), bindings.tickets.clone())
-        }) else {
-            return false;
-        };
-        let Ok(Some(child)) = store.load_runtime_control_plane(session_id).await else {
-            return false;
-        };
-        if child.created_at != child_birth {
-            return false;
-        }
-        let Ok(Some(dispatch)) = crate::ticket_runtime::read_dispatch(&child) else {
-            return false;
-        };
-        let Ok((_, parent)) = crate::ticket_runtime::verified_scope_binding_for_service(
-            store.as_ref(),
-            &service,
-            &dispatch.binding.supervisor_session_id,
-        )
-        .await
-        else {
-            return false;
-        };
-        if child.parent_created_at != Some(parent.created_at) || child.root_session_id != parent.id
-        {
-            return false;
-        }
-        let Ok((_, snapshot)) = service.published() else {
-            return false;
-        };
-        let Some(intent) = snapshot.intents.get(&dispatch.dispatch_key) else {
-            return false;
-        };
-        let Ok(crate::ticket_runtime::DispatchObservation::Admitted { receipt }) =
-            crate::ticket_runtime::query_dispatch(
-                store.as_ref(),
-                &service,
-                &dispatch.dispatch_key,
-                &intent.immutable_spec,
-            )
-            .await
-        else {
-            return false;
-        };
-        receipt.session_id == session_id
-            && receipt.run_id == run_id
-            && self
-                .native_task_liveness(session_id, run_id, child_birth)
-                .is_some_and(|after| {
-                    after.start.instance_id == before.start.instance_id
-                        && after.start.entered_at == before.start.entered_at
-                })
-    }
-
     fn native_task_start(
         &self,
         session_id: &str,
@@ -797,7 +733,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .then_some(activity)
     }
 
-    fn supports_native_ticket_budget(&self) -> bool {
+    fn supports_native_task_execution(&self) -> bool {
         true
     }
 
@@ -817,15 +753,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
     fn set_actor_directory_store(&self, store: Option<Arc<bamboo_storage::SessionStoreV2>>) {
         lock(&self.bindings).store = store;
     }
-    fn set_ticket_service(&self, service: Option<Arc<bamboo_tickets::TicketService>>) {
-        let mut bindings = lock(&self.bindings);
-        // Serialize this check with the successful drain's cache release. A
-        // late scope publisher must not reattach a writer to a closed runner.
-        if service.is_some() && self.closed.is_cancelled() {
-            return;
-        }
-        bindings.tickets = service;
-    }
+
     fn set_canonical_subagent_tool(&self, tool: Option<Arc<dyn bamboo_agent_core::tools::Tool>>) {
         lock(&self.bindings).subagent = tool;
     }
@@ -1136,15 +1064,10 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         cancel_token: CancellationToken,
     ) -> crate::runtime::runner::Result<()> {
         let runtime = self.runtime().map_err(failure)?;
-        let (binding, tickets) = {
-            let b = lock(&self.bindings);
-            (
-                b.inbox
-                    .clone()
-                    .ok_or_else(|| failure("Inbox unavailable"))?,
-                b.tickets.clone(),
-            )
-        };
+        let binding = lock(&self.bindings)
+            .inbox
+            .clone()
+            .ok_or_else(|| failure("Inbox unavailable"))?;
         let run_id = binding
             .router
             .current_run_id(&session.id)
@@ -1172,16 +1095,8 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             Some(source) => Some(source.observe(session).await.map_err(failure)?),
             None => return Err(failure("strict native tool ceiling unavailable")),
         }} else { None };
-        let mut ticket_plan = None;
-        if session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY) {
-            let service = tickets.clone().ok_or_else(||failure("Ticket authority unavailable"))?;
-            crate::ticket_runtime::admit_ticket_run(&service, &binding, session, &run_id).await.map_err(failure)?;
-            let assignment = session.metadata[crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY].clone();
-            let plan = Arc::new(crate::ticket_worker_plan::TicketWorkerPlan::from_runtime_receipt(service, &assignment).map_err(failure)?);
-            session.agent_runtime_state.get_or_insert_with(Default::default).run_id = run_id.clone();
-            plan.bind_session(session).map_err(failure)?;
-            ticket_plan = Some(plan);
-        }
+
+
         let mut tools: Arc<dyn ToolExecutor> = runtime.tools.clone();
         let store = lock(&self.bindings).store.clone().ok_or_else(||failure("local store unavailable"))?;
         let observer = store.supervisor_observer_activation(session).await.map_err(failure)?;
@@ -1198,11 +1113,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         let names = names.unwrap_or_else(||tools.list_tools().into_iter().map(|s|s.function.name).collect());
         let local_tools = tool_policy::LocalChildTools::new(tools, names.clone(), session, store.clone(), execution.owner.clone(), job.disabled_tools.as_deref())?.with_canonical_subagent(lock(&self.bindings).subagent.clone());
         tools = Arc::new(if observer { local_tools.restrict_to_observer() } else { local_tools });
-        if session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY) {
-            tools = Arc::new(crate::ticket_worker_plan::files::LocalFileExecutor::new(
-                tools, tickets.clone().ok_or_else(||failure("Ticket authority unavailable"))?, session.clone(), run_id.clone(), &names
-            ).map_err(failure)?);
-        }
+
         if let Some(authority) = child_skill_authority { authority.finalize_tools(tools.as_ref()); }
         let (local_event_tx, local_event_rx) = mpsc::channel(256);
         let mut request = ExecuteRequestBuilder::new("", local_event_tx.clone(), cancel_token.clone())
@@ -1239,21 +1150,8 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         if let Some(effort) = session.reasoning_effort {
             request = request.reasoning_effort(effort);
         }
-        if let Some(plan) = ticket_plan {
-            // Admission above binds this exact canonical Child/Run/dispatch.
-            // Carry its Host ceiling into the request even if queued execution
-            // observes a later relaxation of the global configuration.
-            if let Some(cap) = crate::ticket_runtime::read_dispatch(session).map_err(failure)?.and_then(|binding| binding.max_rounds) {
-                if cap == 0 { return Err(failure("zero Host round ceiling")); }
-                request = request.run_budget(bamboo_config::RunBudgetConfig { max_rounds: Some(cap), ..Default::default() });
-            }
-            request = request.ticket_worker_plan(plan);
-        }
-        if let Some(budget) = crate::ticket_token_budget::NativeWorkTokenBudget::capture(
-            tickets.clone(), store.clone(), session
-        ).await.map_err(failure)? {
-            request = request.ticket_token_budget(budget);
-        }
+
+
         let mut owned_session = session.clone();
         // The question fact survives its answer for replay/deduplication. The
         // handoff is only for the run that issued that fact, not every later
@@ -1359,7 +1257,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         *handle = Some(task);
         let joined = handle.as_mut().expect("owned task").await;
         handle.take();
-        let mut output = joined.map_err(|error| failure(format!("Agent task join failed: {error}")))?;
+        let output = joined.map_err(|error| failure(format!("Agent task join failed: {error}")))?;
         *session = output.session;
         let drained = output
             .resources
@@ -1382,14 +1280,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         // its contract. Preserve the real stop proof, then use the existing
         // failure delivery path instead of attempting a success Submission
         // from a summary turn which may contain only more tool calls.
-        if output.result.is_ok()
-            && session.raw_metadata("runtime.completion_reason")
-                == Some("max_rounds_reached")
-            && crate::ticket_runtime::read_dispatch(session).map_err(failure)?
-                .is_some_and(|dispatch| dispatch.max_rounds.is_some())
-        {
-            output.result = Err(AgentError::Budget("Ticket run round budget exhausted".into()));
-        }
+
         if session.raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)==Some("true") {
             if let Some(runtime) = session.agent_runtime_state.as_ref().filter(|runtime|runtime.run_id == run_id) {
                 let usage = bamboo_subagent::proto::WorkflowAgentUsage { kind: bamboo_subagent::proto::WorkflowAgentUsage::TYPE.into(), activation_run_id: run_id.clone(), child_session_id: session.id.clone(), child_created_at: session.created_at, prompt_tokens: runtime.round.total_prompt_tokens, completion_tokens: runtime.round.total_completion_tokens };
@@ -1398,24 +1289,6 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         }
         *lock(&execution.stop) = Some(proof.clone());
         *lock(&execution.launch) = LaunchState::Stopped;
-        let stopped_tickets = lock(&self.bindings).tickets.clone();
-        if let Some(tickets) = stopped_tickets {
-            if session
-                .metadata
-                .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-            {
-                crate::ticket_runtime::checkpoint_owned_task_stop(
-                    &tickets,
-                    &binding,
-                    session,
-                    &run_id,
-                    &proof,
-                    output.result.is_ok(),
-                )
-                .await
-                .map_err(failure)?;
-            }
-        }
         output.result
         }.await;
         // No-work stop is proved by permanently closing the launch gate and
@@ -1427,23 +1300,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                     .await
                     .map_err(failure)?;
             }
-            if unstarted
-                && crate::ticket_runtime::read_dispatch(session)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|d| d.receipt.is_some())
-            {
-                let proof = lock(&execution.stop)
-                    .clone()
-                    .ok_or_else(|| failure("local stop proof missing"))?;
-                if let Some(tickets) = tickets {
-                    crate::ticket_runtime::checkpoint_owned_task_stop(
-                        &tickets, &binding, session, &run_id, &proof, false,
-                    )
-                    .await
-                    .map_err(failure)?;
-                }
-            }
+
             result
         }
         .await;
@@ -1615,22 +1472,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         {
             return Err("local terminal checkpoint readback differs".into());
         }
-        let tickets = lock(&self.bindings).tickets.clone();
-        if let Some(tickets) = tickets.filter(|_| {
-            crate::ticket_runtime::read_dispatch(&readback)
-                .ok()
-                .flatten()
-                .is_some_and(|d| d.receipt.is_some())
-        }) {
-            crate::ticket_runtime::checkpoint_ticket_result(
-                &tickets,
-                store.as_ref(),
-                &readback,
-                run_id,
-            )
-            .await
-            .stringify_err()?;
-        }
+
         Ok(())
     }
     async fn finish_child_execution(
@@ -1741,8 +1583,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             // Only a confirmed physical drain, including publication-tail
             // joins, can relinquish this cached canonical writer. Unknown stop
             // or a failed drain keeps the original service and its real lock.
-            let retired_ticket_service = lock(&self.bindings).tickets.take();
-            drop(retired_ticket_service);
+
             Ok(())
         } else {
             Err(errors.join("; "))

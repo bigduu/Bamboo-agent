@@ -62,15 +62,7 @@ impl SessionInspectorTool {
     /// Production discovery routing: installed Host scopes take precedence for
     /// every role. Legacy Supervisor history requires never-installed absence.
     pub fn host_routed(session_store: Arc<SessionStoreV2>, storage: Arc<dyn Storage>) -> Self {
-        Self::host_routed_with_tickets(session_store, storage, Default::default())
-    }
-
-    pub(crate) fn host_routed_with_tickets(
-        session_store: Arc<SessionStoreV2>,
-        storage: Arc<dyn Storage>,
-        tickets: bamboo_engine::ticket_runtime::links::TicketSource,
-    ) -> Self {
-        let router = host_discovery::SessionDiscoveryRouter::with_tickets(storage.clone(), tickets);
+        let router = host_discovery::SessionDiscoveryRouter::new(storage.clone());
         Self {
             session_store,
             discovery: Arc::new(router),

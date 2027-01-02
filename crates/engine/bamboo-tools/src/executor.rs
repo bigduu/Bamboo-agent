@@ -86,15 +86,6 @@ pub fn private_tool_arguments(name: &str) -> bool {
             | "ticket_list"
             | "ticket_followup"
             | "ledger"
-            | "work_overview"
-            | "work_search"
-            | "work_inspect"
-            | "work_changes"
-            | "work_update"
-            | "work_dispatch"
-            | "work_review"
-            | "project_manager_work"
-            | "work_project_manager"
     )
 }
 
@@ -824,11 +815,7 @@ impl BuiltinToolExecutor {
                                     .ok()?.iter().find_map(|(_, _, restriction)| permission_checker.hard_deny_reason(restriction))
                                     .map(|_| "Session reply denied by Host policy".into());
                             }
-                            if execution_name == "project_manager_work" {
-                                return crate::permission::tool_permissions::project_worker_restrictions(&args)
-                                    .ok()?.iter().find_map(|(_, _, restriction)| permission_checker.hard_deny_reason(restriction))
-                                    .map(|_| "Project Worker followup denied by Host policy".into());
-                            }
+
                             crate::permission::tool_permissions::framework_scoped_session_send_restriction(&args)
                                 .ok()
                                 .and_then(|(_, legacy)| permission_checker.hard_deny_reason(&legacy))

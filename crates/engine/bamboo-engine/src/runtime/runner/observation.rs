@@ -132,8 +132,6 @@ impl Observation {
             })
             && !crate::runtime::loop_control::suspension::active(config)
             && !config.goal_loop_active()
-            && config.ticket_worker_plan.is_none()
-            && !crate::ticket_runtime::is_managed_work_root(session)
             && ![
                 AgentHookPoint::BeforeToolExecution,
                 AgentHookPoint::AfterToolExecution,

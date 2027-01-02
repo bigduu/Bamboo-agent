@@ -208,9 +208,9 @@ test("feature shards preserve default configurations and complete explicit addit
   }
   assert.equal(sourceFeatureHash(packages, require('node:fs').realpathSync('.')), FEATURE_SOURCE_SHA256,
     'New feature-sensitive source requires a reviewed ownership update')
-  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 16)
+  assert.equal(FEATURE_CONTEXTS.flatMap(context => context.targets.flatMap(target => target.added)).length, 11)
   assert.deepEqual(FEATURE_CONTEXTS.map(context => [context.package, context.features]), [
-    ['bamboo-infrastructure', ['otel-otlp', 'test-utils']], ['bamboo-tickets', ['test-utils']],
+    ['bamboo-infrastructure', ['otel-otlp', 'test-utils']],
     ['bamboo-litellm-llms-types', ['schema']]])
   const server = packages.find(owner => owner.name === "bamboo-server")
   const envCacheOwners = ["server-tests-0", "server-tests-1"]

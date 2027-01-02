@@ -68,8 +68,8 @@ pub use actions::{
     apply_child_draft_message, apply_child_session_update, assemble_session_tree,
     build_session_tree_action, cancel_child_action, create_briefed_child_action,
     create_child_action, create_idle_child_draft_action, create_shared_child_action,
-    create_ticket_child_action, delete_child_action, deliver_stopped_child_steering,
-    get_child_action, rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
+    delete_child_action, deliver_stopped_child_steering, get_child_action,
+    rollback_failed_wait_launch, run_child_action, send_background_chat_to_child,
     send_message_to_child_action, send_message_to_child_action_with_gate, update_child_action,
     update_child_action_with_background, ChildSessionUpdate, SessionTreeNode,
 };

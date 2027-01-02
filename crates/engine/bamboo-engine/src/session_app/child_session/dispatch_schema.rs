@@ -135,7 +135,6 @@ fn opening_pair(session: &bamboo_domain::Session) -> Option<Vec<&str>> {
     let (input, history) = session.messages.split_last()?;
     if !SessionCallerReference::from(session).is_ordinary_root()
         || session.has_runtime_wait()
-        || session.is_project_manager_session()
         || input.role != Role::User
         || input.compressed
         || input.compression_level != 0

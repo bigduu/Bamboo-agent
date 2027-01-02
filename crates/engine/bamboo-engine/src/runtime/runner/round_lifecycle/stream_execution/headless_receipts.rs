@@ -74,7 +74,6 @@ fn can_read_receipts(
         && session.provider_transcript.groups().is_empty()
         && session_previous_response_id(session).is_none()
         && session.has_ordinary_root_authority()
-        && !session.is_project_manager_session()
         && session.supervisor_management.is_none()
         && !session.root_orchestration_only
         && session.allows_model_tool_execution("write_stdin")

@@ -151,7 +151,7 @@ task. See the [owner API](guides/API.md#personal-follow-ups).
 
 ### Ticket ownership
 
-Dubhive stores project tickets. Changing a Bamboo session or its Agent does not transfer ticket ownership.
+Dubhive stores project tickets and schedules execution. Ordinary root sessions and the personal assistant use the native ticket tools under the paired identity. A Dubhive execution can create a follow-up linked to the current ticket. Changing a Bamboo session or its Agent does not transfer ticket ownership.
 
 ## Model role and thinking mode
 
@@ -189,8 +189,7 @@ report the missing scope or target, or create a Root only when separately
 authorized.
 
 Use `SubAgent` for bounded auxiliary planning, review or verification. Select
-the explorer role for a read-only Child. `work_dispatch` retains the existing Work
-authority. The default `session_message` adapter keeps Ordinary/Child sends
+the explorer role for a read-only Child. The default `session_message` adapter keeps Ordinary/Child sends
 within their task tree; the trusted Supervisor adapter may use an explicitly
 attached followup with `delivery_intent=trigger_turn` under the same independent
 Root checks. Neither messaging nor Child creation grants management authority.

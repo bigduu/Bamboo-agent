@@ -67,15 +67,7 @@ async fn create_unbound_child(
     shared_workspace: bool,
     idle_draft: Option<(&IdleChildDraftCall, &AdmissionGate)>,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    if input
-        .runtime_metadata
-        .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-    {
-        return Err(InvalidArguments(
-            "Ticket LocalPlan binding requires the trusted work-child entry point".into(),
-        ));
-    }
-    create_child_action_inner(port, input, None, None, shared_workspace, idle_draft, None).await
+    create_child_action_inner(port, input, None, shared_workspace, idle_draft, None).await
 }
 
 pub async fn create_briefed_child_action(
@@ -83,67 +75,7 @@ pub async fn create_briefed_child_action(
     input: CreateChildInput,
     brief: super::shared_brief::Source,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    create_child_action_inner(port, input, None, None, true, None, Some(brief)).await
-}
-
-/// Host-only fresh work assignment creation; no model tool deserializes this port.
-pub async fn create_ticket_child_action(
-    port: &dyn ChildSessionPort,
-    mut input: CreateChildInput,
-    service: &bamboo_tickets::TicketService,
-    authority: &bamboo_tickets::Authority,
-    assignment_id: &str,
-) -> Result<CreateChildResult, ChildSessionError> {
-    if !matches!(authority.principal(), bamboo_tickets::Principal::Runtime) {
-        return Err(ChildSessionError::Execution(
-            "Ticket child creation requires trusted Runtime".into(),
-        ));
-    }
-    let packet = service
-        .child_context_packet(authority, assignment_id, 65536)
-        .map_err_text(ChildSessionError::Execution)?;
-    if input.parent_session.id != packet.binding.supervisor_session_id
-        || input.auto_run
-        || input.lifecycle.as_deref() == Some("resident")
-        || input.context_fork.unwrap_or(0) > 0
-    {
-        return Err(InvalidArguments(
-            "Ticket child requires fresh one-shot, exact Supervisor and explicit dispatch".into(),
-        ));
-    }
-    // Required human text keeps its per-line and aggregate bounds. Preserve
-    // the complete Host packet without making all of its fields one line.
-    let packet_text =
-        serde_json::to_string_pretty(&packet).map_err_text(ChildSessionError::Execution)?;
-    input.assignment_prompt = packet_text.clone();
-    input.runtime_metadata.insert(
-        crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
-        assignment_id.into(),
-    );
-    let required_packet = bamboo_domain::ChildContextPacket {
-        version: 1,
-        objective: packet.contract.objective.clone(),
-        constraints: packet.contract.constraints.clone(),
-        acceptance: packet
-            .contract
-            .acceptance
-            .iter()
-            .cloned()
-            .chain(std::iter::once(packet.result_contract.clone()))
-            .collect(),
-        non_goals: vec![
-            "Do not change the Work contract, Supervisor TaskList or any sibling plan".into(),
-        ],
-        necessary_user_instructions: Vec::new(),
-        recorded_decisions: vec![packet_text],
-        source_user_message_ids: Vec::new(),
-        background_message_ids: Vec::new(),
-    };
-    input.runtime_metadata.insert(
-        bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
-        serde_json::to_string(&required_packet).map_err_text(ChildSessionError::Execution)?,
-    );
-    create_child_action_inner(port, input, Some(packet), None, false, None, None).await
+    create_child_action_inner(port, input, None, true, None, Some(brief)).await
 }
 
 pub(super) async fn create_profile_child_action(
@@ -151,19 +83,13 @@ pub(super) async fn create_profile_child_action(
     input: CreateChildInput,
     profile: super::named_profile::ResolvedChildProfile,
 ) -> Result<CreateChildResult, ChildSessionError> {
-    if input
-        .runtime_metadata
-        .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
-    {
-        return Err(InvalidArguments("invalid Workflow child input".into()));
-    }
-    create_child_action_inner(port, input, None, Some(profile), false, None, None).await
+    create_child_action_inner(port, input, Some(profile), false, None, None).await
 }
 
 async fn create_child_action_inner(
     port: &dyn ChildSessionPort,
     mut input: CreateChildInput,
-    ticket_context: Option<bamboo_tickets::WorkContextPacket>,
+
     pinned_profile: Option<super::named_profile::ResolvedChildProfile>,
     shared_workspace: bool,
     idle_draft: Option<(&IdleChildDraftCall, &AdmissionGate)>,
@@ -371,48 +297,11 @@ async fn create_child_action_inner(
     };
 
     let inherited_project_id = super::parent_project_id(&input.parent_session)?;
-    // A native Work retains the Supervisor's tree identity. Its explicit
-    // execution workspace is authorized by the frozen Work Project instead.
-    let ticket_workspace = ticket_context
-        .as_ref()
-        .and_then(|packet| packet.workspace.as_ref());
-    let workspace_project_id = if let (Some(workspace), Some(context)) = (
-        ticket_workspace,
-        ticket_context
-            .as_ref()
-            .and_then(|packet| packet.project_context.as_ref()),
-    ) {
-        if inherited_project_id
-            .as_ref()
-            .is_some_and(|id| id != &context.project_id)
-            || std::path::Path::new(&input.workspace)
-                .canonicalize()
-                .map_err_text(ChildSessionError::Execution)?
-                != std::path::Path::new(&workspace.worktree)
-        {
-            return Err(InvalidArguments(
-                "Work workspace differs from its frozen Project or execution path".into(),
-            ));
-        }
-        Some(context.project_id.clone())
-    } else {
-        inherited_project_id.clone()
-    };
+    let workspace_project_id = inherited_project_id.clone();
     let final_workspace = port
         .validate_child_workspace(workspace_project_id.as_ref(), &input.workspace)
         .await?;
-    if ticket_workspace.is_some_and(|workspace| {
-        let actual = std::path::Path::new(&final_workspace);
-        // Host display paths omit Windows verbatim prefixes. Normalize the
-        // candidate, keeping the frozen canonical spec as the authority.
-        !actual.is_absolute()
-            || actual.canonicalize().ok().as_deref()
-                != Some(std::path::Path::new(&workspace.worktree))
-    }) {
-        return Err(InvalidArguments(
-            "Work workspace validation relocated the frozen execution path".into(),
-        ));
-    }
+
     if shared_workspace {
         // Host policy can change across the async preparation above. Retain
         // the second validation, but never accept its relocation as sharing.
@@ -453,15 +342,7 @@ async fn create_child_action_inner(
         child.set_provider_name(parent_provider);
     }
 
-    // Work has no model-facing effort argument. Use its final selected ref,
-    // after any named profile override, rather than borrowing the discarded
-    // role's effort for another account/model. Ordinary children retain their
-    // explicit-override/provider-default contract and never inherit parent effort.
-    child.reasoning_effort = input.reasoning_effort.or_else(|| {
-        ticket_context.as_ref()?;
-        input.model_ref_override.as_ref()?.reasoning_effort
-    });
-
+    child.reasoning_effort = input.reasoning_effort;
     // Children inherit the parent's exact permission posture. Auto must remain
     // distinct from legacy Bypass so forced confirmations do not reappear at a
     // child boundary.
@@ -664,36 +545,6 @@ async fn create_child_action_inner(
             }
         }
         Assignment::Plain(text) => child.add_message(Message::user(text)),
-    }
-
-    if let Some(ticket_context) = ticket_context.as_ref() {
-        // The new work path never inherits Root Tasks. Its authoritative empty
-        // LocalPlan was created atomically with Assignment + DispatchIntent.
-        child.task_list = None;
-        if !child
-            .messages
-            .iter()
-            .any(|m| m.role == bamboo_domain::Role::System)
-        {
-            child.messages.insert(0, Message::system("Only this Work's own Task steps may be written through the Host. The Work contract and inputs are readonly."));
-        }
-        let system = child
-            .messages
-            .iter_mut()
-            .find(|m| m.role == bamboo_domain::Role::System)
-            .unwrap();
-        let metadata = system.metadata.get_or_insert_with(|| json!({}));
-        metadata
-            .as_object_mut()
-            .ok_or_else(|| ChildSessionError::Execution("invalid System metadata".into()))?
-            .insert(
-                crate::ticket_worker_plan::TICKET_PLAN_PACKET_KEY.into(),
-                json!(ticket_context),
-            );
-        child.set_raw_metadata(
-            "ticket.work_contract_ref.v1",
-            serde_json::to_string(ticket_context).map_err_text(ChildSessionError::Execution)?,
-        );
     }
 
     // Persist any per-child tool denylist so the spawn path (enqueue_child_run
@@ -1409,14 +1260,6 @@ async fn send_message_to_child(
 
     // Reject before an interrupt can stop the admitted Ticket run, or a
     // draft can append instructions outside the assignment.
-    if child
-        .metadata
-        .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-    {
-        return Err(InvalidArguments(
-            "tracked_work: this legacy Child is read-only".into(),
-        ));
-    }
 
     // Preserve the historical existence/ownership error priority above, then
     // validate before any runner query or interrupt. Ordinary corrective

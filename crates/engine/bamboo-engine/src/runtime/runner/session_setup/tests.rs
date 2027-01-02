@@ -1647,7 +1647,7 @@ fn ordinary_ultra_catalog_matches_standard_for_provider_and_discovery() {
 }
 
 #[test]
-fn shared_work_registry_is_visible_only_to_a_trusted_supervisor() {
+fn retired_work_catalog_is_inaccessible_even_to_a_trusted_supervisor() {
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
     let config = crate::runtime::config::AgentLoopConfig::default();
     let tools = StaticToolExecutor {
@@ -1678,10 +1678,7 @@ fn shared_work_registry_is_visible_only_to_a_trusted_supervisor() {
         root.set_root_orchestration_only(ultra).unwrap();
         supervisor.set_root_orchestration_only(ultra).unwrap();
         assert_eq!(exposed(&root), ["Edit", "Write"]);
-        assert_eq!(
-            exposed(&supervisor),
-            ["work_dispatch", "work_overview", "work_review"]
-        );
+        assert!(exposed(&supervisor).is_empty());
         let child = Session::new_child_of("child", &supervisor, "model", "worker");
         assert_eq!(exposed(&child), ["Edit", "Write"]);
     }
@@ -3542,7 +3539,7 @@ async fn supervisor_delegation_first_legacy_selection_refuses_before_setup_side_
 }
 
 #[test]
-fn supervisor_task_routing_appears_once_in_role_context() {
+fn supervisor_routes_tracked_work_only_through_dubhive() {
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
     use bamboo_orchestration::managed_session::SUPERVISOR_SESSION_ROUTING_GUIDANCE;
     let config = crate::runtime::config::AgentLoopConfig::default();
@@ -3581,12 +3578,8 @@ fn supervisor_task_routing_appears_once_in_role_context() {
         let role =
             super::prompt_envelope::build_root_orchestration_context_block(&supervisor, false)
                 .unwrap();
-        assert_eq!(
-            role.content
-                .matches(SUPERVISOR_SESSION_ROUTING_GUIDANCE)
-                .count(),
-            1
-        );
+        assert!(!role.content.contains(SUPERVISOR_SESSION_ROUTING_GUIDANCE));
+        assert_eq!(role.content.matches("Dubhive manages tickets").count(), 1);
     }
     let ordinary = Session::new("ordinary-policy", "model");
     assert!(

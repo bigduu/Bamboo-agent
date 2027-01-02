@@ -128,9 +128,6 @@ fn ordinary_worker(session: &Session) -> bool {
             .metadata
             .get("spawned_by")
             .is_some_and(|v| v == "SubAgent")
-        && !session
-            .metadata
-            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
         && !session.metadata.contains_key(CONNECT_SESSION_ORIGIN_KEY)
         && !has_named_profile(session)
         && !session.metadata.contains_key(NATIVE_LEAF_ROLE_HINT)
@@ -271,10 +268,7 @@ impl ProjectRunningSessionDirectory {
                 title,
                 brief,
                 observed_at: Utc::now(),
-                can_send: can_send
-                    && !target
-                        .metadata
-                        .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY),
+                can_send: can_send,
             });
             if result.len() == limit {
                 break;
@@ -399,10 +393,9 @@ mod tests {
         let caller = root("coordination-caller", "coordination-project");
         let mut peer = root("coordination-peer", "coordination-project");
         let mut tracked = root("tracked-project-worker", "coordination-project");
-        tracked.metadata.insert(
-            bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-            "pending".into(),
-        );
+        tracked
+            .metadata
+            .insert("ticket.runtime.dispatch.v1".into(), "pending".into());
         let unrelated = root("unrelated-active", "different-project");
         let idle = root("stale-running-mirror", "coordination-project");
         let mut child = Session::new_child_of("coordination-child", &caller, "model", "Child");

@@ -116,14 +116,6 @@ fn assignment(worker: &Session, config: &AgentLoopConfig, visible: &Message) -> 
         || worker.parent_session_id.is_none()
         || worker.parent_created_at.is_none()
         || config.compact_read_context
-        || config.ticket_worker_plan.is_some()
-        || config.capability_observations.project_worker
-        || worker
-            .metadata
-            .contains_key(bamboo_domain::TICKET_DISPATCH_KEY)
-        || worker
-            .metadata
-            .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
         || worker
             .metadata
             .contains_key(bamboo_domain::CONNECT_SESSION_ORIGIN_KEY)
@@ -145,8 +137,6 @@ fn assignment(worker: &Session, config: &AgentLoopConfig, visible: &Message) -> 
         worker,
         config.capability_observations,
         config.permission_mode.unwrap_or_default(),
-        config.guidance_active_run_id.as_deref(),
-        false,
         has_named_profile(worker) || worker.metadata.contains_key(NATIVE_LEAF_ROLE_HINT),
     );
     if policy.role != SessionRole::Child || policy.delegation(Callable) != Callable {

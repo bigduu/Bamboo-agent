@@ -327,11 +327,7 @@ fn validate_start(interval_seconds: u64, prompt: &str) -> Result<(), PacedLoopEr
 }
 
 pub(crate) fn supported_root(session: &Session) -> bool {
-    session.has_ordinary_root_authority()
-        && session.parent_session_id.is_none()
-        && !session
-            .metadata
-            .contains_key(bamboo_engine::ticket_runtime::TICKET_DISPATCH_KEY)
+    session.has_ordinary_root_authority() && session.parent_session_id.is_none()
 }
 
 pub(crate) fn waiting_for_existing_work(session: &Session) -> bool {
@@ -796,10 +792,7 @@ impl PacedLoops {
             }
             return Ok(false);
         }
-        if !supported_root(&initial)
-            || !self.coordinator.allows_paced_loop_turn(&initial)
-            || self.waiting_for_existing_turn(&initial, &state).await
-        {
+        if !supported_root(&initial) || self.waiting_for_existing_turn(&initial, &state).await {
             return Ok(true);
         }
         // An unrelated in-progress router handoff must not pin the Host's
@@ -849,7 +842,6 @@ impl PacedLoops {
             };
             if state.iteration != previous_iteration
                 || !supported_root(&session)
-                || !self.coordinator.allows_paced_loop_turn(&session)
                 || self.waiting_for_existing_turn(&session, &state).await
             {
                 return Ok(None);
@@ -885,14 +877,8 @@ impl PacedLoops {
             drop(reservation);
             return Ok(false);
         }
-        if !self.coordinator.allows_paced_loop_turn(&session) {
-            return Ok(true);
-        }
-        let before = if session.is_project_manager_session() {
-            PacedLoopState::read(&session)?
-        } else {
-            None
-        };
+
+        let before = { None };
         let previous = state.last_run_status(&session).unwrap_or("none");
         state.advance(now);
         state.last_run_id = Some(reservation.run_id().to_owned());

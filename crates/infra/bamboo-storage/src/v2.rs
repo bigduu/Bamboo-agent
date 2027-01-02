@@ -641,7 +641,7 @@ impl Drop for SessionLifecycleReadGuard {
 pub(crate) struct PeerDeliveryGuard {
     pub(crate) inbox_dir: PathBuf,
     pub(crate) child_steering_admission_matches: Option<bool>,
-    pub(crate) ticket_bound: bool,
+
     tree: Option<ActorTreeWriteGuard>,
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
@@ -3843,7 +3843,7 @@ impl SessionStoreV2 {
         let tree = self
             .acquire_actor_tree_write_guard(&source.root_actor_id)
             .await?;
-        let mut guard = PeerDeliveryGuard {
+        let guard = PeerDeliveryGuard {
             inbox_dir: self
                 .abs_path_from_rel(&if target.actor_id == target.root_actor_id {
                     Self::root_rel_path(&target.actor_id)
@@ -3852,7 +3852,7 @@ impl SessionStoreV2 {
                 })
                 .join("inbox"),
             child_steering_admission_matches: None,
-            ticket_bound: false,
+
             tree: Some(tree),
             sessions,
             _task: task,
@@ -3876,9 +3876,6 @@ impl SessionStoreV2 {
                     }) {
                         return Err(denied());
                     }
-                    guard.ticket_bound = session
-                        .metadata
-                        .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
                 }
                 bamboo_domain::ActorSession::from_session(&session).map_err_text(Error::other)?
             };

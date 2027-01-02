@@ -284,7 +284,6 @@ pub fn refreshable(session: &Session, now: DateTime<Utc>) -> Vec<(String, Condit
     if session.last_run_status().as_deref() != Some("completed")
         || session.has_runtime_wait()
         || session.is_parked_for_planned_update()
-        || crate::managed_session::project_worker::progress::pending_input(session).is_some()
     {
         return Vec::new();
     }

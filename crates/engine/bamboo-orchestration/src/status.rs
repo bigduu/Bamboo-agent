@@ -348,7 +348,7 @@ mod tests {
         session.set_last_run_status("completed");
         let now = Utc::now();
         assert_eq!(snapshot(&session, now)["delivery_status"], "untracked");
-        let mut receipt = json!({"request":{"delivery":true,"conditions":[{"kind":"ticket_accepted","target":"a"}],"deadline_ms":5000},
+        let mut receipt = json!({"request":{"delivery":true,"conditions":[{"kind":"process_succeeded","target":"a"}],"deadline_ms":5000},
             "observations":[],"observed_at":now,"timed_out":false,"satisfied":true});
         session
             .metadata

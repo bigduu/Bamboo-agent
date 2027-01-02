@@ -166,10 +166,7 @@ impl PersonalFollowups {
             .iter()
             .filter_map(|raw| {
                 bamboo_domain::resolve_disabled_tool_reference_name(raw.trim(), |n| {
-                    matches!(
-                        n,
-                        "personal_followup" | "ledger" | "personal_ledger" | "work_inspect"
-                    )
+                    matches!(n, "personal_followup" | "ledger" | "personal_ledger")
                 })
             })
             .collect::<std::collections::BTreeSet<_>>();
@@ -178,7 +175,7 @@ impl PersonalFollowups {
                 Some(Source::Agenda) => {
                     disabled.contains("ledger") || disabled.contains("personal_ledger")
                 }
-                Some(Source::Ticket { .. }) => disabled.contains("work_inspect"),
+                Some(Source::Ticket { .. }) => true,
                 _ => false,
             }
         {

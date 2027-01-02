@@ -36,38 +36,6 @@ fn workspace(path: &str, plan: &ConditionWait) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Require a descendant in the assigned linked checkout and verify origin
-/// against the owner selection before any authenticated forge request.
-pub(crate) async fn correction_head(
-    checkout: &bamboo_tickets::ExecutionWorkspace,
-    plan: &ConditionWait,
-) -> Option<String> {
-    let path = checkout.worktree.clone();
-    let mut bound = plan.clone();
-    let head = tokio::task::spawn_blocking(move || {
-        let output = git::command_by(
-            Path::new(&path),
-            &["rev-parse", "--verify", "HEAD"],
-            Instant::now() + Duration::from_secs(3),
-        )
-        .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let head = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-        bound.head = Some(head.clone());
-        bamboo_orchestration::conditions::validate(&bound).ok()?;
-        workspace(&path, &bound)?;
-        Some(head)
-    })
-    .await
-    .ok()??;
-    bamboo_engine::ticket_worker_plan::files::verify_continuation_workspace(checkout.clone())
-        .await
-        .ok()?;
-    Some(head)
-}
-
 fn current_review(node: &Value, plan: &ConditionWait, state: &str) -> bool {
     node["latestReviews"]["nodes"]
         .as_array()

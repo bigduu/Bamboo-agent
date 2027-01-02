@@ -27,7 +27,6 @@ const MAX_REQUEST_TIME: Duration = Duration::from_secs(60);
 const SESSION_CATEGORY_SUGGESTION: &str = "session_category_suggestion";
 const CORRECTION_INTENT: &str = "correction_intent";
 const PERSONAL_FOLLOWUP: &str = "personal_followup";
-const PROJECT_GOAL: &str = "project_goal";
 
 tokio::task_local! {
     static WORK_TEXT: Dispatch;
@@ -172,45 +171,6 @@ pub async fn complete(
     }
 }
 
-/// Summarize one Project Work through the bounded text-only Host transport.
-pub async fn project_scan(
-    client: &WorkTextClient,
-    provider: &dyn LLMProvider,
-    request: Request<'_>,
-    admit: Admission,
-    effort: Option<ReasoningEffort>,
-) -> WorkTextReply {
-    complete_for(client, provider, request, "project_scan", admit, effort)
-        .await
-        .0
-}
-
-/// One explicit Work review over the same bounded managed transport. The role
-/// selection supplies the admitted provider and its configured effort.
-pub async fn review(
-    client: &WorkTextClient,
-    provider: &dyn LLMProvider,
-    request: Request<'_>,
-    admit: Admission,
-    effort: Option<ReasoningEffort>,
-) -> WorkTextReply {
-    review_diagnosed(client, provider, request, admit, effort)
-        .await
-        .0
-}
-
-/// Preserve the original reply and its conservative usage classification,
-/// returning only request-scoped, payload-free output observations alongside it.
-pub async fn review_diagnosed(
-    client: &WorkTextClient,
-    provider: &dyn LLMProvider,
-    request: Request<'_>,
-    admit: Admission,
-    effort: Option<ReasoningEffort>,
-) -> (WorkTextReply, WorkTextObservations) {
-    complete_for(client, provider, request, "work_review", admit, effort).await
-}
-
 /// Complete one stateless Project category suggestion through the single-send transport.
 pub async fn session_category_suggestion(
     client: &WorkTextClient,
@@ -253,16 +213,6 @@ pub async fn personal_followup(
     admit: Admission,
 ) -> (WorkTextReply, WorkTextObservations) {
     single_answer(client, provider, request, PERSONAL_FOLLOWUP, admit).await
-}
-
-/// A Project Manager check has the same one-send and no-tools contract as a personal follow-up.
-pub async fn project_goal(
-    client: &WorkTextClient,
-    provider: &dyn LLMProvider,
-    request: Request<'_>,
-    admit: Admission,
-) -> (WorkTextReply, WorkTextObservations) {
-    single_answer(client, provider, request, PROJECT_GOAL, admit).await
 }
 
 async fn single_answer(
@@ -310,10 +260,7 @@ async fn complete_for(
     let transport = WorkPhysicalRequest::default();
     let admission_refused = Arc::new(AtomicBool::new(false));
     let physical_send_started = Arc::new(AtomicBool::new(false));
-    let require_finish = matches!(
-        purpose,
-        CORRECTION_INTENT | PERSONAL_FOLLOWUP | PROJECT_GOAL
-    );
+    let require_finish = matches!(purpose, CORRECTION_INTENT | PERSONAL_FOLLOWUP);
     let single_answer = require_finish || purpose == SESSION_CATEGORY_SUGGESTION;
     let completion = if single_answer {
         CompletionDiagnostics::for_single_answer()
@@ -539,7 +486,8 @@ mod tests {
 
     #[tokio::test]
     async fn proactive_checks_are_single_send_and_reject_patched_tools() {
-        for purpose in [PERSONAL_FOLLOWUP, PROJECT_GOAL] {
+        {
+            let purpose = PERSONAL_FOLLOWUP;
             let client = WorkTextClient::from_config(&Config::default()).unwrap();
             for (status, patched, authorized) in [
                 (307, false, true),
@@ -676,7 +624,7 @@ mod tests {
         let admission: Admission = Arc::new(|| {
             Box::pin(async { Err(crate::LLMError::Auth("controlled refusal".into())) })
         });
-        let reply = review(
+        let (reply, _) = complete_for(
             &WorkTextClient::from_config(&Config::default()).unwrap(),
             &provider,
             Request {
@@ -686,6 +634,7 @@ mod tests {
                 output_cap: 10,
                 remaining: Duration::from_secs(1),
             },
+            "test",
             admission,
             Some(ReasoningEffort::Low),
         )
@@ -696,7 +645,7 @@ mod tests {
 
     async fn diagnosed(server: &MockServer) -> (WorkTextReply, WorkTextObservations) {
         let provider = OpenAIProvider::new("controlled-key").with_base_url(server.uri());
-        review_diagnosed(
+        complete_for(
             &WorkTextClient::from_config(&Config::default()).unwrap(),
             &provider,
             Request {
@@ -706,6 +655,7 @@ mod tests {
                 output_cap: 1024,
                 remaining: Duration::from_secs(3),
             },
+            "test",
             allow(),
             Some(ReasoningEffort::Max),
         )

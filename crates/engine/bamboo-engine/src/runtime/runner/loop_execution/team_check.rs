@@ -460,12 +460,10 @@ pub(super) fn narrow_catalog(
         _ if dispatch && delivery::dispatch_only(session) => "SubAgent",
         _ => return false,
     };
-    if config.capability_observations.project_worker
-        || config.ticket_worker_plan.is_some()
-        || config
-            .selected_skill_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty())
+    if config
+        .selected_skill_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty())
         || session.metadata.contains_key("selected_skill_ids")
         || session
             .metadata

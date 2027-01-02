@@ -497,8 +497,7 @@ pub(crate) fn worker_timeout_usage(
     {
         return None;
     }
-    let is_work =
-        crate::ticket_runtime::is_managed_work_root(session) && config.ticket_worker_plan.is_some();
+    let is_work = false;
     let is_subscribed = session.supervised_root_outcomes().is_some_and(|outcomes| {
         outcomes.facts.last().is_some_and(|fact| {
             fact.run_id == owner.fence.run_id
@@ -1370,12 +1369,10 @@ fn project_child_notices(
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
     if session.session_inbox_admission().is_none()
         || session.supervisor_management.is_some()
-        || crate::ticket_runtime::is_managed_work_root(session)
         || session.spawn_depth != 0
         || session.parent_session_id.is_some()
         || session.parent_created_at.is_some()
         || session.root_session_id != session.id
-        || session.is_project_manager_session()
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
     {
         return;
@@ -1395,8 +1392,6 @@ fn project_child_notices(
         session,
         config.capability_observations,
         config.permission_mode.unwrap_or_default(),
-        config.guidance_active_run_id.as_deref(),
-        config.ticket_worker_plan.is_some(),
         false,
     );
     if observed.role != SessionRole::Root {
@@ -1466,8 +1461,6 @@ pub(super) fn can_defer_condition_wait(session: &Session, config: &AgentLoopConf
 fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
     if session.root_orchestration_only_enabled()
-        || session.is_project_manager_session()
-        || crate::ticket_runtime::is_managed_work_root(session)
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
     {
         return false;
@@ -1476,8 +1469,6 @@ fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool
         session,
         config.capability_observations,
         config.permission_mode.unwrap_or_default(),
-        config.guidance_active_run_id.as_deref(),
-        config.ticket_worker_plan.is_some(),
         false,
     );
     policy.role == SessionRole::Root
@@ -1726,15 +1717,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         .map(bamboo_domain::model_context_block_sha256);
     // Work creation receipts cover the first input. Attach review guidance to
     // the model context of the bound Worker without rewriting that input.
-    let handoff = if config.ticket_worker_plan.is_some() {
-        Some(ContextBlock::new(
-            ContextBlockType::RootOrchestration,
-            ContextBlockPriority::High,
-            ContextBlockStability::RoundDynamic,
-            "Work Delivery Evidence",
-            bamboo_orchestration::managed_work::WORK_HANDOFF_GUIDANCE,
-        ))
-    } else {
+    let handoff = {
         bamboo_orchestration::managed_session::worker_handoff_context(
             session,
             config.guidance_active_run_id.as_deref(),
@@ -2096,7 +2079,6 @@ fn build_request_envelope_with_context_hashes<'a>(
         let live_root = requested_family == Some(ProviderFamily::OpenAi)
             && super::uses_sticky_fallback(loading_mode)
             && session.authority_identity.is_ordinary()
-            && !session.is_project_manager_session()
             && (guidance.root_task_visible
                 || (guidance.team_chat_callable && has_team_history(session)));
         if live_root
@@ -3711,14 +3693,8 @@ async fn execute_prepared_stream(
             .persistence
             .as_deref()
             .filter(|persistence| {
-                let managed_child = session.kind == bamboo_domain::SessionKind::Child
-                    && (config.ticket_worker_plan.is_some()
-                        || session
-                            .metadata
-                            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY));
-                persistence.records_model_call_usage()
-                    && !crate::ticket_runtime::is_managed_work_root(session)
-                    && !managed_child
+                let managed_child = false;
+                persistence.records_model_call_usage() && !managed_child
             })
             .map(|persistence| ModelUsageWriter {
                 persistence,

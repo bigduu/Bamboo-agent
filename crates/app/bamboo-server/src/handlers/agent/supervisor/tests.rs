@@ -20,8 +20,6 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
     let directory = tempdir().unwrap();
     write_work_disabled_profile(directory.path());
     let state = AppState::test_data(directory.path()).await;
-    assert!(!state.config.read().await.features.ticket_mutation);
-    assert!(!state.config.read().await.features.ticket_dispatch);
     let app = crate::test_http::app(state.clone(), configure_routes).await;
 
     let before: Value = app.get_json("/api/v1/sessions").await;
@@ -69,8 +67,6 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
     assert_eq!(list["total"], 1);
     assert_eq!(list["sessions"][0]["id"], DEFAULT_SUPERVISOR_SESSION_ID);
     assert_eq!(list["sessions"][0]["message_count"], 0);
-    assert!(!state.config.read().await.features.ticket_mutation);
-    assert!(!state.config.read().await.features.ticket_dispatch);
     assert!(!directory.path().join("tickets").exists());
 
     let mut session = state

@@ -483,18 +483,6 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
     }
 }
 
-pub(crate) fn is_ticket_creator(session: &Session) -> bool {
-    read_binding(session).is_ok_and(|binding| {
-        binding.is_some_and(|binding| {
-            binding.name == TICKET_CREATOR_ROLE
-                && binding.source == "builtin"
-                && binding.read_only
-                && binding.tools.is_empty()
-                && binding.scope_project_id.is_some()
-        })
-    })
-}
-
 #[cfg(test)]
 pub(crate) use tests::{builtin_profile, test_coordinator, test_explorer};
 
@@ -665,7 +653,7 @@ mod tests {
             "external.agent_id",
             bamboo_domain::CONNECT_SESSION_ORIGIN_KEY,
             bamboo_domain::TICKET_DISPATCH_KEY,
-            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
+            "ticket.local_plan.v1",
             "lifecycle",
             bamboo_domain::CHILD_PACKET_BINDING_KEY,
         ] {

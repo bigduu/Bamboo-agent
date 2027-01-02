@@ -320,33 +320,7 @@ pub(crate) fn authorized_catalog(
 
     tool_schemas.sort_by(|left, right| left.function.name.cmp(&right.function.name));
     tool_schemas.dedup_by(|left, right| left.function.name == right.function.name);
-    if config.ticket_worker_plan.is_some() {
-        // Ticket native execution has a Host file capability rather than the
-        // ambient Builtin Read/Write schema. Keep catalog and executor identical.
-        tool_schemas = tools.list_tools();
-        tool_schemas.retain_mut(|schema| {
-            let name = schema.function.name.as_str();
-            if !matches!(name, SESSION_COORDINATION_TOOL_NAME | "team_board") {
-                return true;
-            }
-            let Some(proof) = framework.get(name) else {
-                return false;
-            };
-            *schema = proof.schema();
-            true
-        });
-        for schema in tool_schemas
-            .iter_mut()
-            .filter(|s| s.function.name == "Task")
-        {
-            schema.function.description = "Update only this Assignment's private Steps. Include question:{prompt} with tasks to durably ask a User question and end this one-shot run. Answers arrive in a fresh Assignment's versioned context; a question never confers approval.".into();
-            schema.function.parameters["properties"]["question"] = serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","minLength":1,"maxLength":2048}}});
-            if let Some(properties) = schema.function.parameters["properties"].as_object_mut() {
-                properties.remove("updates");
-            }
-            schema.function.parameters["required"] = serde_json::json!(["tasks"]);
-        }
-    }
+
     // A registry or MCP schema cannot supply these reserved Host identities.
     // Project the schema from the concrete local execution owner only.
     use crate::session_app::child_session::{dispatch_schema, shared_brief};
@@ -361,9 +335,7 @@ pub(crate) fn authorized_catalog(
         }
         if name == "SubAgent"
             && schema.function.description == dispatch_schema::description()
-            && (!shared_brief::ordinary_root(session)
-                || config.ticket_worker_plan.is_some()
-                || config.capability_observations.project_worker)
+            && (!shared_brief::ordinary_root(session))
         {
             if let Some(fields) = schema
                 .function
@@ -592,9 +564,7 @@ pub(crate) fn authorized_catalog(
     by_execution_name.retain(|name, _| session.allows_model_tool_execution(name));
     // An old Session hint cannot restore a transferred or archived board.
     // Keep the Manager's role ceiling even when its binding cannot be verified.
-    if config.capability_observations.manager_scope.is_none() {
-        by_execution_name.remove("project_manager_work");
-    }
+
     // The Host control port always requires an executing Supervisor, even for
     // scope and directory. A finite spawn permit is a separate capability.
     if session.supervisor_incarnation_id().is_none()
@@ -1193,95 +1163,6 @@ mod live_disabled_tests {
                         "spawn_session"
                     ));
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn project_manager_peer_channel_requires_live_host_and_preserves_action_limits() {
-        let mut manager = Session::new("manager", "model");
-        manager.set_project_id_meta("project");
-        manager.metadata.insert(
-            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
-            manager.id.clone(),
-        );
-        let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
-            "session_message",
-        ]);
-        let config = AgentLoopConfig {
-            additional_tool_schemas: vec![schema("session_message")],
-            ..Default::default()
-        };
-        assert!(crate::session_app::peer_messages_only(&manager));
-        let mut worker = Session::new("worker", "model");
-        assert!(!crate::session_app::peer_messages_only(&worker));
-        worker.metadata.insert(
-            crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
-            "assignment".into(),
-        );
-        assert!(crate::session_app::peer_messages_only(&worker));
-        assert!(offered(
-            &config,
-            tools.as_ref(),
-            &manager,
-            "session_message"
-        ));
-        tools.proofs_enabled.store(false, Ordering::SeqCst);
-        assert!(!offered(
-            &config,
-            tools.as_ref(),
-            &manager,
-            "session_message"
-        ));
-
-        for actions in [vec!["list_targets"], vec!["list_targets", "send", "reply"]] {
-            let mut message = schema("session_message");
-            let mut all = actions.clone();
-            all.push("steer");
-            let local = actions.contains(&"send");
-            message.function.description = if local { "steer" } else { "list only" }.into();
-            message.function.parameters = serde_json::json!({"required":["action"],"properties":{
-                "action":{"enum":all, "description":"For same-tree steer supply expected_run_id. Omit scope."},
-                "expected_run_id":{"type":"string"},
-                "target_ref":{"type":"object"}
-            }});
-            if local {
-                let properties = &mut message.function.parameters["properties"];
-                properties["scope"] = serde_json::json!({"enum":["current_user","other"]});
-                properties["message_fields"] =
-                    serde_json::json!({"type":"integer","minimum":1,"maximum":16});
-                for field in ["message", "operation_id", "target_session_id"] {
-                    properties[field] = serde_json::json!({"description":"steer"});
-                }
-            }
-            restrict_peer_schema(&mut message);
-            let once = message.function.parameters.clone();
-            restrict_peer_schema(&mut message);
-            assert_eq!(message.function.parameters, once);
-            let fields = &message.function.parameters["properties"];
-            assert_eq!(fields["action"]["enum"], serde_json::json!(actions));
-            assert!(fields["action"].get("description").is_none());
-            assert!(fields.get("expected_run_id").is_none());
-            assert!(fields.get("target_ref").is_none());
-            assert!(!fields.to_string().contains("steer"));
-            if local {
-                assert!(message.function.description.contains("scope=current_user"));
-                assert!(!message.function.description.contains("Omit scope"));
-                assert_eq!(fields["scope"]["enum"], serde_json::json!(["current_user"]));
-                assert_eq!(
-                    fields["message_fields"],
-                    serde_json::json!({"type":"integer","minimum":1,"maximum":16})
-                );
-                assert_eq!(
-                    message.function.parameters["required"],
-                    serde_json::json!(["action", "scope"])
-                );
-            } else {
-                assert_eq!(message.function.description, "list only");
-                assert_eq!(
-                    message.function.parameters["required"],
-                    serde_json::json!(["action"])
-                );
             }
         }
     }

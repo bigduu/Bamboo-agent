@@ -506,7 +506,7 @@ pub trait ExternalChildRunner: Send + Sync {
 
     /// Capability of the actually assembled backend, independent of hot config.
     /// Only the in-process backend consumes canonical Ticket request ceilings.
-    fn supports_native_ticket_budget(&self) -> bool {
+    fn supports_native_task_execution(&self) -> bool {
         false
     }
 
@@ -613,8 +613,6 @@ pub trait ExternalChildRunner: Send + Sync {
         Ok(())
     }
 
-    /// Opt-in, host-owned scope authority. It is never copied into the Worker.
-    fn set_ticket_service(&self, _service: Option<Arc<bamboo_tickets::TicketService>>) {}
     /// A narrow, pre-persistence compatibility check on the actual registered
     /// runner. Unknown/custom routes fail closed for required one-shot packets.
     async fn validate_required_child_context_route(
@@ -818,14 +816,10 @@ impl SpawnScheduler {
             .supports_native_child_startup(child)
     }
 
-    pub fn supports_native_ticket_budget(&self) -> bool {
+    pub fn supports_native_task_execution(&self) -> bool {
         self.ctx
             .external_child_runner
-            .supports_native_ticket_budget()
-    }
-
-    pub fn set_ticket_service(&self, service: Option<Arc<bamboo_tickets::TicketService>>) {
-        self.ctx.external_child_runner.set_ticket_service(service);
+            .supports_native_task_execution()
     }
 
     pub async fn validate_required_child_context_route(

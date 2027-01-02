@@ -776,7 +776,6 @@ fn queued_reuse_requires_matching_target_and_delivery() {
 fn skip_incomplete_stale_or_unrelated_receipts() {
     for case in [
         "disabled",
-        "worker",
         "plan",
         "stale",
         "compressed",
@@ -796,7 +795,6 @@ fn skip_incomplete_stale_or_unrelated_receipts() {
         let mut prepared = None;
         match case {
             "disabled" => root.set_root_orchestration_prompt_enabled(false),
-            "worker" => config.capability_observations.project_worker = true,
             "plan" => config.permission_mode = Some(bamboo_domain::PermissionMode::Plan),
             "stale" => {
                 let input = SessionMessageEnvelope::user_input(&root.id, "new");

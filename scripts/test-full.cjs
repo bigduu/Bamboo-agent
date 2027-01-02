@@ -87,7 +87,7 @@ function schedule(targets) {
   // Run the longer groups early so they overlap with the other packages.
   const first = [
     'server-other', 'server-handlers', 'bamboo-engine/bamboo_engine', 'server-skills',
-    'bamboo-storage/bamboo_storage', 'server-app-state', 'bamboo-tickets/offline_migration',
+    'bamboo-storage/bamboo_storage', 'server-app-state',
     'bamboo-config/bamboo_config', 'server-execute', 'server-chat', 'server-settings', 'server-browser',
   ];
   const order = name => {
@@ -121,7 +121,6 @@ async function testFull(root, evidence, execute = processRun) {
   const { targets, directories } = artifactRecords(metadata, profile, checked(compile), root);
   const manifest = {
     dynamicDirectories: [...new Set([...directories, targetLibdir])],
-    runtimeEnv: { BAMBOO_TICKET_FIXTURE_TMPDIR: os.tmpdir() },
   };
 
   const { isolated, host, server, ordinary } = schedule(targets);
