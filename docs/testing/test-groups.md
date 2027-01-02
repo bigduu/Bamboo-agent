@@ -452,6 +452,14 @@ forced cold-start run since a normal CLI can already have a warm pipe.
 
 ### Bound Root input observation
 
+Run `cargo test --locked -p bamboo-engine --lib overdue_root` to exercise
+a paused Host whose next turn runs before its timer. Only the registered
+execution can service its own heartbeat before reading a snapshot, checking
+turn controls or admitting input. Observe one renewal across repeated reads
+and one durable copy of a queued input. After another Host claims the Root,
+the old reader, consumer and writer must all fail. Keep the physical fence
+checks in place throughout each operation.
+
 An already bound file Inbox can prove an empty queue at the running
 Root's canonical directory without discovering an Actor by ID. Keep
 lifecycle, Task, session and tree guards through the nonblocking Inbox
