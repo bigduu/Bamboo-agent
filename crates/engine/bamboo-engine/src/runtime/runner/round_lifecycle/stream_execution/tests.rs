@@ -4310,7 +4310,7 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
         "Before reading, choose who does each part.",
         "Follow user instructions and scope.",
         "Keep quick checks local.",
-        "If allowed, split independent work when requested or worth the coordination cost.",
+        "If allowed, use SubAgent early. Launch ready assignments in parallel.",
         "Reuse suitable members.",
         "Respect capacity and budget.",
         "Sequence dependencies and conflicts.",

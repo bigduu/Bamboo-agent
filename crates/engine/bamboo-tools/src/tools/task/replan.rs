@@ -43,6 +43,51 @@ fn text_problem(text: &str) -> Option<String> {
     }
 }
 
+struct ChangeSource {
+    index: usize,
+    parent: bool,
+    dependencies: bool,
+}
+
+fn graph_error(
+    problem: bamboo_domain::TaskGraphError<'_>,
+    sources: &HashMap<String, ChangeSource>,
+) -> ToolError {
+    use bamboo_domain::TaskGraphError::*;
+    let (task, slot, hint) = match problem {
+        MissingParent { task } => (
+            task,
+            None,
+            "missing parent Task. Use an existing or newly added step ID.",
+        ),
+        MissingPrerequisite { task, index } => (
+            task,
+            Some(index),
+            "missing prerequisite. Use an existing or newly added step ID.",
+        ),
+        DuplicatePrerequisite { task, index } => (
+            task,
+            Some(index),
+            "duplicate prerequisite. Remove this repeated ID.",
+        ),
+        InvalidId | Cycle => return error(problem.reason()),
+    };
+    // Only point at references actually supplied in this request. A saved
+    // plan can already have a missing link on a step edited for other reasons.
+    let Some(source) = sources.get(task) else {
+        return error(problem.reason());
+    };
+    let field = match slot {
+        None if source.parent => "parentId".to_owned(),
+        Some(index) if source.dependencies => format!("dependsOn[{index}]"),
+        _ => return error(problem.reason()),
+    };
+    error(&format!(
+        "replan.changes[{}].{field} has a {hint}",
+        source.index
+    ))
+}
+
 impl Revision {
     pub(super) fn apply(self, existing: Option<&TaskList>) -> Result<TaskList, ToolError> {
         let mut plan = existing
@@ -54,7 +99,7 @@ impl Revision {
         if !(1..=32).contains(&self.changes.len()) {
             return Err(error("replan.changes must contain 1 to 32 changes"));
         }
-        let mut seen = HashSet::new();
+        let mut sources = HashMap::new();
         for (index, change) in self.changes.into_iter().enumerate() {
             let id = change.id;
             if id.trim().is_empty()
@@ -66,7 +111,12 @@ impl Revision {
                     "replan.changes[{index}].id must be nonempty and at most 64 UTF-8 bytes, with no surrounding whitespace or control characters"
                 )));
             }
-            if !seen.insert(id.clone()) {
+            let source = ChangeSource {
+                index,
+                parent: change.parent.is_some(),
+                dependencies: change.dependencies.is_some(),
+            };
+            if sources.insert(id.clone(), source).is_some() {
                 return Err(error(&format!(
                     "replan.changes[{index}].id is a duplicate. Combine edits to the same step in one change."
                 )));
@@ -95,11 +145,25 @@ impl Revision {
                         task_status_label(&item.status)
                     )));
                 }
-                for (field, supplied) in [
-                    ("content", change.content.is_some()),
-                    ("completionCriteria", change.criteria.is_some()),
+                // A method edit may repeat the saved outcome verbatim. Never
+                // copy it back or normalize criteria: their order defines IDs.
+                let method_edit = change.approach.is_some();
+                for (field, invalid) in [
+                    (
+                        "content",
+                        change
+                            .content
+                            .as_ref()
+                            .is_some_and(|text| !method_edit || text != &item.description),
+                    ),
+                    (
+                        "completionCriteria",
+                        change.criteria.as_ref().is_some_and(|criteria| {
+                            !method_edit || criteria != &item.completion_criteria
+                        }),
+                    ),
                 ] {
-                    if !supplied {
+                    if !invalid {
                         continue;
                     }
                     return Err(error(&format!(
@@ -162,7 +226,9 @@ impl Revision {
             ));
         }
         let graph = bamboo_domain::TaskGraph::new(&plan.items);
-        graph.validate().map_err(error)?;
+        graph
+            .validate_detailed()
+            .map_err(|problem| graph_error(problem, &sources))?;
         let before = existing.expect("checked above");
         let by_id: HashMap<_, _> = before
             .items
@@ -190,7 +256,7 @@ impl Revision {
             }
         }
         for item in &plan.items {
-            if seen.contains(&item.id) {
+            if sources.contains_key(&item.id) {
                 let old = by_id.get(item.id.as_str());
                 if protected.contains(&item.id)
                     && old.is_some_and(|prior| {
@@ -337,6 +403,51 @@ mod tests {
     }
 
     #[test]
+    fn method_edits_can_repeat_only_the_exact_saved_outcome_and_ordered_criteria() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"check","status":"blocked","content":"Compare reports",
+                 "completionCriteria":["Same rows","Same sums"]}
+            ]}),
+            "s",
+        )
+        .unwrap();
+        let revise = |change| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":2,"reason":"Try another method","changes":[change]}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let edit = json!({"id":"check","activeForm":"Use a pivot table","content":"Compare reports",
+                          "completionCriteria":["Same rows","Same sums"]});
+        let next = revise(edit.clone()).unwrap();
+        let item = &next.items[0];
+        assert_eq!(item.active_form.as_deref(), Some("Use a pivot table"));
+        assert_eq!(item.status, TaskItemStatus::Blocked);
+        assert_eq!(item.description, plan.items[0].description);
+        assert_eq!(item.completion_criteria, plan.items[0].completion_criteria);
+
+        for (field, value) in [
+            ("content", json!("Compare reports ")),
+            ("completionCriteria", json!(["Same sums", "Same rows"])),
+            ("completionCriteria", json!(["Same rows"])),
+            ("completionCriteria", json!([])),
+            (
+                "completionCriteria",
+                json!(["Same rows", "Same sums", "Extra"]),
+            ),
+        ] {
+            let mut changed = edit.clone();
+            changed[field] = value;
+            let message = revise(changed).unwrap_err().to_string();
+            assert!(message.contains(&format!("replan.changes[0].{field}")));
+        }
+        assert!(plan.items[0].active_form.is_none());
+    }
+
+    #[test]
     fn replan_distinguishes_reason_and_change_count_errors() {
         let plan = editable_plan();
         for (reason, count, hint) in [
@@ -356,6 +467,90 @@ mod tests {
             .to_string();
             assert!(message.contains(hint), "{message}");
         }
+    }
+
+    #[test]
+    fn replan_locates_bad_references_in_request_order() {
+        let plan = editable_plan();
+        let revise = |changes| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":"plan","changes":changes}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        let other = json!({"id":"b","approach":"review"});
+        for (change, field, hint) in [
+            (
+                json!({"id":"a","parentId":"unknown-parent"}),
+                "parentId",
+                "missing parent",
+            ),
+            (
+                json!({"id":"a","dependsOn":["b","unknown-step"]}),
+                "dependsOn[1]",
+                "missing prerequisite",
+            ),
+            (
+                json!({"id":"a","dependsOn":["b","b"]}),
+                "dependsOn[1]",
+                "duplicate prerequisite",
+            ),
+            (
+                json!({"id":"new","content":"check","dependsOn":["unknown-step"]}),
+                "dependsOn[0]",
+                "missing prerequisite",
+            ),
+        ] {
+            for (index, changes) in [json!([change, other]), json!([other, change])]
+                .into_iter()
+                .enumerate()
+            {
+                let message = revise(changes).unwrap_err().to_string();
+                assert!(
+                    message.contains(&format!("replan.changes[{index}].{field}")),
+                    "{message}"
+                );
+                assert!(message.contains(hint), "{message}");
+                assert!(!message.contains("unknown-"));
+            }
+        }
+        let next = revise(json!([
+            {"id":"a","dependsOn":["later"],"parentId":"group"},
+            {"id":"later","content":"review"},
+            {"id":"group","content":"bundle"}
+        ]))
+        .unwrap();
+        assert_eq!(next.items[0].depends_on, ["later"]);
+        assert_eq!(next.items[0].parent_id.as_deref(), Some("group"));
+        assert!(plan.items[0].depends_on.is_empty());
+        assert!(plan.items[1].active_form.is_none());
+    }
+
+    #[test]
+    fn replan_does_not_blame_an_unrelated_field_for_an_existing_graph_error_or_cycle() {
+        let mut plan = editable_plan();
+        let revise = |plan: &TaskList, changes| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":"plan","changes":changes}}),
+                "s",
+                Some(plan),
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let cycle = revise(
+            &plan,
+            json!([{"id":"a","dependsOn":["b"]},{"id":"b","dependsOn":["a"]}]),
+        );
+        assert!(cycle.contains("cycle in parent or prerequisite links"));
+        assert!(!cycle.contains("changes["));
+        plan.items[0].depends_on = vec!["absent".into()];
+        let inherited = revise(&plan, json!([{"id":"a","approach":"review"}]));
+        assert!(inherited.contains("missing or duplicate prerequisite"));
+        assert!(!inherited.contains("changes["));
     }
 
     #[test]

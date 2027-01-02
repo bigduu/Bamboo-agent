@@ -66,6 +66,10 @@ pub(super) async fn lease_request(
     owner: &RootActorRuntimeWrite,
     consumer: &SessionInboxConsumerId,
 ) -> io::Result<SessionInboxLeaseRequest> {
+    directory
+        .service_root_heartbeat(owner)
+        .await
+        .map_err(root_actor_binding_error)?;
     let current = observe_inbox_owner(directory, owner).await?;
     let now = chrono::Utc::now();
     if current.lease_expires_at <= now {
@@ -269,6 +273,10 @@ impl SessionRepository {
             .root_actor_owner
             .as_ref()
             .ok_or_else(|| io::Error::other("Inbox admission requires an owned Root"))?;
+        directory
+            .service_root_heartbeat(owner)
+            .await
+            .map_err(root_actor_binding_error)?;
         if matches!(selection, RootInputSelection::Any) {
             let (entry, empty) = directory
                 .inspect_root_input(owner, inbox.as_ref())

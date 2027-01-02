@@ -59,7 +59,7 @@ pub(crate) use stream_execution::{
 
 /// Select the highest tier for a known provider/model. Alias routes retain the
 /// canonical Max request unless their adapter prescribes a lower wire ceiling.
-fn ultra_reasoning_effort(provider_type: Option<&str>, model: &str) -> Option<ReasoningEffort> {
+pub fn ultra_reasoning_effort(provider_type: Option<&str>, model: &str) -> Option<ReasoningEffort> {
     let model = model.rsplit('/').next().unwrap_or(model);
     let belongs_to = |family: &str| {
         model == family

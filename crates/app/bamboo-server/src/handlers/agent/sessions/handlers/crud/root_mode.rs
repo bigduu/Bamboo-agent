@@ -258,7 +258,7 @@ mod tests {
     async fn ultra_mode_reuses_terminal_proof_and_exposes_its_temporal_meaning() {
         let home = tempfile::tempdir().unwrap();
         let state = AppState::test_data(home.path()).await;
-        let mut root = Session::new("ultra-mode-http", "test-model");
+        let mut root = Session::new("ultra-mode-http", "gpt-5.4");
         root.reasoning_effort = Some(bamboo_domain::ReasoningEffort::Max);
         state.save_and_cache_session(&mut root).await;
         let app = crate::test_http::app(state.clone(), configure_routes).await;
@@ -276,6 +276,8 @@ mod tests {
         let app = crate::test_http::app(restarted.clone(), configure_routes).await;
         let detail: Value = app.get_json(&base).await;
         assert_eq!(detail["session"]["thinking_mode"], "ultra");
+        assert_eq!(detail["session"]["root_orchestration_prompt"], true);
+        assert_eq!(detail["session"]["ultra_reasoning_effort"], "xhigh");
         assert_eq!(detail["session"]["reasoning_effort"], "max");
         let next = format!("{base}/root-mode-operations/1:{}", uuid::Uuid::new_v4());
         let standard = serde_json::json!({"birth_token": root.root_mode_birth_token(), "expected_epoch": 1, "thinking_mode": "standard", "enabled": false});

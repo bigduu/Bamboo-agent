@@ -91,6 +91,7 @@ impl TaskRequestGuard {
                 birth_token: session.root_mode_birth_token(),
                 epoch: session.root_mode_transition_epoch,
                 tool_authority_revision: session.root_tool_authority_revision,
+                root_orchestration_prompt: None,
             },
             snapshot: Sha256::digest(bytes).into(),
         })

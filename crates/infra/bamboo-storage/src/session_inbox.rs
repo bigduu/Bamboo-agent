@@ -3485,8 +3485,16 @@ impl FileSessionInbox {
         }
 
         let retry = matches!(general_authority, Some(InboxAuthority::TaskRetry { .. }));
-
+        let team_replay = matches!(
+            general_authority,
+            Some(InboxAuthority::RootChatReplay { .. })
+        );
         let (dir, filesystem) = match authority {
+            // Receipt-only reads must not retire unrelated Loop transports.
+            General(authority) if team_replay => {
+                self.filesystem_with_authority(&envelope.target_session_id, authority)
+                    .await?
+            }
             General(authority) => {
                 self.delivery_filesystem_with_transport_expiry(
                     &envelope.target_session_id,
@@ -3515,7 +3523,9 @@ impl FileSessionInbox {
         // This closes the legacy-migration crash window (deliver succeeded,
         // source clear did not) without letting deterministic retries fill the
         // bounded backlog.
-        let mode = if expected.is_some() {
+        let mode = if team_replay {
+            self.receipt_proof(&filesystem)
+        } else if expected.is_some() {
             self.transport_observation()
         } else {
             Enqueue
@@ -3528,19 +3538,24 @@ impl FileSessionInbox {
             mode,
             supervisor_guard.as_ref(),
         )
-        .await?
-        {
+        .await
+        .map_err(|error| match error {
+            SessionInboxError::InvalidClaim(_) if team_replay => {
+                SessionInboxError::RootChatModeConflict
+            }
+            other => other,
+        })? {
             if intent.is_some() {
                 let versioned = Self::read_activation_watermark(&dir).await?.1;
                 if !versioned {
                     return Err(invalid_claim("activation intent requires its v2 watermark"));
                 }
             }
-            if expected.is_some() {
+            if team_replay || expected.is_some() {
                 let high = Self::read_generation(&dir).await?;
                 invalid_claim_if(
                     receipt.delivery.generation == 0 || receipt.delivery.generation > high,
-                    "steer receipt is outside delivered generation range",
+                    "receipt is outside delivered generation range",
                 )?;
             }
             // Ordinary steer keeps its exact-retry contract. A Loop command
@@ -3569,7 +3584,9 @@ impl FileSessionInbox {
                 active_delivery_notified: false,
             });
         }
-
+        if team_replay {
+            return Err(SessionInboxError::RootChatModeConflict);
+        }
         if child_steering_admission_matches == Some(false) {
             return Err(SessionInboxError::InvalidClaim(
                 bamboo_domain::CHILD_STEERING_PREDECESSOR_CHANGED.into(),
@@ -4730,18 +4747,18 @@ impl SessionInboxPort for FileSessionInbox {
         let intent = SessionInboxActivationIntent::for_root_chat_mode(policy, mode)?;
         // The mode operation and the lifetime writer cannot advance between
         // this canonical read and the owned Inbox rename.
-        let guard = self
+        let (guard, can_publish) = self
             .sessions
             .lock_root_chat_mode(&envelope.target_session_id, mode, None)
             .await?
             .ok_or(SessionInboxError::RootChatModeConflict)?;
-        self.deliver_with_lifecycle_held(
-            envelope,
-            InboxAuthority::Root { _guard: guard },
-            None,
-            Some(intent),
-        )
-        .await
+        let authority = if can_publish {
+            InboxAuthority::Root { _guard: guard }
+        } else {
+            InboxAuthority::RootChatReplay { _guard: guard }
+        };
+        self.deliver_with_lifecycle_held(envelope, authority, None, Some(intent))
+            .await
     }
 
     async fn deliver_task_retry(
@@ -4756,7 +4773,7 @@ impl SessionInboxPort for FileSessionInbox {
             SessionActivationPolicy::RespectSpecificWait,
             &expected.mode,
         )?;
-        let guard = self
+        let (guard, _) = self
             .sessions
             .lock_root_chat_mode(&envelope.target_session_id, &expected.mode, Some(expected))
             .await?

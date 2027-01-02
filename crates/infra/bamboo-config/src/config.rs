@@ -2448,6 +2448,9 @@ impl ProviderConfigs {
 pub struct FeatureFlags {
     /// Start new interactive chats in Root Ultra mode.
     pub chat_ultra_by_default: bool,
+    /// Prefer parallel delegation in new standard interactive chats, at the
+    /// ordinary reasoning effort. Existing sessions retain their own choice.
+    pub chat_team_by_default: bool,
     /// Enable the ProviderModelRef system (multi-provider + unified model selection).
     pub provider_model_ref: bool,
     /// Enable MiniLoop-based complexity evaluation and dynamic per-round model switching.

@@ -192,6 +192,7 @@ async fn removing_runtime_models_revokes_even_a_configured_fast_model() {
     let target = ProviderModelRef::new("chat-a", "main-a");
     let fast = ProviderModelRef::new("chat-a", "cheap");
     let endpoint = Endpoint {
+        mcp: Vec::new(),
         read_roots: Vec::new(),
         choices: choices(&state, &target, false, false).await,
         state: actix_web::web::Data::new(state),

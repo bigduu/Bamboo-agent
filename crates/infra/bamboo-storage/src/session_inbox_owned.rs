@@ -225,6 +225,9 @@ pub(crate) enum InboxAuthority {
     Root {
         _guard: Arc<crate::v2::DefaultWriterPhysicalGuards>,
     },
+    RootChatReplay {
+        _guard: Arc<crate::v2::DefaultWriterPhysicalGuards>,
+    },
     TaskRetry {
         _guard: Arc<crate::v2::DefaultWriterPhysicalGuards>,
     },

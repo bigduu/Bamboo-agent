@@ -320,6 +320,7 @@ impl OutputMode {
 struct RunControl {
     followups: Option<std::sync::Arc<bamboo_server::app_state::dubhive_tickets::Followups>>,
     acp_parts: Vec<acp::input::Part>,
+    acp_mcp: Option<tokio::sync::Mutex<acp::mcp::Turn>>,
     acp_previous_model: Option<bamboo_domain::ProviderModelRef>,
     acp_instructions: Option<std::sync::Arc<str>>,
     acp_reads: Option<std::sync::Arc<bamboo_tools::tools::read::ReadScope>>,
@@ -333,6 +334,7 @@ struct RunControl {
 
 struct StreamResult {
     acp_model_bound: bool,
+    acp_mcp_error: Option<agent_client_protocol::Error>,
     submission: Option<submission::Reservation>,
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
@@ -352,6 +354,7 @@ impl Default for StreamResult {
     fn default() -> Self {
         Self {
             acp_model_bound: false,
+            acp_mcp_error: None,
             submission: None,
             session_id: None,
             run_id: None,
@@ -982,11 +985,12 @@ async fn run_session(
             .bind_headless_run_deadline(session_id.clone(), deadline);
         Some((deadline, binding))
     };
-    let admission_clock = args
-        .protect_workspace_originals
-        .as_ref()
-        .and_then(|_| bind_clock());
-    let admission_clock = admission_clock.or_else(|| command_clock.and_then(|_| bind_clock()));
+    // Inventory, backup and any stdio handshake spend the same prompt budget.
+    let admission_clock = (args.protect_workspace_originals.is_some()
+        || control.acp_mcp.is_some()
+        || command_clock.is_some())
+    .then(bind_clock)
+    .flatten();
     let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
     if let Some(directory) = args.recovery_dir.clone() {
         let roots = args.recovery_roots.clone();
@@ -1034,19 +1038,21 @@ async fn run_session(
         .as_ref()
         .map(|rows| ticket_turns.bind(&session_id, rows.clone()))
         .transpose()?;
-    let instructed_run =
-        (control.acp_instructions.is_some() || control.acp_reads.is_some()).then(|| {
-            let run = state
-                .session_activation_router
-                .bind_headless_run_with_instructions(
-                    session_id.clone(),
-                    control.acp_instructions.clone(),
-                );
-            if let Some(scope) = &control.acp_reads {
-                run.bind_read_scope(scope.clone());
-            }
-            run
-        });
+    let instructed_run = (control.acp_instructions.is_some()
+        || control.acp_reads.is_some()
+        || control.acp_mcp.is_some())
+    .then(|| {
+        let run = state
+            .session_activation_router
+            .bind_headless_run_with_instructions(
+                session_id.clone(),
+                control.acp_instructions.clone(),
+            );
+        if let Some(scope) = &control.acp_reads {
+            run.bind_read_scope(scope.clone());
+        }
+        run
+    });
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -1098,6 +1104,27 @@ async fn run_session(
         .await?;
         if let Some(snapshot) = &originals {
             eprintln!("Workspace originals: {}", snapshot.receipt());
+        }
+        // Starting an approved subprocess can itself modify the checkout.
+        // Wait for recovery inventory and original capture before any spawn.
+        if let Some(mcp) = &control.acp_mcp {
+            let tools = mcp.lock().await.start(admission_deadline).await;
+            if control.cancellation.is_cancelled() {
+                terminal.termination = Some(RunStatus::Cancelled);
+                return Err("ACP MCP startup cancelled".into());
+            }
+            if admission_deadline.is_some_and(|d| d.remaining().is_zero()) {
+                terminal.termination = Some(RunStatus::TimedOut);
+                return Err("ACP prompt timed out during MCP startup".into());
+            }
+            let tools = tools.map_err(|error| {
+                terminal.acp_mcp_error = Some(error);
+                "ACP MCP startup failed".to_owned()
+            })?;
+            instructed_run
+                .as_ref()
+                .expect("ACP prompt scope")
+                .bind_prompt_tools(tools);
         }
         // ACP always queues follow-ups. Other CLI modes follow the server's
         // authority check, retaining direct saves for cold and legacy sessions.
@@ -1163,6 +1190,7 @@ async fn run_session(
                 birth_token: session.root_mode_birth_token(),
                 epoch: session.root_mode_transition_epoch,
                 tool_authority_revision: session.root_tool_authority_revision,
+                root_orchestration_prompt: None,
             };
             state
                 .session_messenger

@@ -91,7 +91,7 @@ pub(super) async fn root_chat_mode_changed(
         .is_ok_and(|current| {
             current
                 .as_ref()
-                .is_none_or(|session| !expected.matches_session(session))
+                .is_none_or(|session| !expected.matches_publication(session))
         })
 }
 
@@ -144,12 +144,19 @@ pub(super) fn skill_request(
     Ok(Some(data))
 }
 
-pub(super) async fn construct_user_envelope(
+#[derive(Clone, Copy)]
+enum Attachments {
+    Persist,
+    ReferenceOnly,
+}
+
+async fn construct_user_envelope(
     state: &AppState,
     session: &Session,
     request: &ChatRequest,
     effective_message: &str,
     queued_delegation: Option<bool>,
+    attachments: Attachments,
 ) -> ResponseResult<SessionMessageEnvelope> {
     let skill_request = skill_request(request)?;
     let mut envelope = SessionMessageEnvelope::user_input(&session.id, effective_message);
@@ -177,15 +184,18 @@ pub(super) async fn construct_user_envelope(
             text: effective_message.into(),
         }];
         for image in images {
-            let (_, url) = state
-                .session_store
-                .write_image_attachment_deduplicated(
-                    session,
-                    &image.base64,
-                    image.mime_type.as_deref(),
-                )
-                .await
-                .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+            let store = &state.session_store;
+            let mime = image.mime_type.as_deref();
+            let url = match attachments {
+                Attachments::Persist => store
+                    .write_image_attachment_deduplicated(session, &image.base64, mime)
+                    .await
+                    .map(|(_, url)| url),
+                Attachments::ReferenceOnly => {
+                    store.deduplicated_image_url(session, &image.base64, mime)
+                }
+            }
+            .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
             parts.push(bamboo_domain::MessagePart::ImageUrl {
                 image_url: bamboo_domain::ImageUrlRef { url, detail: None },
             });
@@ -229,8 +239,15 @@ pub(super) async fn queue_task_retry(
     require_owner(state, http)
         .await
         .map_err(|e| e.error_response())?;
-    let envelope =
-        construct_user_envelope(state, session, request, effective_message, None).await?;
+    let envelope = construct_user_envelope(
+        state,
+        session,
+        request,
+        effective_message,
+        None,
+        Attachments::Persist,
+    )
+    .await?;
     match state
         .session_messenger
         .admit_task_retry(envelope, retry)
@@ -246,6 +263,50 @@ pub(super) async fn queue_task_retry(
         )
         .into()),
     }
+}
+
+pub(super) async fn replay_team_input(
+    state: &AppState,
+    session: &Session,
+    request: &ChatRequest,
+    http: &HttpRequest,
+) -> ResponseResult<Option<SessionInboxReceipt>> {
+    let Some(id) = &request.message_id else {
+        return Ok(None);
+    };
+    let id = SessionMessageId::parse(id.clone()).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    if !state
+        .session_inbox
+        .was_admitted(&session.id, &id)
+        .await
+        .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?
+    {
+        return Ok(None);
+    }
+    // A retry can only prove an existing receipt. Never dispatch submit
+    // hooks or write attachments again. If hooks transformed the original
+    // prompt, the raw input cannot prove that receipt and must fail closed.
+    require_owner(state, http)
+        .await
+        .map_err(|e| e.error_response())?;
+    let envelope = construct_user_envelope(
+        state,
+        session,
+        request,
+        &request.message,
+        request.root_orchestration_prompt,
+        Attachments::ReferenceOnly,
+    )
+    .await?;
+    let admission = admit_chat_input(
+        state,
+        envelope,
+        SessionActivationPolicy::InterruptSpecificWait,
+        request.expected_root_mode.as_ref(),
+    )
+    .await
+    .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?;
+    Ok(Some(admission.delivery))
 }
 
 pub(super) async fn queue(
@@ -291,6 +352,7 @@ pub(super) async fn queue(
         request,
         effective_message,
         queued_delegation,
+        Attachments::Persist,
     )
     .await?;
     if let Some(admission) = first_chat.as_ref().and_then(|op| op.first_chat.as_ref()) {
@@ -1053,9 +1115,16 @@ mod skill_request_tests {
             });
             assert!(serde_json::to_vec(&args).unwrap().len() < 8192);
             request.workflow_selection.as_mut().unwrap().args = args;
-            let response = construct_user_envelope(&state, &session, &request, "ordinary", None)
-                .await
-                .unwrap_err();
+            let response = construct_user_envelope(
+                &state,
+                &session,
+                &request,
+                "ordinary",
+                None,
+                Attachments::Persist,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let body = actix_web::body::to_bytes(response.into_body())
                 .await

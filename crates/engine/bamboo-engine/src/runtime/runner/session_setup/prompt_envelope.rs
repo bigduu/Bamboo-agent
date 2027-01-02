@@ -238,7 +238,7 @@ const ROOT_ORCHESTRATION_INTRO: &str = "Own task boundaries, ordering, progress,
 
 // Keep the choice stable across planning, dispatch and resumption. It neither
 // reserves a slot nor changes the tools or permissions available to the Root.
-const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user instructions and scope. Keep quick checks local. If allowed, split independent work when requested or worth the coordination cost. Reuse suitable members. Respect capacity and budget. Sequence dependencies and conflicts. Own the outcome.";
+const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user instructions and scope. Keep quick checks local. If allowed, use SubAgent early. Launch ready assignments in parallel. Reuse suitable members. Respect capacity and budget. Sequence dependencies and conflicts. Own the outcome.";
 
 const ROOT_ORCHESTRATION_GUIDANCE: &str = "Give each child scope, non-goals, required evidence, and a budget. Explicitly authorize scoped nested delegation when useful.\n\
 Inspect authoritative child progress and results. Correct the same child's assignment and confirm receipt.\n\
@@ -318,10 +318,7 @@ fn root_orchestration_guidance_is_bounded_and_schema_independent() {
         + 1
         + ROOT_ORCHESTRATION_INTRO.len()
         + ROOT_ORCHESTRATION_GUIDANCE.len();
-    assert_eq!(
-        STANDARD_ROOT_ALLOCATION.len(),
-        ROOT_ORCHESTRATION_INTRO.len()
-    );
+    assert!(STANDARD_ROOT_ALLOCATION.len() <= ROOT_ORCHESTRATION_INTRO.len());
     assert!(shared_len + ROOT_PLANNING_GUIDANCE.len() + 2 <= 1_200);
     assert!(shared_len + ULTRA_ROOT_GUIDANCE.len() + 3 <= 2_100);
     assert!(ROOT_ORCHESTRATION_INTRO.contains("parallel children"));
@@ -408,6 +405,16 @@ fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
     );
     root.set_root_orchestration_only(true).unwrap();
     let ultra = build_root_orchestration_context_block(&root, false).unwrap();
+    for guidance in [&selected, &ultra] {
+        assert_eq!(
+            guidance
+                .content
+                .matches("Launch ready assignments in parallel")
+                .count(),
+            1
+        );
+    }
+    assert!(!selected.content.contains("highest reasoning tier"));
     assert!(ultra.content.contains(ROOT_ORCHESTRATION_INTRO));
     assert!(!ultra.content.contains(STANDARD_ROOT_ALLOCATION));
 }

@@ -214,6 +214,20 @@ impl McpToolExecutor {
         Ok((resolved, args))
     }
 
+    /// Apply the same text, structured output and image handling to managed
+    /// servers and to Host-approved prompt-local servers.
+    pub fn tool_result(result: &crate::McpCallResult) -> ToolResult {
+        let (text, images) = Self::format_result_content(&result.content);
+        let text = Self::append_structured_content(text, &result.structured_content);
+        if result.is_error {
+            return ToolResult::text(false, text);
+        }
+        ToolResult {
+            images,
+            ..ToolResult::text(true, text)
+        }
+    }
+
     async fn execute_prepared(
         manager: Arc<McpServerManager>,
         resolved: ResolvedMcpCall,
@@ -225,21 +239,7 @@ impl McpToolExecutor {
             .call_resolved_tool_with_task_start(&resolved, args, task_started)
             .await
         {
-            Ok(result) => {
-                let (text, images) = Self::format_result_content(&result.content);
-                let text = Self::append_structured_content(text, &result.structured_content);
-                if result.is_error {
-                    // Errors are textual; don't forward images.
-                    Ok(ToolResult::text(false, text))
-                } else {
-                    Ok(ToolResult {
-                        success: true,
-                        result: text,
-                        display_preference: None,
-                        images,
-                    })
-                }
-            }
+            Ok(result) => Ok(Self::tool_result(&result)),
             Err(McpError::ServerNotFound(id)) => Err(ToolError::NotFound(format!(
                 "MCP server '{}' not found",
                 id
@@ -1159,11 +1159,20 @@ mod tests {
                 metadata: McpContentMetadata::default(),
             },
         ];
-        let (text, images) = McpToolExecutor::format_result_content(&content);
-        assert!(text.contains("screenshot 1280x536"));
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].mime_type, "image/jpeg");
-        assert_eq!(images[0].data, "abc123");
+        let mut reply = crate::McpCallResult {
+            content,
+            is_error: false,
+            structured_content: Default::default(),
+        };
+        let result = McpToolExecutor::tool_result(&reply);
+        assert!(result.success && result.result.contains("screenshot 1280x536"));
+        assert!(!result.result.contains("abc123"));
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].mime_type, "image/jpeg");
+        assert_eq!(result.images[0].data, "abc123");
+        reply.is_error = true;
+        let error = McpToolExecutor::tool_result(&reply);
+        assert!(!error.success && error.images.is_empty());
     }
 
     fn create_test_tool_call(name: &str, args: &str) -> ToolCall {

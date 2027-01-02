@@ -80,6 +80,10 @@ pub struct RootChatModePrecondition {
     pub birth_token: String,
     pub epoch: u64,
     pub tool_authority_revision: u64,
+    /// Optional Team choice observed when composing this input. Bound at
+    /// publication only, so each later queued turn can carry its own choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_orchestration_prompt: Option<bool>,
 }
 
 /// The Inbox input that first pinned this unfinished Root turn. Storage writes
@@ -106,6 +110,14 @@ impl RootChatModePrecondition {
 
     pub fn matches_session(&self, session: &Session) -> bool {
         self.epoch == session.root_mode_transition_epoch && self.matches_tool_mode(session)
+    }
+
+    pub fn matches_publication(&self, session: &Session) -> bool {
+        self.matches_session(session)
+            && self.root_orchestration_prompt.is_none_or(|expected| {
+                session.accepts_queued_root_delegation()
+                    && session.root_orchestration_prompt_enabled() == expected
+            })
     }
 
     /// A recorded no-op or recovery may advance the operation epoch without

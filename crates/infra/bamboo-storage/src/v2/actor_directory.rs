@@ -1394,6 +1394,13 @@ impl ActorDirectoryPort for SessionStoreV2 {
         self.root_executions.register(owner, heartbeat)
     }
 
+    async fn service_root_heartbeat(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+    ) -> Result<(), ActorDirectoryError> {
+        self.root_executions.renew_if_due(owner).await
+    }
+
     async fn ensure_actor(
         &self,
         actor_id: &str,

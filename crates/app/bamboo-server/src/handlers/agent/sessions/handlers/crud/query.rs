@@ -368,6 +368,25 @@ pub async fn get_session(
                     &durable_session,
                 ),
             );
+            if summary.live_model_selection == Some(true) && durable_session.supports_chat_team() {
+                let ultra = durable_session.root_orchestration_only_enabled();
+                summary.root_orchestration_prompt =
+                    Some(ultra || durable_session.root_orchestration_prompt_enabled());
+                if ultra {
+                    let target =
+                        bamboo_engine::session_app::provider_model::session_effective_model_ref(
+                            &durable_session,
+                        );
+                    let config = state.config.read().await;
+                    summary.ultra_reasoning_effort =
+                        crate::handlers::agent::chat::legacy_ultra_effort(
+                            &state,
+                            &config,
+                            target.as_ref(),
+                            &durable_session.model,
+                        );
+                }
+            }
             summary.model.clone_from(&durable_session.model);
             summary.model_ref.clone_from(&durable_session.model_ref);
             summary.provider = durable_session.provider_name();
