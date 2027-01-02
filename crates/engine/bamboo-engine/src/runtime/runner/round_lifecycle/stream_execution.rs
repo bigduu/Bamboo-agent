@@ -2,6 +2,7 @@ mod board_notice;
 mod handoff;
 mod headless_receipts;
 mod input_ownership;
+mod investigation;
 mod prompt_frame;
 mod request_draft;
 mod team_timing;
@@ -3226,6 +3227,16 @@ async fn execute_prepared_stream(
                             wire_schemas,
                             loading_mode,
                         )
+                        .or_else(|| {
+                            investigation::advisory(
+                                session,
+                                config,
+                                request_context,
+                                tool_schemas,
+                                wire_schemas,
+                                loading_mode,
+                            )
+                        })
                     } else {
                         None
                     }
