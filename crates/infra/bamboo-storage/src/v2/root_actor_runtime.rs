@@ -113,16 +113,23 @@ impl RootExecutions {
         }
     }
 
+    pub(super) async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
+        self.renew_if_due(owner).await.map_err(conflict)
+    }
+
     // Only an exact in-process execution can ask its own heartbeat to run.
     // Release the map before awaiting the Actor transaction.
-    pub(super) async fn before_write(&self, owner: &RootActorRuntimeWrite) -> io::Result<()> {
+    pub(super) async fn renew_if_due(
+        &self,
+        owner: &RootActorRuntimeWrite,
+    ) -> Result<(), bamboo_domain::ActorDirectoryError> {
         let heartbeat = self
             .registered(owner, |route| route.heartbeat.upgrade())
             .flatten();
         if let Some(heartbeat) = heartbeat {
             match heartbeat.renew_if_due().await {
                 Ok(()) | Err(bamboo_domain::ActorDirectoryError::Storage(_)) => (),
-                Err(error) => return Err(conflict(error)),
+                Err(error) => return Err(error),
             }
         }
         Ok(())

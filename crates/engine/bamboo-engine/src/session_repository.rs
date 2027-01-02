@@ -844,6 +844,12 @@ impl SessionRepository {
             }));
         }
 
+        // A resumed runner can reach the next read before the timer runs.
+        // Never renew between the two checks to rescue an in-flight read.
+        directory
+            .service_root_heartbeat(owner)
+            .await
+            .map_err(root_actor_binding_error)?;
         let validate = || directory.validate_fence(&owner.fence, chrono::Utc::now());
         validate().await.map_err(root_actor_binding_error)?;
         let loaded = match read {
@@ -864,7 +870,7 @@ impl SessionRepository {
         Ok(loaded)
     }
 
-    fn bound_root_turn(
+    async fn bound_root_turn(
         &self,
         session: &Session,
         storage: &Arc<dyn Storage>,
@@ -884,6 +890,10 @@ impl SessionRepository {
             return Ok(None);
         }
         let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
+        directory
+            .service_root_heartbeat(owner)
+            .await
+            .map_err(root_actor_binding_error)?;
         Ok(Some(BoundRootTurn {
             directory: directory.as_ref(),
             owner,
@@ -1363,7 +1373,10 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
         active_run_id: Option<&str>,
     ) -> std::io::Result<Option<Box<Session>>> {
-        let Some(turn) = self.bound_root_turn(session, storage, inbox, active_run_id)? else {
+        let Some(turn) = self
+            .bound_root_turn(session, storage, inbox, active_run_id)
+            .await?
+        else {
             return Ok(None);
         };
         let Some((entry, latest)) = turn
@@ -1385,7 +1398,10 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
         active_run_id: Option<&str>,
     ) -> std::io::Result<Option<bamboo_domain::RootTurnControls>> {
-        let Some(turn) = self.bound_root_turn(session, storage, inbox, active_run_id)? else {
+        let Some(turn) = self
+            .bound_root_turn(session, storage, inbox, active_run_id)
+            .await?
+        else {
             return Ok(None);
         };
         let Some((entry, controls)) = turn

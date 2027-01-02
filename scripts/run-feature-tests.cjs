@@ -733,7 +733,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5693 keeps Team checks in server-chat, default Storage (packages-0)
 // and Engine (packages-3). Attachment identity stays in Storage, with the
 // same test-utils gates and additive feature cases.
-const FEATURE_SOURCE_SHA256 = "e1c6c3c59a0ea77d463ff046262221ddf8c19e6c6d9ce3c278640bfbb7f24eb9";
+// #5691 keeps the actor claim helper and response fault injection behind
+// their existing test-utils gates. Heartbeat regressions run in default Engine.
+const FEATURE_SOURCE_SHA256 = "23b77a0c6739ca25493321398de9cab904046070be00179562f615ea226aaf0a";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

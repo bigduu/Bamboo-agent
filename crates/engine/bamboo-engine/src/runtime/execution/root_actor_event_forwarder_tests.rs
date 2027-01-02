@@ -880,6 +880,23 @@ async fn overdue_root_cannot_renew_or_publish_after_another_host_claims() {
         before.activation.as_ref().unwrap().fence(),
         successor.owner.fence
     );
+    let persistence = execution.persistence();
+    let storage: Arc<dyn Storage> = fixture.a.clone();
+    let inbox = root_inbox(&fixture);
+    let run = Some(owner.fence.run_id.as_str());
+    assert!(persistence.load_runtime_session(ROOT).await.is_err());
+    assert!(persistence
+        .observe_root_turn_controls(&fixture.root, &storage, inbox.clone(), run)
+        .await
+        .is_err());
+    let mut session = fixture.root.clone();
+    let admission = persistence
+        .admit_root_inbox_for_turn(&mut session, inbox, run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(admission.admission_error.is_some());
+    assert_eq!(admission.merged, 0);
     let rejected = fixture
         .a
         .publish_root_actor_runtime_event(&owner, Box::new(|_| panic!("superseded publisher ran")))
@@ -907,6 +924,7 @@ async fn overdue_root_cannot_lend_heartbeat_to_another_birth_or_store() {
     foreign.created_at += chrono::Duration::seconds(1);
     let before = fixture.b.inspect_actor(ROOT).await.unwrap();
     for (store, writer) in [(&fixture.a, &foreign), (&fixture.b, &owner)] {
+        store.service_root_heartbeat(writer).await.unwrap();
         let rejected = store
             .publish_root_actor_runtime_event(writer, Box::new(|_| panic!("foreign publisher ran")))
             .await
@@ -914,4 +932,118 @@ async fn overdue_root_cannot_lend_heartbeat_to_another_birth_or_store() {
         assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(fixture.b.inspect_actor(ROOT).await.unwrap(), before);
     }
+}
+
+fn root_inbox(fixture: &Fixture) -> Arc<dyn bamboo_domain::SessionInboxPort> {
+    Arc::new(bamboo_storage::FileSessionInbox::new(
+        fixture.a.clone(),
+        bamboo_domain::SessionInboxLimits::default(),
+    ))
+}
+
+#[tokio::test]
+async fn overdue_root_observes_next_provider_turn_before_the_timer() {
+    let fixture = Fixture::new().await;
+    let (execution, owner) = overdue_root(&fixture).await;
+    let storage: Arc<dyn Storage> = fixture.a.clone();
+    let inbox = root_inbox(&fixture);
+    let persistence = execution.persistence();
+    let observe = || {
+        persistence.observe_root_turn_controls(
+            &fixture.root,
+            &storage,
+            inbox.clone(),
+            Some(&owner.fence.run_id),
+        )
+    };
+    let before = fixture.b.inspect_actor(ROOT).await.unwrap();
+    assert!(persistence
+        .observe_root_turn_controls(&fixture.root, &storage, inbox.clone(), Some("another-run"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(fixture.b.inspect_actor(ROOT).await.unwrap(), before);
+    for _ in 0..2 {
+        // A new Inbox lacks watermarks. Renewal does not prove it empty.
+        let controls = observe().await.unwrap().unwrap();
+        assert!(!controls.inbox_empty);
+        assert_eq!(controls.session.created_at, fixture.root.created_at);
+    }
+    let after = fixture.b.inspect_actor(ROOT).await.unwrap();
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.activation.unwrap().fence(), owner.fence);
+}
+
+#[tokio::test]
+async fn overdue_root_admits_queued_input_once_before_the_timer() {
+    let fixture = Fixture::new().await;
+    let inbox = root_inbox(&fixture);
+    let input = bamboo_domain::SessionMessageEnvelope::user_input(ROOT, "queued while busy");
+    let receipt = inbox.deliver(&input).await.unwrap();
+    inbox
+        .mark_activation_eligible(
+            ROOT,
+            receipt.generation,
+            bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
+        )
+        .await
+        .unwrap();
+    let (execution, owner) = overdue_root(&fixture).await;
+    let mut session = fixture.root.clone();
+    for expected in [1, 0] {
+        let admission = execution
+            .persistence()
+            .admit_root_inbox_for_turn(&mut session, inbox.clone(), Some(&owner.fence.run_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.admission_error, None);
+        assert_eq!(admission.merged, expected);
+    }
+    let saved = fixture.b.expect_session(ROOT).await;
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|m| m.id == input.id.as_str())
+            .count(),
+        1
+    );
+    assert!(inbox.was_admitted(ROOT, &input.id).await.unwrap());
+    let storage: Arc<dyn Storage> = fixture.a.clone();
+    let controls = execution
+        .persistence()
+        .observe_root_turn_controls(&session, &storage, inbox, Some(&owner.fence.run_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(controls.inbox_empty);
+}
+
+#[tokio::test]
+async fn overdue_root_loads_bound_snapshot_before_the_timer() {
+    let fixture = Fixture::new().await;
+    let (execution, owner) = overdue_root(&fixture).await;
+    let persistence = execution.persistence();
+    assert!(persistence
+        .load_runtime_session("another-root")
+        .await
+        .is_err());
+    let before = fixture.b.inspect_actor(ROOT).await.unwrap();
+    assert!(before.activation.unwrap().lease_expires_at <= Utc::now());
+    let loaded = persistence
+        .load_runtime_admission_snapshot(ROOT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.created_at, fixture.root.created_at);
+    let current = fixture
+        .b
+        .inspect_actor(ROOT)
+        .await
+        .unwrap()
+        .activation
+        .unwrap();
+    assert_eq!(current.fence(), owner.fence);
+    assert!(current.lease_expires_at > Utc::now());
 }
