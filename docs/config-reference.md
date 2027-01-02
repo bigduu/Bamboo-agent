@@ -503,8 +503,27 @@ on `127.0.0.1` or `[::1]` with an explicit port and a root, `/v1` or
 `/v1beta` path. Use the label `Magpie` (case insensitive) or the default
 port `3425`. A credential-free `GET /api/hello` must identify Magpie within
 two seconds on each eligible call. Automatic attribution uses a direct
-connection without redirects. Other configurations can use the explicit
-`{session_affinity}` header override above.
+connection without redirects. For a different gateway that
+accepts the same header, opt in only on the intended Provider instance.
+Under **Advanced settings**, add the following request override and save.
+If you already use overrides, merge just the header into `common.headers`.
+Preserve any existing session header or more specific endpoint rules.
+
+```json
+{
+  "common": {
+    "headers": {
+      "X-Magpie-Session": { "type": "format", "template": "{session_affinity}" }
+    }
+  }
+}
+```
+
+The selected endpoint can now link requests from the same session, even
+when their opening messages change. Two children with identical openings
+still get separate keys. This does not establish prompt continuity or a
+cache hit. Remove that header and save to withdraw the explicit override.
+The local Magpie behavior described above still applies.
 
 In Magpie, filter session usage by **Bamboo**. This works with conversation
 recording disabled. When [gateway conversation recording](https://github.com/yetone/magpie/blob/v0.1.6774/docs/subsystems/gateway-sessions.md#local-gateway-conversation-recording)
