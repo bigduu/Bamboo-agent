@@ -1,8 +1,8 @@
 //! Allocation advice for the first provider decision on a newly admitted
 //! human request. Never infer permission or dispatch a tool from input text.
 use super::{
-    is_interrupted_assistant_output, ordinary_projection_root, AgentLoopConfig,
-    CapabilityLoadingMode, MessagePhase, PreparedContext, Role, Session, ToolSchema,
+    is_interrupted_assistant_output, selected_team_root, AgentLoopConfig, CapabilityLoadingMode,
+    MessagePhase, PreparedContext, Role, Session, ToolSchema,
 };
 use crate::runtime::runner::session_setup::capabilities;
 use crate::session_app::child_session::result_projection::unique_json;
@@ -44,8 +44,7 @@ pub(super) fn advisory(
     wire: &[ToolSchema],
     mode: CapabilityLoadingMode,
 ) -> Option<String> {
-    if !session.root_orchestration_prompt_enabled()
-        || session.task_list.is_some()
+    if session.task_list.is_some()
         || session.has_runtime_wait()
         || session.has_pending_question()
         || session.has_pending_injected_messages()
@@ -58,7 +57,7 @@ pub(super) fn advisory(
         || config.effective_counted_loop().is_some()
         || config.paced_loop_turn.is_some()
         || context.truncation_occurred
-        || !ordinary_projection_root(session, config)
+        || !selected_team_root(session, config)
     {
         return None;
     }

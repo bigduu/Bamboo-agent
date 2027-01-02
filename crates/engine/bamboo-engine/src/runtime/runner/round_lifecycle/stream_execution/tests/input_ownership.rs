@@ -32,7 +32,13 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
 
 fn previous_turns(case: &str, generation: u64) -> Session {
     let mut root = Session::new("ownership", "test-model");
-    root.set_root_orchestration_prompt_enabled(case != "off");
+    root.set_root_orchestration_prompt_enabled(!matches!(case, "off" | "max_off" | "legacy_ultra"));
+    if matches!(
+        case,
+        "ultra" | "legacy_ultra" | "ultra_no_capacity" | "ultra_worker"
+    ) {
+        root.set_root_orchestration_only(true).unwrap();
+    }
     for i in 1..generation {
         let previous = SessionMessageEnvelope::user_input(&root.id, ENTRIES);
         root.add_message(previous.to_provider_message().unwrap());
@@ -327,8 +333,7 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         ),
     ];
     match case {
-        "ultra" => root.set_root_orchestration_only(true).unwrap(),
-        "worker" => config.capability_observations.project_worker = true,
+        "worker" | "ultra_worker" => config.capability_observations.project_worker = true,
         "plan_mode" => config.permission_mode = Some(bamboo_domain::PermissionMode::Plan),
         "depth" => config.capability_observations.max_spawn_depth = Some(0),
         "mismatch" => root.messages[0].content.push('!'),
@@ -366,7 +371,7 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             root.conversation_summary = Some(ConversationSummary::new("old context", 2, 100))
         }
         "archived_other" | "archived_current" | "archived_previous" => {}
-        "no_capacity" => config.run_budget.max_subagents = Some(0),
+        "no_capacity" | "ultra_no_capacity" => config.run_budget.max_subagents = Some(0),
         "one_call_batch" => config.max_tool_calls_per_round = 1,
         "low_calls" => config.run_budget.max_tool_calls = Some(2),
         "low_rounds" => config.run_budget.max_rounds = Some(2),
@@ -395,7 +400,9 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             tools[1].function.parameters["properties"]["intent"]["enum"] =
                 serde_json::json!(["wait"])
         }
-        "initial" | "off" | "unadmitted" | "unscoped" | "other_hint" => {}
+        "max_off" => root.reasoning_effort = Some(bamboo_domain::ReasoningEffort::Max),
+        "initial" | "off" | "ultra" | "legacy_ultra" | "unadmitted" | "unscoped" | "other_hint" => {
+        }
         case if case.starts_with("read_") => {}
         _ => panic!("unknown fixture"),
     }
@@ -587,7 +594,9 @@ async fn separate_entries_distinguish_investigations_from_simple_lookups() {
         "task",
         "no_read",
         "off",
-        "ultra",
+        "max_off",
+        "ultra_worker",
+        "ultra_no_capacity",
         "no_capacity",
         "unscoped",
         "unadmitted",
@@ -686,8 +695,15 @@ async fn consider_recent_local_coverage_without_assuming_the_new_inputs_are_the_
 #[tokio::test]
 async fn initial_owner_guidance_only_reaches_the_live_request_when_it_fits() {
     let _env = isolate_prompt_safe_env_cache().await;
-    assert!(dispatch("initial", 4096).await);
-    assert!(!dispatch("initial", 0).await);
+    for case in ["initial", "ultra", "legacy_ultra"] {
+        assert!(dispatch(case, 4096).await, "{case}");
+        assert!(!dispatch(case, 0).await, "{case}");
+        assert!(request(case, 4096, 2, ENTRIES, ALLOCATION).await, "{case}");
+        assert!(
+            !request(case, 4096, 2, "One quick check", ALLOCATION).await,
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -695,7 +711,9 @@ async fn skip_when_input_or_routes_are_ineligible() {
     let _env = isolate_prompt_safe_env_cache().await;
     for case in [
         "off",
-        "ultra",
+        "max_off",
+        "ultra_worker",
+        "ultra_no_capacity",
         "worker",
         "plan_mode",
         "depth",

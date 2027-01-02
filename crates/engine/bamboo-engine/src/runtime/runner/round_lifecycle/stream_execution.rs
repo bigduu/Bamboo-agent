@@ -1475,9 +1475,18 @@ pub(super) fn can_defer_condition_wait(session: &Session, config: &AgentLoopConf
 }
 
 fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
+    // Standard-only transcript projection, timing and deferred wait behavior
+    // stay independent of the Team scheduling policy.
+    !session.root_orchestration_only_enabled() && ordinary_root_role(session, config)
+}
+
+fn selected_team_root(session: &Session, config: &AgentLoopConfig) -> bool {
+    capabilities::orchestration_selected(session) && ordinary_root_role(session, config)
+}
+
+fn ordinary_root_role(session: &Session, config: &AgentLoopConfig) -> bool {
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
-    if session.root_orchestration_only_enabled()
-        || session.is_project_manager_session()
+    if session.is_project_manager_session()
         || crate::ticket_runtime::is_managed_work_root(session)
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
     {
@@ -1753,9 +1762,9 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut sticky_root_policy = None;
     let mut plain_root_task = false;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
-    let selected_ordinary_root =
-        session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
-    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
+    let selected = selected_team_root(session, config);
+    let standard_projection = selected && !session.root_orchestration_only_enabled();
+    let mut orchestration = build_root_orchestration_context_block(session, selected);
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())
@@ -1786,7 +1795,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if requested_family == Some(ProviderFamily::OpenAi)
         && native_protocol.is_none()
         && super::uses_sticky_fallback(loading_mode)
-        && (selected_ordinary_root
+        && (standard_projection
             || (orchestration.is_none()
                 && session
                     .task_list
@@ -1797,7 +1806,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         // OpenAI sticky fallback without an explicit native protocol can use
         // Chat or Responses. Project only the selected Root policy, never a
         // Worker handoff. Native replay is still resolved at its own anchors.
-        if selected_ordinary_root {
+        if standard_projection {
             sticky_root_policy = orchestration.clone();
         } else {
             plain_root_task = true;
@@ -3063,7 +3072,7 @@ async fn execute_prepared_stream(
     let mut try_peer_schema = evidence.is_none();
     let consider_team = config.team_recheck.is_some()
         || child_batch_wait
-        || session.root_orchestration_prompt_enabled();
+        || capabilities::orchestration_selected(session);
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.

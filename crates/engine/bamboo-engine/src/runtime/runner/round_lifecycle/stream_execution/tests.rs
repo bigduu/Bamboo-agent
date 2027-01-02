@@ -1295,15 +1295,22 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
 #[tokio::test]
 async fn team_reassessment_is_optional_and_never_persisted() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    for (reserve, direct, batch_wait) in [
-        (0, false, false),
-        (0, true, false),
-        (4096, true, false),
-        (0, false, true),
-        (0, true, true),
-        (4096, true, true),
+    for (reserve, direct, batch_wait, team) in [
+        (0, false, false, None),
+        (0, true, false, None),
+        (4096, true, false, None),
+        (0, false, true, None),
+        (0, true, true, None),
+        (4096, true, true, None),
+        (4096, true, false, Some("standard")),
+        (4096, true, false, Some("ultra")),
+        (0, true, false, Some("ultra")),
     ] {
         let mut session = Session::new("team-budget", "test-model");
+        session.set_root_orchestration_prompt_enabled(team == Some("standard"));
+        session
+            .set_root_orchestration_only(team == Some("ultra"))
+            .unwrap();
         session.add_message(Message::user("original request"));
         let original_messages = session.messages.clone();
         let mut config = test_config("system");
@@ -1312,7 +1319,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
             provider_visible_schema(
                 "SubAgent",
                 "team",
-                serde_json::json!({"properties":{"intent":{"enum":["chat","wait"]}}}),
+                serde_json::json!({"properties":{"intent":{"enum":["chat","wait"]},"message":{"type":"string"}}}),
             ),
         ];
         let now = chrono::Utc::now();
@@ -1347,6 +1354,8 @@ async fn team_reassessment_is_optional_and_never_persisted() {
         let marker = if batch_wait {
             config.team_recheck = None;
             "all unfinished children"
+        } else if team.is_some() {
+            "When independent checks need many reads on separate inputs"
         } else {
             "[Team scheduling]"
         };

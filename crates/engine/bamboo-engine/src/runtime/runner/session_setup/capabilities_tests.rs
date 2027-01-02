@@ -1264,8 +1264,14 @@ fn selected_root_splits_expensive_checks_only_when_an_independent_route_exists()
         .contains("many reads"));
     cfg.run_budget.max_subagents = None;
     root.set_root_orchestration_only(true).unwrap();
-    assert!(!hint(&root, &cfg, &tools).unwrap().contains("many reads"));
+    assert_eq!(hint(&root, &cfg, &tools).unwrap(), note);
+    root.set_root_orchestration_prompt_enabled(false);
+    assert_eq!(hint(&root, &cfg, &tools).unwrap(), note);
+    assert!(!hint(&root, &cfg, &targeted)
+        .unwrap_or_default()
+        .contains("many reads"));
     root.set_root_orchestration_only(false).unwrap();
+    root.set_root_orchestration_prompt_enabled(true);
 
     root.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::InProgress;
     assert!(hint(&root, &cfg, &tools).is_none());
