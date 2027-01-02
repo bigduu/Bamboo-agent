@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod goal_tasks;
-pub use goal_tasks::{GoalTaskSnapshot, GoalTaskSource};
+pub use goal_tasks::{GoalRework, GoalTaskSnapshot, GoalTaskSource};
 
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 

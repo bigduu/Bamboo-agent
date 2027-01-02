@@ -13,6 +13,16 @@ pub struct GoalTaskSource {
     /// Omit the default so existing receipts and request fingerprints are stable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify_results: bool,
+    /// One authorized amendment per input, after the first wave is complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rework: Vec<GoalRework>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRework {
+    pub id: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +64,17 @@ impl GoalTaskSource {
         {
             return Err("ready_from needs a positive Task version and 1-64 distinct target IDs");
         }
+        let mut ids = HashSet::new();
+        if !self.rework.is_empty()
+            && (!self.verify_results
+                || self.rework.len() > Self::MAX_TASKS
+                || self
+                    .rework
+                    .iter()
+                    .any(|r| !text(&r.id, 128) || !ids.insert(&r.id) || !text(&r.message, 4096)))
+        {
+            return Err("ready_from.rework requires verify_results and one bounded instruction per unique Task");
+        }
         Ok(())
     }
 
@@ -84,6 +105,15 @@ impl GoalTaskSource {
                 return Err("invalid dependencies or more than 64 selected Tasks");
             }
             pending.extend(deps.iter().map(String::as_str));
+        }
+        for order in &self.rework {
+            if !selected.contains(order.id.as_str())
+                || !index
+                    .get(order.id.as_str())
+                    .is_some_and(|deps| deps.is_empty())
+            {
+                return Err("ready_from.rework must select an input Task without prerequisites in this graph");
+            }
         }
         Ok(selected)
     }
@@ -197,6 +227,9 @@ impl GoalTaskSnapshot {
 
     pub fn task_arguments(&self) -> serde_json::Value {
         let mut args = serde_json::json!({"tasks": self.tasks, "dispatch":{"mode":"ready"}});
+        if !self.source.rework.is_empty() {
+            args["dispatch"]["rework"]=serde_json::Value::Array(self.source.rework.iter().map(|order|serde_json::json!({"id":order.id,"message":order.message,"after_results":true})).collect());
+        }
         for task in args["tasks"]
             .as_array_mut()
             .expect("serialized assignments")
@@ -248,8 +281,40 @@ mod tests {
                 task_version: 4,
                 targets: vec!["join".into()],
                 verify_results: false,
+                rework: vec![],
             },
         )
+    }
+
+    #[test]
+    fn late_rework_is_scoped_to_explicit_selected_inputs() {
+        let (session, mut selector) = source();
+        assert!(serde_json::to_value(&selector)
+            .unwrap()
+            .get("rework")
+            .is_none());
+        selector.rework.push(GoalRework {
+            id: "a".into(),
+            message: "use updated count".into(),
+        });
+        assert!(selector.snapshot(&session).is_err());
+        selector.verify_results = true;
+        let snapshot = selector.snapshot(&session).unwrap();
+        assert_eq!(
+            snapshot.task_arguments()["dispatch"]["rework"],
+            json!([{"id":"a","message":"use updated count","after_results":true}])
+        );
+        for id in ["unused", "missing", "join", "b"] {
+            let mut bad = snapshot.clone();
+            bad.source.rework[0].id = id.into();
+            assert!(bad.validate().is_err());
+        }
+        assert!(serde_json::from_value::<GoalRework>(
+            json!({"id":"a","message":"update","target":"forged"})
+        )
+        .is_err());
+        selector.rework.push(selector.rework[0].clone());
+        assert!(selector.snapshot(&session).is_err());
     }
 
     #[test]

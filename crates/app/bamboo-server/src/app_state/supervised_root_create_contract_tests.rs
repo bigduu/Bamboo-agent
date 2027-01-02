@@ -2150,6 +2150,7 @@ async fn saved_goal_is_frozen_for_one_creation_and_only_sent_as_inbox_metadata()
         task_version: 6,
         targets: vec!["G".into()],
         verify_results: false,
+        rework: Vec::new(),
     });
     assert!(f
         .creator
