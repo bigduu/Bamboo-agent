@@ -262,7 +262,7 @@ fn parent_capabilities_index(messages: &[Value], schemas: &[ToolSchema]) -> Opti
             || facts.to_string().len() > 640
         { return None; }
         let mut content = format!("Current Session capabilities: {facts}");
-        content.push_str(" Only for peer data handoffs, give both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
+        content.push_str(" Search team_board or post useful findings. For handoffs, give both workers (omit role if allowed) a fresh key. One posts with that key, the other calls receive once.");
         if facts["session_message.send"] == "discoverable" || board == "discoverable" {
             content.push_str(" For discoverable tools use discover_capabilities alone by exact name, then call the tool next round.");
         }
