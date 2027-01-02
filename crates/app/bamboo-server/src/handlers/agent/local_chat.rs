@@ -184,7 +184,10 @@ pub(crate) async fn try_send(
     let initial_standard = req.thinking_mode == Some(RootThinkingMode::Standard)
         || req.root_orchestration_only == Some(false)
         || !config.features.chat_ultra_by_default;
-    if !has_log && (!initial_standard || config.lifecycle_hooks.enabled) {
+    let team = req
+        .root_orchestration_prompt
+        .unwrap_or(config.features.chat_team_by_default);
+    if !has_log && (!initial_standard || team || config.lifecycle_hooks.enabled) {
         return None;
     }
     if !state.local_chats.writable() {

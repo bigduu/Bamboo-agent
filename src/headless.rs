@@ -1183,6 +1183,7 @@ async fn run_session(
                 birth_token: session.root_mode_birth_token(),
                 epoch: session.root_mode_transition_epoch,
                 tool_authority_revision: session.root_tool_authority_revision,
+                root_orchestration_prompt: None,
             };
             state
                 .session_messenger

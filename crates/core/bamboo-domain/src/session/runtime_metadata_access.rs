@@ -450,12 +450,17 @@ impl Session {
     /// Only a standard interactive Root can carry this choice across a
     /// queued turn. Check both at ingress and against the owner's checkpoint.
     pub fn accepts_queued_root_delegation(&self) -> bool {
+        self.supports_chat_team() && !self.root_orchestration_only_enabled()
+    }
+
+    /// Interactive Chat may show the independent Team control on these
+    /// sessions. Legacy Ultra Roots must leave Ultra before changing it.
+    pub fn supports_chat_team(&self) -> bool {
         self.has_ordinary_root_authority()
             && self.parent_session_id.is_none()
             && self.spawn_depth == 0
             && self.root_session_id == self.id
             && self.id != super::DEFAULT_SUPERVISOR_SESSION_ID
-            && !self.root_orchestration_only_enabled()
             && !self.is_project_manager_session()
             && !self
                 .metadata
