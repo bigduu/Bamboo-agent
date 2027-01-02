@@ -53,10 +53,22 @@ Automatic upgrades require verified earlier versions. For Nova, the
 original registration, MCP settings and desktop preset must be intact.
 When moving to a desktop-only release, Bamboo removes the original disabled
 `nova-chrome-devtools` entry and updates the preset in place. Use automatic
-updates or the official `@bigduu/nova` npm source for this migration. URL
-and local installs cannot perform it. If you changed that legacy entry,
-configure any browser debugging you need separately and restore the original
-disabled entry first. Other MCP servers stay under user control.
+updates or the official `@bigduu/nova` npm package as the migration target.
+An older URL installation needs a matching release receipt and verified
+files. For example, Bamboo recognizes the 0.3.3 release URL, but a signature
+alone on the 0.3.8 URL does not establish the old defaults.
+
+A refused migration returns HTTP 409 with a fixed `error.code`. The optional
+`connector.migration_block` on `GET /api/v1/plugins/nova/app` describes known
+blockers for retiring the old sidecar. Bamboo checks again on update.
+
+- `nova_official_source_required` — select the official npm target.
+- `nova_registration_unverified` — back up your MCP settings and presets
+  before removing the integration and reinstalling from the official npm
+  package. Leave Nova.app installed.
+- `nova_mcp_modified` or `nova_preset_modified` — save your edits and restore
+  the original defaults first. Configure any browser debugging separately
+  and keep the old DevTools entry disabled.
 
 Nova 0.3.6 and later support Linux GNU x86_64 and ARM64 desktops. Run
 Bamboo within the X11 or Wayland session with GTK 4.14+ installed. Discovery
