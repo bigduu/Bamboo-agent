@@ -32,6 +32,25 @@ pub async fn verify_continuation_workspace(
     verify_git_workspace(workspace, true).await
 }
 
+// Only classify lookups of the granted checkout and its marker here. A
+// failure to launch Git or read another resource has a different remedy.
+fn worktree_lookup_error(error: std::io::Error, missing: &str) -> Error {
+    use std::io::ErrorKind;
+    let cause = match error.kind() {
+        ErrorKind::NotFound => missing,
+        ErrorKind::NotADirectory => "worktree path is not a directory",
+        ErrorKind::PermissionDenied => {
+            return Error::denied(
+                "worktree access denied, check the Host's access to the linked worktree",
+            )
+        }
+        _ => return Error::Io(error),
+    };
+    Error::invalid(format!(
+        "{cause}, restore the original linked worktree and request Host review"
+    ))
+}
+
 async fn verify_git_workspace(
     workspace: bamboo_tickets::ExecutionWorkspace,
     allow_committed_progress: bool,
@@ -58,8 +77,15 @@ async fn verify_git_workspace(
             )?)
             .canonicalize()?)
         }
-        let root = Path::new(&workspace.worktree).canonicalize()?;
-        let marker = std::fs::symlink_metadata(root.join(".git"))?;
+        let root_error = |error| worktree_lookup_error(error, "worktree is missing");
+        let root = Path::new(&workspace.worktree)
+            .canonicalize()
+            .map_err(root_error)?;
+        if !std::fs::metadata(&root).map_err(root_error)?.is_dir() {
+            return Err(root_error(std::io::ErrorKind::NotADirectory.into()));
+        }
+        let marker = std::fs::symlink_metadata(root.join(".git"))
+            .map_err(|error| worktree_lookup_error(error, "worktree is missing .git"))?;
         if !marker.is_file()
             || marker.file_type().is_symlink()
             || Path::new(&git(
@@ -807,6 +833,18 @@ impl ToolExecutor for LocalFileExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_access_denial_and_transient_io_remain_distinct() {
+        use std::io::ErrorKind;
+        let classify = |kind: ErrorKind| worktree_lookup_error(kind.into(), "worktree is missing");
+        assert!(matches!(classify(ErrorKind::PermissionDenied),
+            Error::ScopeDenied(reason) if reason.contains("check the Host's access")));
+        assert!(matches!(classify(ErrorKind::Interrupted),
+            Error::Io(error) if error.kind() == ErrorKind::Interrupted));
+        assert!(matches!(classify(ErrorKind::NotADirectory),
+            Error::InvalidTransition(reason) if reason.contains("not a directory")));
+    }
 
     #[test]
     fn retained_proposal_retries_after_read_eviction_without_admitting_changed_writes() {
