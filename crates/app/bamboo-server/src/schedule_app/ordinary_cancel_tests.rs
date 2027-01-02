@@ -547,8 +547,7 @@ async fn restart_releases_an_interrupted_shared_turn_but_preserves_native_waits(
             .create_run_now_if_config(&entry.id, &config)
             .await
             .unwrap()
-            .unwrap()
-            .into();
+            .unwrap();
         store
             .mark_run_started(&entry.id, &job.run_id)
             .await
