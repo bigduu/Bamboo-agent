@@ -90,11 +90,13 @@ pub(super) async fn handle(
     else {
         return conflict("No matching Goal checkpoint is available.");
     };
-    // Probing a checkout or Ticket can take time. The coordinator reloads
+    // Probing a checkout can take time. The coordinator reloads
     // under reservation and checks the exact checkpoint before admitting it.
     drop(guard);
+    use bamboo_engine::BashResumeHook;
+    let host = state.child_completion_coordinator.condition_host();
     if goal.status == GoalRuntimeStatus::Complete
-        && !bamboo_engine::session_app::delivery::delivery_open(&session, None).await
+        && !bamboo_engine::session_app::delivery::delivery_open(&session, host.as_deref()).await
     {
         return response(session_id, config, "status");
     }

@@ -27,7 +27,10 @@ pub async fn orchestration(
     else {
         return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
-    let mut view = bamboo_engine::session_app::delivery::snapshot_with_host(&session, None).await;
+    use bamboo_engine::BashResumeHook;
+    let host = state.child_completion_coordinator.condition_host();
+    let mut view =
+        bamboo_engine::session_app::delivery::snapshot_with_host(&session, host.as_deref()).await;
     if query.review_outline {
         if let Some(outline) = bamboo_orchestration::process::review_outline(&session) {
             view["review_outline"] = outline;
@@ -49,7 +52,7 @@ pub struct Refresh {
 }
 
 /// Only re-observe an existing authorized target. A refresh cannot supply a
-/// new repository, relax a requirement, wake a Session or accept a Ticket.
+/// new repository, relax a requirement, wake a Session.
 pub async fn refresh_delivery(
     state: web::Data<AppState>,
     session_id: web::Path<String>,
