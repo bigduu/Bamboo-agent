@@ -906,12 +906,27 @@ impl Pending {
 pub(super) fn encode_session(
     session: &mut bamboo_domain::Session,
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    // Assistant reasoning can be longer than the visible answer. Reserve
-    // both text fields plus the usual per-message envelope.
+    // Include the large text fields serialized alongside content. A short
+    // answer can still carry a long tool call or a multipart attachment.
+    // Allow for the JSON envelope of each message, part and call without
+    // scanning the strings to count escapes.
     let capacity = session
         .messages
         .iter()
-        .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 256)
+        .map(|m| {
+            let mut bytes = m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 256;
+            for part in m.content_parts.as_deref().unwrap_or_default() {
+                bytes += 64
+                    + match part {
+                        bamboo_domain::MessagePart::Text { text } => text.len(),
+                        bamboo_domain::MessagePart::ImageUrl { image_url } => image_url.url.len(),
+                    };
+            }
+            for call in m.tool_calls.as_deref().unwrap_or_default() {
+                bytes += 128 + call.function.arguments.len();
+            }
+            bytes
+        })
         .sum();
     let mut rows = Vec::with_capacity(capacity);
     for message in &session.messages {

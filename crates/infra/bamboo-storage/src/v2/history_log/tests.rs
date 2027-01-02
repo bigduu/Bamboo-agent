@@ -25,6 +25,45 @@ fn history_rows_reserve_space_for_assistant_reasoning() -> io::Result<()> {
 }
 
 #[test]
+fn history_rows_reserve_space_for_parts_and_tool_arguments() -> io::Result<()> {
+    use bamboo_domain::{ImageUrlRef, MessagePart, ToolCall};
+
+    let text = "x".repeat(16 * 1024);
+    let part = MessagePart::Text { text: text.clone() };
+    let image = MessagePart::ImageUrl {
+        image_url: ImageUrlRef {
+            url: format!("data:image/png;base64,{text}"),
+            detail: None,
+        },
+    };
+    let call =
+        |id| ToolCall::function(id, "Write", serde_json::json!({"content":text}).to_string());
+    for message in [
+        Message::user_with_parts("summary", vec![part]),
+        Message::user_with_parts("summary", vec![image]),
+        Message::assistant("", Some(vec![call("a"), call("b")])),
+    ] {
+        let mut session = Session::new("large-rows", "model");
+        let mut expected = Vec::new();
+        // With a power-of-two row count, repeated doubling can happen to fit.
+        for _ in 0..13 {
+            session.add_message(message.clone());
+            serde_json::to_writer(&mut expected, &message)?;
+            expected.push(b'\n');
+        }
+        let (_, rows) = encode_session(&mut session)?;
+        assert_eq!(rows, expected);
+        assert!(
+            rows.capacity() <= rows.len() + session.messages.len() * 512,
+            "used {} of {} bytes",
+            rows.len(),
+            rows.capacity()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn escaped_rows_retained_after_excess_reservation() -> io::Result<()> {
     let mut session = Session::new("rows", "model");
     session.add_message(Message::user("a\"b\n".repeat(32 * 1024)));
