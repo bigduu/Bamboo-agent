@@ -4793,9 +4793,8 @@ async fn run_pipeline_inner(
                 Some(SplitStage::Work) => RequestStage::SplitWork,
                 Some(SplitStage::Report) => RequestStage::SplitReport,
                 None => match output_limit_recovery {
-                    Some(retry) if retry.is_convergence() => RequestStage::Convergence,
                     Some(retry) if retry.is_truncated_client_tool_retry() => RequestStage::TruncatedTool,
-                    Some(_) => RequestStage::LowerEffort,
+                    Some(_) => RequestStage::Convergence,
                     None if disconnect.get().is_some() => RequestStage::StreamResume,
                     None if attempt > 1 => RequestStage::TurnRetry,
                     None => RequestStage::Initial,
@@ -13034,7 +13033,6 @@ mod tests {
             ("unset-effort", &thinking, Some(&answer), true),
             ("pinned-effort", &thinking, Some(&answer), true),
         ] {
-            let preserve_effort = matches!(scenario, "unset-effort" | "pinned-effort");
             let server = MockServer::start().await;
             let mut first_request = Mock::given(method("POST")).and(path("/messages"));
             if scenario != "unset-effort" {
@@ -13049,15 +13047,11 @@ mod tests {
                 .await;
             if let Some(retry) = retry {
                 let request = Mock::given(method("POST")).and(path("/messages"));
-                let request = if preserve_effort {
-                    request.and(body_string_contains(OUTPUT_LIMIT_CONVERGENCE_HINT))
-                } else {
-                    request.and(body_partial_json(json!({"output_config":{"effort":"low"}})))
-                };
                 request
+                    .and(body_string_contains(OUTPUT_LIMIT_CONVERGENCE_HINT))
                     .respond_with(retry.clone())
                     .with_priority(1)
-                    .expect(if scenario == "repeated-limit" { 2 } else { 1 })
+                    .expect(1)
                     .mount(&server)
                     .await;
             }
@@ -13110,7 +13104,7 @@ mod tests {
             let requests = server.received_requests().await.unwrap();
             assert_eq!(
                 requests.len(),
-                1 + usize::from(retry.is_some()) + usize::from(scenario == "repeated-limit"),
+                1 + usize::from(retry.is_some()),
                 "{scenario}"
             );
             let first: Value = requests[0].body_json().unwrap();
@@ -13120,21 +13114,11 @@ mod tests {
             }
             if retry.is_some() {
                 let second: Value = requests[1].body_json().unwrap();
-                if preserve_effort {
-                    assert!(second["messages"]
-                        .to_string()
-                        .contains(OUTPUT_LIMIT_CONVERGENCE_HINT));
-                    assert_eq!(second.get("thinking"), first.get("thinking"));
-                    assert_eq!(second.get("output_config"), first.get("output_config"));
-                } else {
-                    let mut expected = first.clone();
-                    expected["output_config"]["effort"] = json!("low");
-                    assert_eq!(second, expected);
-                }
-            }
-            if scenario == "repeated-limit" {
-                assert!(String::from_utf8_lossy(&requests[2].body)
+                assert!(second["messages"]
+                    .to_string()
                     .contains(OUTPUT_LIMIT_CONVERGENCE_HINT));
+                assert_eq!(second.get("thinking"), first.get("thinking"));
+                assert_eq!(second.get("output_config"), first.get("output_config"));
             }
             assert_eq!(tools.0.load(Ordering::SeqCst), 0);
             let mut answer_tokens = String::new();
@@ -13179,8 +13163,6 @@ mod tests {
                 round.total_completion_tokens,
                 if succeeds {
                     10
-                } else if scenario == "repeated-limit" {
-                    21
                 } else if retry.is_some() {
                     14
                 } else if scenario == "missing-output-usage" {
@@ -13218,22 +13200,15 @@ mod tests {
             ("configured-low", true, false, None),
             ("patched-low", true, true, None),
             ("final-limit", true, false, None),
-            ("run-budget", false, false, Some(40_000)),
+            ("run-budget", false, false, Some(30_000)),
         ] {
             let server = MockServer::start().await;
             let request = || Mock::given(method("POST")).and(path("/messages"));
-            if !starts_low {
-                request()
-                    .and(body_partial_json(
-                        json!({"output_config":{"effort":"medium"}}),
-                    ))
-                    .respond_with(exhausted.clone())
-                    .expect(1)
-                    .mount(&server)
-                    .await;
-            }
+            let wire_effort = if starts_low { "low" } else { "medium" };
             request()
-                .and(body_partial_json(json!({"output_config":{"effort":"low"}})))
+                .and(body_partial_json(
+                    json!({"output_config":{"effort":wire_effort}}),
+                ))
                 .respond_with(exhausted.clone())
                 .with_priority(2)
                 .expect(1)
@@ -13313,28 +13288,22 @@ mod tests {
             .await;
             assert_eq!(tools.0.load(Ordering::SeqCst), 0, "{scenario}");
             let requests = server.received_requests().await.unwrap();
-            let failed_requests = if starts_low { 1 } else { 2 };
             assert_eq!(
                 requests.len(),
-                failed_requests + usize::from(sends_final),
+                1 + usize::from(sends_final),
                 "{scenario}: {result:?}"
             );
             let bodies: Vec<Value> = requests
                 .iter()
                 .map(|request| request.body_json().unwrap())
                 .collect();
-            if !starts_low {
-                let mut expected = bodies[0].clone();
-                expected["output_config"]["effort"] = json!("low");
-                assert_eq!(bodies[1], expected, "{scenario}");
-            }
             for body in &bodies {
+                assert_eq!(body["output_config"]["effort"], wire_effort, "{scenario}");
                 assert_eq!(body["max_tokens"], 16_384);
                 assert_eq!(body["thinking"], json!({"type":"adaptive"}));
             }
             if sends_final {
                 let last_body = bodies.last().unwrap();
-                assert_eq!(last_body["output_config"]["effort"], "low");
                 let messages = last_body["messages"].to_string();
                 assert!(messages.contains("Answer the original request."));
                 assert!(messages.contains("Earlier accepted reasoning."));
@@ -13369,7 +13338,7 @@ mod tests {
             assert_eq!(round.total_prompt_tokens, 31 * requests.len() as u64);
             assert_eq!(
                 round.total_completion_tokens,
-                16_384 * (failed_requests as u64 + u64::from(final_hits_limit))
+                16_384 * (1 + u64::from(final_hits_limit))
                     + if sends_final && !final_hits_limit {
                         3
                     } else {
@@ -13411,7 +13380,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = canonical_usage_pipeline_config();
         config.app_data_dir = Some(dir.path().into());
-        // At low effort the truncated call has no lower-effort retry.
+        // A visible answer prevents replay even alongside an incomplete tool.
         config.reasoning_effort = Some(ReasoningEffort::Low);
         let mut session = Session::new("responses-truncated", "model");
         session.add_message(Message::user("Answer the original request."));

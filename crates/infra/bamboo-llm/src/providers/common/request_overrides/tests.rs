@@ -276,6 +276,91 @@ async fn stream_retry_permit_needs_one_client_only_chat_choice_and_opt_in() {
 }
 
 #[tokio::test]
+async fn truncated_chat_tool_needs_a_private_request_and_only_client_deltas() {
+    use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+    use bamboo_domain::ToolCall;
+    use serde_json::json;
+
+    let request = |diagnostics: CompletionDiagnostics, mut body: Value| async move {
+        let fields = body.as_object_mut().unwrap();
+        fields.entry("reasoning_effort").or_insert(json!("max"));
+        fields.entry("max_tokens").or_insert(json!(8000));
+        body["tools"] = json!([{"type":"function","function":{"name":"Read"}}]);
+        scope_completion_diagnostics(diagnostics, async {
+            mask_and_prepare_agent_request(
+                &mut body,
+                &Default::default(),
+                None,
+                ENDPOINT_CHAT_COMPLETIONS,
+                "fixture",
+            )
+        })
+        .await
+    };
+    let args = r#"{"path":"partial"#;
+    let call = ToolCall::function("call_cut", "Read", args);
+    let tool = json!({"index":0,"type":"function","id":"call_cut",
+        "function":{"name":"Read","arguments":args}});
+    for (body, delta, allowed) in [
+        (json!({}), json!({"reasoning_content":"thinking"}), true),
+        (json!({"store":true}), json!({}), false),
+        (json!({"web_search_options":{}}), json!({}), false),
+        (json!({"n":2}), json!({}), false),
+        (json!({}), json!({"content":"visible answer"}), false),
+        (
+            json!({}),
+            json!({"tool_calls":[{"index":1,"function":{"arguments":"{"}}]}),
+            false,
+        ),
+        (
+            json!({}),
+            json!({"tool_calls":[{"index":0,"type":"web_search","function":{}}]}),
+            false,
+        ),
+    ] {
+        // Output-limit recovery is independent of the transport retry permit.
+        let d = CompletionDiagnostics::for_agent_round(None);
+        request(d.clone(), body).await.unwrap();
+        d.observe_event("", &json!({"choices":[{"delta":delta}]}));
+        d.observe_event("", &json!({"choices":[{"delta":{"tool_calls":[tool]}}]}));
+        // A reason from another protocol cannot complete a Chat function.
+        d.observe_event("", &json!({"choices":[],"delta":{"stop_reason":"length"}}));
+        assert!(d
+            .truncated_client_tool_retry(std::slice::from_ref(&call))
+            .is_none());
+        d.observe_event(
+            "",
+            &json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+        );
+        d.observe_event(
+            "",
+            &json!({"choices":[],"usage":{"completion_tokens":8000}}),
+        );
+        assert!(!d.allows_private_stream_retry());
+        let retry = d.truncated_client_tool_retry(std::slice::from_ref(&call));
+        assert_eq!(retry.is_some(), allowed);
+        if let Some(retry) = retry {
+            assert!(retry.is_truncated_client_tool_retry());
+            assert!(retry
+                .advisory()
+                .unwrap()
+                .contains("make one smaller, complete tool call"));
+            assert!(d
+                .truncated_client_tool_retry(&[call.clone(), call.clone()])
+                .is_none());
+            for change in [
+                json!({"store":true}),
+                json!({"reasoning_effort":"low"}),
+                json!({"max_tokens":16000}),
+            ] {
+                let changed = CompletionDiagnostics::for_agent_round(Some(retry));
+                assert!(request(changed, change).await.is_err());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn private_stream_replacement_requires_a_stateless_single_client_request() {
     use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
     use serde_json::json;

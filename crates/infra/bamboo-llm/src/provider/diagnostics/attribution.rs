@@ -12,7 +12,6 @@ pub enum RequestStage {
     TurnRetry,
     StreamResume,
     ContextOverflow,
-    LowerEffort,
     TruncatedTool,
     Convergence,
     SplitPlan { repeated_reasoning: bool },
@@ -28,7 +27,6 @@ impl RequestStage {
             Self::TurnRetry => ("turn_retry", "turn_error"),
             Self::StreamResume => ("stream_resume", "stream_disconnect"),
             Self::ContextOverflow => ("context_recovery", "context_overflow"),
-            Self::LowerEffort => ("lower_effort", "output_limit"),
             Self::TruncatedTool => ("retry_tool", "truncated_tool"),
             Self::Convergence => ("convergence", "output_limit"),
             Self::SplitPlan { repeated_reasoning } => (
