@@ -1595,7 +1595,6 @@ impl AppState {
             Arc::new(crate::tools::OverlayToolExecutor::new(
                 tools,
                 Arc::new(super::personal_dubhive::DubhiveTool {
-                    manager: mcp_manager.clone(),
                     storage: storage.clone(),
                 }),
             ));

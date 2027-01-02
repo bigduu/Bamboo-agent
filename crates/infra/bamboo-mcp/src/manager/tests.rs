@@ -2675,27 +2675,3 @@ async fn startup_failure_clears_on_disable_and_does_not_bypass_future_enable_val
         .unwrap_err();
     assert!(manager.get_server_info("offline").is_none());
 }
-
-#[tokio::test]
-async fn dubhive_assistant_connections_are_not_generic_model_tools() {
-    let manager = Arc::new(McpServerManager::new_with_config(Arc::new(
-        tokio::sync::RwLock::new(Config::default()),
-    )));
-    let id = "dubhive-assistant-alpha";
-    let tools = vec![tool("create_ticket", "test")];
-    let (transport, _control) = MockTransport::new(tools.clone(), "test");
-    let prepared = prepare_mock(&manager, id, tools, transport).await;
-    let publication = publish_mock(&manager, prepared).await;
-    publication.runtime.runtime.info.write().await.instructions = Some("private".into());
-    let alias = manager.tool_index().generate_alias(id, "create_ticket");
-    let snapshot = manager.snapshot();
-    assert!(snapshot.list_tools().is_empty());
-    assert!(snapshot.aliases().is_empty());
-    assert!(!snapshot.contains_exact_alias(&alias));
-    assert!(snapshot.resolve_call(&alias).is_none());
-    assert!(snapshot
-        .resolve_call("mcp__dubhive-assistant-alpha__create_ticket")
-        .is_none());
-    assert!(snapshot.connected_server_instructions().is_empty());
-    assert!(snapshot.resolve_server_tool(id, "create_ticket").is_some());
-}

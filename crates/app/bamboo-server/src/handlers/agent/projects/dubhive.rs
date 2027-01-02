@@ -86,13 +86,28 @@ fn stale() -> actix_web::Error {
 }
 
 async fn run<T: serde::de::DeserializeOwned>(update: Option<Value>) -> actix_web::Result<T> {
-    let mut cmd = tokio::process::Command::new(executable().ok_or_else(unavailable)?);
-    cmd.arg("native-projects")
-        .arg(if update.is_some() {
-            "--bamboo-edit"
-        } else {
-            "--bamboo-list"
-        })
+    let flag = if update.is_some() {
+        "--bamboo-edit"
+    } else {
+        "--bamboo-list"
+    };
+    invoke(&["native-projects", flag], update)
+        .await
+        .map_err(|conflict| if conflict { stale() } else { unavailable() })
+}
+
+pub(crate) async fn tickets(input: Value) -> Result<Value, ()> {
+    invoke(&["native-tickets"], Some(input))
+        .await
+        .map_err(|_| ())
+}
+
+async fn invoke<T: serde::de::DeserializeOwned>(
+    args: &[&str],
+    update: Option<Value>,
+) -> Result<T, bool> {
+    let mut cmd = tokio::process::Command::new(executable().ok_or(false)?);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -106,15 +121,15 @@ async fn run<T: serde::de::DeserializeOwned>(update: Option<Value>) -> actix_web
         child.wait_with_output().await
     })
     .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?;
+    .map_err(|_| false)?
+    .map_err(|_| false)?;
     if result.status.code() == Some(3) {
-        return Err(stale());
+        return Err(true);
     }
     if !result.status.success() {
-        return Err(unavailable());
+        return Err(false);
     }
-    serde_json::from_slice(&result.stdout).map_err(|_| unavailable())
+    serde_json::from_slice(&result.stdout).map_err(|_| false)
 }
 
 pub(crate) async fn list(
