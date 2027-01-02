@@ -219,6 +219,13 @@ spec against the live Project/resource/binding and Git identity, including the
 check after queue capacity is reserved. A newer candidate cannot make a stale
 original resource version eligible.
 
+Before Start, a missing worktree, a non-directory path or a missing `.git`
+marker blocks the grant as a configuration error. A filesystem access denial
+blocks it as a permission error. Neither consumes a retry attempt. Check Host
+access and restore the original linked checkout before requesting Host review.
+Restoring the path or reinstalling the same policy leaves the Work quarantined.
+Other eligible Work can still proceed.
+
 Retry reservations, attempts, request identity, backoff and original deadline
 remain attached to the same Work and intent. A real writer epoch change still
 uses the existing quarantine and receipt reconciliation rules; neither pending
