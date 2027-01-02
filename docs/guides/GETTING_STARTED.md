@@ -877,7 +877,9 @@ directory after any recovery inventory and input backup. The Host clears
 inherited environment variables and checks server identity and listed tools
 before contacting the model. The handshake shares the prompt deadline and
 has a 15-second overall limit. A failed startup or a cancelled
-or completed prompt tears down the processes. These programs run with the
+or completed prompt drains the process group on Unix or the Job Object on
+Windows. Tool results follow the shared MCP text, structured content and
+image handling rules. These programs run with the
 Host user's OS access. Native Read roots do not sandbox them. Approve only
 trusted programs and tool outputs suitable for the model and chat history.
 

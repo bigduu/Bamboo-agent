@@ -10,8 +10,9 @@ use bamboo_agent_core::{
 };
 use bamboo_mcp::McpProtocolClient;
 use bamboo_server::{app_state::AppState, tools::ToolSurface};
+use bamboo_tools::{local_task_resources::LocalTaskChild, LocalTaskResources};
 use std::{collections::BTreeMap, process::Stdio, sync::Arc, time::Duration};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 struct Binding {
@@ -32,7 +33,8 @@ pub(in crate::headless) struct Turn {
     grants: super::Policy,
     state: web::Data<AppState>,
     project: Option<bamboo_domain::ProjectId>,
-    children: Vec<Child>,
+    resources: LocalTaskResources,
+    children: Vec<LocalTaskChild>,
     stop: CancellationToken,
 }
 
@@ -42,6 +44,11 @@ impl Turn {
             grants: prompt.workspace.mcp.clone(),
             state: endpoint.state.clone(),
             project: endpoint.args.project_id.clone(),
+            resources: LocalTaskResources::new(
+                prompt.session.0.to_string(),
+                prompt.turn_id.to_string(),
+                chrono::Utc::now(),
+            ),
             children: Vec::new(),
             stop: prompt.cancellation.child_token(),
         }
@@ -78,14 +85,17 @@ impl Turn {
                     .envs(&grant.env)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                #[cfg(unix)]
-                command.process_group(0);
-                let mut child = command.spawn().map_err(|_| startup())?;
+                    .stderr(Stdio::null());
+                // Register before execution. On Windows the suspended child
+                // joins a kill-on-close Job Object before it can spawn workers.
+                let mut child = self
+                    .resources
+                    .scope(async { LocalTaskChild::spawn(&mut command) })
+                    .await
+                    .map_err(|_| startup())?;
                 let streams = (
-                    child.stdout.take().ok_or_else(startup)?,
-                    child.stdin.take().ok_or_else(startup)?,
+                    child.take_stdout().ok_or_else(startup)?,
+                    child.take_stdin().ok_or_else(startup)?,
                 );
                 self.children.push(child);
                 let client = Arc::new(McpProtocolClient::new(streams));
@@ -137,28 +147,18 @@ impl Turn {
 
     fn terminate(&mut self) {
         self.stop.cancel();
-        for child in &mut self.children {
-            #[cfg(unix)]
-            if let Some(id) = child.id() {
-                // The child leads its own process group and has not been reaped.
-                unsafe {
-                    libc::killpg(id as libc::pid_t, libc::SIGKILL);
-                }
-            }
-            let _ = child.start_kill();
-        }
+        // Dropping each handle signals its owned supervisor, including when
+        // the ACP connection disappears during the handshake.
+        self.children.clear();
     }
 
     pub(in crate::headless::acp) async fn close(&mut self) -> bool {
         self.terminate();
-        let mut ok = true;
-        for child in &mut self.children {
-            ok &= matches!(
-                tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
-                Ok(Ok(_))
-            );
-        }
-        ok
+        // A clean receipt requires all owned process trees to drain.
+        matches!(
+            tokio::time::timeout(Duration::from_secs(12), self.resources.close_and_drain()).await,
+            Ok(Ok(_))
+        )
     }
 }
 
@@ -232,10 +232,8 @@ impl ToolExecutor for Tools {
             _=self.stop.cancelled()=>return Err(unavailable()),
             result=binding.client.call_tool(&binding.name,args.into_owned(),30000)=>result.map_err(|_|unavailable())?,
         };
-        let text = serde_json::to_string(&reply).map_err(|_| unavailable())?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            !reply.is_error,
-            text,
-        )))
+        Ok(ToolOutcome::Completed(
+            bamboo_mcp::McpToolExecutor::tool_result(&reply),
+        ))
     }
 }

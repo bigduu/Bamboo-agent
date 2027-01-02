@@ -12,6 +12,9 @@ import json, os, sys
 assert os.environ['TAG']=='approved-env-721'
 assert 'BAMBOO_CONFIG_ENCRYPTION_KEY' not in os.environ
 assert 'HOME' not in os.environ
+import subprocess
+worker = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(90)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+with open('workers','a') as f: print(worker.pid,file=f)
 with open('started','a') as f: print(os.getpid(),file=f)
 if os.path.exists('hold'):
     import time
@@ -45,8 +48,24 @@ async fn reject(client: &mut Client, params: Value) {
 }
 
 fn stopped(cwd: &Path) {
-    for line in fs::read_to_string(cwd.join("started")).unwrap().lines() {
+    let started = fs::read_to_string(cwd.join("started")).unwrap();
+    let workers = fs::read_to_string(cwd.join("workers")).unwrap();
+    assert_eq!(started.lines().count(), workers.lines().count());
+    for (index, line) in started.lines().chain(workers.lines()).enumerate() {
         let pid: i32 = line.parse().unwrap();
+        // The direct child must be reaped. Linux container init may leave
+        // a dead grandchild as a zombie even after its group has drained.
+        if cfg!(target_os = "linux") && index >= started.lines().count() {
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if matches!(
+                    stat.rsplit_once(')')
+                        .and_then(|(_, tail)| tail.split_whitespace().next()),
+                    Some("Z" | "X")
+                ) {
+                    continue;
+                }
+            }
+        }
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
