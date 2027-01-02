@@ -5459,8 +5459,6 @@ struct LocalToolCollector {
     messages: Option<Vec<bamboo_agent_core::Message>>,
     starts: HashMap<String, (String, serde_json::Value)>,
     outcomes: HashMap<String, (bool, String)>,
-    // Installed only by the Host's exact Task callback receipt. Worker event
-    // JSON and transcript metadata cannot grant this terminal exception.
 }
 
 impl LocalToolCollector {
@@ -5491,7 +5489,7 @@ impl LocalToolCollector {
                 arguments,
             } => {
                 if !arguments.is_object()
-                    || !matches!(tool_name.as_str(), "Read" | "Glob" | "Write" | "Task")
+                    || !matches!(tool_name.as_str(), "Read" | "Glob" | "Write")
                     || tool_call_id.is_empty()
                     || tool_call_id.len() > 128
                     || self.starts.len() >= LocalToolMessages::MAX_PAIRS
@@ -5535,8 +5533,8 @@ impl LocalToolCollector {
                 ..
             } => {
                 if self.starts.get(&tool_call_id).map(|(name, _)| name) != Some(&tool_name)
-                    || is_mutating != matches!(tool_name.as_str(), "Write" | "Task")
-                    || auto_approved != !matches!(tool_name.as_str(), "Write" | "Task")
+                    || is_mutating != (tool_name == "Write")
+                    || auto_approved != (tool_name != "Write")
                     || !matches!(phase.as_str(), "begin" | "finished" | "error" | "cancelled")
                 {
                     return Err(local_tool_history_unsupported());
@@ -5658,10 +5656,7 @@ impl LocalToolCollector {
                                 || call.tool_type != "function"
                                 || !calls.insert(&call.id)
                                 || calls.len() > LocalToolMessages::MAX_MESSAGES
-                                || !matches!(
-                                    call.function.name.as_str(),
-                                    "Read" | "Glob" | "Write" | "Task"
-                                )
+                                || !matches!(call.function.name.as_str(), "Read" | "Glob" | "Write")
                                 || (cancelled
                                     && !matches!(call.function.name.as_str(), "Read" | "Glob"))
                                 || self.starts.get(&call.id).is_some_and(|(name, actual)| {
@@ -5719,10 +5714,8 @@ impl LocalToolCollector {
                         if object.len() != 5
                             || metadata["elapsed_ms"].as_u64().is_none()
                             || metadata["tool_name"].as_str() != Some(name.as_str())
-                            || metadata["is_mutating"].as_bool()
-                                != Some(matches!(name.as_str(), "Write" | "Task"))
-                            || metadata["auto_approved"].as_bool()
-                                != Some(!matches!(name.as_str(), "Write" | "Task"))
+                            || metadata["is_mutating"].as_bool() != Some(name == "Write")
+                            || metadata["auto_approved"].as_bool() != Some(name != "Write")
                             || metadata["success"].as_bool() != Some(success)
                         {
                             return Err(local_tool_history_unsupported());
@@ -11738,12 +11731,7 @@ mod tests {
             let (_live, mut live_rx) = mpsc::unbounded_channel();
             let (_delivery, mut delivery_rx) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
-            let tools = vec![if case == "ticket_forged_success" {
-                "Task"
-            } else {
-                "Read"
-            }
-            .into()];
+            let tools = vec!["Read".into()];
             let outcome = drive(ActorDriveContext {
                 expected_creation: Some(&creation),
                 activation_run_id: Some("current"),
@@ -11767,14 +11755,11 @@ mod tests {
             .await;
             assert!(outcome.is_err(), "{case}: no last-text success fallback");
             if case == "ticket_forged_success" {
+                // Obsolete metadata must not authorize even the first Task event.
                 assert!(outcome
                     .unwrap_err()
                     .to_string()
-                    .contains("no exact Host receipt"));
-                assert!(matches!(
-                    rx.try_recv().unwrap(),
-                    AgentEvent::ToolStart { .. }
-                ));
+                    .contains("local_tool_history_unsupported"));
             }
             assert_eq!(serde_json::to_value(&session).unwrap(), before, "{case}");
             assert!(link.sent.is_empty());

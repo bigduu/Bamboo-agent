@@ -265,6 +265,10 @@ pub(super) async fn queue_task_retry(
     }
 }
 
+// Inbox replay checks the original activation intent as well as the message ID.
+const REFERENCED_CHAT_POLICY: SessionActivationPolicy =
+    SessionActivationPolicy::InterruptSpecificWait;
+
 pub(super) async fn replay_team_input(
     state: &AppState,
     session: &Session,
@@ -301,7 +305,7 @@ pub(super) async fn replay_team_input(
     let admission = admit_chat_input(
         state,
         envelope,
-        SessionActivationPolicy::InterruptSpecificWait,
+        REFERENCED_CHAT_POLICY,
         request.expected_root_mode.as_ref(),
     )
     .await
@@ -378,11 +382,15 @@ pub(super) async fn queue(
             .await
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
-    let policy = SessionActivationPolicy::RespectSpecificWait;
-    let receipt = admit_chat_input(state, envelope, policy, request.expected_root_mode.as_ref())
-        .await
-        .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?
-        .delivery;
+    let receipt = admit_chat_input(
+        state,
+        envelope,
+        REFERENCED_CHAT_POLICY,
+        request.expected_root_mode.as_ref(),
+    )
+    .await
+    .map_err(|e| e.response(&session.id, StatusCode::SERVICE_UNAVAILABLE))?
+    .delivery;
     #[cfg(test)]
     if request.expected_root_mode.is_some() {
         wait_native_post_save(&session.id).await;

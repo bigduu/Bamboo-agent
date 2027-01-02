@@ -1221,7 +1221,7 @@ mod tests {
             async fn execute(&self, call: &ToolCall) -> crate::tools::executor::Result<ToolResult> {
                 self.calls.lock().unwrap().push(call.function.name.clone());
                 match call.function.name.as_str() {
-                    "work_inspect" => Ok(ToolResult::text(
+                    "session_control" => Ok(ToolResult::text(
                         true,
                         serde_json::to_string(&AgenticToolResult::NeedMoreActions {
                             actions: vec![make_tool_call("queued-edit", "Edit", "{}")],
@@ -1241,7 +1241,7 @@ mod tests {
             }
             fn list_tools(&self) -> Vec<ToolSchema> {
                 [
-                    "work_inspect",
+                    "session_control",
                     "Read",
                     "SubAgent",
                     "Edit",
@@ -1274,7 +1274,7 @@ mod tests {
                 let flags = ToolExecutionSessionFlags::from_session(&session);
                 execute_sub_actions(
                     &[
-                        make_tool_call("view", "work_inspect", "{}"),
+                        make_tool_call("view", "session_control", "{}"),
                         make_tool_call("delegate", "SubAgent", "{}"),
                         make_tool_call("direct-read", "Read", "{}"),
                         make_tool_call("direct-shell", "exec_command", "{}"),
@@ -1289,7 +1289,7 @@ mod tests {
                 .await;
                 assert_eq!(
                     *tools.calls.lock().unwrap(),
-                    ["work_inspect", "SubAgent"],
+                    ["session_control", "SubAgent"],
                     "ultra={ultra}, failure={failure:?}"
                 );
                 if let Some(reason) = failure {

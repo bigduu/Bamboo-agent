@@ -2,6 +2,8 @@
 //! its journal. Never send local settings to the board or accept a launcher
 //! or workspace path from a web request.
 use super::{project_read_response, AppState, ProjectId, ProjectStatus};
+use crate::error::request_error;
+use actix_web::http::StatusCode;
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,11 +80,14 @@ fn executable() -> Option<PathBuf> {
 }
 
 fn unavailable() -> actix_web::Error {
-    actix_web::error::ErrorServiceUnavailable("Dubhive Client unavailable")
+    request_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Dubhive Client unavailable",
+    )
 }
 
 fn stale() -> actix_web::Error {
-    actix_web::error::ErrorConflict("Reload Dubhive Client bindings")
+    request_error(StatusCode::CONFLICT, "Reload Dubhive Client bindings")
 }
 
 // Only Bamboo chooses the data directory and ACP executable. The child owns
@@ -268,14 +273,16 @@ pub(crate) async fn workspace(
                 "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
             ))
     {
-        return Err(actix_web::error::ErrorForbidden(
+        return Err(request_error(
+            StatusCode::FORBIDDEN,
             "Local Lotus owner required",
         ));
     }
     let mut input = json!(&*action);
     if matches!(&*action, Workspace::Open { embedded: true }) {
         if !local {
-            return Err(actix_web::error::ErrorForbidden(
+            return Err(request_error(
+                StatusCode::FORBIDDEN,
                 "Local Lotus origin required",
             ));
         }

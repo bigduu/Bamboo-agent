@@ -672,21 +672,21 @@ async fn host_supervisor_queue_and_trigger_share_one_operation_address_without_l
 }
 
 #[tokio::test]
-async fn peer_only_manager_cannot_fall_back_to_the_legacy_tree_or_host_send() {
+async fn retired_marker_cannot_override_an_explicit_send_grant_or_revocation() {
     let f = Fixture::new().await;
-    let mut manager = Session::new("manager", "model");
-    manager.set_project_id_meta("local");
-    manager
+    let mut legacy = Session::new("legacy", "model");
+    legacy.set_project_id_meta("local");
+    legacy
         .metadata
-        .insert("runtime.project_manager_session".into(), manager.id.clone());
-    f.store.save_session(&manager).await.unwrap();
+        .insert("runtime.project_manager_session".into(), legacy.id.clone());
+    f.store.save_session(&legacy).await.unwrap();
     let tool = f.tool();
-    let ctx = || Fixture::ctx(&manager);
+    let ctx = || Fixture::ctx(&legacy);
     let local = json!({"action":"list_targets","scope":"current_user"});
     assert!(tool.invoke(local.clone(), ctx()).await.is_ok());
     install(
         &f,
-        &manager,
+        &legacy,
         vec![],
         &f.root,
         &[HostSessionRight::SendPeer],
@@ -696,19 +696,29 @@ async fn peer_only_manager_cannot_fall_back_to_the_legacy_tree_or_host_send() {
     for revoked in [false, true] {
         if revoked {
             f.store
-                .revoke_host_session_scope(&manager.id, 1)
+                .revoke_host_session_scope(&legacy.id, 1)
                 .await
                 .unwrap();
         }
-        for input in [
-            local.clone(),
-            json!({"action":"list_targets"}),
-            send(&f.root.id, "blocked", Some("queue_only")),
-        ] {
-            assert!(tool.invoke(input, ctx()).await.is_err());
+        assert!(tool.invoke(local.clone(), ctx()).await.is_err());
+        // A send grant does not expose a cross-root target in the ordinary tree.
+        let tree = result(
+            tool.invoke(json!({"action":"list_targets"}), ctx())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(tree["targets"], json!([]));
+        let operation = if revoked { "after-revoke" } else { "allowed" };
+        let delivery = tool
+            .invoke(send(&f.root.id, operation, Some("queue_only")), ctx())
+            .await;
+        if revoked {
+            assert!(delivery.is_err());
+        } else {
+            assert_eq!(result(delivery.unwrap())["admitted"], true);
         }
     }
-    assert_eq!(f.inbox.inspect(&f.root.id).await.unwrap().generation, 0);
+    assert_eq!(f.inbox.inspect(&f.root.id).await.unwrap().generation, 1);
 }
 
 #[tokio::test]

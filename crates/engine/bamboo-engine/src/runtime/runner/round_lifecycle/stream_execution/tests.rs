@@ -6644,7 +6644,7 @@ fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
 }
 
 #[test]
-fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
+fn nested_session_capabilities_on_the_wire_follow_the_live_depth_limit() {
     use crate::session_app::child_session::{append_subagent_delegation_contract, dispatch_schema};
     use bamboo_domain::CapabilityLoadingMode::StickyFallback;
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
@@ -6667,7 +6667,8 @@ fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
         dispatch_schema::description(),
         dispatch_schema::parameters(),
     )];
-    let marker = "Honor named roles.";
+    let marker = r#""SubAgent.create":"callable""#;
+    let blocked = r#""SubAgent.create":{"blocked":"depth_limit"}"#;
     for (depth, expected) in [(2, 1), (1, 0), (2, 1)] {
         config.capability_observations.max_spawn_depth = Some(depth);
         let envelope = super::build_request_envelope_reconciled_for_loading_mode(
@@ -6689,6 +6690,13 @@ fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
                 .filter(|m| m.content.contains(marker))
                 .count(),
             expected
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.contains(blocked))
+                .count(),
+            1 - expected
         );
         assert!(messages
             .iter()

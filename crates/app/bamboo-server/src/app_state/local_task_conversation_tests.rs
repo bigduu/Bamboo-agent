@@ -1070,12 +1070,14 @@ async fn active_sibling_workers_on_real_native_assignments_without_granting_stee
             .join("\n")
     };
     let prompt = guide(&second.1);
-    assert!(
-        prompt.contains("session_coordination") && prompt.contains("As Worker")
-            || prompt.contains("Active sibling workers"),
-        "{prompt}"
-    );
-    assert!(!guide(&first.1).contains("Active sibling workers"));
+    for request in [&first.1, &second.1] {
+        let guidance = guide(request);
+        assert!(
+            guidance.contains("session_coordination") && guidance.contains("action=list_running"),
+            "{guidance}"
+        );
+        assert!(!guidance.contains("Active sibling workers"));
+    }
     assert!(!prompt.contains("PRIVATE-SOURCE-A"));
     let target = state.storage.expect_session(&first.0).await;
     let router = state.session_activation_router.clone();
@@ -1094,12 +1096,15 @@ async fn active_sibling_workers_on_real_native_assignments_without_granting_stee
         conflict,
         bamboo_domain::SessionRunConflictReason::UnboundLifetime
     );
-    let exposed = prompt.contains("Active sibling workers") && prompt.contains(&first.0);
     let caller = state.storage.expect_session(&second.0).await;
     let proof = state
         .tools_for(crate::tools::ToolSurface::Child)
         .framework_session_tool_for_exact("session_coordination")
         .unwrap();
+    assert_eq!(
+        proof.active_sibling_workers(&(&caller).into()).await,
+        [first.0.clone()]
+    );
     for (i, (id, request)) in active.into_iter().enumerate() {
         let cancelled = installed_root_subagent(
             &state,
@@ -1116,8 +1121,4 @@ async fn active_sibling_workers_on_real_native_assignments_without_granting_stee
             .is_empty());
     }
     tokio::time::timeout(WAIT, state.shutdown()).await.unwrap();
-    assert!(
-        exposed,
-        "second native Worker never saw the first on the wire: {prompt}"
-    );
 }

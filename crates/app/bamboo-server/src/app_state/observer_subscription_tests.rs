@@ -539,7 +539,7 @@ impl LLMProvider for Probe {
                         }
                         if self.summary.is_some() {
                             return Ok(Box::pin(futures::stream::iter([
-                                Ok(LLMChunk::Token(" active".repeat(11_000))),
+                                Ok(LLMChunk::Token(" active".repeat(17_000))),
                                 Ok(LLMChunk::ToolCalls(calls)),
                                 Ok(LLMChunk::Done),
                             ])));
@@ -3062,10 +3062,10 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
         assert!(delivered.iter().any(|message| {
             message
                 .content
-                .contains("Supervisor delegation-first policy")
+                .contains("Dubhive manages tickets, dependencies, dispatch, retries and review.")
                 && message
                     .content
-                    .contains("bounded reproduction or missing validation when needed")
+                    .contains("Report actual status and distinguish review from acceptance.")
         }));
     }
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), expected_calls);

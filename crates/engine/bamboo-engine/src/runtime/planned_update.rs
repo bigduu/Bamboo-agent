@@ -332,15 +332,15 @@ mod tests {
         let result_id = result.id.clone();
         session.add_message(result);
 
-        let mut manager = session.clone();
-        manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
-        manager
+        let mut legacy = session.clone();
+        legacy.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
+        legacy
             .metadata
-            .insert("runtime.project_manager_session".into(), manager.id.clone());
+            .insert("runtime.project_manager_session".into(), legacy.id.clone());
         assert!(checkpoint_model(&session, &config).is_some());
-        assert!(checkpoint_model(&manager, &config).is_none());
+        assert!(checkpoint_model(&legacy, &config).is_some());
         assert!(
-            StreamInterruption::for_session(&manager, &config, &AtomicBool::new(false)).is_none()
+            StreamInterruption::for_session(&legacy, &config, &AtomicBool::new(false)).is_some()
         );
 
         let update = router.hold_admissions_for_update().await.unwrap();
