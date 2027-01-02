@@ -399,8 +399,8 @@ pub(crate) async fn bind(
 mod tests {
     use super::*;
 
-    #[test]
-    fn public_anonymous_listener_cannot_use_shared_device_grants() {
+    #[actix_web::test]
+    async fn public_anonymous_listener_cannot_use_shared_device_grants() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::new(dir.path());
         let mut config = bamboo_llm::Config::default();
