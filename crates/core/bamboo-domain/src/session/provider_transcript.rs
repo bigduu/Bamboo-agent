@@ -959,7 +959,7 @@ impl ProviderTranscriptState {
         durable: &ProviderTranscriptState,
         ordered_message_ids: &[String],
     ) -> usize {
-        let live = self.clone();
+        let live = &*self;
         let durable_is_newer = durable.epoch > live.epoch
             || (durable.epoch == live.epoch && durable.state_revision >= live.state_revision);
         let mut merged = if durable_is_newer {
@@ -1018,17 +1018,18 @@ impl ProviderTranscriptState {
         // are appended after it. Rebuild the active epoch's sequence from that
         // exact message chronology instead of inheriting whichever concurrent
         // snapshot happened to win the revision tie.
-        let before_normalization = merged.groups.clone();
+        // Only position and sequence can change here. Keep original indices
+        // instead of copying the provider payloads to compare them afterward.
         let mut historical = Vec::new();
         let mut current = Vec::new();
-        for group in std::mem::take(&mut merged.groups) {
+        for (index, group) in std::mem::take(&mut merged.groups).into_iter().enumerate() {
             if group.epoch == merged.epoch {
-                current.push(group);
+                current.push((index, group));
             } else {
                 historical.push(group);
             }
         }
-        current.sort_by(|left, right| {
+        current.sort_by(|(_, left), (_, right)| {
             message_order
                 .get(left.anchor_message_id())
                 .copied()
@@ -1042,13 +1043,15 @@ impl ProviderTranscriptState {
                 .then_with(|| left.sequence.cmp(&right.sequence))
                 .then_with(|| left.id.cmp(&right.id))
         });
-        for (sequence, group) in current.iter_mut().enumerate() {
-            group.sequence = sequence as u64;
-        }
         merged.next_sequence = current.len() as u64;
-        historical.extend(current);
+        let mut normalized = false;
+        historical.reserve(current.len());
+        for (sequence, (index, mut group)) in current.into_iter().enumerate() {
+            normalized |= index != historical.len() || group.sequence != sequence as u64;
+            group.sequence = sequence as u64;
+            historical.push(group);
+        }
         merged.groups = historical;
-        let normalized = merged.groups != before_normalization;
         if added > 0 || normalized {
             merged.state_revision = merged.state_revision.saturating_add(1);
         }
@@ -4072,6 +4075,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first_id.as_str(), second_id.as_str()]
         );
+    }
+
+    #[test]
+    fn checkpoint_revision_tracks_pruning_and_resequencing_separately() {
+        let mut session = Session::new("root", "model");
+        activate_openai(&mut session);
+        for id in ["first", "second", "third"] {
+            add_retention_group(&mut session, id, openai_output_items());
+        }
+        let saved = session.provider_transcript;
+        let revision = saved.state_revision();
+        for (order, increments) in [
+            (vec!["first", "second", "third"], 0),
+            (vec!["third", "first", "second"], 1),
+            (vec!["first", "second"], 1),
+            (vec!["second", "third"], 2),
+        ] {
+            let ids: Vec<_> = order.iter().map(|id| id.to_string()).collect();
+            let mut live = saved.clone();
+            assert_eq!(live.merge_durable_prefix(&saved, &ids), 0);
+            assert_eq!(live.state_revision(), revision + increments);
+            assert_eq!(live.groups().len(), order.len());
+            for (index, group) in live.groups().iter().enumerate() {
+                assert_eq!(group.anchor_message_id(), order[index]);
+                assert_eq!(group.sequence(), index as u64);
+            }
+            let once = live.clone();
+            assert_eq!(live.merge_durable_prefix(&saved, &ids), 0);
+            assert_eq!(live, once);
+        }
     }
 
     #[test]
